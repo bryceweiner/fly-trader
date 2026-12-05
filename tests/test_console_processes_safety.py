@@ -9,6 +9,7 @@ import pytest
 from solders.keypair import Keypair
 
 from fly_trader import config
+from fly_trader.agent import rails
 from fly_trader.db.connection import transaction
 from fly_trader.ui import runtime
 
@@ -167,12 +168,16 @@ def test_worker_counts_and_the_last_24_hours_of_events(console):
 
 def test_live_drawdown_is_read_against_each_circuits_kill_limit(console, monkeypatch):
     monkeypatch.setattr(config, "KILL_SWITCH_DRAWDOWN", 0.3)
-    d = {b["id"]: b for b in console.topic("safety.live_books").json()["books"]}
-    assert list(d) == [1] and d[1]["book"] == "live" and d[1]["limit"] == 0.3
+    dd_keys = list(rails.DRAWDOWN_KEY.values())
     with transaction() as conn:
-        conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, wealth, peak, drawdown, n_open) VALUES "
-                     "(-515151, 'live', '2100-01-02 00:00+00', 5.0, 5.0, 0.0, 1), (-515152, 'live', '2100-01-02 00:01+00', 4.4, 5.0, 0.12, 2)")
+        saved_dd = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM ui_settings WHERE key = ANY(%s)", (dd_keys,)).fetchall()}
+        conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (dd_keys,))
     try:
+        d = {b["id"]: b for b in console.topic("safety.live_books").json()["books"]}
+        assert list(d) == [1] and d[1]["book"] == "live" and d[1]["limit"] == 0.3
+        with transaction() as conn:
+            conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, wealth, peak, drawdown, n_open) VALUES "
+                         "(-515151, 'live', '2100-01-02 00:00+00', 5.0, 5.0, 0.0, 1), (-515152, 'live', '2100-01-02 00:01+00', 4.4, 5.0, 0.12, 2)")
         b = console.topic("safety.live_books").json()["books"][0]
         assert b["wealth"] == 4.4 and b["peak"] == 5.0 and abs(b["drawdown"] - 0.12) < 1e-6 and b["n_open"] == 2
         assert [p[1] for p in b["series"]][-2:] == [5.0, 4.4]
@@ -183,6 +188,9 @@ def test_live_drawdown_is_read_against_each_circuits_kill_limit(console, monkeyp
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM wealth_marks WHERE beat_id IN (-515151, -515152)")
+            conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (dd_keys,))
+            for k, v in saved_dd.items():
+                conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s::jsonb)", (k, json.dumps(v) if not isinstance(v, str) else v))
 
 
 def test_an_observer_refuses_every_worker_control_withdrawal_and_reset(console, monkeypatch):
@@ -190,7 +198,8 @@ def test_an_observer_refuses_every_worker_control_withdrawal_and_reset(console, 
     monkeypatch.setattr(runtime, "sup", lambda: obs)
     for name, body in (("processes.start", {"name": "replay"}), ("processes.stop", {"name": "replay"}), ("processes.stop_external", {"name": "replay"}),
                        ("processes.autostart", {"name": "replay", "on": True}), ("safety.reset_training", {}), ("safety.entries", {"circuit": 1, "paused": True}),
-                       ("safety.kill_clear", {"circuit": 1}), ("safety.circuit_reset", {"circuit": 1}), ("safety.clear_halt", {"circuit": 1, "book": "paper_selector"})):
+                       ("safety.kill_clear", {"circuit": 1}), ("safety.circuit_reset", {"circuit": 1}), ("safety.clear_halt", {"circuit": 1, "book": "paper_selector"}),
+                       ("safety.unhalt_drawdown", {"circuit": 1}), ("safety.drawdown_policy", {"circuit": 1, "limit": 0.4})):
         r = console.act(name, body)
         assert r.status_code == 409, name
     d = console.topic("processes.workers").json()
@@ -204,9 +213,14 @@ def test_an_observer_refuses_every_worker_control_withdrawal_and_reset(console, 
 # ---------------------------------------------------------------- rails
 @pytest.fixture
 def circuits():
-    """circuit_state rows 1..3 and the halts as they were, restored after; the circuit events the test wrote, removed."""
+    """circuit_state rows 1..3, book_state and drawdown policies as they were, restored after; test events removed."""
+    dd_keys = list(rails.DRAWDOWN_KEY.values())
     with transaction() as conn:
         rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM circuit_state WHERE id IN (1, 2, 3)").fetchall()}
+        saved_books = {r["book"]: dict(r) for r in conn.execute("SELECT * FROM book_state").fetchall()}
+        saved_dd = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM ui_settings WHERE key = ANY(%s)", (dd_keys,)).fetchall()}
+        conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (dd_keys,))
+        conn.execute("DELETE FROM book_state")
         for cid in (1, 2, 3):
             conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (cid,))
             conn.execute("UPDATE circuit_state SET fail_count = 0, tripped = false, kill_switch = false, kill_reason = NULL, entries_paused = false WHERE id = %s", (cid,))
@@ -224,8 +238,14 @@ def circuits():
         for cid, r in rows.items():
             conn.execute("UPDATE circuit_state SET fail_count = %s, tripped = %s, kill_switch = %s, kill_reason = %s, peak_wealth = %s, entries_paused = %s WHERE id = %s",
                          (r["fail_count"], r["tripped"], r["kill_switch"], r["kill_reason"], r["peak_wealth"], r["entries_paused"], cid))
-        conn.execute("DELETE FROM book_state WHERE book IN ('paper_selector', 'paper_rh_fly', 'paper_kalshi_taker')")
-        conn.execute("DELETE FROM circuit_events WHERE id > %s AND kind IN ('reset', 'paused', 'resumed', 'book_resumed')", (ce0,))
+        conn.execute("DELETE FROM book_state")
+        for b, r in saved_books.items():
+            conn.execute("INSERT INTO book_state (book, halted, reason, peak, updated_at) VALUES (%s,%s,%s,%s,%s)",
+                         (b, r["halted"], r["reason"], r["peak"], r["updated_at"]))
+        conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (dd_keys,))
+        for k, v in saved_dd.items():
+            conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s::jsonb)", (k, json.dumps(v) if not isinstance(v, str) else v))
+        conn.execute("DELETE FROM circuit_events WHERE id > %s AND kind IN ('reset', 'paused', 'resumed', 'book_resumed', 'drawdown_policy', 'drawdown_rebase')", (ce0,))
         conn.execute("DELETE FROM events WHERE id > %s AND source = 'rails'", (ev0,))
 
 
@@ -274,6 +294,54 @@ def test_circuits_and_halts_follow_what_the_install_trades(console, circuits, mo
     r = console.act("safety.clear_halt", {"circuit": 1, "book": "paper_selector"})
     assert r.status_code == 409 and "not halted" in r.json()["error"]
     assert console.act("safety.clear_halt", {"circuit": 2, "book": "paper_kalshi_taker"}).status_code == 200
+
+
+def test_drawdown_policy_unhalt_and_ignore_actions(console, circuits, monkeypatch):
+    monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
+    monkeypatch.setattr(config, "KILL_SWITCH_DRAWDOWN", 0.30); monkeypatch.setattr(config, "RH_KILL_SWITCH_DRAWDOWN", 0.30)
+    # Nothing halted initially -> 409
+    assert console.act("safety.unhalt_drawdown", {"circuit": 1}).status_code == 409
+    # Validation on safety.drawdown_policy
+    assert console.act("safety.drawdown_policy", {"circuit": 1}).status_code == 400
+    assert console.act("safety.drawdown_policy", {"circuit": 1, "limit": 0.001}).status_code == 400
+    assert console.act("safety.drawdown_policy", {"circuit": 1, "limit": 1.0}).status_code == 400
+    assert console.act("safety.drawdown_policy", {"circuit": 1, "limit": True}).status_code == 400
+    assert console.act("safety.drawdown_policy", {"circuit": 1, "ignore": "yes"}).status_code == 400
+    # Per-network thresholds
+    assert console.act("safety.drawdown_policy", {"circuit": 1, "limit": 0.45}).status_code == 200
+    assert console.act("safety.drawdown_policy", {"circuit": 3, "limit": 0.20}).status_code == 200
+    d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
+    assert d[1]["drawdown_limit"] == 0.45 and d[1]["drawdown_custom"] == 0.45 and d[1]["drawdown_ignored"] is False
+    assert d[3]["drawdown_limit"] == 0.20 and d[2]["drawdown_limit"] == config.KALSHI_KILL_SWITCH_DRAWDOWN
+    books = {b["id"]: b for b in console.topic("safety.live_books").json()["books"]}
+    assert books[1]["limit"] == 0.45 and books[3]["limit"] == 0.20
+    # Un-halt button clears paper books + drawdown kill switch on that network only
+    with transaction() as conn:
+        conn.execute("INSERT INTO book_state (book, halted, reason) VALUES ('paper_fly', true, 'wealth 4.0 SOL <= 0.70 x peak 6.0 SOL'), "
+                     "('paper_rh_fly', true, 'wealth 0.1 ETH <= 0.70 x peak 0.2 ETH') ON CONFLICT (book) DO UPDATE SET halted = true")
+    circuits.set(1, kill_switch=True, kill_reason="wealth 3.0000 SOL <= 0.55 x peak 6.0000 SOL")
+    r = console.act("safety.unhalt_drawdown", {"circuit": 1})
+    assert r.status_code == 200 and r.json()["books"] == ["paper_fly"] and r.json()["kill_switch"] is True
+    d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
+    assert d[1]["halted"] == [] and not d[1]["kill_switch"] and [b["book"] for b in d[3]["halted"]] == ["paper_rh_fly"]
+    # Non-drawdown kill switch is NOT cleared by unhalt_drawdown
+    circuits.set(3, kill_switch=True, kill_reason="0.010000 ETH left the RH wallet unexplained")
+    with transaction() as conn:
+        conn.execute("DELETE FROM book_state WHERE book = 'paper_rh_fly'")
+    r_non = console.act("safety.unhalt_drawdown", {"circuit": 3})
+    assert r_non.status_code == 409 and "not tripped by drawdown" in r_non.json()["error"]
+    # Ignore drawdown halt checkbox clears active drawdown halts and propagates to topics
+    with transaction() as conn:
+        conn.execute("INSERT INTO book_state (book, halted, reason) VALUES ('paper_selector', true, 'wealth below peak') ON CONFLICT (book) DO UPDATE SET halted = true")
+    r_ig = console.act("safety.drawdown_policy", {"circuit": 1, "ignore": True})
+    assert r_ig.status_code == 200 and r_ig.json()["policy"]["ignore"] is True
+    d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
+    assert d[1]["drawdown_ignored"] is True and d[1]["halted"] == []
+    assert {b["id"]: b for b in console.topic("safety.live_books").json()["books"]}[1]["ignored"] is True
+    # Reset limit to default and uncheck ignore
+    assert console.act("safety.drawdown_policy", {"circuit": 1, "limit": None, "ignore": False}).status_code == 200
+    d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
+    assert d[1]["drawdown_limit"] == 0.30 and d[1]["drawdown_custom"] is None and d[1]["drawdown_ignored"] is False
 
 
 # ---------------------------------------------------------------- maintenance

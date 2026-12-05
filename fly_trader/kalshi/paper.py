@@ -218,7 +218,9 @@ def mark(conn, *, book: str, quotes: dict, ts: datetime, beat_id: int, cash: flo
         value += exit_value_cents(p, quotes); exposure += float(p["cost_cents"]) + float(p["fee_cents"])
     cash = cash_cents(conn, book) if cash is None else float(cash)
     wealth = (cash + value + resting_cents(conn, book)) / 100.0
-    pk = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s", (book,)).fetchone(); peak = max(float(pk["pk"] or 0.0), wealth)
+    rebase = rails.book_rebase_at(conn, book)
+    pk = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)", (book, rebase, rebase)).fetchone()
+    peak = max(float(pk["pk"] or 0.0), wealth)
     conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                  "ON CONFLICT (beat_id, book) DO NOTHING",
                  (beat_id, book, ts, cash / 100.0, value / 100.0, 0.0, wealth, peak, (1.0 - wealth / peak) if peak > 0 else 0.0, exposure / 100.0, len(opens)))

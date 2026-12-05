@@ -159,7 +159,9 @@ class KalshiLiveMirror:
         for arm, book in BOOKS.items():
             cash_part = (self.cash_cents or 0.0) if arm == "taker" else 0.0                      # the subaccount's cash counts once, on the taker book
             m = P.mark(conn, book=book, quotes=ctx.quotes, ts=m1, beat_id=beat_id, cash=cash_part); out[f"wealth_{arm}"] = m["wealth"]; wealth += m["wealth"]
-        pk = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = 'live_kalshi'").fetchone(); peak = max(float(pk["pk"] or 0.0), wealth)
+        rebase = rails.kill_rebase_at(conn, rails.KALSHI_CIRCUIT)
+        pk = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = 'live_kalshi' AND (%s::timestamptz IS NULL OR ts > %s)", (rebase, rebase)).fetchone()
+        peak = max(float(pk["pk"] or 0.0), wealth)
         conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) VALUES (%s,'live_kalshi',%s,%s,%s,0,%s,%s,%s,%s,%s) "
                      "ON CONFLICT (beat_id, book) DO NOTHING", (beat_id, m1, (self.cash_cents or 0.0) / 100.0, wealth - (self.cash_cents or 0.0) / 100.0, wealth, peak,
                                                                (1.0 - wealth / peak) if peak > 0 else 0.0, wealth - (self.cash_cents or 0.0) / 100.0,

@@ -3,6 +3,20 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## 2026-12-05, release 25: Per-network drawdown halt controls on Safety and paper-book peak re-basing
+
+### Upgrading
+
+- **Nothing to do on a Docker install:** its updater installs this release within the hour. The models are unchanged from release 24 (selector `#1507` and autonomous `K=6` fly `#1530`).
+
+### Safety & rails
+
+- **Per-network drawdown halt controls on the Safety page (Solana, Robinhood Chain, Kalshi).** Each network's Drawdown halt card now provides:
+  - **Un-halt fly** button to clear active drawdown halts (paper book halts and drawdown-tripped live kill switches) on that network and re-base peaks at current wealth.
+  - **Per-network drawdown halt threshold (`1%–99%`)** stored in `ui_settings` (`drawdown_sol`, `drawdown_rh`, `drawdown_kalshi`), applied immediately to live and paper books without restarting, with a **Reset default** link back to `.env`.
+  - **Ignore drawdown halt** checkbox to disable drawdown halts completely for that network (clearing active drawdown halts while keeping execution circuit breakers and manual entry pauses intact; unchecking re-enables protection and re-bases peaks).
+- **Fixed paper-book and Kalshi live peak re-basing.** Clearing a paper book's drawdown halt (`clear_book_halt` / `unhalt_drawdown`) or Kalshi's live kill switch now filters `wealth_marks` by the rebase timestamp so books genuinely re-base at current wealth instead of re-halting on the next minute.
+
 ## 2026-12-05, release 24: Autonomous K=6 connectome fly, per-chain plasticity & selectors, and refreshed models
 
 ### Upgrading

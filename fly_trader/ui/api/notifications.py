@@ -23,7 +23,14 @@ def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
     if kind == "book_halt":
         return "error", f"{book}: drawdown halt, entries blocked" + (f" (wealth {float(d['wealth']):.4f} vs peak {float(d['peak']):.4f})" if d.get("wealth") is not None else "")
     if kind == "book_resumed":
-        return "info", f"{book}: drawdown halt cleared"
+        return "info", f"{book}: drawdown halt cleared (peak re-based)"
+    if kind == "drawdown_policy":
+        if d.get("ignore"):
+            return "warning", f"{c}: drawdown halt ignored by operator"
+        lim = d.get("limit")
+        return "info", f"{c}: drawdown halt set to {float(lim) * 100:.1f}%".replace(".0%", "%") if lim is not None else f"{c}: drawdown halt updated"
+    if kind == "drawdown_rebase":
+        return "info", f"{c}: drawdown peaks re-based"
     if kind == "reset":
         return "info", f"{c} circuit reset" + (", kill switch cleared (peak re-based)" if d.get("kill") else "")
     if kind == "paused":

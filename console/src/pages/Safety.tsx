@@ -32,8 +32,9 @@ type Plan = {
 type ResultStatus = 'confirmed' | 'pending' | 'expired' | 'failed' | 'refused' | 'error'
 type Result = { status: ResultStatus; error?: string | null; tx?: string | null; tx_url?: string | null; amount?: number | null; to?: string | null; to_short?: string; unit?: string }
 type Circuit = {
-  id: number; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; tripped: boolean; fail_count: number
-  entries_paused: boolean; halted: { book: string; reason: string | null }[]
+  id: number; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; drawdown_kill?: boolean
+  tripped: boolean; fail_count: number; entries_paused: boolean; halted: { book: string; reason: string | null }[]
+  drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean
 }
 type SettingRow = { setting: string; value: string; meaning: string }
 type Settings = { tables: Record<string, { title: string; rows: SettingRow[] }>; caption: string }
@@ -45,11 +46,16 @@ type Maint = { runner_alive: boolean; kalshi: boolean; kalshi_runner_alive: bool
 type ApiErr = { ts: string; service: string; endpoint: string; status: number | null; error: string | null }
 
 type LiveBook = {
-  id: number; book: string; unit: string; limit: number; wealth: number | null; peak: number | null; drawdown: number | null; ts: string | null
-  n_open: number | null; series: [string, number][]
+  id: number; book: string; unit: string; limit: number; ignored?: boolean; wealth: number | null; peak: number | null; drawdown: number | null; ts: string | null
+  n_open: number | null; note?: string | null; series: [string, number][]
 }
 
 const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 2: 'kalshi' }
+
+function fmtPct(frac: number): string {
+  const s = (frac * 100).toFixed(1)
+  return `${s.endsWith('.0') ? s.slice(0, -2) : s}%`
+}
 
 function newId(): string {
   try {
@@ -88,7 +94,7 @@ export default function Safety() {
             <SectionTitle>{c.section}</SectionTitle>
             <div className="row g-4">
               <div className="col-12 col-xl-8"><RailsCard c={c} observer={d.observer} /></div>
-              <div className="col-12 col-xl-4"><DrawdownCard b={live.data?.books.find((b) => b.id === c.id)} loading={!live.data} /></div>
+              <div className="col-12 col-xl-4"><DrawdownCard b={live.data?.books.find((b) => b.id === c.id)} c={c} observer={d.observer} loading={!live.data} /></div>
               <div className={c.id === 2 ? 'col-12 col-xl-7' : 'col-12'}><SettingsCard state={settings} k={SETTINGS_KEY[c.id]} /></div>
               {c.id === 2 && <div className="col-12 col-xl-5"><KalshiAccount /></div>}
             </div>
@@ -107,6 +113,7 @@ export default function Safety() {
 function SafetyKpis({ wallets, circuits }: { wallets?: { chains: WalletChain[] }; circuits?: Circuit[] }) {
   if (!circuits) return <div className="skeleton mb-4" style={{ height: 112 }} />
   const kill = circuits.filter((c) => c.kill_switch), trip = circuits.filter((c) => c.tripped), paused = circuits.filter((c) => c.entries_paused)
+  const ignored = circuits.filter((c) => c.drawdown_ignored)
   const fails = circuits.reduce((a, c) => a + c.fail_count, 0), halted = circuits.flatMap((c) => c.halted)
   const totals = (wallets?.chains ?? []).map((c) => c.summary.total_usd).filter((v): v is number => v !== null && v !== undefined)
   const names = (xs: Circuit[]) => xs.map((c) => c.scope).join(', ')
@@ -115,8 +122,9 @@ function SafetyKpis({ wallets, circuits }: { wallets?: { chains: WalletChain[] }
       <Widget label="Bot wallets" value={!wallets ? '…' : totals.length ? usd(totals.reduce((a, b) => a + b, 0)) : '—'} icon="wealth"
         delta={wallets ? wallets.chains.map((c) => `${c.name} ${usd(c.summary.total_usd)}`).join(' · ') : null} tone="off"
         help="Balance plus open live positions, in USD, across the bot wallets." />
-      <Widget label="Kill switches" value={kill.length ? `${kill.length} tripped` : 'All armed'} icon="shield" color={kill.length ? 'danger' : 'success'}
-        delta={kill.length ? names(kill) : `${circuits.length} circuit${circuits.length === 1 ? '' : 's'} watched`} tone="off"
+      <Widget label="Kill switches" value={kill.length ? `${kill.length} tripped` : ignored.length ? `${ignored.length} ignored` : 'All armed'} icon="shield"
+        color={kill.length ? 'danger' : ignored.length ? 'warning' : 'success'}
+        delta={kill.length ? names(kill) : ignored.length ? `drawdown ignored: ${names(ignored)}` : `${circuits.length} circuit${circuits.length === 1 ? '' : 's'} watched`} tone="off"
         help="A kill switch trips when its live book falls too far below its peak wealth, and blocks new entries until cleared." />
       <Widget label="Circuit breakers" value={trip.length ? `${trip.length} tripped` : 'All ok'} icon="bx-pulse" color={trip.length ? 'danger' : fails ? 'warning' : 'success'}
         delta={trip.length ? names(trip) : `${fails} recorded failure${fails === 1 ? '' : 's'}`} tone="off"
@@ -415,8 +423,12 @@ function RailsCard({ c, observer }: { c: Circuit; observer: boolean }) {
     <Card title={c.title} icon="shield" className="h-100">
       <div className="row g-3">
         <div className="col-12 col-md-4">
-          <StateTile label="Kill switch" value={c.kill_switch ? 'Tripped' : 'Armed'} icon={c.kill_switch ? 'bx-shield-x' : 'shield'} color={c.kill_switch ? 'danger' : 'success'}
-            text={<>Trips when the live book falls too far below its peak wealth; blocks new entries until cleared.{c.kill_reason ? ` Reason: ${c.kill_reason}.` : ''}</>}
+          <StateTile label="Kill switch" value={c.kill_switch ? 'Tripped' : c.drawdown_ignored ? 'Ignored' : 'Armed'}
+            icon={c.kill_switch ? 'bx-shield-x' : c.drawdown_ignored ? 'warning' : 'shield'}
+            color={c.kill_switch ? 'danger' : c.drawdown_ignored ? 'warning' : 'success'}
+            text={c.drawdown_ignored && !c.kill_switch
+              ? 'Drawdown halt is ignored for this network; uncheck "Ignore drawdown halt" to re-enable automatic drawdown protection.'
+              : <>Trips when the live book falls {fmtPct(c.drawdown_limit)} below its peak wealth; blocks new entries until cleared.{c.kill_reason ? ` Reason: ${c.kill_reason}.` : ''}</>}
             control={
               <ActionButton label="Clear kill switch" icon="reset" name="safety.kill_clear" body={{ circuit: c.id }} disabled={!c.kill_switch || observer} variant="light"
                 help={observer ? OBSERVER_HELP : 'Clears the switch and re-bases the peak at current wealth.'}
@@ -456,58 +468,218 @@ function RailsCard({ c, observer }: { c: Circuit; observer: boolean }) {
         </div>
       </div>
       <div className="mt-3">
-        {c.halted.length === 0
-          ? <Caption><Icon name="success" className="me-1" />No paper book of this circuit is halted.</Caption>
-          : (
-            <ul className="kv">
-              {c.halted.map((b) => (
-                <li key={b.book} className="d-flex align-items-center gap-3 flex-wrap">
-                  <Pill color="red">{b.book} halted</Pill>
-                  <span className="caption m-0 flex-grow-1" style={{ flexBasis: 240 }}>
-                    The paper book fell too far below its own peak ({b.reason ?? '—'}); its entries are blocked, the other book trades on.
-                  </span>
-                  <ActionButton label="Clear" icon="reset" name="safety.clear_halt" body={{ circuit: c.id, book: b.book }} variant="light" disabled={observer} help={observer ? OBSERVER_HELP : undefined}
-                    confirm={{
-                      title: `Clear the halt on ${b.book}?`, confirmLabel: 'Clear halt',
-                      body: <p className="mb-0">Clearing the halt lets {b.book} open new positions again; its peak re-bases from its next wealth marks. It halted because it fell too far below its own peak{b.reason ? ` (${b.reason})` : ''}.</p>,
-                    }} />
-                </li>
-              ))}
-            </ul>
-          )}
+        {c.drawdown_ignored && c.halted.length === 0
+          ? <Caption><Icon name="warning" className="me-1" />Drawdown halts are ignored on this network.</Caption>
+          : c.halted.length === 0
+            ? <Caption><Icon name="success" className="me-1" />No paper book of this circuit is halted.</Caption>
+            : (
+              <ul className="kv">
+                {c.halted.map((b) => (
+                  <li key={b.book} className="d-flex align-items-center gap-3 flex-wrap">
+                    <Pill color="red">{b.book} halted</Pill>
+                    <span className="caption m-0 flex-grow-1" style={{ flexBasis: 240 }}>
+                      The paper book fell too far below its own peak ({b.reason ?? '—'}); its entries are blocked, the other book trades on.
+                    </span>
+                    <ActionButton label="Clear" icon="reset" name="safety.clear_halt" body={{ circuit: c.id, book: b.book }} variant="light" disabled={observer} help={observer ? OBSERVER_HELP : undefined}
+                      confirm={{
+                        title: `Clear the halt on ${b.book}?`, confirmLabel: 'Clear halt',
+                        body: <p className="mb-0">Clearing the halt lets {b.book} open new positions again; its peak re-bases from its next wealth marks. It halted because it fell too far below its own peak{b.reason ? ` (${b.reason})` : ''}.</p>,
+                      }} />
+                  </li>
+                ))}
+              </ul>
+            )}
       </div>
     </Card>
   )
 }
 
-/** The live book against its kill switch: drawdown as a share of the limit that trips it. */
-function DrawdownCard({ b, loading }: { b?: LiveBook; loading: boolean }) {
+/** Per-network drawdown gauge plus operator controls: un-halt due to drawdown, set the halt threshold, or ignore drawdown halts. */
+function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; observer: boolean; loading: boolean }) {
   const now = useNow(10000)
+  const fb = useFeedback()
+  const serverPct = Math.round(c.drawdown_limit * 1000) / 10
+  const [draft, setDraft] = useState(String(serverPct))
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    setDraft(String(serverPct))
+  }, [serverPct])
+
+  const parsed = draft.trim() === '' ? NaN : Number(draft)
+  const validLimit = Number.isFinite(parsed) && parsed >= 1 && parsed <= 99
+  const newFrac = validLimit ? Math.round(parsed * 100) / 10000 : NaN
+  const changed = validLimit && Math.abs(newFrac - c.drawdown_limit) >= 0.0005
+
+  const haltedParts = [...(c.drawdown_kill ? ['live kill switch'] : []), ...c.halted.map((h) => h.book)]
+  const hasDrawdownHalt = haltedParts.length > 0
+
+  const saveLimit = async () => {
+    if (!changed || observer || busy) return
+    const ok = await fb.confirm({
+      title: `Set ${c.scope} drawdown halt to ${fmtPct(newFrac)}?`,
+      confirmLabel: 'Save threshold',
+      body: (
+        <p className="mb-0">
+          Live and paper books on {c.scope} will halt new entries if wealth falls {fmtPct(newFrac)} below peak wealth
+          (currently {fmtPct(c.drawdown_limit)}; .env default {fmtPct(c.drawdown_default)}). Takes effect immediately without restarting.
+        </p>
+      ),
+    })
+    if (!ok) return
+    setBusy(true)
+    try {
+      const r = await action('safety.drawdown_policy', { circuit: c.id, limit: newFrac })
+      fb.toast(r.message || 'Drawdown threshold updated', 'success')
+    } catch (e) {
+      fb.toast((e as Error).message, 'error', 10000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resetDefault = async () => {
+    if (c.drawdown_custom === null || observer || busy) return
+    const ok = await fb.confirm({
+      title: `Reset ${c.scope} drawdown halt to default?`,
+      confirmLabel: 'Reset to default',
+      body: <p className="mb-0">Restores the {c.scope} drawdown halt limit to the .env default ({fmtPct(c.drawdown_default)}).</p>,
+    })
+    if (!ok) return
+    setBusy(true)
+    try {
+      const r = await action('safety.drawdown_policy', { circuit: c.id, limit: null })
+      fb.toast(r.message || 'Drawdown threshold reset to default', 'success')
+    } catch (e) {
+      fb.toast((e as Error).message, 'error', 10000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleIgnore = async (next: boolean) => {
+    if (observer || busy) return
+    const ok = await fb.confirm(next
+      ? {
+          title: `Ignore drawdown halt on ${c.scope}?`,
+          confirmLabel: 'Ignore drawdown halt',
+          danger: true,
+          body: (
+            <p className="mb-0">
+              Disables drawdown halts completely for {c.scope} (both the live drawdown kill switch and paper book drawdown halts)
+              and clears any active drawdown halts. Execution circuit breakers and manual entry pauses still apply.
+            </p>
+          ),
+        }
+      : {
+          title: `Re-enable drawdown halt on ${c.scope}?`,
+          confirmLabel: 'Re-enable halt',
+          body: (
+            <p className="mb-0">
+              Re-enables drawdown halts on {c.scope} at {fmtPct(c.drawdown_limit)} and re-bases peaks at current wealth so trading does not halt immediately on older peaks.
+            </p>
+          ),
+        })
+    if (!ok) return
+    setBusy(true)
+    try {
+      const r = await action('safety.drawdown_policy', { circuit: c.id, ignore: next })
+      fb.toast(r.message || 'Drawdown halt policy updated', 'success')
+    } catch (e) {
+      fb.toast((e as Error).message, 'error', 10000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const money = (v: number | null | undefined) => (b?.unit === 'USD' ? usd(v) : amount(v, b?.unit ?? '', 4))
-  const frac = b && b.drawdown !== null ? Math.max(0, b.drawdown) / (b.limit || 1) : 0
+  const effLimit = c.drawdown_limit || b?.limit || 1
+  const frac = b && b.drawdown !== null ? Math.max(0, b.drawdown) / effLimit : 0
   return (
-    <Card title="Live drawdown" icon="drawdown" className="h-100">
+    <Card title="Drawdown halt" icon="drawdown" className="h-100">
       {loading || !b
-        ? <div className="skeleton" style={{ height: 260 }} />
+        ? <div className="skeleton" style={{ height: 220 }} />
         : (
           <>
-            <RadialGauge value={b.drawdown === null ? 0 : frac} label={`of the ${pct(b.limit, 0, false)} kill limit`}
-              display={b.drawdown === null ? '—' : pct(Math.max(0, b.drawdown), 1, false)} color={frac >= 0.8 ? '#f0435a' : frac >= 0.5 ? '#ffc107' : '#ffffff'} height={220} />
+            <RadialGauge value={b.drawdown === null ? 0 : frac}
+              label={c.drawdown_ignored ? 'drawdown halt ignored' : `of the ${fmtPct(effLimit)} halt limit`}
+              display={b.drawdown === null ? '—' : pct(Math.max(0, b.drawdown), 1, false)}
+              color={c.drawdown_ignored ? '#9aa4b2' : frac >= 0.8 ? '#f0435a' : frac >= 0.5 ? '#ffc107' : '#ffffff'} height={200} />
             {b.drawdown === null
               ? <Empty>No live wealth marks yet: the live book ({b.book}) is marked every minute once the fly trades it.</Empty>
               : (
                 <>
                   <KVList items={[
                     { label: 'Live wealth', value: money(b.wealth) },
-                    { label: <>Peak <Help text="The highest wealth mark the kill switch measures from (since the last clear or withdrawal)." /></>, value: money(b.peak) },
+                    { label: <>Peak <Help text="The highest wealth mark the kill switch measures from (since the last clear, un-halt, or withdrawal)." /></>, value: money(b.peak) },
                     { label: 'Open positions', value: int(b.n_open) },
                     { label: 'Marked', value: ago(b.ts, now) },
                   ]} />
-                  {b.series.length > 1 && <div className="mt-2"><Sparkline data={b.series.map((p) => p[1])} height={48} /></div>}
+                  {b.series.length > 1 && <div className="mt-2"><Sparkline data={b.series.map((p) => p[1])} height={44} /></div>}
                 </>
               )}
           </>
         )}
+      <hr className="my-3" />
+      <div className="d-flex flex-column gap-3">
+        <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+          <div style={{ minWidth: 140 }}>
+            <div style={{ fontSize: 13, fontWeight: 600, color: '#fff' }}>Drawdown status</div>
+            <div className="caption m-0">
+              {hasDrawdownHalt
+                ? <span style={{ color: '#ff8a9b' }}>Halted: {haltedParts.join(', ')}</span>
+                : c.drawdown_ignored
+                  ? 'Ignored (drawdown halts off)'
+                  : 'Running (no drawdown halt)'}
+            </div>
+          </div>
+          <ActionButton label="Un-halt fly" icon="reset" name="safety.unhalt_drawdown" body={{ circuit: c.id }}
+            variant={hasDrawdownHalt ? 'danger' : 'light'} disabled={!hasDrawdownHalt || observer}
+            help={observer ? OBSERVER_HELP : hasDrawdownHalt ? `Clears drawdown halt on ${haltedParts.join(', ')} and re-bases peaks.` : 'Nothing on this network is halted due to drawdown.'}
+            confirm={{
+              title: `Un-halt ${c.scope} fly?`,
+              confirmLabel: 'Un-halt fly',
+              danger: true,
+              body: (
+                <p className="mb-0">
+                  Clears the drawdown halt on <strong>{haltedParts.join(', ')}</strong> and re-bases peak wealth at current wealth so trading can resume immediately.
+                </p>
+              ),
+            }} />
+        </div>
+        <div>
+          <label className="form-label d-flex align-items-center gap-1 mb-1" style={{ fontSize: 13 }} htmlFor={`dd-limit-${c.id}`}>
+            Halt at drawdown (%)
+            <Help text={`Drawdown below peak wealth at which live and paper books on ${c.scope} halt new entries. Applies immediately without restarting. .env default: ${fmtPct(c.drawdown_default)}.`} />
+          </label>
+          <div className="input-group input-group-sm">
+            <input id={`dd-limit-${c.id}`} className="form-control num" type="number" inputMode="decimal" min={1} max={99} step={1}
+              value={draft} disabled={observer || busy} onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && changed) void saveLimit() }} />
+            <span className="input-group-text">%</span>
+            <Tip text={observer ? OBSERVER_HELP : !validLimit ? 'Enter a value between 1% and 99%.' : undefined}>
+              <button type="button" className="btn btn-primary" disabled={!changed || observer || busy} onClick={() => void saveLimit()}>Save</button>
+            </Tip>
+          </div>
+          <div className="d-flex align-items-center justify-content-between mt-1">
+            <span className="caption m-0">Default: {fmtPct(c.drawdown_default)}</span>
+            {c.drawdown_custom !== null && (
+              <button type="button" className="btn btn-link btn-sm p-0" style={{ fontSize: 12, color: 'rgba(255,255,255,0.75)' }}
+                disabled={observer || busy} onClick={() => void resetDefault()}>Reset default</button>
+            )}
+          </div>
+        </div>
+        <div>
+          <label className="form-check d-flex align-items-center gap-2 mb-0" style={{ cursor: observer || busy ? 'default' : 'pointer' }}>
+            <input className="form-check-input mt-0" type="checkbox" checked={c.drawdown_ignored} disabled={observer || busy}
+              onChange={(e) => void toggleIgnore(e.target.checked)} />
+            <span className="form-check-label" style={{ fontSize: 13.5, color: '#fff' }}>Ignore drawdown halt</span>
+            <Help text={`Completely disables drawdown halts on ${c.scope} (live kill switch on drawdown and paper book drawdown halts). Execution circuit breakers and manual pause still apply.`} />
+          </label>
+          {c.drawdown_ignored && (
+            <div className="mt-2"><Callout kind="warning" icon="warning">Drawdown halt is disabled for {c.scope}.</Callout></div>
+          )}
+        </div>
+      </div>
     </Card>
   )
 }

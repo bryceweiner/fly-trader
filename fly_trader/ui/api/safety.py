@@ -15,6 +15,7 @@ from contextlib import contextmanager
 
 from ... import config, markets
 from ...agent import rails
+from ...db.connection import transaction
 from ...db.queries import q, q1
 from ...logging_setup import scrub
 from ...ops import wallets
@@ -216,8 +217,12 @@ def _circuits() -> list[int]:
 
 def _in_circuit(book: str, cid: int) -> bool:
     """A halted paper book's circuit: Kalshi books on 2, Robinhood Chain books on 3, every other book on 1."""
-    rh_books = [b for m in markets.MARKETS.values() if m.circuit_id == rails.RH_CIRCUIT for b in m.books]
-    return ("kalshi" in book) == (cid == rails.KALSHI_CIRCUIT) and (book in rh_books) == (cid == rails.RH_CIRCUIT)
+    return rails.circuit_for_book(book) == cid
+
+
+def _drawdown_policies(cids: list[int]) -> dict[int, dict]:
+    with transaction() as conn:
+        return {cid: rails.drawdown_policy(conn, cid) for cid in cids}
 
 
 @topic("safety.rails", every=2)
@@ -225,33 +230,35 @@ def rails_panel(params: dict) -> dict:
     cids = _circuits()
     rows = {r["id"]: r for r in q("SELECT id, kill_switch, kill_reason, tripped, fail_count, entries_paused FROM circuit_state WHERE id = ANY(%s)", (cids,))}
     halted = q("SELECT book, reason FROM book_state WHERE halted ORDER BY book")
+    pols = _drawdown_policies(cids)
     out = []
     for cid in cids:
-        c = rows.get(cid) or {}; section, title, scope = CIRCUITS[cid]
-        out.append({"id": cid, "section": section, "title": title, "scope": scope, "kill_switch": bool(c.get("kill_switch")), "kill_reason": c.get("kill_reason"),
+        c = rows.get(cid) or {}; section, title, scope = CIRCUITS[cid]; pol = pols[cid]
+        ks = bool(c.get("kill_switch")); kr = c.get("kill_reason")
+        st = rails.CircuitState(kill_switch=ks, kill_reason=kr)
+        out.append({"id": cid, "section": section, "title": title, "scope": scope, "kill_switch": ks, "kill_reason": kr,
+                    "drawdown_kill": rails.is_drawdown_kill(st),
                     "tripped": bool(c.get("tripped")), "fail_count": int(c.get("fail_count") or 0), "entries_paused": bool(c.get("entries_paused")),
-                    "halted": [b for b in halted if _in_circuit(b["book"], cid)]})
+                    "halted": [b for b in halted if _in_circuit(b["book"], cid)],
+                    "drawdown_limit": float(pol["limit"]), "drawdown_default": float(pol["default"]),
+                    "drawdown_custom": pol["custom_limit"], "drawdown_ignored": bool(pol["ignore"])})
     return {"circuits": out, "observer": _observer()}
 
 
 LIVE_BOOK = {rails.SOLANA_CIRCUIT: ("live", "SOL"), rails.RH_CIRCUIT: ("live_rh", "ETH"), rails.KALSHI_CIRCUIT: ("live_kalshi", "USD")}
 
 
-def _kill_limit(cid: int) -> float:
-    return {rails.SOLANA_CIRCUIT: config.KILL_SWITCH_DRAWDOWN, rails.RH_CIRCUIT: markets.RH.kill_drawdown(),
-            rails.KALSHI_CIRCUIT: config.KALSHI_KILL_SWITCH_DRAWDOWN}[cid]
-
-
 @topic("safety.live_books", every=30)
 def live_books(params: dict) -> dict:
     """Each circuit's live book against its kill switch: the last mark's drawdown from the peak the engine measures (marks
     since the last clear or withdrawal), the limit that trips it, and the last 180 wealth marks."""
-    out = []
-    for cid in _circuits():
-        book, unit = LIVE_BOOK[cid]
+    cids = _circuits(); pols = _drawdown_policies(cids); out = []
+    for cid in cids:
+        book, unit = LIVE_BOOK[cid]; pol = pols[cid]
         marks = q("SELECT ts, wealth, peak, drawdown, n_open FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180", (book,))[::-1]
         last = marks[-1] if marks else {}
-        out.append({"id": cid, "book": book, "unit": unit, "limit": float(_kill_limit(cid)), "wealth": last.get("wealth"), "peak": last.get("peak"),
+        out.append({"id": cid, "book": book, "unit": unit, "limit": float(pol["limit"]), "ignored": bool(pol["ignore"]),
+                    "wealth": last.get("wealth"), "peak": last.get("peak"),
                     "drawdown": last.get("drawdown"), "ts": last.get("ts"), "n_open": last.get("n_open"),
                     "series": [[m["ts"], m["wealth"]] for m in marks if m["wealth"] is not None]})
     return {"books": out}
@@ -325,6 +332,61 @@ def clear_halt(body: dict) -> dict:
     return {"message": f"{book}: halt cleared"}
 
 
+@action("safety.unhalt_drawdown")
+def unhalt_drawdown(body: dict) -> dict:
+    """Un-halt every book (and a drawdown-tripped kill switch) halted due to drawdown on a circuit, re-basing peaks."""
+    with _RAILS:
+        cid, c = _circuit(body)
+        res = rails.unhalt_drawdown(cid)
+        if not res["books"] and not res["kill_switch"]:
+            if c["kill_switch"]:
+                raise ActionError("No drawdown halt is active on this network: the kill switch was not tripped by drawdown (use Clear kill switch instead).")
+            raise ActionError("Nothing on this network is halted due to drawdown.")
+    parts = (["kill switch"] if res["kill_switch"] else []) + res["books"]
+    return {"message": f"{CIRCUITS[cid][2]} un-halted ({', '.join(parts)}; peaks re-based)", **res}
+
+
+@action("safety.drawdown_policy")
+def drawdown_policy_action(body: dict) -> dict:
+    """Set a per-network drawdown halt threshold (``limit`` in [0.01, 0.99], or null to restore .env default) and/or toggle
+    ``ignore`` (completely ignore drawdown halts on this network)."""
+    has_limit = "limit" in body
+    has_ignore = "ignore" in body
+    if not has_limit and not has_ignore:
+        raise ActionError("provide limit and/or ignore", 400)
+    limit_arg = rails._UNSET
+    if has_limit:
+        raw = body["limit"]
+        if raw is None:
+            limit_arg = None
+        elif isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise ActionError("limit must be a number between 0.01 and 0.99 (or null for default)", 400)
+        else:
+            lf = float(raw)
+            if not (rails.DRAWDOWN_MIN <= lf <= rails.DRAWDOWN_MAX):
+                raise ActionError(f"limit must be between {rails.DRAWDOWN_MIN:.0%} and {rails.DRAWDOWN_MAX:.0%}", 400)
+            limit_arg = lf
+    ignore_arg = None
+    if has_ignore:
+        if not isinstance(body["ignore"], bool):
+            raise ActionError("ignore must be true or false", 400)
+        ignore_arg = body["ignore"]
+    with _RAILS:
+        cid, _ = _circuit(body)
+        res = rails.set_drawdown_policy(cid, limit=limit_arg, ignore=ignore_arg)
+    scope = CIRCUITS[cid][2]
+    pct_s = f"{res['limit'] * 100:.1f}%".replace(".0%", "%")
+    if has_ignore and not has_limit:
+        msg = (f"{scope}: drawdown halt ignored" + (f" (cleared {', '.join((['kill switch'] if res['kill_cleared'] else []) + res['cleared_books'])})"
+                                                     if (res["kill_cleared"] or res["cleared_books"]) else "")
+               if res["ignore"] else f"{scope}: drawdown halt re-enabled at {pct_s} (peaks re-based)")
+    elif has_limit and limit_arg is None:
+        msg = f"{scope}: drawdown halt reset to default ({pct_s})"
+    else:
+        msg = f"{scope}: drawdown halt set to {pct_s}" + (" (currently ignored)" if res["ignore"] else "")
+    return {"message": msg, "policy": {k: res[k] for k in ("limit", "default", "custom_limit", "ignore")}}
+
+
 # ---------------------------------------------------------------- mode and limits (config, read at start)
 def _rows(rows) -> list[dict]:
     return [{"setting": s, "value": v, "meaning": m} for s, v, m in rows]
@@ -339,7 +401,17 @@ def _money(live_on: bool, unit: str) -> tuple[str, str]:
             f"The race runs on paper books; after the handover the fly also trades the {unit} wallet, its paper book as the mirror.")
 
 
-def _sol_settings() -> list[dict]:
+def _dd_value(pol: dict) -> str:
+    pct_s = f"{pol['limit'] * 100:.1f}%".replace(".0%", "%")
+    if pol["ignore"]:
+        return f"ignored (limit {pct_s})"
+    if pol["custom_limit"] is not None:
+        def_s = f"{pol['default'] * 100:.1f}%".replace(".0%", "%")
+        return f"{pct_s} drawdown (default {def_s})"
+    return f"{pct_s} drawdown"
+
+
+def _sol_settings(pol: dict) -> list[dict]:
     mv, mm = _money(config.LIVE_ENABLED, "SOL")
     return _rows([("Money", mv, mm),
                   ("LIVE_ENABLED", "1" if config.LIVE_ENABLED else "0", "Allows signing real transactions" + (": the wallet trades now (LIVE_WITHOUT_HANDOVER=1)."
@@ -354,10 +426,11 @@ def _sol_settings() -> list[dict]:
                   ("Smallest position", f"{config.MIN_POSITION_SOL:g} SOL", "Smaller sized buys are skipped."),
                   ("Fixed size (older models)", f"{config.MAX_POSITION_SOL:g} SOL", "Models trained before sizing trade this size."),
                   ("Gas reserve", f"{config.GAS_RESERVE_SOL:g} SOL", "Never spent on positions."),
+                  ("Drawdown halt", _dd_value(pol), "On live Solana wealth (circuit 1) and Solana paper books; editable above without restarting."),
                   ("Reset on start", "yes" if config.RESET_ON_START else "no", "Starting the trading engine archives and clears books other than the race books and the live book.")])
 
 
-def _rh_settings() -> list[dict]:
+def _rh_settings(pol: dict) -> list[dict]:
     missing = config.rh_live_prerequisites_missing()
     mv, mm = _money(not missing and config.LIVE_ENABLED, "ETH")
     return _rows([("Money", mv if not missing else "paper; live gated: " + ", ".join(missing), mm),
@@ -369,11 +442,11 @@ def _rh_settings() -> list[dict]:
                   ("Smallest position", f"{config.RH_MIN_POSITION_ETH:g} ETH", "Smaller sized buys are skipped."),
                   ("Gas reserve", f"{config.RH_GAS_RESERVE_ETH:g} ETH", "Never spent on positions."),
                   ("Fee cap", f"{config.RH_MAX_FEE_GWEI:g} gwei", "A transaction never offers more per gas; a spike refuses instead."),
-                  ("Kill switch", f"{config.RH_KILL_SWITCH_DRAWDOWN:.0%} drawdown", "On the live RH wealth (circuit 3)."),
+                  ("Drawdown halt", _dd_value(pol), "On live RH wealth (circuit 3) and RH paper books; editable above without restarting."),
                   ("Routes", "KyberSwap atomic, Uniswap v4 fallback, two legs through the base last", "Every round trip returns to ETH; no base inventory is kept.")])
 
 
-def _kalshi_settings() -> list[dict]:
+def _kalshi_settings(pol: dict) -> list[dict]:
     missing = config.kalshi_live_prerequisites_missing()
     return _rows([("Money", "paper; live mirror " + ("on" if not missing else "gated: " + ", ".join(missing)), "Both arms always trade paper books; with KALSHI_LIVE_ENABLED=1 and the prerequisites they mirror onto the subaccount."),
                   ("KALSHI_LIVE_ENABLED", "1" if config.KALSHI_LIVE_ENABLED else "0", "Allows real orders on the subaccount."),
@@ -381,7 +454,7 @@ def _kalshi_settings() -> list[dict]:
                   ("Subaccount", str(config.KALSHI_SUBACCOUNT) if config.KALSHI_SUBACCOUNT else "none (fly-trader kalshi-subaccount create)", "The dedicated subaccount; the primary never trades."),
                   ("Capital cap", f"${config.KALSHI_CAPITAL_USD:g}", "Paper books start here; live never sizes above it. Position ≤ 10 %, slate ≤ 50 % of it."),
                   ("Cash floor", f"${config.KALSHI_CASH_FLOOR_USD:g}", "Never spent."),
-                  ("Kill switch", f"{config.KALSHI_KILL_SWITCH_DRAWDOWN:.0%} drawdown", "On the combined live wealth (circuit 2); paper books halt on their own peaks."),
+                  ("Drawdown halt", _dd_value(pol), "On combined live wealth (circuit 2) and Kalshi paper books; editable above without restarting."),
                   ("Entry window", f"{config.KALSHI_MIN_MINUTES_TO_CLOSE:g} min … {config.KALSHI_MAX_DAYS_TO_CLOSE:g} days to close", "Rows outside it are never scored."),
                   ("Gates", f"spread ≤ {config.KALSHI_MAX_SPREAD_CENTS}c, OI ≥ {config.KALSHI_MIN_OPEN_INTEREST}, 24 h volume ≥ {config.KALSHI_MIN_VOLUME_24H}", "Eligibility of a (market, side, minute)."),
                   ("Maker", f"quiet {config.KALSHI_MAKER_QUIET_MIN:g} min before close · TTL {config.KALSHI_MAKER_TTL_H:g} h · ≤ {config.KALSHI_MAKER_MAX_RESTING} resting", "Resting bids one tick inside the ask, post-only."),
@@ -391,12 +464,13 @@ def _kalshi_settings() -> list[dict]:
 @topic("safety.settings", every=60)
 def settings(params: dict) -> dict:
     """The mode and limits from config, per trading type (Robinhood Chain when enabled, Kalshi once set up)."""
-    tables = {"sol": {"title": "Mode and limits", "rows": _sol_settings()}}
+    pols = _drawdown_policies(_circuits())
+    tables = {"sol": {"title": "Mode and limits", "rows": _sol_settings(pols[rails.SOLANA_CIRCUIT])}}
     if config.RH_ENABLED:
-        tables["rh"] = {"title": "Robinhood Chain mode and limits", "rows": _rh_settings()}
+        tables["rh"] = {"title": "Robinhood Chain mode and limits", "rows": _rh_settings(pols[rails.RH_CIRCUIT])}
     if kalshi_enabled():
-        tables["kalshi"] = {"title": "Kalshi mode and limits", "rows": _kalshi_settings()}
-    return {"tables": tables, "caption": "Set in the project .env; changes apply after the console restarts."}
+        tables["kalshi"] = {"title": "Kalshi mode and limits", "rows": _kalshi_settings(pols[rails.KALSHI_CIRCUIT])}
+    return {"tables": tables, "caption": "Set in the project .env (restart required), except Drawdown halt which applies immediately from Safety."}
 
 
 @topic("safety.kalshi_account", every=30)

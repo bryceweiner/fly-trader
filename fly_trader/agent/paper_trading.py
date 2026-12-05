@@ -513,7 +513,9 @@ def book_minute(ctx, plan: dict) -> dict:
         gross_v += gross; exposure += float(p["cost_sol"])
         exit_cost += gross * exit_cost_fraction(gross, rq, ctx.mcap(p["mint"], px), ctx.cost_label(p["mint"], p.get("program_label")), ctx.fee(p["mint"]))
     cash = ledger.paper_cash(conn, book); positions_net = gross_v - exit_cost; wealth = cash + positions_net
-    peak_row = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s", (book,)).fetchone(); peak = max(float(peak_row["pk"] or 0.0), wealth)
+    rebase = rails.book_rebase_at(conn, book)
+    peak_row = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)", (book, rebase, rebase)).fetchone()
+    peak = max(float(peak_row["pk"] or 0.0), wealth)
     conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                  (beat, book, m1, cash, positions_net, exit_cost, wealth, peak, (1.0 - wealth / peak) if peak > 0 else 0.0, exposure, len(opens)))
     rails.check_book_drawdown(conn, book, wealth, peak, drawdown=market.kill_drawdown(), unit=market.unit)   # the book's own kill switch
