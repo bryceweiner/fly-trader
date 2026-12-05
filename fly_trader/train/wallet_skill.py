@@ -271,11 +271,14 @@ def fit(days: int | None = None, stop=None) -> dict:
     ds = build(days=days, horizon_min=strategies.EV_HOLD, holds=strategies.HOLDS_MIN)   # ev fits its hold, like the other strategies
     ds.X = np.require(ds.X, requirements=["W"])            # pandas hands back a read-only array; the skill columns are rewritten per candidate
     uni = in_universe(ds.X, ds.cols)
-    tdays = sorted({d for blk in strategies.wf_blocks(ds.days) for d in blk})
+    # Withhold HOLDOUT_DAYS from hyperparameter selection so the global skill tables never leak holdout signal.
+    n_hold = strategies.HOLDOUT_DAYS
+    fit_days = list(ds.days[:-n_hold]) if n_hold and len(ds.days) > n_hold + 4 else list(ds.days)
+    tdays = sorted({d for blk in strategies.wf_blocks(fit_days) for d in blk})
     half = tdays[len(tdays) // 2]; day0 = tdays[0]
     tested = np.isin(ds.day, tdays); sel = tested & (ds.day < half); ev = tested & (ds.day >= half)
     sk = [ds.cols.index(c) for c in flow.SKILL_COLS]; cols = list(LEGACY_COLS) + list(flow.SKILL_COLS)
-    key = f"{ds.days[0]}..{ds.days[-1]}|{strategies.OBJECTIVE}"     # candidates fitted under another objective are re-run, not reused
+    key = f"{fit_days[0]}..{fit_days[-1]}|{strategies.OBJECTIVE}"     # candidates fitted under another objective or window are re-run, not reused
     state = _read_fit()
     if state.get("key") != key:
         state = {"key": key, "candidates": {}}

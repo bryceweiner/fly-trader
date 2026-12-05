@@ -132,9 +132,9 @@ def test_the_book_sizes_at_the_correctness_margin_and_records_the_correctness(db
         conn.execute("UPDATE circuit_state SET kill_switch = false, entries_paused = false WHERE id = 1")
         plan = paper_trading.plan_minute(_ctx(conn, m0, mints), book=book, run_id=run, beat_no=1, broker=broker, kind="selector", mints=mints,
                                          infos=[_info(m) for m in mints], scores=np.array([0.05, 0.05]), threshold=np.array([0.02, 0.02]), table=None,
-                                         horizon_s=14400.0, holds=np.array([14400.0, 14400.0]), strategies=np.array(["capitulation"] * 2, dtype=object),
+                                         horizon_s=14400.0, rows=paper_trading.Rows(holds=np.array([14400.0, 14400.0]), strategies=np.array(["capitulation"] * 2, dtype=object),
                                          allow=np.array([True, True]), reasons=np.array(["trade", "trade"], dtype=object), tables=[C_TABLE] * 2,
-                                         size_margins=np.array([0.05, 0.30]), correctness=np.array([0.35, 0.60]))
+                                         size_margins=np.array([0.05, 0.30]), correctness=np.array([0.35, 0.60])))
         assert [e["mint"] for e in plan["entries"]] == ["HIGHpump"]
         e = plan["entries"][0]
         assert e["size_margin"] == pytest.approx(0.30) and e["correctness"] == pytest.approx(0.60)          # what a live mirror sizes the wallet's buy from

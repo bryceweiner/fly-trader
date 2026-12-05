@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -65,11 +66,14 @@ def previous(repo: str) -> tuple[int, str | None]:
     """(seq, sha256 of release.json) of the release currently on HF, or (0, None) when HF has none (404). Any other failure
     stops the publish: treating an unreadable release as "none" would publish seq 1 again, which every server refuses."""
     import ssl
-    try:
-        import certifi                       # python.org's Python on macOS ships without root certificates
-        ctx = ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        ctx = ssl.create_default_context()
+    cafile = os.environ.get("SSL_CERT_FILE")
+    if not cafile:
+        try:
+            import certifi                   # python.org's Python on macOS ships without root certificates
+            cafile = certifi.where()
+        except ImportError:
+            cafile = None
+    ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
     try:
         raw = urllib.request.urlopen(f"https://huggingface.co/{repo}/resolve/main/release.json", timeout=30, context=ctx).read()
     except urllib.error.HTTPError as e:
@@ -86,7 +90,7 @@ def push_snapshot(worktree: Path, commit: str, seq: int) -> None:
     head = sh("git", "ls-remote", "public", "refs/heads/distribution", cwd=worktree).split()
     if head:
         sh("git", "fetch", "-q", "public", "distribution", cwd=worktree)
-    snap = sh("git", "commit-tree", f"{commit}^{{tree}}", *(["-p", head[0]] if head else []), "-m", f"Release {seq}", cwd=worktree)
+    snap = sh("git", "commit-tree", f"{commit}^{{tree}}", *(["-p", head[0]] if head else []), "-S", "-m", f"Release {seq}", cwd=worktree)
     sh("git", "push", "public", f"{snap}:refs/heads/distribution", cwd=worktree, capture=False)
 
 

@@ -102,7 +102,7 @@ def label_size(res_quote_sol, market=None) -> float:
     return ls if r is None else float(min(ls, config.MAX_POOL_SHARE * r))
 
 
-def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=None):
+def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=None, multihop=False):
     """``exit_cost_0p1`` (priced for a fixed 0.1 SOL in market/features.py) repriced for the size the book actually
     trades, as a fraction of one side.
 
@@ -111,6 +111,8 @@ def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=No
     ``size_sol`` defaults to ``LABEL_SIZE_SOL`` and is capped by ``MAX_POOL_SHARE`` of the pool (``label_size``), which
     is also the largest buy agent/sizing.py makes. ``market`` (fly_trader/markets.RH): the stored value was priced at
     0.1 SOL's worth of ETH (0.1·K) with one swap's gas ``RH_TX_FEE_ETH``, and the label size is ``RH_LABEL_SIZE_ETH``.
+    ``multihop`` (bool or bool array, RH only): adds the base-hop fee ``RH_HOP_FEE`` and multi-hop gas delta
+    ``(RH_TX_FEE_MULTIHOP_ETH - RH_TX_FEE_ETH) / sz`` so training labels match the paper/live route cost.
     Unknown liquidity costs 1.0: a position that cannot be exited. Takes scalars or arrays."""
     ec = np.clip(np.asarray(ec_0p1, dtype=float), 0.0, 1.0)
     r = np.asarray(res_quote_sol, dtype=float)
@@ -122,5 +124,10 @@ def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=No
     ref = 0.1 * market.k() if rh else 0.1                                     # the size the stored feature was priced at
     fees01 = np.clip(ec - np.where(ok, ref / (ref + r), 1.0), 0.0, 1.0)      # the stored value minus its own impact term
     fees = np.clip(fees01 - tx / ref + tx / sz, 0.0, 1.0)                    # the network fee is per trade, not per unit
+    if rh:
+        mh = np.asarray(multihop, dtype=bool)
+        if mh.any():
+            extra = config.RH_HOP_FEE + (config.RH_TX_FEE_MULTIHOP_ETH - config.RH_TX_FEE_ETH) / sz
+            fees = np.clip(fees + np.where(mh, extra, 0.0), 0.0, 1.0)
     out = np.where(ok, np.clip(fees + np.where(ok, sz / (sz + r), 1.0), 0.0, 1.0), 1.0)
     return float(out) if np.ndim(ec_0p1) == 0 else out

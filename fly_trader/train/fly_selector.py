@@ -68,9 +68,9 @@ from .scaling import RobustScaler
 log = logging.getLogger(__name__)
 
 SCALE = 20.0                 # the head predicts the net return × 20 (±5 % ≈ ±1)
-K_STEPS, LEAK, HIDDEN = 4, 0.5, 128
+K_STEPS, LEAK, HIDDEN = 6, 0.5, 128
 KC_ACTIVE = 0.10             # share of Kenyon cells left active at every step
-KM_INIT_SCALE = 0.006        # KC→MBON weight per synapse: ~22 active KC inputs × ~8 synapses ≈ 1, MBONs unsaturated
+KM_INIT_SCALE = 0.006        # fallback KC→MBON weight per synapse when the graph carries no calibrated scale.json s_km
 C_INIT = 0.1                 # MBON readout coefficient at start (SCALE units per standard deviation of an MBON)
 EPOCHS, BATCH = 8, 512       # EPOCHS only caps the runtime; early stopping below picks the count the data supports
 TOP_WEIGHT = 10.0            # loss weight of the teacher's top 1 % of training minutes
@@ -78,15 +78,17 @@ DISTIL_TOP, DISTIL_SAMPLE = 0.05, 3_000_000
 RECAL_ROWS = 200_000
 CHECKPOINT = config.BRAIN_DIR / "policies" / "fly_bootstrap.ckpt.pt"     # the live bootstrap's epochs so far (main): a stopped run resumes
 VAL_ROWS, VAL_MIN_ROWS = 200_000, 100_000   # distillation rows held out to judge the fit; a smaller slice is too noisy to stop on
+VAL_BN_ROWS = 4096                          # training-only slice used to refresh BatchNorm running stats before each validation check
 MIN_EPOCHS = 2               # never stop on one epoch: it has nothing to be compared against
 LR_GRAPH, LR_HEAD = 1e-4, 1e-3
 PURGE_DAYS, CALIB_DAYS = 1, 7
+CALIB_MIN_TRADES = 15        # minimum positive trades in the 7-day calibration week (live handover & 21d matched holdouts still require HANDOVER_MIN_TRADES)
 DIAG_ROWS = 50_000
 GATES = {"mbon_share_min": 0.10, "mbon_saturated_max": 0.20, "slope_min": 0.6, "slope_max": 1.4}
 TEACHER_NOTE = "a stack refit on the fly's training days (no deployed selector to copy)"
 # the definitions a fly was trained on (the selector's, as its teacher, + the fly's network and plasticity design)
 # "calib": how its buy line is picked (config.FLY_CALIB_RULE): a verdict or fly calibrated under another rule is not this one
-FLY_VERSION = {**selector.DATA_VERSION, "fly": "flynet-3-ch", "plastic": "mb4-ch", "teacher": "deployed-1", "calib": config.FLY_CALIB_RULE,
+FLY_VERSION = {**selector.DATA_VERSION, "fly": "flynet-4-auton", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "calib": config.FLY_CALIB_RULE,
                "lines": "per-chain-1"}                    # its own line per (strategy, chain), judged per chain (train/fly_replay.Slots)
 
 
@@ -119,7 +121,16 @@ class FlyNet(nn.Module):
         self.k_active = max(1, int(round(kc_active * self.n_kc)))
         M = graph.M_KM.bool(); ki, mj = torch.nonzero(M, as_tuple=True)
         self.register_buffer("mask", M.to(dev)); self.register_buffer("km_kc", ki.to(dev)); self.register_buffer("km_mbon", mj.to(dev))
-        self.theta_km = nn.Parameter(_inv_softplus(graph.W_KM0.float()[ki, mj] * KM_INIT_SCALE).to(dev))
+        w_km0 = graph.W_KM0.float()
+        s_km = getattr(graph, "s_km", None)
+        if s_km is not None and float(s_km) > 0:
+            # Honour scale.json's calibrated s_km with per-MBON 1/sqrt(in_degree) normalisation so high-degree MBONs
+            # (up to 1,062 KCs in FAFB) stay unsaturated while low-degree MBONs remain active.
+            deg = M.float().sum(0).clamp(min=1.0)
+            w_init = w_km0[ki, mj] * (float(s_km) / torch.sqrt(deg[mj]))
+        else:
+            w_init = w_km0[ki, mj] * KM_INIT_SCALE
+        self.theta_km = nn.Parameter(_inv_softplus(w_init).to(dev))
         n_app = graph.pop_ranges["MBON_APP"][1] - graph.pop_ranges["MBON_APP"][0]; n_av = graph.pop_ranges["MBON_AV"][1] - graph.pop_ranges["MBON_AV"][0]
         c_sign = torch.zeros(self.n_mbon); c_sign[:n_app] = 1.0; c_sign[n_app:n_app + n_av] = -1.0
         self.register_buffer("c_sign", c_sign.to(dev))
@@ -166,11 +177,15 @@ class FlyNet(nn.Module):
         kc = torch.where(kc >= thr, kc, torch.zeros_like(kc))
         return torch.cat([h[:self.kc0], kc, h[self.kc1:]], 0)
 
-    def _propagate(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(activity after the last step [N, B], KC code that drove it [n_KC, B], MBON pre-activation of it [n_MBON, B])."""
+    def _propagate(self, x: torch.Tensor, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(activity after the last step [N, B], KC code that drove it [n_KC, B], MBON pre-activation of it [n_MBON, B]).
+        When ``D`` [n_KC, n_MBON] is passed, plastic KC→MBON weight changes act at every propagation step so their
+        effects flow end-to-end through MBON→…→DESCENDING as well as the MBON readout."""
         B = x.shape[0]
         I_in = torch.zeros(self.N, B, device=self.dev).index_copy(0, self.aff_rows, self.w_in @ x.T)
         w = self.sign * Fn.softplus(self.theta); wkm = Fn.softplus(self.theta_km)
+        if D is not None:
+            wkm = (wkm + (D.to(self.dev) * self.mask)[self.km_kc, self.km_mbon]).clamp(min=0.0)
         mb_rows, kc_rows = self.mb0 + self.km_mbon, self.kc0 + self.km_kc
         h = torch.zeros(self.N, B, device=self.dev); k = u = None
         for step in range(self.k_steps):
@@ -182,33 +197,35 @@ class FlyNet(nn.Module):
             h = self._kwta(torch.tanh(pre_act))
         return h, k, u
 
-    def forward_parts_all_h(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward_parts_all_h(self, x: torch.Tensor, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``forward_parts_all`` plus every neuron's activity after the last step [B, N] (the console's brain view)."""
-        h, k, u = self._propagate(x)
+        h, k, u = self._propagate(x, D=D)
         z = self.dec(self.eff_norm(h.index_select(0, self.eff_rows).T))
         return torch.cat([hd(z) for hd in self.heads], dim=1), u.T, k.T, h.T
 
-    def forward_parts_all(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward_parts_all(self, x: torch.Tensor, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(every strategy head's decoder output [B, S] × SCALE, MBON pre-activation at the last step [B, n_MBON], KC code [B, n_KC])."""
-        return self.forward_parts_all_h(x)[:3]
+        return self.forward_parts_all_h(x, D=D)[:3]
 
-    def forward_parts(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward_parts(self, x: torch.Tensor, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(the first head's decoder output [B] × SCALE, MBON pre-activation at the last step [B, n_MBON], KC code [B, n_KC])."""
-        y, u, k = self.forward_parts_all(x)
+        y, u, k = self.forward_parts_all(x, D=D)
         return y[:, 0], u, k
 
     def readout(self, y_dn: torch.Tensor, u0: torch.Tensor, k: torch.Tensor, D: torch.Tensor | None = None, s: int = 0) -> torch.Tensor:
         """Strategy ``s``'s prediction × SCALE from the parts; ``D`` [n_KC, n_MBON] is a plastic change of the KC→MBON
-        weights at the last step; the strategy reads its own channel's MBONs and the unclaimed ones."""
+        weights at the last step (when not already applied inside ``_propagate``); the strategy reads its own channel's
+        MBONs and the unclaimed ones."""
         u = u0 if D is None else u0 + self.gain[self.mb0:self.mb1] * (k @ (D * self.mask))
         return y_dn + (self.mb_norm(torch.tanh(u)) * self.read[s].float()) @ self.c
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.readout(*self.forward_parts(x))
+    def forward(self, x: torch.Tensor, D: torch.Tensor | None = None) -> torch.Tensor:
+        y, u, k = self.forward_parts(x, D=D)
+        return self.readout(y, u, k)                          # D already applied inside _propagate when provided
 
-    def forward_all(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_all(self, x: torch.Tensor, D: torch.Tensor | None = None) -> torch.Tensor:
         """Every strategy's prediction × SCALE [B, S]."""
-        y, u, k = self.forward_parts_all(x)
+        y, u, k = self.forward_parts_all(x, D=D)
         z = self.mb_norm(torch.tanh(u))
         return y + (z[:, None, :] * self.read.float()[None]) @ self.c
 
@@ -228,7 +245,7 @@ class FlyModel:
 
     def __init__(self, net: FlyNet, scaler: RobustScaler, cols: list[str], horizon_min: int, threshold: float | None = None, sizing: list | None = None,
                  rules: dict | None = None, lines: dict | None = None, sizings: dict | None = None, combine: str = "score",
-                 chain_lines: dict | None = None, chain_sizings: dict | None = None):
+                 chain_lines: dict | None = None, chain_sizings: dict | None = None, plastic_init: dict | None = None):
         self.net, self.scaler, self.cols, self.horizon_min = net, scaler, list(cols), horizon_min
         self.rules = dict(rules or {"ev": {"thr": {}, "high": None, "hold_min": int(horizon_min)}})
         self.strategies = list(self.rules)
@@ -240,6 +257,9 @@ class FlyModel:
         # One network scores both chains; each chain's line is calibrated on that chain's rows (its teacher budget too).
         self.chain_lines = {ch: {k: float(v) for k, v in d.items()} for ch, d in (chain_lines or {}).items()}
         self.chain_sizings = {ch: {k: list(v) for k, v in d.items()} for ch, d in (chain_sizings or {}).items()}
+        # Deterministic plasticity calibration computed at bootstrap over a large sample (nu, nu_fill, fill mask, rate_x)
+        # so replay and live start from identical statistics rather than a single arbitrary live minute.
+        self.plastic_init = dict(plastic_init) if plastic_init else None
 
     def line_for(self, name: str, chain: str | None = "sol") -> float:
         if chain in (None, "sol"):
@@ -280,46 +300,50 @@ class FlyModel:
         return torch.tensor(self.scaler.transform(X), device=self.net.dev)
 
     @torch.no_grad()
-    def score_all(self, X: np.ndarray, batch: int | None = None) -> np.ndarray:
-        """[B, S] every strategy's predicted net return over its hold (the frozen fly). ``batch`` defaults to what the
-        device's memory affords (``FlyNet.batch_rows``)."""
+    def score_all(self, X: np.ndarray, batch: int | None = None, D: torch.Tensor | None = None) -> np.ndarray:
+        """[B, S] every strategy's predicted net return over its hold (``D`` None: frozen fly; tensor: plastic weights
+        propagated end-to-end through the connectome). ``batch`` defaults to ``FlyNet.batch_rows``."""
         self.net.eval(); batch = batch or self.net.batch_rows(); out = np.empty((len(X), len(self.strategies)), np.float64)
         for i in range(0, len(X), batch):
-            out[i:i + batch] = (self.net.forward_all(self._x(X[i:i + batch])) / self.net.scale).float().cpu().numpy()
+            out[i:i + batch] = (self.net.forward_all(self._x(X[i:i + batch]), D=D) / self.net.scale).float().cpu().numpy()
         return out
 
-    def score(self, X: np.ndarray, batch: int = 2048) -> np.ndarray:
-        """The first strategy's predicted net return over its hold (the frozen fly)."""
-        return self.score_all(X, batch)[:, 0]
+    def score(self, X: np.ndarray, batch: int = 2048, D: torch.Tensor | None = None) -> np.ndarray:
+        """The first strategy's predicted net return over its hold."""
+        return self.score_all(X, batch, D=D)[:, 0]
 
     @torch.no_grad()
-    def parts(self, X: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def parts(self, X: np.ndarray, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``FlyNet.forward_parts`` on raw feature rows (one batch; eval mode)."""
         self.net.eval()
-        return self.net.forward_parts(self._x(X))
+        return self.net.forward_parts(self._x(X), D=D)
 
     @torch.no_grad()
-    def parts_all(self, X: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def parts_all(self, X: np.ndarray, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``FlyNet.forward_parts_all``: every head's decoder output [B, S], MBON pre-activation, KC code."""
-        return self.parts_all_h(X)[:3]
+        self.net.eval(); b = self.net.batch_rows()
+        if len(X) <= b:
+            return self.net.forward_parts_all(self._x(X), D=D)
+        parts = [self.net.forward_parts_all(self._x(X[i:i + b]), D=D) for i in range(0, len(X), b)]
+        return tuple(torch.cat([p[j] for p in parts]) for j in range(3))
 
     @torch.no_grad()
-    def parts_all_h(self, X: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def parts_all_h(self, X: np.ndarray, D: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``parts_all`` plus the activity of every neuron [B, N], in as many batches as the device's memory asks for
         (``FlyNet.batch_rows``): a busy minute must not exceed a small card."""
         self.net.eval(); b = self.net.batch_rows()
         if len(X) <= b:
-            return self.net.forward_parts_all_h(self._x(X))
-        parts = [self.net.forward_parts_all_h(self._x(X[i:i + b])) for i in range(0, len(X), b)]
+            return self.net.forward_parts_all_h(self._x(X), D=D)
+        parts = [self.net.forward_parts_all_h(self._x(X[i:i + b]), D=D) for i in range(0, len(X), b)]
         return tuple(torch.cat([p[j] for p in parts]) for j in range(4))
 
     def triggers(self, X: np.ndarray, cols: list[str]) -> np.ndarray:
-        """[B, S] where each strategy's fitted trigger (the selector's) fires — its candidates."""
+        """[B, S] where each strategy's fitted trigger (the selector's) fires — its candidates; a strategy the registry no
+        longer defines never fires (``strategies.fires``)."""
         from . import strategies
         X = np.atleast_2d(X); out = np.zeros((len(X), len(self.strategies)), bool)
         for j, name in enumerate(self.strategies):
-            r = self.rules[name]
-            out[:, j] = (strategies.base_mask(name, X, cols, r.get("high")) & strategies.trigger_mask(name, r.get("thr") or {}, X, cols)) if name in strategies.STRATEGIES else True
+            out[:, j] = strategies.fires(name, self.rules[name], X, cols)
         return out
 
     def universe(self, X: np.ndarray) -> np.ndarray:
@@ -335,23 +359,38 @@ def _graph():
     return SubConnectome(Connectome.load(), exclude=("VISUAL",))
 
 
-def distil_rows(idx: np.ndarray, tgt: np.ndarray, rng: np.random.Generator, top: float = DISTIL_TOP, sample: int = DISTIL_SAMPLE) -> np.ndarray:
-    """Positions (into ``idx``) the fly trains on: every row in the teacher's top ``top`` plus a random ``sample`` of the rest."""
-    if len(idx) <= sample:
+def distil_rows(idx: np.ndarray, tgt: np.ndarray, rng: np.random.Generator, top: float = DISTIL_TOP, sample: int = DISTIL_SAMPLE,
+                max_total: int | None = None) -> np.ndarray:
+    """Positions (into ``idx``) the fly trains on: every row in the teacher's top ``top`` plus a random ``sample`` of the rest.
+    When ``max_total`` is set, the total selection is capped at ``max_total`` (keeping up to a third from the top tail and
+    the remainder uniformly from the rest) so huge graphs (e.g. Kalshi VISUAL_SUB) stay bounded on multi-million-row corpora."""
+    if len(idx) <= (max_total if max_total is not None else sample):
         return np.arange(len(idx))
     hi = np.flatnonzero(tgt >= np.quantile(tgt, 1.0 - top)); rest = np.setdiff1d(np.arange(len(idx)), hi, assume_unique=True)
+    if max_total is not None:
+        hi_cap = max(1, min(len(hi), max_total // 3))
+        hi_sel = hi if len(hi) <= hi_cap else rng.choice(hi, hi_cap, replace=False)
+        rest_cap = min(len(rest), max(0, max_total - len(hi_sel)))
+        rest_sel = rng.choice(rest, rest_cap, replace=False) if rest_cap > 0 else np.empty(0, hi.dtype)
+        return np.sort(np.r_[hi_sel, rest_sel])
     return np.sort(np.r_[hi, rng.choice(rest, min(sample, len(rest)), replace=False)])
 
 
 @torch.no_grad()
 def recalibrate(net: FlyNet, X: np.ndarray, scaler: RobustScaler, batch: int = BATCH) -> None:
     """Both normalisations re-estimated as plain averages over ``X`` (not the last few training batches), then frozen."""
+    if len(X) < 2:
+        net.eval()
+        return
     norms = (net.eff_norm, net.mb_norm)
     for bn in norms:
         bn.reset_running_stats(); bn.momentum = None
     net.train()
     for i in range(0, len(X), batch):
-        net(torch.tensor(scaler.transform(X[i:i + batch]), device=net.dev))
+        chunk = X[i:i + batch]
+        if len(chunk) < 2:
+            continue
+        net(torch.tensor(scaler.transform(chunk), device=net.dev))
     net.eval()
 
 
@@ -376,13 +415,17 @@ class StackTeacher:
     def targets(self, X: np.ndarray, ts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(targets [B, S] with NaN off each strategy's candidates, allowed [B, S])."""
         from . import strategies
-        per = strategies.decide_all(self.models, X, self.cols, ts); T = np.full((len(X), len(self.strategies)), np.nan); A = np.zeros_like(T, dtype=bool)
+        per = strategies.decide_all(self.models, X, self.cols, ts, off=""); T = np.full((len(X), len(self.strategies)), np.nan); A = np.zeros_like(T, dtype=bool)
         for j, k in enumerate(self.strategies):
             d = per[k]; sc = d["score"]; trig = d["trig"]
             if k not in self.eps:
                 al = sc[d["allow"] & np.isfinite(sc)]
-                self.eps[k] = float(np.median(np.abs(al - np.median(al)))) if len(al) else 0.0
-            T[trig, j] = np.where(d["allow"][trig], sc[trig], np.minimum(sc[trig], self.lines[k] - self.eps[k])); A[:, j] = d["allow"]
+                mad = float(np.median(np.abs(al - np.median(al)))) if len(al) else 0.0
+                self.eps[k] = max(mad, 1e-4) if len(al) else 0.0
+            # Only rows that cleared the buy line yet were rejected by a downstream filter (win filter, correctness gate,
+            # dump veto) are nudged below the line; naturally below-line rows keep their continuous teacher score.
+            blocked_above = (~d["allow"][trig]) & (sc[trig] >= self.lines[k])
+            T[trig, j] = np.where(blocked_above, self.lines[k] - self.eps[k], sc[trig]); A[:, j] = d["allow"]
         return T, A
 
 
@@ -459,7 +502,8 @@ def _write_checkpoint(path, obj: dict) -> None:
 
 def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, batch: int = BATCH, stop: threading.Event | None = None,
               seed: int = 0, graph=None, device=None, net_kwargs: dict | None = None, model_cls=None, target_clip: tuple = (-1.0, 1.0),
-              horizon_min: int | None = None, checkpoint=None, label_known: bool = False) -> tuple[FlyModel | None, dict]:
+              horizon_min: int | None = None, checkpoint=None, label_known: bool = False,
+              distil_sample: int | None = None, val_min_rows: int | None = None) -> tuple[FlyModel | None, dict]:
     """Distil ``teacher`` (a StackTeacher, or anything with ``score`` and ``scaler``) into a FlyNet over the training rows
     ``rows`` (mask): one head per strategy, each learning its strategy's targets on that strategy's candidates.
     ``net_kwargs`` (``aff_rows``, ``scale``), ``model_cls`` and ``target_clip`` let another trading type (kalshi/fly.py) run
@@ -479,10 +523,23 @@ def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, 
     keep = np.isfinite(T).any(1); idx, T, W = idx[keep], T[keep], W[keep]
     if not len(idx):
         return None, {"stopped": False, "reason": "no teacher candidates"}
-    use = distil_rows(idx, np.nanmax(np.where(np.isfinite(T), T, -np.inf), axis=1), rng)
+    use = distil_rows(idx, np.nanmax(np.where(np.isfinite(T), T, -np.inf), axis=1), rng, max_total=distil_sample)
     val = np.empty(0, use.dtype)
-    if epochs > 1 and len(use) // 10 >= VAL_MIN_ROWS:      # a smaller slice cannot tell a real improvement from noise
-        n_v = min(VAL_ROWS, len(use) // 10); p0 = rng.permutation(len(use)); val, use = np.sort(use[p0[:n_v]]), np.sort(use[p0[n_v:]])
+    vmin = VAL_MIN_ROWS if val_min_rows is None else int(val_min_rows)
+    if epochs > 1 and len(use) // 10 >= vmin:      # a smaller slice cannot tell a real improvement from noise
+        n_v = min(VAL_ROWS, len(use) // 10)
+        # Time-blocked tail validation with a hold-duration purge gap so adjacent autocorrelated 1-minute bars never
+        # leak across train and validation for early stopping.
+        order_t = np.argsort(ds.ts[idx[use]], kind="stable")
+        use_t = use[order_t]
+        val = np.sort(use_t[-n_v:])
+        val_start = float(ds.ts[idx[val[0]]])
+        purge_s = (float(max((int(teacher.rules[k]["hold_min"]) * 60.0 for k in teacher.strategies), default=ds.horizon_s))
+                   if isinstance(teacher, StackTeacher) and all(isinstance(teacher.rules[k]["hold_min"], (int, float)) for k in teacher.strategies)
+                   else float(ds.horizon_s))
+        tr_cand = use_t[:-n_v]
+        tr_purged = tr_cand[ds.ts[idx[tr_cand]] + purge_s <= val_start]
+        use = np.sort(tr_purged if len(tr_purged) >= max(batch, len(tr_cand) // 2) else tr_cand)
     with torch.no_grad():
         for j, hd in enumerate(net.heads):
             col = T[:, j]; hd.bias.fill_(float(np.nanmean(col)) * net.scale if np.isfinite(col).any() else 0.0); hd.weight.mul_(0.1)
@@ -490,7 +547,7 @@ def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, 
     opt = torch.optim.Adam(net.param_groups(LR_GRAPH, LR_HEAD)); n_b = max(1, len(use) // batch); total = max(1, epochs * n_b); hist = []; t0 = time.time()
     best = best_v = prev_v = early = None; start = 0
     fp = {"training_rows": int(len(idx)), "rows": int(len(use)), "val_rows": int(len(val)), "seed": int(seed), "obs_dim": int(len(ds.cols)),
-          "strategies": list(teacher.strategies) if isinstance(teacher, StackTeacher) else []}
+          "strategies": list(teacher.strategies) if isinstance(teacher, StackTeacher) else [], "distil_sample": distil_sample}
     ck = _resume(checkpoint, fp) if checkpoint is not None else None
     if ck is not None:
         net.load_state_dict(ck["state_dict"])
@@ -517,11 +574,18 @@ def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, 
         hist.append({"epoch": ep, "mse": tot / n_b, "secs": time.time() - t0, "rows": min(len(use), n_b * batch)})
         log.info("fly epoch %d: weighted mse %.4f over %d rows (%.0fs)", ep, tot / n_b, min(len(use), n_b * batch), time.time() - t0)
         if len(val):
+            # Sync BatchNorm running stats on a deterministic training-only slice (disjoint from ``val``) before
+            # ``net.eval()`` in ``_val_mse``; otherwise EMA stats lag behind moving Adam weights on deep connectomes
+            # (e.g. Kalshi VISUAL_SUB at K=7) and inflate val MSE, causing false early stopping.
+            bn_rows = use if len(use) <= VAL_BN_ROWS else use[np.linspace(0, len(use) - 1, VAL_BN_ROWS, dtype=int)]
+            orig_mom = (net.eff_norm.momentum, net.mb_norm.momentum)
+            recalibrate(net, ds.X[idx[bn_rows]], teacher.scaler, batch)
             vm, vse = _val_mse(net, teacher.scaler, ds, idx, T, W, val, dev, batch)
             hist[-1]["val_mse"], hist[-1]["val_se"] = vm, vse
             log.info("fly epoch %d: held-out weighted mse %.4f +/- %.4f over %d rows", ep, vm, vse, len(val))
             if best_v is None or vm < best_v:
                 best_v, best = vm, {k: v.detach().clone() for k, v in net.state_dict().items()}
+            net.eff_norm.momentum, net.mb_norm.momentum = orig_mom
             gain = None if prev_v is None else prev_v - vm
             stop_now = ep + 1 >= MIN_EPOCHS and gain is not None and gain <= vse
             prev_v = vm
@@ -543,32 +607,96 @@ def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, 
         fly = model_cls(net, teacher.scaler, ds.cols, horizon_min if horizon_min is not None else int(h0), rules=teacher.rules, combine=teacher.combine)
     else:
         fly = model_cls(net, teacher.scaler, ds.cols, horizon_min if horizon_min is not None else int(ds.horizon_s // 60))
+    if len(rec):
+        pi_rows = np.sort(rec[np.linspace(0, len(rec) - 1, min(4096, len(rec)), dtype=int)])
+        fly.plastic_init = init_plastic_stats(fly, ds.X[pi_rows])
     return fly, {"epochs": hist, "stopped": False, "rows": int(len(use)), "training_rows": int(len(idx)), "top_weight": TOP_WEIGHT,
                  "strategies": fly.strategies, "epochs_run": len(hist), "epoch_cap": int(epochs), "val_rows": int(len(val)),
                  "val_mse": best_v, "early_stop": early}
 
 
 @torch.no_grad()
+def init_plastic_stats(fly: FlyModel, X: np.ndarray) -> dict:
+    """Deterministic large-sample plasticity calibration (nu, fill pathway compartments, nu_fill, outcome rate scaling)
+    computed once at bootstrap so replay and live start from identical statistics rather than one arbitrary live minute."""
+    from ..brain import plastic
+    if not len(X):
+        return {}
+    net = fly.net; net.eval()
+    Y, u0, k = fly.parts_all(X)
+    bank = plastic.PlasticBank(net, [(0.0, math.inf)], net.scale, learn=net.learn.cpu().numpy(), read=net.read.cpu().numpy())
+    bank.estimate_nu(Y[:, 0], u0, k)
+    comp, _ = plastic.net_compartments(net)
+    info = bank.choose_fill(u0, k, comp, config.FLY_FILL_RANGE)
+    return {"nu": float(bank.nu), "nu_fill": [float(v) for v in bank.nu_fill.cpu().tolist()],
+            "fill": bank.fill.cpu().numpy().astype(bool).tolist(),
+            "outcome_rate_x": {int(s_): float(v["outcome_rate_x"]) for s_, v in info.items()},
+            "compartments": {int(s_): int(v["compartment"]) for s_, v in info.items()}, "rows": int(len(X))}
+
+
+def _safe_slope(x: np.ndarray, y: np.ndarray) -> float | None:
+    x = np.asarray(x, dtype=np.float64); y = np.asarray(y, dtype=np.float64)
+    ok = np.isfinite(x) & np.isfinite(y); x, y = x[ok], y[ok]
+    if len(x) < 2:
+        return None
+    vx = float(np.var(x))
+    if not math.isfinite(vx) or vx <= 1e-12:
+        return None
+    return float(np.mean((x - x.mean()) * (y - y.mean())) / vx)
+
+
+@torch.no_grad()
 def diagnose(fly: FlyModel, X: np.ndarray, teacher_scores: np.ndarray | None = None, batch: int | None = None) -> dict:
-    """How much of the score runs through the mushroom body, how saturated the MBONs are, how sparse the KC code is,
-    and (given the teacher's scores) how the fly's scores line up with them."""
-    net = fly.net; net.eval(); batch = batch or net.batch_rows(); mb, tot, sat, act = [], [], [], []
+    """Per-strategy diagnostics using each strategy's actual masked MBON channel (``net.read[s]``): how much of each
+    strategy's score variance runs through its mushroom-body channel, MBON saturation, KC sparsity, and (given 1D or
+    2D [N, S] teacher scores) slope and rank correlation against the teacher."""
+    net = fly.net; net.eval(); batch = batch or net.batch_rows()
+    S = len(fly.strategies); read = net.read.float()
+    mb_all, tot_all, sat, act = [], [], [], []
     for i in range(0, len(X), batch):
-        y_dn, u0, k = fly.parts(X[i:i + batch])
-        m = net.mb_norm(torch.tanh(u0)) @ net.c
-        mb.append(m.cpu()); tot.append((y_dn + m).cpu()); sat.append(u0.abs().cpu()); act.append((k > 0).float().mean(1).cpu())
-    mb, tot, sat, act = torch.cat(mb).double(), torch.cat(tot).double(), torch.cat(sat), torch.cat(act)
-    out = {"mbon_share": float(mb.var() / tot.var()) if tot.var() > 0 else 0.0, "mbon_saturated": float((sat.median(0).values > 2.0).float().mean()),
-           "kc_active": float(act.mean()), "rows": int(len(X))}
-    if teacher_scores is not None:
-        s = (tot / net.scale).numpy()
-        out["slope"] = float(np.polyfit(np.asarray(teacher_scores, dtype=np.float64), s, 1)[0]) if np.std(teacher_scores) > 0 else None
-        out["rank_corr"] = rank_corr(s, teacher_scores)
+        Y, u0, k = fly.parts_all(X[i:i + batch])
+        z = net.mb_norm(torch.tanh(u0))
+        m = (z[:, None, :] * read[None]) @ net.c                              # [B, S]: each strategy's actual masked MBON readout
+        mb_all.append(m.cpu()); tot_all.append((Y + m).cpu()); sat.append(u0.abs().cpu()); act.append((k > 0).float().mean(1).cpu())
+    mb = torch.cat(mb_all).double(); tot = torch.cat(tot_all).double(); sat_t = torch.cat(sat); act_t = torch.cat(act)
+    ts_arr = None if teacher_scores is None else np.asarray(teacher_scores, dtype=np.float64)
+    per = {}
+    for s_, name in enumerate(fly.strategies):
+        ms, ts_ = mb[:, s_], tot[:, s_]
+        rmask = net.read[s_].cpu()
+        share = float(ms.var() / ts_.var()) if ts_.var() > 0 else 0.0
+        sat_s = float((sat_t[:, rmask].median(0).values > 2.0).float().mean()) if bool(rmask.any()) else 1.0
+        entry = {"mbon_share": share, "mbon_saturated": sat_s}
+        if ts_arr is not None:
+            t_col = ts_arr if (ts_arr.ndim == 1 and s_ == 0) else (ts_arr[:, s_] if ts_arr.ndim == 2 and s_ < ts_arr.shape[1] else None)
+            if t_col is not None:
+                pred = (ts_ / net.scale).numpy()
+                ok = np.isfinite(t_col) & np.isfinite(pred)
+                entry["slope"] = _safe_slope(t_col[ok], pred[ok]) if ok.sum() >= 2 else None
+                entry["rank_corr"] = rank_corr(pred[ok], t_col[ok]) if ok.sum() >= 2 else None
+        per[name] = entry
+    first = per[fly.strategies[0]]
+    out = {"mbon_share": min(v["mbon_share"] for v in per.values()),
+           "mbon_saturated": max(v["mbon_saturated"] for v in per.values()),
+           "kc_active": float(act_t.mean()), "rows": int(len(X)), "per_strategy": per}
+    if "slope" in first:
+        out["slope"] = first["slope"]; out["rank_corr"] = first["rank_corr"]
     return out
 
 
 def gate_check(diag: dict) -> tuple[bool, list[str]]:
     why = []
+    per = diag.get("per_strategy")
+    if per:
+        for name, d in per.items():
+            if d["mbon_share"] < GATES["mbon_share_min"]:
+                why.append(f"{name}: MBONs carry {d['mbon_share']:.1%} of the score (< {GATES['mbon_share_min']:.0%}): plasticity would move little")
+            if d["mbon_saturated"] > GATES["mbon_saturated_max"]:
+                why.append(f"{name}: {d['mbon_saturated']:.0%} of MBONs saturated (> {GATES['mbon_saturated_max']:.0%})")
+            sl = d.get("slope")
+            if sl is not None and not (GATES["slope_min"] <= sl <= GATES["slope_max"]):
+                why.append(f"{name}: score slope {sl:.2f} against the teacher outside {GATES['slope_min']}–{GATES['slope_max']}")
+        return not why, why
     if diag["mbon_share"] < GATES["mbon_share_min"]:
         why.append(f"MBONs carry {diag['mbon_share']:.1%} of the score (< {GATES['mbon_share_min']:.0%}): plasticity would move little")
     if diag["mbon_saturated"] > GATES["mbon_saturated_max"]:
@@ -646,9 +774,12 @@ def row_chains(X: np.ndarray, cols: list[str]) -> np.ndarray:
     return np.where(X[:, cols.index("chain_rh")] > 0.5, "rh", "sol").astype(object)
 
 
-def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray | None = None) -> dict:
+def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray | None = None, off: str | None = None) -> dict:
     """The fly's own per-row decision: among the strategies whose trigger fires and whose value clears the fly's line
-    for that row's chain, the one with the larger sizing-band Kelly fraction or margin (the teacher's combination rule)."""
+    for that row's chain, the one with the larger sizing-band Kelly fraction or margin (the teacher's combination rule).
+    ``off``: the ``config.STRATEGIES_OFF`` value to apply (None: the setting; "" in training): a switched-off strategy
+    takes no row there, as if the fly had no such strategy."""
+    from . import strategies
     V = fly.score_all(X) if values is None else values; trig = fly.triggers(X, cols); n = len(X)
     strat = np.full(n, None, dtype=object); score = np.full(n, -1.0); hold = np.zeros(n); thr = np.full(n, np.inf); tables = [[] for _ in range(n)]
     key = np.full(n, -np.inf); ch = row_chains(X, cols)
@@ -656,7 +787,7 @@ def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray
         v = V[:, j]
         line = np.array([fly.line_for(name, c) for c in ch]) if n else np.zeros(0)
         tabs = [fly.sizing_for(name, c) for c in ch]
-        ok = trig[:, j] & (v >= line)
+        ok = trig[:, j] & (v >= line) & ~strategies.off_rows(name, X, cols, off)
         kv = (np.array([((sizing.band_for(t, m) or {}).get("kelly") or 0.0) for t, m in zip(tabs, v - line)]) + 1e-9 * v
               if fly.combine == "kelly" and any(tabs) else v - line)
         take = ok & (kv > key)
@@ -709,7 +840,7 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
             fly.set_line(name, chain, cal.line, cal.sizing)
             per[name if chain == "sol" else f"{name}@{chain}"] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "hold_min": H,
                                                                 "rule": fly_calibrate.RULE, "teacher_trades": target, "chain": chain}
-    d = fly_decide(fly, ds.X[wi], ds.cols, V) if len(wi) else {"strategy": np.array([], dtype=object), "hold_s": np.array([])}
+    d = fly_decide(fly, ds.X[wi], ds.cols, V, off="") if len(wi) else {"strategy": np.array([], dtype=object), "hold_s": np.array([])}
     picked = np.array([x is not None for x in d["strategy"]], bool)
     ret = np.array([ds.fwd_h.get(fly.rules[x]["hold_min"], ds.fwd_pess)[i] if x is not None else np.nan for i, x in zip(wi, d["strategy"])])
     known = picked & (ds.ts[wi] + d["hold_s"] + 60.0 <= s_epoch)
@@ -717,9 +848,10 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
     comb = {"trades": int(len(r)), "mean": float(np.mean(r)) if len(r) else None, "total": float(np.sum(r)) if len(r) else 0.0, "per_strategy": per}
     ci = np.flatnonzero(week & (ds.ts + ds.horizon_s + 60.0 <= s_epoch))
     di = ci if len(ci) <= DIAG_ROWS else np.sort(np.random.default_rng(seed).choice(ci, DIAG_ROWS, replace=False))
-    t_sc = teacher.score(ds.X[di]) if hasattr(teacher, "score") else (teacher.targets(ds.X[di], ds.ts[di])[0][:, 0] if len(di) else None)
+    t_sc = teacher.score(ds.X[di]) if hasattr(teacher, "score") else (teacher.targets(ds.X[di], ds.ts[di])[0] if len(di) else None)
     if t_sc is not None and len(di):
-        ok_t = np.isfinite(t_sc); di, t_sc = di[ok_t], t_sc[ok_t]
+        ok_t = np.isfinite(t_sc) if np.ndim(t_sc) == 1 else np.isfinite(t_sc).any(1)
+        di, t_sc = di[ok_t], t_sc[ok_t]
     diag = diagnose(fly, ds.X[di], t_sc) if len(di) else {"mbon_share": 0.0, "mbon_saturated": 1.0, "kc_active": 0.0, "rows": 0}
     ok, why = gate_check(diag)
     fly.teacher = teacher          # not saved: the replay's match rule reads the teacher's own decisions over its rows
@@ -825,8 +957,8 @@ def bootstrap_matched(ds: DecisionSet, teacher: StackTeacher, fit: np.ndarray, e
     per, scored = _match_lines(ds, fly, teacher, m_rows)
     ti = np.flatnonzero(train)
     di = ti if len(ti) <= DIAG_ROWS else np.sort(np.random.default_rng(seed).choice(ti, DIAG_ROWS, replace=False))
-    t_sc = teacher.targets(ds.X[di], ds.ts[di])[0][:, 0] if len(di) else np.zeros(0)
-    ok_t = np.isfinite(t_sc); di, t_sc = di[ok_t], t_sc[ok_t]
+    t_sc = teacher.targets(ds.X[di], ds.ts[di])[0] if len(di) else np.zeros((0, len(fly.strategies)))
+    ok_t = np.isfinite(t_sc).any(1) if len(di) else np.zeros(0, bool); di, t_sc = di[ok_t], t_sc[ok_t]
     diag = diagnose(fly, ds.X[di], t_sc) if len(di) else {"mbon_share": 0.0, "mbon_saturated": 1.0, "kc_active": 0.0, "rows": 0}
     ok, why = gate_check(diag)
     fly.teacher = teacher          # not saved: the replay's match rule reads the teacher's own decisions over its rows
@@ -890,7 +1022,7 @@ def oos_report(ds: DecisionSet, models: dict, fly: FlyModel | None, days: list) 
     tr_rows = {k: np.zeros(len(ds.y), bool) for k in names}; s_frac = np.zeros(len(ds.y))      # the selector's band Kelly per row, as it sizes it
     for i in range(0, len(rows), MATCH_CHUNK):
         sl = rows[i:i + MATCH_CHUNK]; X = ds.X[sl]
-        per = strategies.decide_all(models, X, ds.cols, ds.ts[sl])
+        per = strategies.decide_all(models, X, ds.cols, ds.ts[sl], off="")
         d = strategies.decide(models, X, ds.cols, ds.ts[sl], per=per); s_str[i:i + MATCH_CHUNK] = d["strategy"]; s_ok[i:i + MATCH_CHUNK] = d["allow"]
         for j in np.flatnonzero(d["allow"]):
             mg = d["size_margin"][j] if np.isfinite(d["size_margin"][j]) else d["score"][j] - d["threshold"][j]
@@ -899,7 +1031,7 @@ def oos_report(ds: DecisionSet, models: dict, fly: FlyModel | None, days: list) 
             for k in names:
                 tr_rows[k][sl] = per[k]["trig"]
             continue
-        f_str[i:i + MATCH_CHUNK] = fly_decide(fly, X, ds.cols)["strategy"]
+        f_str[i:i + MATCH_CHUNK] = fly_decide(fly, X, ds.cols, off="")["strategy"]
         tg = fly.triggers(X, ds.cols)
         for j, k in enumerate(fly.strategies):
             if k in tr_rows:
@@ -958,7 +1090,7 @@ def save(fly: FlyModel, metrics: dict, run_id: str | None = None, kind: str = "f
     n = fly.net
     model_io.torch_save({"state_dict": n.state_dict(), "scaler": fly.scaler.state(), "cols": fly.cols, "threshold": fly.threshold, "sizing": fly.sizing,
                 "horizon_min": fly.horizon_min, "rules": fly.rules, "lines": fly.lines, "sizings": fly.sizings, "combine": fly.combine,
-                "chain_lines": fly.chain_lines, "chain_sizings": fly.chain_sizings,
+                "chain_lines": fly.chain_lines, "chain_sizings": fly.chain_sizings, "plastic_init": fly.plastic_init,
                 "config": {"k_steps": n.k_steps, "leak": n.leak, "hidden": n.hidden, "obs_dim": n.obs_dim, "kc_active": n.kc_active, "scale": n.scale,
                            "n_strategies": n.n_strategies, "aff_rows": n.aff_rows.cpu().tolist() if kind != "fly_selector" else None}, "metrics": metrics}, path)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -977,7 +1109,7 @@ def load(path: str | Path, graph=None, device=None, model_cls=None) -> FlyModel:
         bn.momentum = None
     return (model_cls or FlyModel)(net, RobustScaler.from_state(d["scaler"]), d["cols"], d["horizon_min"], d["threshold"], d.get("sizing"), rules=d.get("rules"),
                                    lines=d.get("lines"), sizings=d.get("sizings"), combine=d.get("combine", "score"),
-                                   chain_lines=d.get("chain_lines"), chain_sizings=d.get("chain_sizings"))
+                                   chain_lines=d.get("chain_lines"), chain_sizings=d.get("chain_sizings"), plastic_init=d.get("plastic_init"))
 
 
 def latest_current(conn, kind: str = "fly_selector", version: dict | None = None) -> dict | None:
@@ -1011,7 +1143,8 @@ def deployable(meta: dict | None, version: dict | None = None) -> tuple[bool, st
             return False, f"its out-of-sample picks lost money ({(m or 0) * 100:+.2f}% per trade)"
         return True, f"its own picks made {m * 100:+.2f}% per trade over {n} out-of-sample trades"
     cal = meta.get("calibration") or {}
-    if (cal.get("trades") or 0) < (config.HANDOVER_MIN_TRADES if version in (None, FLY_VERSION) else selector.MIN_LINE_TRADES):
+    min_cal = min(CALIB_MIN_TRADES, config.HANDOVER_MIN_TRADES) if version in (None, FLY_VERSION) else selector.MIN_LINE_TRADES
+    if (cal.get("trades") or 0) < min_cal:
         return False, f"too few calibration trades ({cal.get('trades') or 0})"
     if not (isinstance(cal.get("mean"), (int, float)) and math.isfinite(cal["mean"]) and cal["mean"] > 0):      # NaN never passes
         return False, f"its calibration week lost money ({(cal.get('mean') or 0) * 100:+.2f}% per trade)"

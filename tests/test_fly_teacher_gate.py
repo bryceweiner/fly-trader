@@ -57,9 +57,9 @@ def test_until_the_fly_wins_its_race_the_wallet_trades_the_selectors_decision(mo
                               mints=["KEEPpump", "VETOpump", "DUMPpump"], infos=[{}] * 3)
         fly_session.FlyBook.on_minute(me, ctx)
     before, after = planned
-    assert before["allow"].tolist() == [True, False, False]          # the paper book: the fly's decision, its learned veto included
-    assert before["live_allow"].tolist() == [True, True, False]      # the wallet: the seat holder's, the selector's
-    assert after["live_allow"] is None                                # the fly holds the seat: its decision for both
+    assert before["rows"].allow.tolist() == [True, False, False]     # the paper book: the fly's decision, its learned veto included
+    assert before["rows"].live_allow.tolist() == [True, True, False] # the wallet: the seat holder's, the selector's
+    assert after["rows"].live_allow is None                           # the fly holds the seat: its decision for both
     assert sent == [(7, ["the plan's entries"])] * 2                  # the wallet's orders come from that one plan
 
 
@@ -75,7 +75,7 @@ def test_the_live_phase_scores_only_the_teachers_trades_and_decides_as_the_full_
            "capitulation": {"trig": np.array([F_, F_, T, F_, T]), "score": np.array([-inf, -inf, 0.15, -inf, 0.12]), "allow": np.array([F_, F_, T, F_, F_]),
                             "why": np.array(["", "", "", "", "dump veto"], dtype=object), "line": 0.10, "hold_min": 240, "sizing": []}}
     passes = []
-    monkeypatch.setattr(fly_session.strategies, "decide_all", lambda models, X, cols, t, spec=None: passes.append(len(X)) or {k: {**v} for k, v in per.items()})
+    monkeypatch.setattr(fly_session.strategies, "decide_all", lambda models, X, cols, t, spec=None, off=None: passes.append(len(X)) or {k: {**v} for k, v in per.items()})
     forwards = []
 
     class Fly:
@@ -147,49 +147,55 @@ def test_a_release_keeps_the_fly_pointing_at_its_teacher():
 
 
 def test_the_gate_follows_the_deployed_selector(monkeypatch):
-    """The wallet trades the seat's decision, so the gate is the selector its book trades (its pin, else the newest
-    deployable), not only the one that taught the fly: a refit that wins deploys (Bryce, 2026-10-24) and the gate moves with
-    it, the fly's network and race unchanged. A selector that cannot load or wants an input live lacks leaves the gate where
-    it is; another chain's book follows the Solana book's."""
+    """The wallet trades the seat's decision, so the gate is the selector its chain's book trades (that chain's pin, else
+    its newest deployable selector: agent/selector_session.deployed), not only the one that taught the fly: a refit that
+    wins deploys (Bryce, 2026-10-24) and the gate moves with it, the fly's network and race unchanged. A selector that
+    cannot load or wants an input live lacks leaves the gate where it is. Another chain's book shares the Solana book's
+    network and memory but follows its own chain's selector (each chain its own, 2026-11-28), reusing the Solana book's
+    loaded copy when both chains trade the same one."""
     from contextlib import contextmanager
-    from fly_trader.agent import selector_session
     from fly_trader.train.decisions import X_COLS
 
     def stack(cols, hold=240):
         return {"strategies": {"capitulation": {"cols": cols, "hold_min": hold, "line": 0.07}}}
     snaps = {562: SimpleNamespace(stack=stack([X_COLS[0]]), metrics={"groups": ["skill"]}), 563: SimpleNamespace(stack=stack(["no such input"]), metrics={}),
-             154: SimpleNamespace(stack=stack([X_COLS[1]], hold=120), metrics={})}
-    deployed, pin, events = {"id": 562}, [None], []
-
-    class Conn:
-        def execute(self, sql, args):
-            return SimpleNamespace(fetchone=lambda: {"id": args[0], "path": f"s{args[0]}"})
+             154: SimpleNamespace(stack=stack([X_COLS[1]], hold=120), metrics={}), 700: SimpleNamespace(stack=stack([X_COLS[2]]), metrics={})}
+    trades, events, loads = {"sol": 562, "rh": 562}, [], []
 
     @contextmanager
     def tx():
-        yield Conn()
+        yield object()
 
     def load(sid):
+        loads.append(sid)
         if sid == 999:
             raise OSError("the file is gone")
         return snaps[sid]
-    monkeypatch.setattr(fly_session, "transaction", tx); monkeypatch.setattr(selector_session, "pinned_snapshot", lambda: pin[0])
-    monkeypatch.setattr(fly_session.selector, "latest_current", lambda conn: {"id": deployed["id"], "path": "s"})
+    import fly_trader.agent.selector_session as selector_session
+    monkeypatch.setattr(fly_session, "transaction", tx)
+    monkeypatch.setattr(selector_session, "deployed", lambda conn, chain: {"id": trades[chain], "path": f"s{trades[chain]}"})
     monkeypatch.setattr(fly_session.selector, "load_snapshot", load); monkeypatch.setattr(fly_session, "record_event", lambda *a: events.append(a))
-    me = SimpleNamespace(boot_id=561, chain="sol", names=["capitulation"], holds={"capitulation": 14400.0}, gate_sid=560, teacher_live={"strategies": {}}, teacher_groups=set())
+    me = SimpleNamespace(boot_id=561, chain="sol", brain=None, names=["capitulation"], holds={"capitulation": 14400.0}, gate_sid=560, teacher_live={"strategies": {}}, teacher_groups=set())
     follow = lambda: fly_session.FlyBook._follow_deployed(me)
     assert follow() and me.gate_sid == 562 and me.teacher_live is snaps[562].stack and me.teacher_groups == {"skill"}
     assert events[-1][2] == "the fly's gate follows selector #562" and events[-1][3]["from"] == 560 and not events[-1][3]["holds_moved"]
     assert not follow() and len(events) == 1                          # nothing new deployed: nothing loads
-    deployed["id"] = 563
+    trades["sol"] = 563
     assert not follow() and me.gate_sid == 562                        # it wants an input live lacks: the gate stays
-    deployed["id"] = 999
+    trades["sol"] = 999
     assert not follow() and me.gate_sid == 562                        # it cannot load: the gate stays
-    pin[0] = 154
-    assert follow() and me.gate_sid == 154 and events[-1][3]["holds_moved"] == {"capitulation": (240.0, 120.0)}   # the pin wins
-    rh = SimpleNamespace(brain=me, boot_id=561, gate_sid=562, teacher_live=snaps[562].stack, teacher_groups={"skill"})
-    assert fly_session.FlyBook.maybe_reload(rh) and rh.gate_sid == 154 and rh.teacher_live is snaps[154].stack and rh.teacher_groups == set()
-    assert not fly_session.FlyBook.maybe_reload(rh)                   # in step with its brain
+    trades["sol"] = 154
+    assert follow() and me.gate_sid == 154 and events[-1][3]["holds_moved"] == {"capitulation": (240.0, 120.0)}   # e.g. a new pin
+    # the Robinhood Chain book: the Solana book's brain, its own chain's selector
+    rh = SimpleNamespace(brain=me, chain="rh", boot_id=561, names=["capitulation"], holds={"capitulation": 14400.0}, gate_sid=562,
+                         teacher_live=snaps[562].stack, teacher_groups={"skill"})
+    rh._follow_deployed = lambda initial=False: fly_session.FlyBook._follow_deployed(rh, initial)
+    assert not fly_session.FlyBook.maybe_reload(rh) and rh.gate_sid == 562          # Solana moved to #154; Robinhood Chain still trades #562
+    trades["rh"] = 154; n = len(loads)
+    assert fly_session.FlyBook.maybe_reload(rh) and rh.gate_sid == 154 and rh.teacher_live is me.teacher_live and len(loads) == n   # the brain's copy
+    trades["rh"] = 700
+    assert fly_session.FlyBook.maybe_reload(rh) and rh.gate_sid == 700 and me.gate_sid == 154 and events[-1][3]["chain"] == "rh"     # its own, alone
+    assert not fly_session.FlyBook.maybe_reload(rh)                   # in step with its chain
 
 
 def test_a_gated_buy_holds_for_the_selectors_time():

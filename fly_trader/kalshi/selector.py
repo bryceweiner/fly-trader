@@ -11,6 +11,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 
 import joblib
@@ -31,7 +32,7 @@ from .strategies import KALSHI, effective, probability
 log = logging.getLogger(__name__)
 SELECTOR_DIR = config.BRAIN_DIR / "kalshi_selectors"
 KIND = "kalshi_selector"
-DATA_VERSION = {"features": KALSHI_FEATURE_VERSION, "stride": STRIDE_MIN, "selector": "kalshi-4", "arms": "taker+maker", "maker": MAKER_WINDOW, "gate": "significance",
+DATA_VERSION = {"features": KALSHI_FEATURE_VERSION, "stride": STRIDE_MIN, "selector": "kalshi-5", "arms": "taker+maker", "maker": MAKER_WINDOW, "gate": "significance",
                 "cols": hashlib.sha1(",".join(K_COLS).encode()).hexdigest()[:8]}
 
 
@@ -68,6 +69,9 @@ class KalshiSelectorModel:
     cols: list[str]
     trained_through: str
     metrics: dict = field(default_factory=dict)
+    # Holdout-blind refit {"models", "fit_through", "holdout_days"} so the Kalshi fly bootstrap distils a teacher that
+    # never saw its calibration week (kalshi/fly.deployed_teacher).
+    blind: dict = field(default_factory=dict)
 
     @property
     def strategies(self) -> list[str]:
@@ -140,12 +144,16 @@ def main(days: int | None = None, stop_event: threading.Event | None = None, hol
         return {"stopped": True}
     prog.update("kalshi selector: fitting the deployable models on every day", 0, 1, force=True)
     models = S.final_models(ds, stack, spec=KALSHI) if stack.fits else {"strategies": {}, "spec": "kalshi"}
-    holdout = S.score_holdout(ds, S.final_models(ds, stack, exclude_days=stack.holdout_days, spec=KALSHI), stack.holdout_days, spec=KALSHI) if stack.holdout_days and stack.fits else {}
+    blind = S.final_models(ds, stack, exclude_days=stack.holdout_days, spec=KALSHI) if stack.holdout_days and stack.fits else None
+    holdout = S.score_holdout(ds, blind, stack.holdout_days, spec=KALSHI) if blind is not None else {}
     deployable, reason = stack.deployable, stack.reason
     if deployable:
         h_ok, h_why = holdout_passes(holdout)
         deployable = h_ok; reason = f"{reason}; {h_why}"
     final = KalshiSelectorModel(stack=models, cols=list(ds.cols), trained_through=str(ds.days[-1]))
+    if blind is not None and blind.get("strategies"):
+        hd = sorted(stack.holdout_days)
+        final.blind = {"models": blind, "fit_through": str(hd[0] - timedelta(days=1)), "holdout_days": [str(hd[0]), str(hd[-1])]}
     final.metrics = {"walk_forward": {**stack.evaluation, "days": None}, "selection": stack.selection, "random_baseline": {"mean": stack.evaluation.get("random_mean")},
                      "components": stack.components,
                      "strategies": {k: {x: v[x] for x in ("line", "hold_min", "thr", "high", "sizing", "selection", "evaluation")} for k, v in models["strategies"].items()},

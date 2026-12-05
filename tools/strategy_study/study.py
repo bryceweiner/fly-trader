@@ -44,7 +44,7 @@ def _stage(stage, *a, **k):                       # the console's training card 
 
 
 progress.update = _stage
-from fly_trader.agent.selector_session import pinned_snapshot  # noqa: E402
+from fly_trader.agent.selector_session import deployed  # noqa: E402
 from fly_trader.db.connection import transaction  # noqa: E402
 from fly_trader.train import decisions, selector, strategies  # noqa: E402
 from fly_trader.train.decisions import taken_idx  # noqa: E402
@@ -133,7 +133,7 @@ def main() -> None:
     sid = a.compare
     if sid is None:
         with transaction() as conn:
-            sid = pinned_snapshot() or (selector.latest_current(conn) or {}).get("id")
+            sid = (deployed(conn, "sol") or {}).get("id")                 # the selector Solana trades (each chain its own)
     m = selector.load_snapshot(int(sid))
     res = {"snapshot": int(sid), "trained_through": m.trained_through}
     rows_all, holds_all = [], []

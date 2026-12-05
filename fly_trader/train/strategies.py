@@ -11,7 +11,7 @@ from the data: thresholds over deciles and tail percentiles (``QUANTILES``) of t
 candidates, holds over ``HOLDS_MIN``.
 
 Strategies (each: a definitional candidate set, fitted trigger thresholds, its own GBM of the net return over its own
-hold, its own line):
+hold, its own line; each defined once, in ``REGISTRY``, and switched off without a retrain by ``config.STRATEGIES_OFF``):
 - ``ev``: every tradable minute (today's selector), hold ``EV_HOLD``;
 - ``capitulation``: a falling minute without insider selling (ret_1m < 0, insider_sell_share_1m = 0); thresholds on the
   drop size, the top seller's share and returning buyers (small-coin short-term reversal: Fičura & Colak 2023);
@@ -28,10 +28,12 @@ the one with the larger measured Kelly fraction (its sizing band) or the higher 
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import itertools
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -40,7 +42,7 @@ import numpy as np
 from scipy.stats import binom
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
-from .. import config
+from .. import config, markets
 from ..agent import sizing
 from . import progress as prog
 from .decisions import GROUPS, LEGACY_COLS, DecisionSet, day_ords, taken_idx
@@ -94,10 +96,9 @@ CACHE_DIR = config.CORPUS_DIR / "stack_cache"
 # correlation with the outcome +0.00 / +0.08 / +0.01 on selection / evaluation / holdout), while a classifier of a "clean"
 # trade -- net ≥ CLEAN_RET over the strategy's hold and no checkpoint (HOLDS_MIN up to the hold) below CLEAN_DD -- trained on
 # all of the strategy's candidates ranks them (+0.14 to +0.24 on Solana). The EV line stays the first screen; the Kelly
-# bands are built on P(clean) instead of the margin, and the lowest band is Kelly 0: the gate. CLEAN_CHAINS only (Solana;
-# Robinhood Chain was neutral, and keeps its EV bands).
+# bands are built on P(clean) instead of the margin, and the lowest band is Kelly 0: the gate. Only on the chains with
+# markets.RULES 'clean_gate' (Solana; Robinhood Chain was neutral, and keeps its EV bands).
 CLEAN_RET, CLEAN_DD = 0.05, -0.15
-CLEAN_CHAINS = ("sol",)
 # The random-removal test clips each trade to [-100 %, +300 %]: unclipped, one Robinhood Chain moonshot (+226,678 %) decided
 # it for #560's capitulation win filter (filtered 377 against random 2,524).
 RANDOM_REMOVAL_CAP = 3.0
@@ -173,6 +174,9 @@ def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> 
     ok = np.isfinite(r); r = r[ok]; tr = np.asarray(tr)[ok]
     if len(r) == 0:
         return Score(gate=gate)
+    # Clip trade returns consistently with beats_random_removal and _kelly_growth so a single extreme outlier
+    # (+226,678 % moonshot) cannot hijack strategy selection, line selection, PF, or incumbent comparisons.
+    r = np.clip(r, -1.0, RANDOM_REMOVAL_CAP)
     g, l = r[r > 0].sum(), -r[r <= 0].sum()
     wk = np.array([(d - day0).days // 7 for d in ds.day[tr]])
     tot = np.bincount(wk - wk.min(), weights=r) if len(wk) else np.array([])
@@ -208,10 +212,12 @@ def beats_random_removal(ds: DecisionSet, pick_before: np.ndarray, pick_after: n
     hb = hold_s if hold_before is None else hold_before
     rb = returns if returns_before is None else returns_before
     t0 = taken_idx(ds.ts, ds.mint, hb, np.flatnonzero(pick_before)); t1 = taken_idx(ds.ts, ds.mint, hold_s, np.flatnonzero(pick_after))
-    r0 = np.clip(np.nan_to_num(np.asarray(rb[t0], dtype=np.float64)), -1.0, RANDOM_REMOVAL_CAP)
-    after = float(np.clip(np.nan_to_num(np.asarray(returns[t1], dtype=np.float64)), -1.0, RANDOM_REMOVAL_CAP).sum())
-    k = max(0, len(t0) - len(t1))
-    if k == 0 or len(t0) == 0:
+    raw0 = np.asarray(rb[t0], dtype=np.float64); raw1 = np.asarray(returns[t1], dtype=np.float64)
+    r0 = np.clip(raw0[np.isfinite(raw0)], -1.0, RANDOM_REMOVAL_CAP)
+    r1 = np.clip(raw1[np.isfinite(raw1)], -1.0, RANDOM_REMOVAL_CAP)
+    after = float(r1.sum())
+    k = max(0, len(r0) - len(r1))
+    if k == 0 or len(r0) == 0:
         return after >= float(r0.sum()), {"filtered_total": after, "random_total": float(r0.sum()), "removed": 0}
     rnd = [float(np.delete(r0, np.random.default_rng(s).choice(len(r0), k, replace=False)).sum()) for s in range(RANDOM_SEEDS)]
     return after > float(np.mean(rnd)), {"filtered_total": after, "random_total": float(np.mean(rnd)), "removed": k}
@@ -314,14 +320,17 @@ def wf_regress(ds: DecisionSet, rows: np.ndarray, y: np.ndarray, cols: np.ndarra
     return out
 
 
-def wf_classify(ds: DecisionSet, rows: np.ndarray, feats, y: np.ndarray, n_classes: int = 2, stop: threading.Event | None = None) -> np.ndarray:
-    """Out-of-sample class probabilities [N, n_classes] on ``rows`` (NaN elsewhere); ``feats(idx)`` builds the inputs."""
+def wf_classify(ds: DecisionSet, rows: np.ndarray, feats, y: np.ndarray, n_classes: int = 2, stop: threading.Event | None = None,
+                train_mask: np.ndarray | None = None) -> np.ndarray:
+    """Out-of-sample class probabilities [N, n_classes] on ``rows`` (NaN elsewhere); ``feats(idx)`` builds the inputs.
+    ``train_mask``: optional stricter mask for training rows (e.g. filled maker orders) while still scoring all ``rows``."""
     out = np.full((len(ds.y), n_classes), np.nan, np.float32); blocks = wf_blocks(ds.days)
+    fit_rows = rows if train_mask is None else (rows & train_mask)
     for k, blk in enumerate(blocks):
         if stop is not None and stop.is_set():
             break
         od = day_ords(ds); b0 = min(blk).toordinal()
-        tr = cap_rows(ds, np.flatnonzero(rows & (od < b0 - 1) & known_before(ds, _day_start(min(blk)))), 1000 + k); te = np.flatnonzero(rows & np.isin(od, [d.toordinal() for d in blk]))
+        tr = cap_rows(ds, np.flatnonzero(fit_rows & (od < b0 - 1) & known_before(ds, _day_start(min(blk)))), 1000 + k); te = np.flatnonzero(rows & np.isin(od, [d.toordinal() for d in blk]))
         if len(tr) < 10 * _gbm_params()["min_samples_leaf"] or len(te) == 0 or len(np.unique(y[tr])) < 2:
             continue
         Xtr = np.asarray(feats(tr), dtype=np.float32)                 # as above: one block-sized array at a time
@@ -347,39 +356,107 @@ def _col(ds_cols: list[str], X: np.ndarray, name: str) -> np.ndarray:
     return X[:, ds_cols.index(name)]
 
 
-STRATEGIES = {
-    "ev": {"holds": HOLDS_MIN, "vars": (), "highs": (None,)},        # the hold is fitted; EV_HOLD is only the default label horizon
-    "capitulation": {"holds": HOLDS_MIN, "vars": ("neg_ret_1m", "top_sell_share_1m", "buyers_ret"), "highs": (None,)},
-    "breakout": {"holds": HOLDS_MIN, "vars": ("org_imb_5m", "buyers_slope", "log_org_vol_15m"), "highs": ("dd_1h", "dd_3h")},
-}
+@dataclass(frozen=True)
+class Trigger:
+    """One trigger variable of a strategy: the walk-forward fits a threshold on it, and a row fires at value ≥ threshold."""
+    var: str
+    value: Callable | None = None      # (X, cols) -> values, for a variable that is not a column of X (None: the column itself)
+    # Carried in the row's own currency (log1p of an amount): on Robinhood Chain rows (ETH) it is put in SOL terms before a
+    # threshold applies, log1p(expm1(v) / K), so one fitted threshold means the same on both chains.
+    unit_log: bool = False
+
+
+@dataclass(frozen=True)
+class Strategy:
+    """One memecoin entry strategy, defined here and nowhere else: ``candidates`` is its definitional candidate set ((X,
+    cols, high) -> mask, no fitted parameter), ``triggers`` the variables the walk-forward fits a threshold on, ``highs`` the
+    high windows and ``holds`` the holds (minutes) it is fitted over. Adding a strategy is one entry in ``REGISTRY`` and a
+    retrain. A deployed model's strategy that is not in the registry never trades (``fires``), and ``config.STRATEGIES_OFF``
+    switches a strategy off without a retrain (``decide_all``)."""
+    name: str
+    candidates: Callable
+    triggers: tuple = ()
+    highs: tuple = (None,)
+    holds: tuple = HOLDS_MIN
+
+    @property
+    def vars(self) -> tuple:
+        return tuple(t.var for t in self.triggers)
+
+    def value(self, var: str, X: np.ndarray, cols: list[str]) -> np.ndarray:
+        """A trigger variable's value on each row (unit-bearing columns are already normalised to SOL-equivalent units
+        at feature construction by ``decisions.normalize_chain_units``, so triggers apply identically on both chains)."""
+        t = next((t for t in self.triggers if t.var == var), None)
+        return t.value(X, cols) if t is not None and t.value is not None else _col(cols, X, var)
+
+
+REGISTRY = {s.name: s for s in (
+    # every tradable minute (the hold is fitted; EV_HOLD is only the default label horizon)
+    Strategy("ev", lambda X, cols, high: np.ones(len(X), bool)),
+    # a falling minute without insider selling; thresholds on the drop size, the top seller's share and returning buyers
+    Strategy("capitulation", lambda X, cols, high: (_col(cols, X, "ret_1m") < 0) & (_col(cols, X, "insider_sell_share_1m") == 0),
+             (Trigger("neg_ret_1m", lambda X, cols: -_col(cols, X, "ret_1m")), Trigger("top_sell_share_1m"), Trigger("buyers_ret"))),
+    # organic buying pressure at a new high (the 1 h or 3 h one); thresholds on organic imbalance, buyer growth and organic volume
+    Strategy("breakout", lambda X, cols, high: (_col(cols, X, "org_imb_5m") > 0) & (_col(cols, X, "buyers_slope") > 0) & (_col(cols, X, high or "dd_1h") >= 0),
+             (Trigger("org_imb_5m"), Trigger("buyers_slope"), Trigger("log_org_vol_15m", unit_log=True)), highs=("dd_1h", "dd_3h")),
+)}
+# The registry as the stack machinery reads a spec (StackSpec.strategies, base_mask, trigger_value): derived, never edited.
+STRATEGIES = {s.name: {"holds": s.holds, "vars": s.vars, "highs": s.highs} for s in REGISTRY.values()}
 
 
 def base_mask(name: str, X: np.ndarray, cols: list[str], high: str | None = None) -> np.ndarray:
     """The definitional candidates of a strategy (no fitted parameter)."""
-    if name == "ev":
-        return np.ones(len(X), bool)
-    if name == "capitulation":
-        return (_col(cols, X, "ret_1m") < 0) & (_col(cols, X, "insider_sell_share_1m") == 0)
-    if name == "breakout":
-        return (_col(cols, X, "org_imb_5m") > 0) & (_col(cols, X, "buyers_slope") > 0) & (_col(cols, X, high or "dd_1h") >= 0)
-    raise KeyError(name)
-
-
-# Trigger variables carried in the row's own currency (log1p of an amount): on Robinhood Chain rows (ETH) they are put in
-# SOL terms before a threshold applies, log1p(expm1(v) / K), so one fitted threshold means the same on both chains.
-UNIT_LOG_VARS = frozenset(["log_org_vol_15m"])
+    return REGISTRY[name].candidates(X, cols, high)
 
 
 def trigger_value(name: str, var: str, X: np.ndarray, cols: list[str]) -> np.ndarray:
-    if var == "neg_ret_1m":
-        return -_col(cols, X, "ret_1m")
-    v = _col(cols, X, var)
-    if var in UNIT_LOG_VARS and "chain_rh" in cols:
-        rh = X[:, cols.index("chain_rh")] > 0.5
-        if rh.any():
-            from .. import config
-            v = np.array(v, dtype=np.float64, copy=True); v[rh] = np.log1p(np.expm1(v[rh]) / config.RH_ETH_PER_SOL)
-    return v
+    return REGISTRY[name].value(var, X, cols)
+
+
+_unknown_warned: set = set()
+
+
+def fires(name: str, rule: dict, X: np.ndarray, cols: list[str], spec: "StackSpec | None" = None) -> np.ndarray:
+    """Where a deployed strategy's fitted trigger fires: its candidates at its high window and every fitted threshold
+    (``rule``: its "high" and "thr"). A strategy ``spec`` does not define -- one removed from the registry since the model
+    was fitted -- never fires, with one warning per name: until 2026-11-25 the selector's decision raised on one and the
+    fly's triggers let it fire on every row."""
+    sp = spec or memecoin_spec()
+    if name not in sp.strategies:
+        if (sp.name, name) not in _unknown_warned:
+            _unknown_warned.add((sp.name, name))
+            log.warning("the %s model has a strategy %r that is not defined here: it never trades", sp.name, name)
+        return np.zeros(len(np.atleast_2d(X)), bool)
+    return sp.base_mask(name, X, cols, rule.get("high")) & trigger_mask(name, rule.get("thr") or {}, X, cols, sp)
+
+
+# The memecoin chains a bare name in config.STRATEGIES_OFF switches a strategy off on (rows_on_chains: chain_rh).
+OFF_CHAINS = ("sol", "rh")
+
+
+@functools.lru_cache(maxsize=8)
+def strategies_off(setting: str) -> frozenset:
+    """``config.STRATEGIES_OFF`` read: the (chain, strategy) pairs switched off. A bare name is off on every memecoin chain,
+    "rh:ev" on that chain only. An entry naming no strategy of the registry or no chain is ignored with a warning (once
+    per setting): a typo must not pass for a switch that worked."""
+    out = set()
+    for tok in (t.strip().lower() for t in (setting or "").split(",")):
+        if not tok:
+            continue
+        chain, _, name = tok.rpartition(":")
+        if name not in REGISTRY or (chain and chain not in OFF_CHAINS):
+            log.warning("STRATEGIES_OFF entry %r ignored: strategies are %s, chains %s", tok, sorted(REGISTRY), list(OFF_CHAINS))
+            continue
+        out |= {(c, name) for c in ((chain,) if chain else OFF_CHAINS)}
+    return frozenset(out)
+
+
+def off_rows(name: str, X: np.ndarray, cols: list[str], off: str | None = None, spec: "StackSpec | None" = None) -> np.ndarray:
+    """Which rows ``name`` is switched off on by ``off`` (a ``config.STRATEGIES_OFF`` value; None: the setting itself).
+    Memecoin strategies only: another trading type's stack (Kalshi) is never switched off by it."""
+    setting = config.STRATEGIES_OFF if off is None else off
+    chains = [c for c, s in strategies_off(setting) if s == name] if setting and (spec is None or spec.name == "memecoin") else []
+    return rows_on_chains(X, cols, chains) if chains else np.zeros(len(np.atleast_2d(X)), bool)
 
 
 def trigger_mask(name: str, thr: dict, X: np.ndarray, cols: list[str], spec: "StackSpec | None" = None) -> np.ndarray:
@@ -412,7 +489,7 @@ class StrategyFit:
     reason: str = ""
     spec: object = None                                            # the StackSpec it was fitted under (None: MEMECOIN)
     clean_p: np.ndarray = field(repr=False, default=None)         # OOS P(clean) on all its candidates (fit_correctness)
-    clean_on: np.ndarray = field(repr=False, default=None)        # the rows correctness sizes and gates (CLEAN_CHAINS)
+    clean_on: np.ndarray = field(repr=False, default=None)        # the rows correctness sizes and gates (markets.RULES 'clean_gate')
     clean: dict | None = None                                      # kept correctness: {"p0", "cut", "table", "chains", "ret", "dd"}
 
     @property
@@ -475,11 +552,18 @@ def fit_strategy(ds: DecisionSet, name: str, cols: list[str], uni: np.ndarray, s
                 trial(H_, line_, thr, high)
         if best_p:
             H, line, thr, high = best_p
+        # If no hold passed with unrestricted triggers (best_p is None), explore triggers across EVERY hold instead of
+        # getting stuck on the shortest hold (H = next(iter(oos))).
+        holds_for_trig = [H] if best_p is not None else list(oos)
         for v in st["vars"]:
-            for t in [None] + grids[v]:
-                trial(H, line, {**thr, v: t}, high)
+            for H_ in holds_for_trig:
+                g_h = quantile_grid(oos[H_][sel & loose])
+                l_h = line if H_ == H else (g_h[0] if g_h else line)
+                for t in [None] + grids[v]:
+                    trial(H_, l_h, {**thr, v: t}, high)
             if best_p:
                 H, line, thr, high = best_p
+                holds_for_trig = [H]
         for high_ in st["highs"]:
             trial(H, line, thr, high_)
         if best_p:
@@ -520,16 +604,18 @@ def rows_on_chains(X: np.ndarray, cols: list[str], chains) -> np.ndarray:
 
 
 def fit_correctness(ds: DecisionSet, f: StrategyFit, uni: np.ndarray, stop=None) -> np.ndarray:
-    """Out-of-sample P(clean) (``clean_label`` over the strategy's hold) on ALL of the strategy's candidates -- its base
-    mask and fitted trigger in the universe, whatever their EV score -- from the strategy's own inputs, walk-forward; NaN
-    off them. Cached like the strategies' walk-forwards (one classifier walk-forward is about an hour)."""
+    """Out-of-sample P(clean) (``clean_label`` over the strategy's hold) on the clean-gate chains' candidates (Solana) —
+    its base mask and fitted trigger in the universe, whatever their EV score — from the strategy's own inputs,
+    walk-forward; NaN off them. Cached like the strategies' walk-forwards."""
     sp = f.spec or memecoin_spec(); X, c = ds.X, ds.cols; ci = np.asarray([c.index(x) for x in f.cols])
     y = clean_label(ds, f.hold_min, sp)
-    rows = uni & sp.base_mask(f.name, X, c, f.high) & trigger_mask(f.name, f.thr, X, c, sp) & np.isfinite(y)
+    clean_chains = markets.chains_with("clean_gate")
+    on_chain = rows_on_chains(X, c, clean_chains) if sp.name == "memecoin" and clean_chains else np.ones(len(ds.y), bool)
+    rows = uni & on_chain & sp.base_mask(f.name, X, c, f.high) & trigger_mask(f.name, f.thr, X, c, sp) & np.isfinite(y)
     thr = sorted((k, None if v is None or not np.isfinite(v) else round(float(v), 10)) for k, v in f.thr.items())
-    tag = f"{sp.name}|{f.name}|clean{CLEAN_RET:g}/{CLEAN_DD:g}|hold{f.hold_min}|high{f.high}|thr{thr}"
-    log.info("correctness %s: %d candidate rows, %.1f %% clean, %d inputs, hold %d min", f.name, int(rows.sum()),
-             100.0 * float(np.nanmean(y[rows])) if rows.any() else 0.0, len(ci), f.hold_min)
+    tag = f"{sp.name}|{f.name}|clean{CLEAN_RET:g}/{CLEAN_DD:g}|chains{'+'.join(clean_chains)}|hold{f.hold_min}|high{f.high}|thr{thr}"
+    log.info("correctness %s: %d candidate rows (%s), %.1f %% clean, %d inputs, hold %d min", f.name, int(rows.sum()),
+             "+".join(clean_chains) or "all", 100.0 * float(np.nanmean(y[rows])) if rows.any() else 0.0, len(ci), f.hold_min)
     yi = np.nan_to_num(y).astype(np.int8)
     return _cached(ds, f.cols, tag, stop, lambda: wf_classify(ds, rows, lambda idx: X[np.ix_(idx, ci)], yi, 2, stop)[:, 1])
 
@@ -751,8 +837,11 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
     # moves with the market. On the selection half (2026-05..07) the 10-22 stack kept capitulation alone, though from
     # mid-September ev + capitulation made as much or more, and on the 21 held-out days 54.9 against 32.2.
     if sp.name == "memecoin":
-        b0 = tdays[-1] - timedelta(days=RECENT_BOOK_DAYS - 1)
-        book_rows, book_where = tested & (od >= b0.toordinal()), f"the walk-forward's last {RECENT_BOOK_DAYS} days ({b0}..{tdays[-1]})"
+        # Choose the book on the recent tail of the SELECTION half only — never inside the evaluation half (ev), which
+        # must remain completely untouched to judge stack.deployable honestly.
+        sel_days = [d for d in tdays if d < half]
+        b0 = sel_days[-1] - timedelta(days=RECENT_BOOK_DAYS - 1) if sel_days else tdays[0]
+        book_rows, book_where = sel & (od >= b0.toordinal()), f"the selection half's last {RECENT_BOOK_DAYS} days ({b0}..{sel_days[-1]})"
     else:
         book_rows, book_where = sel, "the selection half"
     best_c = None; combine = "score"; keep = list(fits); with_it = {}; seen = None; n_books = 0
@@ -806,14 +895,14 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
                            info["trials"], best=info.get("best_seen")))
         if not ok:
             f.meta_p, f.meta_cut = old
-    # 4b. correctness per strategy (memecoins): P(clean) on all its candidates. On CLEAN_CHAINS its Kelly bands replace the
-    # EV margin's: built on the selection half's trades at the strategy's own line, each band with its measured Kelly (a band
-    # with no edge gets 0), a pick below the first band with an edge blocked. Kept when, on the strategy's evaluation-half
-    # trades on those chains, its bands grow the bankroll faster than the EV margin's on the same trades (Kelly growth per
-    # trade, the measure sizing is for) and the book still passes there (Bryce, 2026-10-24: option a). Forcing the lowest
-    # band to Kelly 0, the first design, cut 787 selection-half trades that had made +6.06 % each.
+    # 4b. correctness per strategy (memecoins): P(clean) on all its candidates. On the chains with markets.RULES 'clean_gate'
+    # its Kelly bands replace the EV margin's: built on the selection half's trades at the strategy's own line, each band with
+    # its measured Kelly (a band with no edge gets 0), a pick below the first band with an edge blocked. Kept when, on the
+    # strategy's evaluation-half trades on those chains, its bands grow the bankroll faster than the EV margin's on the same
+    # trades (Kelly growth per trade, the measure sizing is for) and the book still passes there (Bryce, 2026-10-24: option a).
+    # Forcing the lowest band to Kelly 0, the first design, cut 787 selection-half trades that had made +6.06 % each.
     if sp.name == "memecoin":
-        on = np.isin(ds.chains(), CLEAN_CHAINS)
+        clean_chains = markets.chains_with("clean_gate"); on = np.isin(ds.chains(), clean_chains)
         for f in fits:
             if stop is not None and stop.is_set():
                 break
@@ -821,36 +910,51 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
             hold = sp.hold_s(ds, f.hold_min); y_r = sp.label(ds, f.hold_min)
             t = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(f.pick(ds, sel, uni) & on & np.isfinite(p)))
             if len(t) < 2 * sizing.MIN_BAND_TRADES:
-                comps.append(_comp(f"correctness: {f.name}", False, f"{len(t)} selection-half trades on {'+'.join(CLEAN_CHAINS)}: too few for two bands")); continue
+                comps.append(_comp(f"correctness: {f.name}", False, f"{len(t)} selection-half trades on {'+'.join(clean_chains)}: too few for two bands")); continue
             p0 = float(np.min(p[t])); table = sizing.build_table(p[t] - p0, y_r[t])
             first = next((b for b in table if b["kelly"] > 0), None)
             if len(table) < 2 or first is None:
                 comps.append(_comp(f"correctness: {f.name}", False, "its trades make a single band, or no band has an edge: nothing to size by")); continue
-            clean = {"p0": p0, "cut": p0 + float(first["lo"]), "table": table, "chains": list(CLEAN_CHAINS), "ret": CLEAN_RET, "dd": CLEAN_DD}
-            # the same evaluation-half trades (as the strategy trades them before any correctness), each at its EV band's Kelly,
-            # then at its correctness band's (0 below the cut, or without a P(clean))
-            te0 = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(f.pick(ds, ev, uni) & on))
+            clean = {"p0": p0, "cut": p0 + float(first["lo"]), "table": table, "chains": list(clean_chains), "ret": CLEAN_RET, "dd": CLEAN_DD}
+            # Evaluate EV bands on pre-cut trades te0, and correctness bands on post-cut trades te1 (recomputing
+            # taken_idx so blocked minutes properly allow re-entries rather than sitting as 0-return placeholders),
+            # plus require the correctness cut itself to beat random removal when it blocks any trades.
+            pk_ev_base = f.pick(ds, ev, uni) & on
+            pk_ev_cut = pk_ev_base & np.isfinite(p) & (p >= clean["cut"])
+            te0 = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(pk_ev_base))
+            te1 = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(pk_ev_cut))
             k_ev = _band_kelly(tables.get(f.name) or [], f.oos[te0] - f.line)
-            pc = p[te0]; k_c = np.where(np.isfinite(pc) & (pc >= clean["cut"]), _band_kelly(table, pc - p0), 0.0)
-            g_ev, g_c = _kelly_growth(k_ev, y_r[te0]), _kelly_growth(k_c, y_r[te0])
-            growth = {"ev_bands": g_ev, "correctness_bands": g_c, "n_ev": int(len(te0)), "n_correctness": int(len(te0)),
-                      "below_cut": int((np.isfinite(pc) & (pc < clean["cut"])).sum()), "no_pclean": int((~np.isfinite(pc)).sum())}
+            k_c = _band_kelly(table, p[te1] - p0)
+            g_ev, g_c = _kelly_growth(k_ev, y_r[te0]), _kelly_growth(k_c, y_r[te1])
+            pc0 = p[te0]
+            rnd_ok, rnd_info = (beats_random_removal(ds, pk_ev_base, pk_ev_cut, hold, y_r, day0)
+                                if clean["cut"] > p0 else (True, {"removed": 0}))
+            growth = {"ev_bands": g_ev, "correctness_bands": g_c, "n_ev": int(len(te0)), "n_correctness": int(len(te1)),
+                      "below_cut": int((np.isfinite(pc0) & (pc0 < clean["cut"])).sum()), "no_pclean": int((~np.isfinite(pc0)).sum()),
+                      "random_removal": rnd_info}
             f.clean_p, f.clean_on, f.clean = p, on, clean
             sel_s = score_pick(ds, *system_pick(ds, fits, sel, uni, combine, tables)[:3], day0)
             pk1, hd1, rt1, _ = system_pick(ds, fits, ev, uni, combine, tables)
             ev_s = _on_eval(score_pick(ds, pk1, hd1, rt1, day0))                    # the book with its cut, on the evaluation half
-            ok = (g_ev is not None and g_c is not None and g_c > g_ev and len(te0) >= EVAL_MIN_TRADES
-                  and passes(ev_s, fallback=not ev_s.admissible))
+            ok = (g_ev is not None and g_c is not None and g_c > g_ev and len(te0) >= EVAL_MIN_TRADES and len(te1) >= EVAL_MIN_TRADES
+                  and rnd_ok and passes(ev_s, fallback=not sel_s.admissible))
             bp = lambda g: "-" if g is None else f"{1e4 * g:+.1f}"                   # noqa: E731
             comps.append(_comp(f"correctness: {f.name}", ok,
                                (f"its bands grow the evaluation half's bankroll faster than the EV margin's ({bp(g_c)} vs {bp(g_ev)} bp a trade over "
-                                f"{len(te0)} trades); they size the strategy" if ok else
-                                f"its bands do not beat the EV margin's on the evaluation half ({bp(g_c)} vs {bp(g_ev)} bp a trade) or the book fails there: "
+                                f"{len(te1)}/{len(te0)} trades) and beat random removal; they size the strategy" if ok else
+                                f"its bands do not beat the EV margin's on the evaluation half ({bp(g_c)} vs {bp(g_ev)} bp a trade), failed random removal, or the book fails there: "
                                 "EV bands kept"),
                                sel_s.dict(), {**ev_s.dict(), "growth_per_trade": growth},
-                               {"p0": p0, "cut": clean["cut"], "table": table, "chains": list(CLEAN_CHAINS)}))
+                               {"p0": p0, "cut": clean["cut"], "table": table, "chains": list(clean_chains)}))
             if not ok:
                 f.clean_p, f.clean_on, f.clean = None, None, None
+        # If correctness replaced any Solana sizing table in a multi-strategy book, re-verify combine rule on selection-only book_rows
+        if len(fits) > 1 and any(f.clean is not None for f in fits):
+            best_r = None
+            for rule in ("kelly", "score"):
+                sr = score_pick(ds, *system_pick(ds, fits, book_rows, uni, rule, tables)[:3], day0)
+                if better(sr, best_r):
+                    best_r, combine = sr, rule
     # 5. veto
     veto = None
     pk, hd, rt, who = system_pick(ds, fits, tested, uni, combine, tables)
@@ -919,7 +1023,7 @@ def score_holdout(ds: DecisionSet, models: dict, days: list, spec: "StackSpec | 
     out = {"days": [str(days[0]), str(days[-1])], "rows": int(len(rows))}
     if not len(rows):
         return out
-    d = decide(models, ds.X[rows], ds.cols, ds.ts[rows], spec=sp)
+    d = decide(models, ds.X[rows], ds.cols, ds.ts[rows], spec=sp, off="")          # the model as fitted, whatever STRATEGIES_OFF says
     take = d["allow"]
     if not take.any():
         return {**out, "n": 0}
@@ -940,11 +1044,16 @@ def score_holdout(ds: DecisionSet, models: dict, days: list, spec: "StackSpec | 
 # ---------------------------------------------------------------- deployment: final models and live decisions
 def fit_keep(ds: DecisionSet, exclude_days: list | None = None) -> np.ndarray:
     """The rows ``final_models`` may fit on: every row, or with ``exclude_days`` none of those days' rows and only rows
-    whose label was known before the first of them (``known_before``). A fly matched to these models trains on exactly
-    these rows (train/fly_selector.matched_teacher)."""
+    whose label was known before the first of them (``known_before``, plus a max-hold purge when ``ds.label_ts`` is not
+    set so memecoin forward holds up to 4 h never spill into the first holdout day)."""
     if not exclude_days:
         return np.ones(len(ds.y), bool)
-    return ~np.isin(day_ords(ds), [d.toordinal() for d in exclude_days]) & known_before(ds, _day_start(min(exclude_days)))
+    cut = _day_start(min(exclude_days))
+    keep = ~np.isin(day_ords(ds), [d.toordinal() for d in exclude_days]) & known_before(ds, cut)
+    if getattr(ds, "label_ts", None) is None:
+        max_h = float(max(ds.fwd_h) * 60.0) if ds.fwd_h else float(ds.horizon_s)
+        keep &= (ds.ts + max_h + 60.0) <= cut
+    return keep
 
 
 def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None, spec: "StackSpec | None" = None) -> dict:
@@ -968,9 +1077,10 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
             mc, ms = fit_classifier(np.c_[ds.X[np.ix_(mr, ci)], f.oos[mr]], (y[mr] > 0).astype(np.int8), seed=99)
             meta = {"model": mc, "scaler": ms, "cut": f.meta_cut}
         clean = None
-        if f.clean is not None:                                       # correctness: P(clean) refit on all its candidates
+        if f.clean is not None:                                       # correctness: P(clean) refit on the clean-gate chains' candidates only
             yc = clean_label(ds, f.hold_min, sp)
-            cr = np.flatnonzero(uni & sp.base_mask(f.name, ds.X, ds.cols, f.high) & trigger_mask(f.name, f.thr, ds.X, ds.cols, sp) & np.isfinite(yc) & keep)
+            on_c = rows_on_chains(ds.X, ds.cols, f.clean["chains"]) if f.clean.get("chains") else np.ones(len(ds.y), bool)
+            cr = np.flatnonzero(uni & on_c & sp.base_mask(f.name, ds.X, ds.cols, f.high) & trigger_mask(f.name, f.thr, ds.X, ds.cols, sp) & np.isfinite(yc) & keep)
             cc, cs = fit_classifier(ds.X[np.ix_(cr, ci)], yc[cr].astype(np.int8), seed=99)
             clean = {"model": cc, "scaler": cs, **{k: f.clean[k] for k in ("p0", "cut", "table", "chains", "ret", "dd")}}
         out["strategies"][f.name] = {"gbm": gbm, "scaler": scaler, "cols": list(f.cols), "line": f.line, "hold_min": f.hold_min, "thr": dict(f.thr), "high": f.high,
@@ -985,26 +1095,32 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
     return out
 
 
-def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None) -> dict:
+def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, off: str | None = None) -> dict:
     """Every accepted strategy's own view of each row: ``trig`` (its fitted trigger fires), ``score`` (its predicted net
     return over its hold, −inf off the trigger), ``allow`` (at/above its line and not blocked by its win filter, its
-    gates or the dump veto), ``why`` (the blocking filter), plus its line, hold and sizing table. ``t_start``: the minute
-    start (a scalar, or one per row) — the hour gates use it."""
+    gates or the dump veto), ``why`` (the blocking filter), ``off`` (switched off there), plus its line, hold and sizing
+    table. ``t_start``: the minute start (a scalar, or one per row) — the hour gates use it. ``off``: the
+    ``config.STRATEGIES_OFF`` value to apply (None: the setting): a switched-off strategy is still scored, so the fly's
+    teacher scores and its scored rows do not change, but no filter runs on its rows and none is allowed ("<name> off by
+    setting"). Training and holdout scoring pass "": they measure the model as fitted, whatever the setting. A strategy
+    the spec does not define never fires (``fires``)."""
     sp = spec or memecoin_spec()
     X = np.atleast_2d(X); n = len(X)
     hour = ((np.broadcast_to(np.asarray(t_start, dtype=np.float64), (n,)) // 3600) % 24).astype(int)
     out = {}
     for name, m in (models.get("strategies") or {}).items():
-        ci = np.asarray([cols.index(x) for x in m["cols"]])
-        trig = sp.base_mask(name, X, cols, m["high"]) & trigger_mask(name, m["thr"], X, cols, sp)
-        sc = np.full(n, -np.inf); why = np.full(n, "", dtype=object)
-        if trig.any():
-            ti = np.flatnonzero(trig)
+        trig = fires(name, m, X, cols, sp)
+        sc = np.full(n, -np.inf); why = np.full(n, "", dtype=object); ci = None
+        if trig.any():                                   # (its inputs are read only where it fires: an unknown strategy's may be gone)
+            ti = np.flatnonzero(trig); ci = np.asarray([cols.index(x) for x in m["cols"]])
             sc[ti] = sp.score_final(m, X[np.ix_(ti, ci)], X[ti], cols, m["hold_min"]) if getattr(sp, "score_final", None) else m["gbm"].predict(m["scaler"].transform(X[np.ix_(ti, ci)]))
-        ok = trig & (sc >= m["line"])
+        off_ = off_rows(name, X, cols, off, sp) & trig
+        why[off_ & (sc >= m["line"])] = f"{name} off by setting"
+        ok = trig & (sc >= m["line"]) & ~off_
         if m.get("meta") is not None and ok.any():
-            idx = np.flatnonzero(ok)
-            p = m["meta"]["model"].predict_proba(m["meta"]["scaler"].transform(np.c_[X[np.ix_(idx, ci)], sc[idx]]))[:, list(m["meta"]["model"].classes_).index(1)]
+            idx = np.flatnonzero(ok); cls = list(m["meta"]["model"].classes_)
+            pr = m["meta"]["model"].predict_proba(m["meta"]["scaler"].transform(np.c_[X[np.ix_(idx, ci)], sc[idx]]))
+            p = pr[:, cls.index(1)] if 1 in cls else np.zeros(len(idx))
             low = np.zeros(n, bool); low[idx] = p < m["meta"]["cut"]; why[low] = "win filter (meta-label)"
         cl = m.get("clean"); pc = np.full(n, np.nan); on = np.zeros(n, bool)
         if cl is not None and ok.any():                                # correctness, behind the EV line (the first screen)
@@ -1021,7 +1137,7 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
             for lo, hi in m["regimes"]:
                 why[ok & (mv >= lo) & (mv < hi) & (why == "")] = "market-volume regime gated"
         out[name] = {"trig": trig, "score": sc, "allow": ok & (why == ""), "why": why, "line": m["line"], "hold_min": m["hold_min"], "sizing": m["sizing"],
-                     "pclean": pc, "clean_on": on, "clean": None if cl is None else {k: cl[k] for k in ("p0", "cut", "table", "chains")}}
+                     "pclean": pc, "clean_on": on, "clean": None if cl is None else {k: cl[k] for k in ("p0", "cut", "table", "chains")}, "off": off_}
     v = models.get("veto")
     if v is not None and out:
         any_ok = np.zeros(n, bool)
@@ -1030,7 +1146,8 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
         if any_ok.any():
             idx = np.flatnonzero(any_ok); ci = np.asarray([cols.index(x) for x in v["cols"]])
             pr = v["model"].predict_proba(v["scaler"].transform(X[np.ix_(idx, ci)]))
-            full = np.zeros((len(idx), int(max(v["model"].classes_)) + 1)); full[:, v["model"].classes_.astype(int)] = pr
+            n_cls = max(int(max(v["model"].classes_)) + 1, int(v["k"]) + 1)
+            full = np.zeros((len(idx), n_cls)); full[:, v["model"].classes_.astype(int)] = pr
             bad = idx[np.cumsum(full, axis=1)[:, v["k"]] >= v["cut"]]
             for d in out.values():
                 hit = bad[d["allow"][bad]]
@@ -1038,18 +1155,21 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
     return out
 
 
-def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, per: dict | None = None) -> dict:
+def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, per: dict | None = None, off: str | None = None) -> dict:
     """The selector's decision for each row of one minute (``t_start`` = the minute's start): which strategy trades it,
     its predicted net return, hold, line and sizing table, and whether a filter blocks it (with the reason). ``per``: this
-    minute's ``decide_all`` when the caller has it already (one pass over the stack).
+    minute's ``decide_all`` when the caller has it already (one pass over the stack); ``off``: as ``decide_all``.
     Correctness: ``pclean`` is the chosen strategy's P(clean) (NaN without one); where it sizes the row (its chains),
     ``tables`` holds its correctness bands and ``size_margin`` the margin they are read at (P(clean) − its p0), else NaN
-    and the row is sized by its EV margin (score − line), as before."""
+    and the row is sized by its EV margin (score − line), as before.
+    A strategy switched off (``config.STRATEGIES_OFF``) leaves the book as if it were not in it: any strategy still on
+    that would trade a row takes it, whatever their keys; only a row no strategy still on would trade goes to it, blocked
+    with its reason ("<name> off by setting"), so the record says why the row was not bought."""
     sp = spec or memecoin_spec()
-    X = np.atleast_2d(X); n = len(X); per = decide_all(models, X, cols, t_start, sp) if per is None else per
+    X = np.atleast_2d(X); n = len(X); per = decide_all(models, X, cols, t_start, sp, off=off) if per is None else per
     best_key = np.full(n, -np.inf); strat = np.full(n, None, dtype=object); score = np.full(n, -1.0); hold = np.zeros(n)
     thr = np.full(n, np.inf); tables = [[] for _ in range(n)]; allow = np.zeros(n, bool); reason = np.full(n, "no strategy fires", dtype=object)
-    pclean = np.full(n, np.nan); size_margin = np.full(n, np.nan)
+    pclean = np.full(n, np.nan); size_margin = np.full(n, np.nan); best_on = np.zeros(n, bool)
     for name, d in per.items():
         sc = d["score"]; margin = sc - d["line"]; cl = d.get("clean"); pc = d.get("pclean")
         by_c = (d["clean_on"] & np.isfinite(pc)) if cl is not None else np.zeros(n, bool)
@@ -1059,8 +1179,9 @@ def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSp
                              if np.isfinite(margin[i]) else -np.inf) for i in range(n)]) + 1e-9 * sc
         else:
             key = sc
-        take = d["trig"] & (sc >= d["line"]) & (key > best_key)
-        best_key = np.where(take, key, best_key)
+        on = ~d["off"] if d.get("off") is not None else np.ones(n, bool)
+        take = d["trig"] & (sc >= d["line"]) & np.where(on == best_on, key > best_key, on & (key > -np.inf))    # a strategy still on beats one switched off
+        best_key = np.where(take, key, best_key); best_on = np.where(take, on, best_on)
         for i in np.flatnonzero(take):
             strat[i] = name; score[i] = sc[i]; hold[i] = sp.hold_seconds(d["hold_min"]) if getattr(sp, "hold_seconds", None) else d["hold_min"] * 60.0; thr[i] = d["line"]
             tables[i] = cl["table"] if by_c[i] else d["sizing"]; size_margin[i] = cm[i] if by_c[i] else np.nan

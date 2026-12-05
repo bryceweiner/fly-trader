@@ -70,7 +70,7 @@ TRANSFERS_DIR = os.environ.get("RELAY_TRANSFERS_DIR", "")                 # unse
 TRANSFERS_MAX_MB = float(os.environ.get("RELAY_TRANSFERS_MAX_MB", "1024"))     # written a UTC day, at most
 TRANSFERS_MIN_FREE_GB = float(os.environ.get("RELAY_TRANSFERS_MIN_FREE_GB", "3"))
 TRANSFERS_KEEP_DAYS = int(os.environ.get("RELAY_TRANSFERS_KEEP_DAYS", "14"))   # older day files are deleted (the Mac pulls them first)
-TAP_QUEUE, TAP_MINTS = 200_000, 300_000                                    # events waiting for the writer; graduates remembered
+TAP_QUEUE, TAP_MINTS = 20_000, 300_000                                     # events waiting for the writer (~20 MB at most on the 1 GB droplet); graduates remembered
 log = logging.getLogger("stream_relay")
 
 
@@ -98,7 +98,12 @@ class TransferTap:
                 self.mints.pop(next(iter(self.mints)))
 
     def offer(self, e: dict) -> None:
-        if e.get("action") != "transfer" or e.get("mint") not in self.mints:
+        """A transfer event names its tokens per leg (``transfers``: from, to, amount, mint, isSolana; PumpAPI's stream
+        page), not at the top: kept when any leg moves a graduated coin."""
+        if e.get("action") != "transfer":
+            return
+        legs = e.get("transfers")
+        if not isinstance(legs, list) or not any(isinstance(t, dict) and t.get("mint") in self.mints for t in legs):
             return
         self.stats["tap_seen"] += 1
         try:

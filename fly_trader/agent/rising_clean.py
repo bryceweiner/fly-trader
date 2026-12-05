@@ -1,5 +1,5 @@
 """Rising + clean, the winners study's strategy (2026-10-31, data/scratch/winners_20261031): a selector pick takes twice its
-stake when the market is recovering and the coin's launch was clean, Solana only.
+stake when the market is recovering and the coin's launch was clean, Solana only (markets.RULES 'rising_clean').
 
 - rising: the share of coins up on the hour gained at least ``RISE_6H`` over 6 h (``MinuteEngine.breadth``,
   train/flow.BreadthWindow), read from closed minutes;
@@ -112,7 +112,7 @@ def qualifies(breadth_chg: float | None, grad_hhi: float | None) -> bool:
 
 
 def mark(breadth_chg: float | None, info: dict) -> dict:
-    """What a pick of the row ``info`` carries on ``paper_rising``'s decisions (agent/paper_trading.plan_minute)."""
+    """What a pick of the row ``info`` carries on ``paper_rising``'s decisions (agent/paper_trading.Rows.marks)."""
     return {"stake_x": STAKE_X if qualifies(breadth_chg, info.get("grad_hhi")) else 1.0, "breadth_chg": breadth_chg, "grad_hhi": info.get("grad_hhi")}
 
 
@@ -136,15 +136,11 @@ def for_wallet(ctx, entries: list, broker) -> int:
 
 
 class RisingBook(SelectorBook):
-    """``paper_rising``: a selector of its own (the book outlives ``paper_selector`` at a handover), the same picks, these
-    stakes multiplied. It judges the go-live."""
+    """``paper_rising``: a selector of its own, the same picks, these stakes multiplied. It judges the go-live."""
 
     def __init__(self):
         self.chg: float | None = None
         super().__init__("sol", names=(KIND, BOOK, STATUS_KEY))
-
-    def _handed(self, conn, ctx) -> bool:
-        return False
 
     def _marks(self, ctx) -> list:
         return [mark(self.chg, i) for i in ctx.infos]

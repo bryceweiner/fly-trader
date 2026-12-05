@@ -119,8 +119,15 @@ def test_without_the_test_fly_the_full_fly_races_on_the_selectors_holdout_picks(
                                                                                     "chains": {"all": {"selector": {"all": book}}}})
     monkeypatch.setattr(matched_pair, "report_text", lambda rep: "report"); monkeypatch.setattr(matched_pair, "_fly", fly)
     monkeypatch.setattr(matched_pair, "_save_fly", lambda f, info, path: saved.append(info))
-    out = matched_pair.main(tmp_path, "2026-10-22", epochs=1, blind_fly=False)
+    # Autonomous mode (default): selector picks cannot certify an autonomous fly when --no-blind-fly is passed.
+    monkeypatch.setattr(config, "FLY_SCORE", "own"); monkeypatch.setattr(config, "FLY_TEACHER_GATE", False)
+    out_auto = matched_pair.main(tmp_path / "auto", "2026-10-22", epochs=1, blind_fly=False)
+    assert saved[-1]["oos"]["evidence"] is None and not out_auto["fly_full"]["deployable"]
+    # Legacy teacher-gated opt-in: the selector's holdout picks still stand as evidence for a teacher-gated fly.
+    trained.clear(); saved.clear()
+    monkeypatch.setattr(config, "FLY_SCORE", "teacher"); monkeypatch.setattr(config, "FLY_TEACHER_GATE", True)
+    out = matched_pair.main(tmp_path / "gated", "2026-10-22", epochs=1, blind_fly=False)
     assert trained == [("fly_full", "full")]                                             # the full fly only, taught by the full stack
-    assert saved[-1]["oos"]["source"] == "the blind selector's own picks on the holdout days (no test fly)"
+    assert "the blind selector's own picks on the holdout days" in saved[-1]["oos"]["source"]
     assert saved[-1]["oos"]["evidence"]["trades"] == 40 and saved[-1]["calibration"]["trades"] == 40
-    assert out["fly_full"]["deployable"] and (tmp_path / "summary.json").exists()
+    assert out["fly_full"]["deployable"] and (tmp_path / "gated" / "summary.json").exists()

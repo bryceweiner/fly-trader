@@ -7,8 +7,8 @@ synthetic trades, exactly as in training. Graduation time and creation/creator f
 same source training uses. The full feature vector (``decisions.X_COLS``) of the rows in the models' universe
 (``selector.in_universe``) that pass the eligibility gate (pool ≥ ``MIN_RESQ_SOL``, 15-minute volume ≥
 ``MIN_VOL_15M_SOL``, no scale break — a close 50× from the previous one or a reserve above 100,000 SOL — since the
-mint's state began; on Solana a creator that held under ``CREATOR_HELD_MAX`` at graduation) goes to every book; each picks
-its model's columns by name.
+mint's state began; on Solana a creator that held under ``CREATOR_HELD_MAX`` at graduation: the chain-scoped rules are
+``markets.RULES``) goes to every book; each picks its model's columns by name.
 
 Books — ``SelectorBook`` (agent/selector_session.py), ``RisingBook`` (agent/rising_clean.py: a paper test on the selector's
 picks) and ``FlyBook`` (agent/fly_session.py) — implement ``name``,
@@ -54,7 +54,7 @@ from ..market.exit_cost import PUMP_SUPPLY
 from ..market.exit_cost import cost_at_size, cost_label
 from ..market.features import FEATURES, FIDX, TokenMeta, TokenState
 from ..train.corpus_meta import FEATURE_COLS as META_COLS, sol_select
-from ..train.decisions import MIN_RESQ_SOL, MIN_VOL_15M_SOL, X_COLS
+from ..train.decisions import MIN_RESQ_SOL, MIN_VOL_15M_SOL, X_COLS, normalize_chain_units
 from ..train.flow import BreadthWindow, FlowWindow, MarketWindow
 from ..train.mature import MASKED
 from ..train.selector import creator_heavy, in_universe
@@ -68,7 +68,8 @@ IDLE_EVICT_S = 86400         # training has no history for a mint idle since bef
 # A Solana coin whose creator still held this share of the supply at graduation is never bought (Bryce, 2026-11-01). Live rows
 # only, as the DLMM filter (ingest/pumpstream.FEED_POOLS): training keeps these coins, so no model or definition changes. On
 # the out-of-sample book they made -9.0 / -5.0 % a trade against +1.3 / +6.6 % for the rest, on real paper trades -5.8 % with
-# 24 % rugs against +8.8 % with 9 %; on Robinhood Chain they made money with no more rugs, so the rule stops at Solana.
+# 24 % rugs against +8.8 % with 9 %; on Robinhood Chain they made money with no more rugs, so the rule stops at Solana
+# (markets.RULES 'creator_held_filter').
 CREATOR_HELD_MAX = 0.10
 STREAM_STALE_S = 180         # no entries or exits when the stream's newest complete minute is older than this
 META_TTL_S = 600
@@ -155,8 +156,8 @@ class MinuteEngine:
         self.meta_cache: dict[str, dict] = {}; self.last_sweep = time.time(); self.last_minute: float | None = None
         self.market = MarketWindow()                 # mkt_vol_1h over every traded mint (as mature._market_windows)
         self.breadth = BreadthWindow()               # the share of coins rising (agent/rising_clean.py), warm-up included
-        self.quiet = None if self.rh else regime.QuietBar()   # few young coins pass the bar: old coins are not bought (agent/regime.py)
-        self.exits = regime.ExitChoice() if self.rh else None # the take-profit RH's recent trades favour (agent/regime.py)
+        self.quiet = regime.QuietBar() if self.spec.has("quiet_bar") else None          # few young coins pass the bar: old coins are not bought (agent/regime.py)
+        self.exits = regime.ExitChoice() if self.spec.has("take_profit_choice") else None   # the take-profit RH's recent trades favour (agent/regime.py)
         self.refused: set[str] = set(); self.refused_at = -math.inf   # RH: plain v4 coins refused after they went live (rh/token_check)
 
     def has_book(self, name: str) -> bool:
@@ -270,10 +271,11 @@ class MinuteEngine:
         st, price, resq = s.st, float(a["close"]), a["resq"]
         if s.first_seen is None:
             s.first_seen = t_end
-        if self.rh:
-            s.meta.pool_fee = a.get("fee_rate")          # the Pons hook fee this minute charged (the cost model's fee)
         if a.get("fee_rate") is not None:
             s.fee = float(a["fee_rate"])
+        if self.rh:
+            # Causal carry-forward matching mature.build_day: use this minute's fee when known, else last observed fee
+            s.meta.pool_fee = float(a["fee_rate"]) if a.get("fee_rate") is not None else s.fee
         if (s.prev_close and not (1 / 50 <= price / s.prev_close <= 50)) or (resq is not None and resq > 1e5 * self.spec.k()):
             s.broken = True                          # train/decisions.py: a scale break makes the mint ineligible from that minute on
         s.prev_close = price; s.hi = price if s.hi is None else max(s.hi, price)
@@ -304,9 +306,12 @@ class MinuteEngine:
             qc = meta.get("quote_class")
             by_name.update(chain_rh=1.0, qc_stable=float(qc == "stable"), qc_btc=float(qc == "btc"), qc_stock=float(qc == "stock"))
         x = np.nan_to_num(np.asarray([by_name.get(c, 0.0) for c in X_COLS], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if self.rh:
+            x = normalize_chain_units(x, X_COLS)
+        mh = bool(self.rh and meta.get("quote_class") not in (None, "eth"))
         info = {"price": price, "open": float(a["open"]) if a.get("open") else price, "resq": resq, "logvol_15m": f[FIDX["logvol_15m"]],
                 # "ec" is the training label's own cost model (market/exit_cost.cost_at_size), at the size the book trades
-                "ec": float(cost_at_size(f[FIDX["exit_cost_0p1"]], resq, market=self.spec if self.rh else None)),
+                "ec": float(cost_at_size(f[FIDX["exit_cost_0p1"]], resq, market=self.spec if self.rh else None, multihop=mh)),
                 "age_h": (t_end - s.graduated_at) / 3600 if s.graduated_at else None,
                 "mcap": price * s.meta.supply, "fee_rate": a.get("fee_rate"), "decimals": s.decimals, "pool": s.pool, "program_label": s.program_label, "broken": s.broken,
                 "skill_missing": a.get("skill_buy") is None, "curve_known": bool(meta.get("curve_known")), "chain": self.spec.chain,
@@ -319,7 +324,7 @@ class MinuteEngine:
     def _refresh_refused(self, conn, now: float) -> None:
         """RH: the plain v4 coins the contract check refused (rh_v4_tokens), at most every ``regime.REFRESH_S``: a coin refused
         after it went live (a re-check found a power the first one missed) is never bought again; its minutes still price it."""
-        if not self.rh or now - self.refused_at < regime.REFRESH_S:
+        if not self.spec.has("plain_v4") or now - self.refused_at < regime.REFRESH_S:
             return
         self.refused_at = now
         try:
@@ -329,13 +334,13 @@ class MinuteEngine:
             log.exception("rh: refused v4 coins: read failed; the last list stands")
 
     def eligible(self, info: dict) -> bool:
+        held = info.get("creator_held")                  # the chain's rule read only for a coin it would refuse (markets.RULES)
+        if held is not None and held >= CREATOR_HELD_MAX and self.spec.has("creator_held_filter"):
+            return False
         if self.rh:                                      # the same gates in the chain's unit (x K), as training (train/decisions)
             if info.get("source") == "v4" and (info.get("seen_h") or 0.0) < V4_WARM_H:
                 return False                             # its feature windows are not full yet (V4_WARM_H)
             return not info["broken"] and info["resq"] is not None and info["resq"] >= self.spec.min_resq() and info["logvol_15m"] >= math.log1p(self.spec.min_vol_15m())
-        held = info.get("creator_held")
-        if held is not None and held >= CREATOR_HELD_MAX:
-            return False
         if self.quiet is not None and self.quiet.blocks(info):
             return False
         return not info["broken"] and info["resq"] is not None and info["resq"] >= MIN_RESQ_SOL and info["logvol_15m"] >= math.log1p(MIN_VOL_15M_SOL)
@@ -497,8 +502,8 @@ def _status(key: str, value: dict) -> None:
 
 
 def admit_books(engine: MinuteEngine, live: bool) -> list:
-    """Books that qualify now and are not running yet (the fly first: its presence decides whether the selector trades)."""
-    from . import fly_session, handover, rising_clean
+    """Books that qualify now and are not running yet (the fly first: another chain's fly shares the Solana fly's brain)."""
+    from . import fly_session, rising_clean
     from .selector_session import NoModel, SelectorBook
     new = []
     for m in markets.enabled():                         # Solana first: another chain's fly shares the Solana fly's brain
@@ -510,10 +515,7 @@ def admit_books(engine: MinuteEngine, live: bool) -> list:
                 new.append(fb)
             else:
                 _status(m.fly_status_key, {"stage": "not trading", "detail": why, "chain": m.chain})
-        fly_on = engine.has_book(fly_name) or any(b.name == fly_name for b in new)
-        with transaction() as conn:
-            handed = handover.state(conn, m.chain) is not None
-        if not engine.has_book(sel_name) and not (handed and fly_on):
+        if not engine.has_book(sel_name):               # whoever leads: the seat review races both books (agent/handover.py)
             try:
                 new.append(SelectorBook(m.chain))
             except NoModel as e:

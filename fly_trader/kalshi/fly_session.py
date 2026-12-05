@@ -144,6 +144,10 @@ class KalshiFlyBook:
         self.frozen: list[str] = []          # strategies whose learning the rollback limit froze (learning_frozen: the operator's pause, all)
         self.last_day: int | None = None; self.last_hour: int | None = None
         self.rollbacks: dict = {k: [] for k in self.names}; self.nu_set = False; self.hour_stats = self._empty_stats(); self.last_checks: dict = {}
+        self._warmup_u0: list = []; self._warmup_k: list = []
+        pinit = getattr(self.fly, "plastic_init", None) or {}
+        if pinit.get("nu") is not None:
+            self.bank.nu = torch.tensor(pinit["nu"], dtype=torch.float32, device=self.bank.dev); self.nu_set = True
         s = self._read_state()
         if s and s.get("bootstrap_id") == self.boot_id and s.get("cfg") == self.cfg:
             self.bank.load_state(s["bank"]); self.nu_set = True
@@ -362,13 +366,15 @@ class KalshiFlyBook:
         for i, (t, tk, side, name) in enumerate(tags.keys):
             res = results.get(tk)
             if res in ("yes", "no"):
-                y = 1.0 if res == side else 0.0; labels[i] = y; keep[i] = True
-                x = rows.get((t, tk, side, name)); arm = self.arms[name]; lab = None
+                y = 1.0 if res == side else 0.0; labels[i] = y
+                x = rows.get((t, tk, side, name)); arm = self.arms[name]; lab = None; filled = None
                 if x is not None:
                     xa = np.asarray(x, dtype=np.float32)
                     meta = ctx.metas.get(tk)
                     filled = self._maker_filled(conn, tk, side, t, xa, meta.close_ts if meta is not None else None) if arm == "maker" else None
                     lab = arm_label(xa, y, arm, tk, filled)
+                # Maker plasticity trains only on filled resting orders so it stays aligned with P(Y=1 | filled, X).
+                keep[i] = (arm != "maker") or bool(filled)
                 out_keys.append((lab, "resolved" if lab is not None else "unfilled", datetime.fromtimestamp(t, timezone.utc), tk, side, name))
             elif now - t > UNKNOWN_AFTER_S:
                 out_keys.append((None, "unknown", datetime.fromtimestamp(t, timezone.utc), tk, side, name))
@@ -408,10 +414,26 @@ class KalshiFlyBook:
         if not n:
             return empty
         X = ctx.X[:, self.idx]
-        Y, u0, k, H = self.fly.parts_all_h(X); trig = self.fly.triggers(ctx.X, K_COLS)
+        bank_D = getattr(self.bank, "D", None)
+        has_plastic_D = bool(bank_D is not None and bool((bank_D[0] != 0).any()))
+        if has_plastic_D:
+            # Propagate plastic KC→MBON weights end-to-end through MBON→…→DESCENDING
+            Y_p, u_p, _k_p, H = self.fly.parts_all_h(X, D=bank_D[0])
+            Y, u0, k = self.fly.parts_all(X)
+        else:
+            Y, u0, k, H = self.fly.parts_all_h(X)
+            Y_p, u_p = Y, u0
+        trig = self.fly.triggers(ctx.X, K_COLS)
         self._capture(H, trig, ctx.t_start); del H
         if not self.nu_set:
-            self.bank.estimate_nu(Y[:, 0], u0, k); self.nu_set = True
+            wu = getattr(self, "_warmup_u0", None); wk = getattr(self, "_warmup_k", None)
+            if wu is not None and wk is not None:
+                wu.append(u0.detach().cpu()); wk.append(k.detach().cpu())
+                if sum(len(x) for x in wu) >= 256:
+                    self.bank.estimate_nu(Y[:, 0], torch.cat(wu).to(u0.device), torch.cat(wk).to(k.device))
+                    wu.clear(); wk.clear(); self.nu_set = True
+            else:
+                self.bank.estimate_nu(Y[:, 0], u0, k); self.nu_set = True
         t = ctx.t_start; ts = datetime.fromtimestamp(t, timezone.utc); rows = []
         E = np.full((n, len(self.names)), -np.inf); Pm = np.full((n, len(self.names)), np.nan)
         for j, name in enumerate(self.names):
@@ -421,7 +443,10 @@ class KalshiFlyBook:
             li = torch.as_tensor(loc, device=Y.device); arm = self.arms[name]
             eff = torch.as_tensor(effective(ctx.X[loc], K_COLS, arm) / 100.0, device=Y.device, dtype=Y.dtype)
             with torch.no_grad():
-                p, _ = self.bank.predict(Y[li, j], u0[li], k[li], s=np.full(len(loc), j)); p = p[0].clamp(0.0, 1.0)
+                if has_plastic_D:
+                    p = (self.fly.net.readout(Y_p[li, j], u_p[li], k[li], D=None, s=j) / self.fly.net.scale).clamp(0.0, 1.0)
+                else:
+                    p, _ = self.bank.predict(Y[li, j], u0[li], k[li], s=np.full(len(loc), j)); p = p[0].clamp(0.0, 1.0)
                 fp = self.bank.frozen(Y[li, j], u0[li], s=np.full(len(loc), j)).clamp(0.0, 1.0)
                 sc, fr = p - eff, fp - eff
             v, f = sc.float().cpu().numpy(), fr.float().cpu().numpy(); E[loc, j] = v; Pm[loc, j] = p.float().cpu().numpy()
@@ -487,17 +512,20 @@ class KalshiFlyBook:
                             (self.boot_id, name, datetime.fromtimestamp(since, timezone.utc))).fetchall()
 
     def _calibrate(self, conn, now: float) -> None:
+        """Calibrate ONCE on the frozen shadow with Kalshi's significance rule and share the line/sizing across both
+        plastic and frozen arms (matching replay so A/B shadow governance isolates plasticity rather than line drift)."""
         day = datetime.fromtimestamp(now, timezone.utc).date()
         for name in self.names:
             rows = self._resolved(conn, now - fly_calibrate.WINDOW_DAYS * 86400.0, "ts, ticker, side, score, frozen_score, label, due_ts", name)
             if not rows:
                 continue
-            ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([f"{r['ticker']}:{r['side']}" for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
+            ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["ticker"] for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
             hold = np.array([max((r["due_ts"].timestamp() - r["ts"].timestamp()) if r["due_ts"] else 60.0, 60.0) for r in rows])
-            for arm, col in (("plastic", "score"), ("frozen", "frozen_score")):
-                cal = fly_calibrate.calibrate(ts, mint, hold, np.array([r[col] for r in rows], dtype=np.float64), lab, prev_line=self.lines[arm][name], prev_sizing=self.sizing[arm][name])
-                if cal.changed:
-                    record_event("info", NAME, f"{name} {arm} edge line {self.lines[arm][name]:.3f} → {cal.line:.3f}", {"trades": cal.trades, "mean": cal.mean, "total": cal.total})
+            cal = fly_calibrate.calibrate(ts, mint, hold, np.array([r["frozen_score"] for r in rows], dtype=np.float64), lab,
+                                          prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name], rule="significance")
+            if cal.changed:
+                record_event("info", NAME, f"{name} shared edge line {self.lines['frozen'][name]:.3f} → {cal.line:.3f}", {"trades": cal.trades, "mean": cal.mean, "total": cal.total})
+            for arm in ("plastic", "frozen"):
                 self.lines[arm][name], self.sizing[arm][name] = cal.line, cal.sizing
                 conn.execute("INSERT INTO kalshi_fly_calibrations (day, arm, line, sizing, trades, total, mean, window_days) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
                              "ON CONFLICT (day, arm) DO UPDATE SET line = EXCLUDED.line, sizing = EXCLUDED.sizing, trades = EXCLUDED.trades, total = EXCLUDED.total, mean = EXCLUDED.mean",
@@ -511,7 +539,7 @@ class KalshiFlyBook:
         for j, name in enumerate(self.names):
             rows = self._resolved(conn, now - gov.SHADOW_DAYS * 86400.0, "ts, ticker, side, score, line, frozen_score, frozen_line, label, due_ts, resolved_at", name)
             if rows:
-                ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([f"{r['ticker']}:{r['side']}" for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
+                ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["ticker"] for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
                 hold = np.array([max((r["due_ts"].timestamp() - r["ts"].timestamp()) if r["due_ts"] else 60.0, 60.0) for r in rows])
                 g = lambda c: np.array([r[c] for r in rows], dtype=np.float64)
                 rp = gov.picks_returns(ts, mint, hold, g("score"), g("line"), lab); rf = gov.picks_returns(ts, mint, hold, g("frozen_score"), g("frozen_line"), lab)

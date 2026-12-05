@@ -1,7 +1,7 @@
 // Model & training (memecoins) as a Dashtreme dashboard: the model at work (KPI widgets, its backtest by half, win rate,
 // sizing bands, strategy stack), the automatic retraining pipeline (the selector every 7 days until the fly holds its seat;
 // the fly bootstrapped once), the day-by-day backtest, the plastic fly and its replay, every saved model and the trainer's
-// log (topics and actions in fly_trader/ui/api/model.py). Like the Streamlit page, it shows the Solana side.
+// log (topics and actions in fly_trader/ui/api/model.py). The model at work is the picked chain's: each chain trades its own selector.
 import type { ApexOptions } from 'apexcharts'
 import type { ReactNode } from 'react'
 import { useNow, useTopic, type TopicState } from '../lib/hooks'
@@ -10,10 +10,11 @@ import { Callout, Caption, Card, Empty, Expander, Help, KVList, Loaded, Md, Metr
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { ApexChart, BarChart, RadialGauge } from '../components/Charts'
 import { ActionButton } from '../components/feedback'
+import { useApp } from '../context'
 import { PageHead } from '../components/ChainPicker'
 
 type Wf = { n: number | null; days: number | null; mean: number | null; win: number | null; pf: number | null; days_positive: number | null; weeks: number | null; weeks_pos: number | null }
-type Band = { band: string; n: number | null; mean: number; win: number; bet: number }
+type Band = { band: string; n: number | null; mean: number; win: number; bet: number; bet_rh?: number }
 type Sizing = { caption: string; bands: Band[]; bankroll: string | null }
 type Component = {
   component: string | null; kept: boolean | null; why: string | null; win_sel: number | null; win_eval: number | null; pf_eval: number | null
@@ -26,7 +27,7 @@ type AtWork = {
   id: number; current: boolean; ts?: string; since?: string; first_day?: string | null; trained_through?: string | null; threshold?: number
   horizon_min?: number | null; min_age_h?: number | null; wf?: Wf; random_mean?: number | null; backtest_line?: string; sizing?: Sizing; stack?: Stack | null; halves?: Half[]
 }
-type LoadedData = { model: AtWork | null; latest: { id: number; ts: string; deployable: boolean; deploy_reason: string | null } | null }
+type LoadedData = { model: AtWork | null; latest: { id: number; ts: string; deployable: boolean; deploy_reason: string | null } | null; chain: string; chain_name: string }
 type Retraining = {
   handover: boolean; interval_days: number; alive: boolean; running: boolean; stage: string | null; status: string; last_run_at: string | null; next_run: string
   latest: { id: number; deployable: boolean; backtest_line: string } | null; progress: { value: number; text: string } | null
@@ -77,11 +78,12 @@ function MiniTable<R>({ rows, cols }: { rows: R[]; cols: { label: string; help?:
 }
 
 export default function Model() {
-  const loaded = useTopic<LoadedData>('model.loaded')
+  const { chain } = useApp()
+  const loaded = useTopic<LoadedData>('model.loaded', { chain })
   const results = useTopic<Results>('model.results')
   return (
     <>
-      <PageHead title="Model & training" icon="bx-analyse" chain={false} />
+      <PageHead title="Model & training" icon="bx-analyse" />
       <ModelAtWork s={loaded} days={results.data} />
       <div className="row g-4">
         <div className="col-12 col-xl-7"><Retrain /></div>
@@ -99,13 +101,13 @@ function ModelAtWork({ s, days }: { s: TopicState<LoadedData>; days?: Results })
   const now = useNow(10000)
   return (
     <Loaded state={s} height={130}>
-      {({ model: m, latest }) => {
+      {({ model: m, latest, chain_name }) => {
         const next = m && latest && latest.id > m.id && (latest.deployable
-          ? <Callout kind="info" icon="upgrade">Model #{latest.id} qualified and replaces #{m.id} within 10 minutes, without a restart.</Callout>
+          ? <Callout kind="info" icon="upgrade">Model #{latest.id} qualified on {chain_name} and replaces #{m.id} there within 10 minutes, without a restart.</Callout>
           : <Caption>Model #{latest.id} ({ago(latest.ts, now)}) was not put to work: {latest.deploy_reason || 'it did not qualify'}.</Caption>)
         if (!m || !m.current) {
           return (
-            <Card title="Model at work" icon="psychology">
+            <Card title={`Model at work on ${chain_name}`} icon="psychology">
               {m ? <Callout kind="warning">Model #{m.id} is in use but was trained on outdated data (before the data fixes of 2026-09-14). Its backtest is not valid and is hidden.</Callout>
                 : !latest ? <Callout kind="info">No model has been trained on the current data yet, so nothing is trading. The automatic retraining below runs as soon as the data is ready.</Callout>
                   : <Callout kind="info" icon="block">No model is at work. The latest, #{latest.id}, was not put to work: {latest.deploy_reason || 'it did not qualify'}.</Callout>}
@@ -200,7 +202,10 @@ function SizingCard({ sz }: { sz: Sizing }) {
             { label: 'test trades', num: true, cell: (b) => int(b.n) },
             { label: 'average per trade', num: true, cell: (b) => signed(b.mean, pctPts(b.mean, 2)) },
             { label: 'winning trades', num: true, cell: (b) => pctPts(b.win, 0, false) },
-            { label: 'bet (share of bankroll)', num: true, help: '0 % means that band has no edge: no buy.', cell: (b) => (b.bet === 0 ? <span className="text-muted2">0.0% · no buy</span> : pctPts(b.bet, 1, false)) },
+            { label: sz.bands.some((b) => b.bet_rh != null) ? 'bet on Solana' : 'bet (share of bankroll)', num: true, help: '0 % means that band has no edge: no buy.',
+              cell: (b) => (b.bet === 0 ? <span className="text-muted2">0.0% · no buy</span> : pctPts(b.bet, 1, false)) },
+            ...(sz.bands.some((b) => b.bet_rh != null) ? [{ label: 'bet on Robinhood Chain', num: true, help: 'Robinhood Chain sizes at its own Kelly fraction (RH_KELLY_FRACTION).',
+              cell: (b: Band) => (b.bet_rh === 0 ? <span className="text-muted2">0.0% · no buy</span> : pctPts(b.bet_rh ?? null, 1, false)) }] : []),
           ]} />
         </>
       )}

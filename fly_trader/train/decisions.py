@@ -47,11 +47,49 @@ GROUPS = {"rug": [*CURVE_COLS, "curve_known", "prior_rug_share", "prior_known", 
           "skill": list(SKILL_COLS)}
 _GROUPED = {c for g in GROUPS.values() for c in g}
 LEGACY_COLS = [c for c in FEATURES + EXTRA_COLS + META_COLS if c not in DROPPED_COLS and c not in _GROUPED]
-# One model family for both memecoin chains (branch rh-memecoins, 2026-09-28): amounts stay in each chain's own unit (SOL,
-# ETH) and these inputs tell the rows apart — the chain, and on Robinhood Chain the class of the pool's quote asset (ETH
-# is all zeros). Appended after the 64 Solana inputs, so every Solana value is unchanged (tests/test_solana_identity.py).
+# One model family for both memecoin chains (branch rh-memecoins, 2026-09-28): these inputs tell the rows apart — the
+# chain, and on Robinhood Chain the class of the pool's quote asset (ETH is all zeros). Appended after the 64 Solana
+# inputs, so every Solana value is unchanged (tests/test_solana_identity.py). Unit-bearing RH inputs are converted into
+# SOL-equivalent units once (``normalize_chain_units``) so shared scalers, GBM splits, triggers and FlyNet see one scale.
 CHAIN_COLS = ["chain_rh", "qc_stable", "qc_btc", "qc_stock"]
 X_COLS = LEGACY_COLS + [c for g in GROUPS.values() for c in g] + CHAIN_COLS
+UNIT_LOG_COLS = ("logvol_1m", "logvol_5m", "logvol_15m", "logvol_1h", "log_liquidity_sol",
+                 "log_insider_sell_15m", "log_org_vol_15m", "mkt_vol_1h")
+UNIT_LIN_COLS = ("dev_sol", "rq0")
+
+
+def normalize_chain_units(X: np.ndarray, cols: list[str], eth_per_sol: float | None = None) -> np.ndarray:
+    """Convert unit-bearing inputs on Robinhood Chain rows (``chain_rh > 0.5``) from native ETH to SOL-equivalent units
+    (dividing raw amounts by ``K = RH_ETH_PER_SOL``). Solana rows are untouched (bit-identical). Works on 1D or 2D arrays
+    and returns a float32 array without mutating the caller's input."""
+    arr = np.asarray(X, dtype=np.float32)
+    if "chain_rh" not in cols:
+        return arr
+    one_d = arr.ndim == 1
+    out = np.array(arr[None] if one_d else arr, dtype=np.float32, copy=True)
+    rh = out[:, cols.index("chain_rh")] > 0.5
+    if not rh.any():
+        return out[0] if one_d else out
+    k = float(config.RH_ETH_PER_SOL if eth_per_sol is None else eth_per_sol)
+    if k <= 0:
+        return out[0] if one_d else out
+    cidx = {c: i for i, c in enumerate(cols)}
+    f32_max = 1e18     # safely finite even when RobustScaler divides by scale = 1e-12 in float32
+    for name in UNIT_LOG_COLS:
+        if name in cidx:
+            j = cidx[name]
+            v = np.clip(np.nan_to_num(out[rh, j].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0), 0.0, 80.0)
+            out[rh, j] = np.log1p(np.expm1(v) / k).astype(np.float32)
+    for name in UNIT_LIN_COLS:
+        if name in cidx:
+            j = cidx[name]
+            v = np.nan_to_num(out[rh, j].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0) / k
+            out[rh, j] = np.clip(v, -f32_max, f32_max).astype(np.float32)
+    if "vol_divergence" in cidx and "logvol_5m" in cidx and "logvol_1h" in cidx:
+        v5 = np.expm1(np.clip(out[rh, cidx["logvol_5m"]].astype(np.float64), 0.0, 80.0))
+        v1h = np.expm1(np.clip(out[rh, cidx["logvol_1h"]].astype(np.float64), 0.0, 80.0))
+        out[rh, cidx["vol_divergence"]] = (np.log1p(v5 / 5.0) - np.log1p(v1h / 60.0)).astype(np.float32)
+    return out[0] if one_d else out
 # Hold and gates fitted to the market at real costs (2026-09-15 sweep over 149 days: holds 10–240 min × age × pool ×
 # 15-min volume × buy line, walk-forward): a 120-minute hold with pools ≥ 10 SOL and ≥ 5 SOL traded in 15 minutes (and
 # tokens ≥ 6 h past graduation, train/selector.MIN_AGE_H) made money in every month and on 46–49 of 64 days in each
@@ -95,9 +133,14 @@ class DecisionSet:
     def subset(self, mask: np.ndarray) -> "DecisionSet":
         """The rows of ``mask`` (e.g. the days before a bootstrap), labels for every hold included."""
         m = np.asarray(mask, dtype=bool)
-        return DecisionSet(X=self.X[m], y=self.y[m], fwd=self.fwd[m], fwd_pess=self.fwd_pess[m], day=self.day[m], ts=self.ts[m], mint=self.mint[m],
-                           cols=list(self.cols), horizon_s=self.horizon_s, fwd_h={h: v[m] for h, v in self.fwd_h.items()},
-                           chain=None if self.chain is None else self.chain[m])
+        sub = DecisionSet(X=self.X[m], y=self.y[m], fwd=self.fwd[m], fwd_pess=self.fwd_pess[m], day=self.day[m], ts=self.ts[m], mint=self.mint[m],
+                          cols=list(self.cols), horizon_s=self.horizon_s, fwd_h={h: v[m] for h, v in self.fwd_h.items()},
+                          chain=None if self.chain is None else self.chain[m])
+        # Preserve dataset-level metadata (e.g. Kalshi's significance gate, row cap, and feature version) across subsets.
+        for attr in ("gate", "train_max_rows", "data_version"):
+            if hasattr(self, attr):
+                setattr(sub, attr, getattr(self, attr))
+        return sub
 
     def mask_days(self, lo: date | None = None, hi: date | None = None) -> np.ndarray:
         m = np.ones(len(self.y), bool)
@@ -111,14 +154,20 @@ class DecisionSet:
 def _label_exit_cost(df) -> np.ndarray:
     """One side's real cost per row, at the size the book trades (market/exit_cost.cost_at_size). The live engine puts
     the same value in every bar it hands the fly (agent/minute_engine.py), so what the fly learns from and what it was
-    trained on are one cost model. Robinhood Chain rows are priced at their own market's sizes (markets.RH)."""
+    trained on are one cost model. Robinhood Chain rows are priced at their own market's sizes (markets.RH), including
+    the multi-hop base fee and gas for coins quoted in USDG/BTC/stock rather than ETH."""
     from ..market.exit_cost import cost_at_size
     ec = cost_at_size(df["exit_cost_0p1"].to_numpy(dtype=float), df["resq"].to_numpy(dtype=float))
     if "_chain" in df and (df["_chain"] == "rh").any():
         from ..markets import RH
         rh = (df["_chain"] == "rh").to_numpy()
         ec = np.asarray(ec, dtype=float).copy()
-        ec[rh] = cost_at_size(df["exit_cost_0p1"].to_numpy(dtype=float)[rh], df["resq"].to_numpy(dtype=float)[rh], market=RH)
+        if "quote_class" in df:
+            qc = df["quote_class"].to_numpy()[rh]
+            mh = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "eth" for q in qc], dtype=bool)
+        else:
+            mh = False
+        ec[rh] = cost_at_size(df["exit_cost_0p1"].to_numpy(dtype=float)[rh], df["resq"].to_numpy(dtype=float)[rh], market=RH, multihop=mh)
     return ec
 
 
@@ -136,10 +185,11 @@ def _roots(feature_dir) -> list[tuple]:
 
 
 def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None = None, label_thr: float = 0.03, feature_dir=None, holds=None,
-          last_day=None) -> DecisionSet:
+          last_day=None, check_version: bool = True) -> DecisionSet:
     """``holds``: extra holds (minutes) whose labels are computed in the same pass (``DecisionSet.fwd_h``). ``last_day``
     (a date or 'YYYY-MM-DD'): the corpus ends there, as if no later day had been built (a pinned set: a run that resumes
-    rebuilds the very rows it began with; train/matched_pair.py)."""
+    rebuilds the very rows it began with; train/matched_pair.py). ``check_version``: False lets offline backtests read
+    older-version corpus parts without mutating them."""
     need = ["mint", "ts", "open", "close", "resq", "age_h", "traders_15m", "traders_1h", "n_trades_1m"] + FEATURES + FLOW_COLS + SKILL_COLS + MARKET_COLS
     optional = set(FLOW_COLS + SKILL_COLS + MARKET_COLS)      # parts that predate the wallet-flow columns (tests' synthetic parts) read as 0
     roots = _roots(feature_dir); per_root = []
@@ -158,9 +208,10 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         raise RuntimeError("no mature feature parts; run build-mature")
     frames = []
     for files, chain, current in per_root:
-        stale = [f for f in files if not current(f)]
-        if stale:
-            raise RuntimeError(f"{len(stale)} feature part(s) were built with another feature or aggregation version (e.g. {stale[0]}); run build-mature")
+        if check_version:
+            stale = [f for f in files if not current(f)]
+            if stale:
+                raise RuntimeError(f"{len(stale)} feature part(s) were built with another feature or aggregation version (e.g. {stale[0]}); run build-mature")
         for f in files:
             fr = pq.read_table(f, columns=[c for c in need if c not in optional or c in pq.read_schema(f).names]).to_pandas()
             fr["_chain"] = chain; frames.append(fr)
@@ -227,7 +278,11 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         fh[hm][(df["ts"] >= last_ts - pd.Timedelta(minutes=hm + 5)).to_numpy()] = np.nan
     chain = df["_chain"].to_numpy()[elig]
     df = df[elig].reset_index(drop=True); fwd = fwd[elig]; fwdp = fwdp[elig]; ts = ts[elig]
-    X = df[X_COLS].astype(np.float32).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy()
+    fmax = 1e18        # safely finite even when RobustScaler divides by scale = 1e-12 in float32
+    X64 = df[X_COLS].astype(np.float64).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy()
+    X = np.clip(X64, -fmax, fmax).astype(np.float32)
+    if (chain == "rh").any():
+        X = normalize_chain_units(X, X_COLS)
     return DecisionSet(X=X, y=(fwd > label_thr).astype(np.int8), fwd=fwd.astype(np.float32), fwd_pess=fwdp.astype(np.float32),
                        day=df["ts"].dt.date.to_numpy(), ts=ts, mint=df["mint"].to_numpy(), cols=list(X_COLS), horizon_s=H,
                        fwd_h={hm: fh[hm][elig].astype(np.float32) for hm in hold_list}, chain=None if (chain == "sol").all() else chain.astype(object))

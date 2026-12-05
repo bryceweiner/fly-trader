@@ -90,7 +90,8 @@ def test_graduation_quote_turns_quote_unit_inputs_unknown(db_conn):
         db_conn.execute("DELETE FROM corpus_meta WHERE mint LIKE 'Gq%'"); db_conn.commit()
 
 
-def test_aggregate_day_lets_a_dlmm_pool_make_the_minute(db_conn, tmp_path, monkeypatch):
+def test_aggregate_day_keeps_pumpswap_only_matching_live(db_conn, tmp_path, monkeypatch):
+    """Training universe matches live FEED_POOLS (PumpSwap only): Meteora DLMM and Orca legs are excluded."""
     d = date(2031, 1, 4); t0 = datetime(2031, 1, 4, tzinfo=timezone.utc).timestamp()
     rows = [("Xpump", t0 + 1, "SWAP_X", "pump-amm", 1.0), ("Xpump", t0 + 2, "DLMM_X", "meteora-dlmm", 1.01), ("Xpump", t0 + 3, "DLMM_X", "meteora-dlmm", 1.02),
             ("Xpump", t0 + 61, "SWAP_X", "pump-amm", 1.0), ("Yother", t0 + 1, "DLMM_Y", "meteora-dlmm", 5.0), ("Xpump", t0 + 62, "ORCA_X", "orca-whirlpool", 9.0)]
@@ -104,7 +105,7 @@ def test_aggregate_day_lets_a_dlmm_pool_make_the_minute(db_conn, tmp_path, monke
     try:
         assert mature.aggregate_day(d) == 2
         out = pq.read_table(tmp_path / "mature" / f"{d.isoformat()}.parquet").to_pandas().sort_values("ts")
-        assert set(out["mint"]) == {"Xpump"} and list(out["close"]) == [1.02, 1.0]                   # minute 0: DLMM (2 legs); minute 1: PumpSwap
+        assert set(out["mint"]) == {"Xpump"} and list(out["close"]) == [1.0, 1.0]                     # both minutes: PumpSwap only (DLMM excluded)
         agg = tmp_path / "mature" / f"{d.isoformat()}.parquet"
         assert not mature.agg_stale(agg)
         later = time.time() + 5

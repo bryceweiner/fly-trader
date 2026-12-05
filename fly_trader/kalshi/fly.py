@@ -32,16 +32,19 @@ from ..train.decisions import DecisionSet, taken_idx
 from ..train.scaling import RobustScaler
 from . import decisions as KD
 from . import selector as kselector
-from .strategies import KALSHI, effective, in_universe, label, probability
+from .strategies import KALSHI, effective, hold_s as arm_hold_s, in_universe, label, probability
 
 log = logging.getLogger(__name__)
 
 SCALE = 1.0
+KALSHI_K_STEPS = 7     # photoreceptors -> optic lobe -> VPN -> KC -> MBON -> DN needs >= 7 hops in FAFB VISUAL_SUB
+KALSHI_DISTIL_SAMPLE = 300_000   # stratified cap (top 5% tail + uniform rest) for 133,795-neuron VISUAL_SUB (K=7)
+KALSHI_VAL_MIN_ROWS = 20_000     # 10% time-blocked purged validation (~30k rows) keeps early stopping active
 KIND = "kalshi_fly_selector"
 SUBDIR = "kalshi_policies"
 PREFIX = "kalshi_fly"
 CALIB_DAYS, PURGE_DAYS = F.CALIB_DAYS, F.PURGE_DAYS
-KALSHI_FLY_VERSION = {**kselector.DATA_VERSION, "fly": "visual-1", "plastic": "mb4-ch", "teacher": "deployed-1"}
+KALSHI_FLY_VERSION = {**kselector.DATA_VERSION, "fly": "visual-2-k7", "plastic": "mb5-prop", "teacher": "deployed-2-blind"}
 TEACHER_NOTE = "a Kalshi stack refit on the fly's training days (no deployable Kalshi selector to copy)"
 HOLD_CEILING_S = float(config.KALSHI_MAX_DAYS_TO_CLOSE) * 86400.0        # a position runs to its market's settlement; this is the longest
 _GRAPH = None
@@ -56,7 +59,7 @@ def graph():
 
 
 def net_kwargs(g=None) -> dict:
-    return {"aff_rows": photoreceptor_rows(g if g is not None else graph()), "scale": SCALE}
+    return {"aff_rows": photoreceptor_rows(g if g is not None else graph()), "scale": SCALE, "k_steps": KALSHI_K_STEPS}
 
 
 class KalshiFlyModel(F.FlyModel):
@@ -70,13 +73,13 @@ class KalshiFlyModel(F.FlyModel):
         return HOLD_CEILING_S
 
     @torch.no_grad()
-    def score_all(self, X: np.ndarray, batch: int | None = None) -> np.ndarray:
+    def score_all(self, X: np.ndarray, batch: int | None = None, D: torch.Tensor | None = None) -> np.ndarray:
         """[B, S] p̂(side pays) per strategy, clipped to [0, 1]."""
-        return np.clip(super().score_all(X, batch), 0.0, 1.0)
+        return np.clip(super().score_all(X, batch, D=D), 0.0, 1.0)
 
-    def edge_all(self, X: np.ndarray, P: np.ndarray | None = None) -> np.ndarray:
+    def edge_all(self, X: np.ndarray, P: np.ndarray | None = None, D: torch.Tensor | None = None) -> np.ndarray:
         """[B, S] each strategy's edge: p̂ − its arm's fee-inclusive price (per dollar of payout)."""
-        P = self.score_all(X) if P is None else P
+        P = self.score_all(X, D=D) if P is None else P
         X = np.atleast_2d(X); out = np.empty_like(P)
         for j in range(len(self.strategies)):
             out[:, j] = P[:, j] - effective(X, self.cols, self.arm(j)) / 100.0
@@ -85,8 +88,7 @@ class KalshiFlyModel(F.FlyModel):
     def triggers(self, X: np.ndarray, cols: list[str]) -> np.ndarray:
         X = np.atleast_2d(X); out = np.zeros((len(X), len(self.strategies)), bool)
         for j, name in enumerate(self.strategies):
-            r = self.rules[name]
-            out[:, j] = KALSHI.base_mask(name, X, cols, r.get("high")) & S.trigger_mask(name, r.get("thr") or {}, X, cols, KALSHI)
+            out[:, j] = S.fires(name, self.rules[name], X, cols, KALSHI)          # a strategy the spec no longer defines never fires
         return out
 
     def universe(self, X: np.ndarray) -> np.ndarray:
@@ -112,11 +114,14 @@ class KalshiTeacher(F.StackTeacher):
             d = per[k]; m = self.models["strategies"][k]; trig = d["trig"]; sc = d["score"]
             if k not in self.eps:
                 al = sc[d["allow"] & np.isfinite(sc)]
-                self.eps[k] = float(np.median(np.abs(al - np.median(al)))) if len(al) else 0.0
+                mad = float(np.median(np.abs(al - np.median(al)))) if len(al) else 0.0
+                self.eps[k] = max(mad, 1e-4)
             if trig.any():
                 ti = np.flatnonzero(trig); ci = [self.cols.index(c) for c in m["cols"]]
                 p = probability(m, X[np.ix_(ti, ci)]); eff = effective(X[ti], self.cols, str(m["hold_min"])) / 100.0
-                T[ti, j] = np.where(d["allow"][ti], p, np.minimum(p, eff + self.lines[k] - self.eps[k]))
+                # Only nudge filter-blocked rows that actually cleared the line; naturally below-line rows keep true p.
+                blocked_above = (~d["allow"][ti]) & np.isfinite(sc[ti]) & (sc[ti] >= self.lines[k])
+                T[ti, j] = np.where(blocked_above, np.clip(eff + self.lines[k] - self.eps[k], 0.0, 1.0), p)
             A[:, j] = d["allow"]
         return T, A
 
@@ -131,20 +136,35 @@ def _stack_teacher(ds: DecisionSet, train: np.ndarray, stop=None):
     return KalshiTeacher(S.final_models(sub, stack, spec=KALSHI), RobustScaler.fit(sub.X, seed=7), ds.cols), stack
 
 
-def deployed_teacher(ds: DecisionSet, train: np.ndarray) -> tuple[KalshiTeacher | None, str, int | None]:
-    """The newest deployable Kalshi selector as the teacher (its models are the ones the fly is judged against)."""
+def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | None = None) -> tuple[KalshiTeacher | None, str, int | None]:
+    """The newest deployable Kalshi selector as the teacher (enforcing the blind-fit purge when ``calib_start`` is
+    given so the teacher never saw the fly's calibration week, matching train/fly_selector.deployed_teacher)."""
     with transaction() as conn:
         r = kselector.latest_current(conn)
     if r is None:
         return None, TEACHER_NOTE, None
     m = kselector.load_snapshot(int(r["id"]))
-    if m is None or not (m.stack or {}).get("strategies"):
+    st = getattr(m, "stack", None) or {}
+    if m is None or not st.get("strategies"):
         return None, f"kalshi selector #{r['id']} could not be loaded; {TEACHER_NOTE}", None
-    missing = sorted({c for v in m.stack["strategies"].values() for c in v["cols"]} - set(ds.cols))
+    seen = ""
+    if calib_start is not None:
+        last_ok = calib_start - timedelta(days=PURGE_DAYS + 1)
+        blind = getattr(m, "blind", None) or {}
+        through = str(getattr(m, "trained_through", "") or "")
+        if blind.get("models", {}).get("strategies") and blind.get("fit_through") and date.fromisoformat(str(blind["fit_through"])) <= last_ok:
+            st = blind["models"]; seen = f", refit through {blind['fit_through']} (blind to calibration from {calib_start})"
+        elif through and date.fromisoformat(through) <= last_ok:
+            seen = f", fit through {through} (before calibration from {calib_start})"
+        else:
+            fit = blind.get("fit_through") or through or "an unknown day"
+            return None, (f"kalshi selector #{r['id']} saw the calibration week from {calib_start} (its fit reaches {fit}"
+                          f"{'' if blind else ', and it has no blind models'}); {TEACHER_NOTE}"), None
+    missing = sorted({c for v in st["strategies"].values() for c in v["cols"]} - set(ds.cols))
     if missing:
         return None, f"kalshi selector #{r['id']} wants columns the corpus lacks ({', '.join(missing[:4])}); {TEACHER_NOTE}", None
-    names = ", ".join(f"{k} (edge ≥ {v['line']:.3f}, {v['hold_min']})" for k, v in m.stack["strategies"].items())
-    return KalshiTeacher(m.stack, RobustScaler.fit(ds.X[np.flatnonzero(train)], seed=7), list(ds.cols)), f"deployed kalshi selector #{r['id']}: {names}", int(r["id"])
+    names = ", ".join(f"{k} (edge ≥ {v['line']:.3f}, {v['hold_min']})" for k, v in st["strategies"].items())
+    return KalshiTeacher(st, RobustScaler.fit(ds.X[np.flatnonzero(train)], seed=7), list(ds.cols)), f"deployed kalshi selector #{r['id']}: {names}{seen}", int(r["id"])
 
 
 def kalshi_decide(fly: KalshiFlyModel, X: np.ndarray, cols: list[str], edges: np.ndarray | None = None, hold_s: np.ndarray | None = None,
@@ -186,34 +206,43 @@ def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threadi
             return None, {"S": str(Sday), "gates_ok": False, "gate_failures": ["the teacher stack has no strategy on the training days"], "teacher_stack": stack_info}
     g = g if g is not None else graph()
     fly, fit_info = F.train_fly(ds, train & uni, teacher, epochs=epochs, stop=stop, seed=seed, graph=g, device=device, net_kwargs=net_kwargs(g),
-                                model_cls=KalshiFlyModel, target_clip=(0.0, 1.0), horizon_min=0)
+                                model_cls=KalshiFlyModel, target_clip=(0.0, 1.0), horizon_min=0,
+                                distil_sample=KALSHI_DISTIL_SAMPLE, val_min_rows=KALSHI_VAL_MIN_ROWS)
     if fly is None:
         return None, {"stopped": True, **fit_info}
     s_epoch = datetime(Sday.year, Sday.month, Sday.day, tzinfo=timezone.utc).timestamp()
     week = (ds.day >= Sday - timedelta(days=CALIB_DAYS)) & (ds.day < Sday) & uni
     prog.update("kalshi fly: calibrating its own edge lines", 0, 1, force=True)
     wi = np.flatnonzero(week)
-    P = fly.score_all(ds.X[wi]) if len(wi) else np.zeros((0, len(fly.strategies)))
-    E = fly.edge_all(ds.X[wi], P) if len(wi) else P; trig = fly.triggers(ds.X[wi], ds.cols) if len(wi) else np.zeros((0, len(fly.strategies)), bool)
+    trig = fly.triggers(ds.X[wi], ds.cols) if len(wi) else np.zeros((0, len(fly.strategies)), bool)
+    P = np.zeros((len(wi), len(fly.strategies)), dtype=np.float64)
+    if len(wi):
+        act = np.flatnonzero(trig.any(1))
+        if len(act):
+            P[act] = fly.score_all(ds.X[wi[act]])
+    E = fly.edge_all(ds.X[wi], P) if len(wi) else P
     settled = ds.ts[wi] + ds.hold_s[wi] + 60.0 <= s_epoch                    # labels known at S
     per = {}
     for j, name in enumerate(fly.strategies):
-        arm = fly.arm(j); y = label(ds, arm)
+        arm = fly.arm(j); y = label(ds, arm); hs = arm_hold_s(ds, arm)
         known = trig[:, j] & settled; ci = wi[known]
-        cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], ds.hold_s[ci], E[known, j], y[ci])
+        cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], hs[ci], E[known, j], y[ci], rule="significance", allow_unfilled=(arm == "maker"))
         fly.lines[name], fly.sizings[name] = cal.line, cal.sizing
         per[name] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "arm": arm}
     d = kalshi_decide(fly, ds.X[wi], ds.cols, E, ds.hold_s[wi]) if len(wi) else {"strategy": np.array([], dtype=object)}
     picked = np.array([x is not None for x in d["strategy"]], bool)
     ret = np.array([label(ds, fly.arm(fly.strategies.index(x)))[i] if x is not None else np.nan for i, x in zip(wi, d["strategy"])], dtype=np.float64)
-    known = picked & settled & np.isfinite(ret)
-    tr = taken_idx(ds.ts[wi], ds.mint[wi], ds.hold_s[wi], np.flatnonzero(known)); r = ret[tr]
+    hs_by_arm = {a: arm_hold_s(ds, a) for a in ("taker", "maker")}
+    comb_hold = np.array([hs_by_arm[fly.arm(fly.strategies.index(x))][i] if x is not None else 0.0 for i, x in zip(wi, d["strategy"])], dtype=np.float64)
+    known = picked & settled
+    tr = taken_idx(ds.ts[wi], ds.mint[wi], comb_hold, np.flatnonzero(known))
+    r_raw = ret[tr]; r = np.clip(r_raw[np.isfinite(r_raw)], -1.0, S.RANDOM_REMOVAL_CAP)
     comb = {"trades": int(len(r)), "mean": float(np.mean(r)) if len(r) else None, "total": float(np.sum(r)) if len(r) else 0.0, "per_strategy": per}
     ci = wi[settled]
     di = ci if len(ci) <= F.DIAG_ROWS else np.sort(np.random.default_rng(seed).choice(ci, F.DIAG_ROWS, replace=False))
-    t_sc = teacher.targets(ds.X[di], ds.ts[di])[0][:, 0] if len(di) else None
+    t_sc = teacher.targets(ds.X[di], ds.ts[di])[0] if len(di) else None
     if t_sc is not None:
-        ok_t = np.isfinite(t_sc); di, t_sc = di[ok_t], t_sc[ok_t]
+        ok_t = np.isfinite(t_sc).any(1); di, t_sc = di[ok_t], t_sc[ok_t]
     diag = F.diagnose(fly, ds.X[di], t_sc) if len(di) else {"mbon_share": 0.0, "mbon_saturated": 1.0, "kc_active": 0.0, "rows": 0}
     ok, why = F.gate_check(diag)
     info = {"S": str(Sday), "train_through": str(train_end - timedelta(days=1)), "calibration_days": [str(Sday - timedelta(days=CALIB_DAYS)), str(Sday - timedelta(days=1))],
@@ -258,7 +287,7 @@ def main(days: int | None = None, epochs: int | None = None, stop_event: threadi
     prog.set_stop_event(stop_event); prog.clear()
     prog.update("kalshi fly: building decision points", 0, 1, force=True)
     ds = KD.build(days=days); Sday = ds.days[-1] + timedelta(days=1)
-    teacher, note, taught_by = deployed_teacher(ds, ds.day < Sday - timedelta(days=CALIB_DAYS + PURGE_DAYS))
+    teacher, note, taught_by = deployed_teacher(ds, ds.day < Sday - timedelta(days=CALIB_DAYS + PURGE_DAYS), calib_start=Sday - timedelta(days=CALIB_DAYS))
     log.info("kalshi fly bootstrap teacher: %s", note)
     fly, info = bootstrap(ds, Sday, epochs=F.EPOCHS if epochs is None else epochs, stop=stop_event, teacher=teacher, teacher_note=note)
     if fly is None:

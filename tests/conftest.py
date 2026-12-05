@@ -13,6 +13,7 @@ for _name in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "KALSHI_LIVE_ENABLED", "LIVE_WI
 os.environ["RH_CAPITAL_ETH"] = ""      # empty = the code's pinned default, not the operator's wallet balance (load_dotenv never overrides)
 os.environ["KELLY_FRACTION"] = ""      # and the code's default stake, not the operator's
 os.environ["RH_KELLY_FRACTION"] = ""   # (Robinhood Chain's too)
+os.environ["STRATEGIES_OFF"] = ""      # every strategy on, whatever the operator has switched off
 
 import pytest  # noqa: E402
 

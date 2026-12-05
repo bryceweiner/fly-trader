@@ -4,8 +4,8 @@ Certainty is measured, not assumed. During training the backtest's out-of-sample
 score cleared the buy line (``build_table``: equal-count bands of ``score − threshold``). For each band the growth-optimal
 (Kelly) fraction is found on the band's actual net returns — the bet f that maximises the average of log(1 + f·r), so the
 rare −100 % rugs count in full; a band with no edge gets 0. Live (``size_position``): the current score's band →
-``KELLY_FRACTION`` (Robinhood Chain: ``RH_KELLY_FRACTION``) of that fraction of the deployable bankroll (wealth at cost minus the gas reserve); ``flat`` (the
-fly, ``config.FLY_SIZING``): ``MAX_POSITION_FRACTION`` of it on every buy that cleared the line, no bands. Either way
+the chain's Kelly fraction (``MarketSpec.kelly_fraction``: ``KELLY_FRACTION``, Robinhood Chain ``RH_KELLY_FRACTION``) of
+that fraction of the deployable bankroll (wealth at cost minus the gas reserve); ``flat`` (the fly, ``config.FLY_SIZING``): ``MAX_POSITION_FRACTION`` of it on every buy that cleared the line, no bands. Either way
 capped at ``MAX_POSITION_FRACTION`` of the deployable bankroll, the free cash above the reserve, and the label size
 (``market/exit_cost.label_size``: ``LABEL_SIZE_SOL`` or ``MAX_POOL_SHARE`` of the pool) -- the size every edge was
 measured at, so the book behaves the same with 5 SOL or 500: a bigger bankroll buys no bigger than the backtest did,
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .. import config
+from .. import config, markets
 from ..market.exit_cost import label_size
 
 N_BANDS = 4
@@ -75,7 +75,7 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
     the bankroll. ``stake_x``: a multiple of the stake, under the same caps. ``held_cost``: what the position this buy adds
     to already cost; the bankroll cap, the label size and the creator-heavy cap bound the position, so they shrink by it."""
     rh = market is not None and market.chain != "sol"; unit = market.unit if rh else "SOL"
-    kf = config.RH_KELLY_FRACTION if rh else config.KELLY_FRACTION
+    kf = (market or markets.SOL).kelly_fraction()       # the chain's own (fly_trader/markets: KELLY_FRACTION, RH_KELLY_FRACTION)
     reserve = market.gas_reserve() if rh else config.GAS_RESERVE_SOL; free = cash_sol - reserve
     min_pos = market.min_position() if rh else config.MIN_POSITION_SOL
     deployable = max(0.0, bankroll_sol - reserve)

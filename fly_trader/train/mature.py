@@ -60,8 +60,9 @@ log = logging.getLogger(__name__)
 MATURE_DIR = config.CORPUS_DIR / "mature"
 MATURE_FEAT_DIR = config.CORPUS_DIR / "features_mature"
 STALE_DIR = config.CORPUS_DIR / "_mature_stale"
-AGG_VERSION = 5          # 2: causal price band and per-minute dominant pool; 3: directly created (custom) PumpSwap pools excluded; 4: wallet flow columns (train/flow.py);
-                         # 5: pump.fun graduates whose mint lacks the "pump" suffix included (corpus_meta.pumpfun_graduates)
+AGG_VERSION = 6          # 2: causal price band and per-minute dominant pool; 3: directly created (custom) PumpSwap pools excluded; 4: wallet flow columns (train/flow.py);
+                         # 5: pump.fun graduates whose mint lacks the "pump" suffix included (corpus_meta.pumpfun_graduates);
+                         # 6: PumpSwap-only UNIVERSE_POOLS (parity with live FEED_POOLS) and causal per-minute pool_fee carry-forward
 KNOWN_REBUILD_FRAC, KNOWN_REBUILD_MIN = 0.01, 25     # a part is rebuilt once corpus_meta dates this many more of its mints
 MASKED = ["logsigners_15m", "logsigners_1h", "hawkes", "log_since_last", "vpin_15m"]
 EXTRA = ["traders_15m", "traders_1h", "n_trades_1m"] + FLOW_COLS + SKILL_COLS + MARKET_COLS
@@ -361,8 +362,11 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
         hist_ts, hist_n, hist_tr = [], [], []
         fw = FlowWindow(); wcols = [x[c].to_numpy() if c in x else np.zeros(len(x)) for c in ("n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol")]
         skb = x["skill_buy"].to_numpy() if "skill_buy" in x else np.full(len(x), None, dtype=object)
+        fees = x["fee_rate"].to_numpy(dtype=float) if "fee_rate" in x else None
         for i in range(len(ts_s)):
             t_end = float(ts_s[i]) + 60.0; price = float(c[i]); resq = float(rq[i]) if np.isfinite(rq[i]) and rq[i] > 0 else None
+            if fees is not None and np.isfinite(fees[i]) and fees[i] > 0:
+                tm.pool_fee = float(fees[i])            # causal per-minute hook/pool fee carry-forward (matches live minute_engine)
             if bs[i] > 0:
                 st.append(t_end - 2e-3, price, float(bs[i]), True, None, resq)
             if ss[i] > 0 or bs[i] <= 0:

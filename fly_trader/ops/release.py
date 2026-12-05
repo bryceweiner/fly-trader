@@ -19,7 +19,7 @@ import shutil
 import time
 from pathlib import Path
 
-from .. import config
+from .. import config, markets
 from ..db.apilog import record_event
 from ..db.connection import transaction
 
@@ -41,6 +41,23 @@ def _sha256(p: Path) -> str:
 def _set(conn, key: str, value) -> None:
     conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                  (key, json.dumps(value, default=str)))
+
+
+def apply_pins(conn, seed: dict, ids: dict) -> None:
+    """A release's selector pins (``ids``: snapshot sha256 -> this install's id): the shared pin (``pinned_selector_sha256``:
+    what an install on older code trades on both chains), and each chain's own (``pinned_selector_by_chain``; each chain
+    its own selector, 2026-11-28). A chain the release does not name loses any pin of its own and follows the shared one."""
+    from ..agent.selector_session import pin_key
+    why = {"why": f"release {seed.get('seq')}", "pinned_at": time.strftime("%Y-%m-%d")}
+    pin = seed.get("pinned_selector_sha256")
+    if pin:
+        _set(conn, pin_key(None), {"id": ids[pin], **why})
+    by_chain = seed.get("pinned_selector_by_chain") or {}
+    for c in markets.MARKETS:
+        if by_chain.get(c):
+            _set(conn, pin_key(c), {"id": ids[by_chain[c]], **why})
+        else:
+            conn.execute("DELETE FROM ui_settings WHERE key = %s", (pin_key(c),))
 
 
 def remap_teacher(note: dict, new_ids: dict[int, int]) -> dict | None:
@@ -124,9 +141,7 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
             if fixed is not None:
                 conn.execute("UPDATE brain_snapshots SET note = %s WHERE id = %s", (json.dumps(fixed, default=str), ids[snap["sha256"]]))
         _set(conn, "fly_replay", v)
-        pin = seed.get("pinned_selector_sha256")
-        if pin:
-            _set(conn, "pinned_selector_snapshot", {"id": ids[pin], "why": f"release {seed.get('seq')}", "pinned_at": time.strftime("%Y-%m-%d")})
+        apply_pins(conn, seed, ids)
         if bootstrap and seed.get("autostart"):
             conn.execute("INSERT INTO ui_settings (key, value) VALUES ('autostart', %s) ON CONFLICT (key) DO NOTHING", (json.dumps(seed["autostart"]),))
         for a in seed.get("rh_assets") or []:          # Robinhood Chain reference rows (tools/make_seed.py); an existing row is kept

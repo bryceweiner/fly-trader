@@ -19,6 +19,7 @@ from __future__ import annotations
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
 
+from .. import config
 from ..train import strategies as S
 from ..train.scaling import RobustScaler
 from .decisions import X_COLS, maker_fee_cents, maker_rest
@@ -70,6 +71,12 @@ def label(ds, H):
 
 
 def hold_s(ds, H):
+    """Per-row lockup duration (seconds): taker and filled maker orders hold to settlement (``ds.hold_s``); unfilled
+    maker orders lock the market for the resting order's TTL (capped by time-to-settlement, at least 60 s)."""
+    if H == "maker" and "maker" in ds.fwd_h:
+        ttl = float(config.KALSHI_MAKER_TTL_H) * 3600.0
+        filled = np.isfinite(ds.fwd_h["maker"])
+        return np.where(filled, ds.hold_s, np.clip(np.minimum(ds.hold_s, ttl), 60.0, None))
     return ds.hold_s
 
 
@@ -84,10 +91,12 @@ def effective(X: np.ndarray, cols: list[str], H) -> np.ndarray:
 
 
 def oos(ds, rows: np.ndarray, y: np.ndarray, ci: np.ndarray, H, stop, label_: str) -> np.ndarray:
-    """Walk-forward P(side pays) on ``rows`` (NaN elsewhere) minus the arm's effective price: the edge per dollar of payout."""
+    """Walk-forward P(side pays | filled) trained on finite-label rows (preserving adverse-selection calibration on
+    maker fills) and predicted on ALL candidate ``rows`` (including unfilled maker quotes so resting-order lockups
+    apply honestly during walk-forward selection and evaluation), minus the arm's effective price."""
     fin = rows & np.isfinite(y)
-    p = S.wf_classify(ds, fin, lambda idx: ds.X[np.ix_(idx, ci)], ds.outcome.astype(np.int8), 2, stop)[:, 1]
-    return np.where(fin & np.isfinite(p), p - effective(ds.X, ds.cols, H) / 100.0, np.nan).astype(np.float32)
+    p = S.wf_classify(ds, rows, lambda idx: ds.X[np.ix_(idx, ci)], ds.outcome.astype(np.int8), 2, stop, train_mask=fin)[:, 1]
+    return np.where(rows & np.isfinite(p), p - effective(ds.X, ds.cols, H) / 100.0, np.nan).astype(np.float32)
 
 
 def fit_final(ds, rows: np.ndarray, ci: np.ndarray, H):

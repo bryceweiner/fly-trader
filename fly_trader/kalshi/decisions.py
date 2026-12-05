@@ -1,7 +1,8 @@
 """Decision points for the Kalshi selector and fly: one row per (market, minute, side) of the feature parts
 (kalshi/mature.py), with the settlement labels both arms trade on.
 
-Reuses ``train.decisions.DecisionSet`` unchanged: ``mint`` = ``"<ticker>:<side>"``, ``ts`` = minute start, ``day`` =
+Reuses ``train.decisions.DecisionSet`` unchanged: ``mint`` = integer ticker id (preventing simultaneous YES and NO
+positions on the same binary market), ``ts`` = minute start, ``day`` =
 the minute's date, and — because every position is held to settlement — a per-row hold ``hold_s`` = settlement − ts
 (``taken_idx`` / ``evaluate`` already take per-row holds). Labels, per dollar staked at the fee-inclusive price:
 - ``fwd_pess`` (taker): ``(100·y − eff) / eff`` with ``eff = effective_price_cents(side ask)`` and ``y`` the settlement
@@ -70,7 +71,7 @@ def eligible_mask(X: np.ndarray, cols: list[str], to_close_s: np.ndarray) -> np.
             & (to_close_s >= config.KALSHI_MIN_MINUTES_TO_CLOSE * 60.0) & (to_close_s <= config.KALSHI_MAX_DAYS_TO_CLOSE * 86400.0))
 
 
-def build(days: int | None = None, feature_dir=None, label_thr: float = 0.0) -> DecisionSet:
+def build(days: int | None = None, feature_dir=None, label_thr: float = 0.0, check_version: bool = True) -> DecisionSet:
     """The decision rows of the most recent ``days`` feature days (all of them when None). Each part is reduced to its
     eligible rows as it is read — float32 inputs, labels, integer market ids — so the whole corpus (tens of millions of
     rows) fits: reading every part into one pandas frame with its string columns peaked near three times the final size."""
@@ -81,9 +82,10 @@ def build(days: int | None = None, feature_dir=None, label_thr: float = 0.0) -> 
     files = [f for d in dirs for f in sorted(glob.glob(str(root / d.split("/")[-1] / "part-*.parquet")))]
     if not files:
         raise RuntimeError("no Kalshi feature parts; run kalshi-build")
-    stale = [f for f in files if not part_current(f)]
-    if stale:
-        raise RuntimeError(f"{len(stale)} Kalshi feature part(s) from another version (e.g. {stale[0]}); run kalshi-build")
+    if check_version:
+        stale = [f for f in files if not part_current(f)]
+        if stale:
+            raise RuntimeError(f"{len(stale)} Kalshi feature part(s) from another version (e.g. {stale[0]}); run kalshi-build")
     need = list(dict.fromkeys([*X_COLS, "ticker", "side", "ts", "category", "close_ts", "end_ts", "settled_ts", "result", "fill_ask_low", "fill_sold_low"]))
     tick_id: dict[str, int] = {}; tick_names: list[str] = []; cat_id: dict[str, int] = {}; cat_names: list[str] = []
     acc: dict[str, list] = {k: [] for k in ("X", "ts", "settled", "y", "fwd", "fwd_pess", "maker", "tick", "side", "cat", "ord")}
@@ -133,7 +135,7 @@ def build(days: int | None = None, feature_dir=None, label_thr: float = 0.0) -> 
         cat_names[v] = k_
     day_objs = {o: date.fromordinal(int(o)) for o in np.unique(ords)}
     day_arr = np.array([day_objs[o] for o in sorted(day_objs)], dtype=object)[np.searchsorted(np.array(sorted(day_objs)), ords)]
-    ds = DecisionSet(X=X, y=(fwd_pess > label_thr).astype(np.int8), fwd=fwd, fwd_pess=fwd_pess, day=day_arr, ts=ts, mint=tick * 2 + side.astype(np.int64),
+    ds = DecisionSet(X=X, y=(fwd_pess > label_thr).astype(np.int8), fwd=fwd, fwd_pess=fwd_pess, day=day_arr, ts=ts, mint=tick.astype(np.int64),
                      cols=list(X_COLS), horizon_s=float(np.median(settled - ts)), fwd_h={"maker": maker})
     ds._day_ord = ords
     ds.train_max_rows = int(config.KALSHI_TRAIN_MAX_ROWS) or None   # training rows per fit: a random subset (train/strategies.cap_rows)

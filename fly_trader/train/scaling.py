@@ -35,7 +35,9 @@ class RobustScaler:
     def transform_into(self, Z: np.ndarray) -> np.ndarray:
         """Scale ``Z`` in place and return it. Only for an array the caller owns — a block copy from fancy indexing, never
         a view of the corpus, which this would corrupt."""
-        Z -= self.center; Z /= self.scale; np.arcsinh(Z, out=Z)
+        Z -= self.center; Z /= self.scale
+        np.nan_to_num(Z, copy=False, nan=0.0, posinf=1e30, neginf=-1e30)
+        np.arcsinh(Z, out=Z)
         return Z
 
     def state(self) -> dict:

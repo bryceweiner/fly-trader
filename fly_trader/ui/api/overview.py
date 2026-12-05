@@ -38,15 +38,17 @@ def narrative(s: dict) -> str:
                      f"model is (up to {config.MAX_POSITION_FRACTION:.0%} of the bankroll, never the {mk.gas_reserve():g} {u} gas reserve) — "
                      f"and sells it **{run.get('horizon_min') or meta.get('horizon_min') or 30} minutes** later. {money}")
         lines.append(backtest_line(meta))
-        if pinned_snapshot() == m["id"]:
-            lines[-1] += " **It trades because you pinned it** (Model page); unpin it to let a current model take over."
+        if pinned_snapshot(mk.chain) == m["id"]:
+            lines[-1] += (" **It trades because you pinned it** (`fly-trader pin-selector`); unpin it to let a current model take over"
+                          + (f" on {mk.name}." if rh else "."))
     fly = s["fly"]
     if fly.get("stage") and fly.get("stage") != "not trading":
         if s["live_money"]:
             seat = ("holds the seat and trades the bot wallet live" if s["handover"] else
                     "trades the bot wallet live: it buys what the selector buys and sizes it the same, unless its learning vetoes the row")
             lines.append(f"**The plastic fly** {seat}; its paper book is the mirror. It learns every minute from each scored token's realized return, "
-                         "two hours later" + ("." if s["handover"] else ", and still races the selector for the seat."))
+                         "two hours later" + (". The selector keeps racing it on paper and takes the seat back if it makes more." if s["handover"]
+                                                else ", and still races the selector for the seat."))
         else:
             lines.append("**The plastic fly** " + ("holds the seat" if s["handover"] else "races the selector on its own paper book")
                          + f": it buys at a predicted {pct(fly.get('line'), 1)} and learns every minute from each scored token's realized return, two hours later.")
@@ -129,33 +131,58 @@ def minute(params: dict) -> dict:
 
 @topic("overview.race", every=30)
 def race(params: dict) -> dict:
-    """The race: the selector's and the fly's 14-day realized P&L, the handover rule or the handover, and wealth by book."""
+    """The race: both paper books (and the wallet) over the same window, the seat review's (agent/fly_session._handover_check):
+    the last ``HANDOVER_DAYS``, from the race's start and from the first review, when a selector book retired by the old
+    one-way handover traded again. Until 2026-11-24 the card set the selector book's 14 days, frozen at the handover,
+    beside the fly's 14 live ones ("the fly is losing, the selector isn't"). Each book: realized P&L, trades and return per
+    unit staked, the figure the review compares (each book sizes from its own paper wealth)."""
+    from ...agent import handover
     mk = market_param(params); s = system_state(mk); ho = s["handover"]; fly = s["fly"]; u = mk.unit; books = list(mk.books)
     rows = marks(books, days=30)
     if not rows and not _fly_running(fly):
         return {"hidden": True, "unit": u}
-    since = datetime.now(timezone.utc) - timedelta(days=14)
-    pnl = {r["book"]: r for r in q("SELECT book, COALESCE(sum(realized_sol), 0) AS pnl, count(*) AS n FROM positions WHERE book = ANY(%s) "
-                                   "AND status = 'closed' AND closed_at >= %s GROUP BY book", (books, since))}
-    dates = [(since + timedelta(days=i)).date() for i in range(15)]; daily = {b: [0.0] * 15 for b in books}      # each day's realized P&L (bar sparks)
-    for r in q("SELECT book, (closed_at AT TIME ZONE 'UTC')::date AS d, sum(realized_sol) AS pnl FROM positions WHERE book = ANY(%s) AND status = 'closed' "
-               "AND closed_at >= %s GROUP BY 1, 2", (books, since)):
-        if r["d"] in dates:
-            daily[r["book"]][dates.index(r["d"])] = float(r["pnl"] or 0)
+    now = datetime.now(timezone.utc); days = config.HANDOVER_DAYS
     rs = fly.get("race_started_at")                          # the fly's own race clock (a paper reset does not restart the race)
     start = datetime.fromtimestamp(float(rs), timezone.utc) if rs else (q1("SELECT min(ts) AS t FROM wealth_marks WHERE book = %s", (mk.fly_book,)) or {}).get("t")
+    with transaction() as conn:
+        review = handover.last_review(conn, mk.chain)
+    since = now - timedelta(days=days) if days > 0 else (start or now - timedelta(days=14))
+    if start is not None:
+        since = max(since, start)
+    if review and review.get("window_from"):
+        since = max(since, datetime.fromtimestamp(float(review["window_from"]), timezone.utc))
+    pnl = {r["book"]: r for r in q("SELECT book, COALESCE(sum(realized_sol), 0) AS pnl, COALESCE(sum(cost_sol), 0) AS cost, count(*) AS n FROM positions "
+                                   "WHERE book = ANY(%s) AND status = 'closed' AND closed_at >= %s AND cost_sol > 0 AND COALESCE(forced_exit_kind, '') <> 'aborted' "
+                                   "GROUP BY book", (books, since))}
+    n_days = max(1, min(15, int((now - since).total_seconds() // 86400) + 1))
+    dates = [(now - timedelta(days=n_days - 1 - i)).date() for i in range(n_days)]; daily = {b: [0.0] * n_days for b in books}   # each day's realized P&L (bar sparks)
+    for r in q("SELECT book, (closed_at AT TIME ZONE 'UTC')::date AS d, sum(realized_sol) AS pnl FROM positions WHERE book = ANY(%s) AND status = 'closed' "
+               "AND closed_at >= %s AND COALESCE(forced_exit_kind, '') <> 'aborted' GROUP BY 1, 2", (books, since)):
+        if r["d"] in dates:
+            daily[r["book"]][dates.index(r["d"])] = float(r["pnl"] or 0)
+    span = f"{days} days" if days > 0 and since <= now - timedelta(days=days) + timedelta(minutes=5) else "since"     # the page adds the start in local time
     success = caption = None
-    if ho:
+    lead = "the fly" if ho else "the selector"
+    if review and review.get("lead"):
+        fr, sr = review.get("fly_return"), review.get("selector_return")
+        tally = (f": the fly {100 * float(fr):+.2f} % per {u} staked vs the selector's {100 * float(sr):+.2f} %" if fr is not None and sr is not None else "")
+        caption = (f"{lead[0].upper() + lead[1:]} leads, re-checked every {config.SEAT_REVIEW_HOURS:g} h on return per {u} staked over the window "
+                   f"(last check {ago(review.get('at_iso'))}{tally}). Both paper books trade throughout; the wallet trades the leader's decisions.")
+    elif ho:
         success = (f"The fly took the selector's seat {ago(ho.get('at'))}: {float(ho.get('fly_pnl_sol') or 0):+.4g} {u} vs {float(ho.get('selector_pnl_sol') or 0):+.4g} {u} "
                    f"over {ho.get('days')} days. " + ("It trades the bot wallet; its paper book is the mirror." if s["live_money"]
                                                       else f"Live trading waits for {'RH_LIVE_ENABLED' if mk.chain != 'sol' else 'LIVE_ENABLED'}=1, the live prerequisites and a funded wallet."))
     else:
-        days = (datetime.now(timezone.utc) - start).total_seconds() / 86400 if start else 0.0
-        caption = ("The fly takes the seat when its realized P&L over the last 14 days is at least the selector's, with at least 30 trades"
-                   + (f" · racing for {days:.1f} days." if start else " · the race starts when the fly first trades."))
-    titles = ((mk.selector_book, "Selector · 14 days"), (mk.fly_book, "Fly · 14 days")) + (((mk.live_book, "Live · 14 days"),) if ho or s["live_money"] else ())
-    return {"hidden": False, "unit": u, "handover": bool(ho), "success": success, "caption": caption,
-            "metrics": [{"book": b, "title": t, "pnl": (pnl.get(b) or {}).get("pnl"), "n": int((pnl.get(b) or {}).get("n") or 0), "daily": daily[b]} for b, t in titles],
+        raced = (now - start).total_seconds() / 86400 if start else 0.0
+        caption = (f"The fly takes the lead when it returns more per {u} staked than the selector over the last {days} days, with at least "
+                   f"{config.HANDOVER_MIN_TRADES} trades" + (f" · racing for {raced:.1f} days." if start else " · the race starts when the fly first trades."))
+    titles = ((mk.selector_book, f"Selector · {span}"), (mk.fly_book, f"Fly · {span}")) + (((mk.live_book, f"Live · {span}"),) if ho or s["live_money"] else ())
+    def ret(b):
+        r = pnl.get(b) or {}
+        return float(r["pnl"]) / float(r["cost"]) if r and float(r.get("cost") or 0) > 0 else None
+    return {"hidden": False, "unit": u, "handover": bool(ho), "success": success, "caption": caption, "since": since.isoformat(),
+            "metrics": [{"book": b, "title": t, "pnl": (pnl.get(b) or {}).get("pnl"), "n": int((pnl.get(b) or {}).get("n") or 0), "ret": ret(b), "daily": daily[b]}
+                        for b, t in titles],
             "days": dates,
             "series": _series(rows, books)}
 
@@ -223,7 +250,7 @@ def rising(params: dict) -> dict:
     """The paper test on Solana: the test book against the selector's since it started, its doubled trades and the rest,
     the market's breadth now and the go-live."""
     mk = market_param(params); observer = isinstance(runtime.sup(), runtime.Observer)
-    if mk.chain != "sol":
+    if not mk.has("rising_clean"):
         return {"hidden": True}
     t, _ = setting(rising_clean.KEY)
     if not t:

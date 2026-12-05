@@ -271,9 +271,8 @@ def _cmd_kalshi_fly_replay(args):
     from .kalshi import fly_replay
     from .logging_setup import setup
     setup("kalshi_train"); _use_device(args)
-    out = fly_replay.main(days=args.days, start_day=args.start_day if args.start_day is not None else fly_replay.DEFAULT_START,
-                          only_chains=tuple(args.chains.split(",")) if args.chains else None)
-    print(json.dumps({k: out.get(k) for k in ("S", "passed", "reason", "alpha", "half_life_days", "evaluation", "random", "frozen", "plastic_beats_frozen")}, indent=1, default=str))
+    out = fly_replay.main(days=args.days, start_day=args.start_day)
+    print(json.dumps({k: out.get(k) for k in ("S", "passed", "reason", "alpha", "half_life_days", "evaluation", "random", "frozen", "plastic_beats_frozen", "fallback_to_frozen")}, indent=1, default=str))
 
 
 def _cmd_kalshi_train(args):
@@ -434,6 +433,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("close-empty-atas").set_defaults(fn=_cmd_close_atas)
     ar = sub.add_parser("apply-release", help="install a verified release's models (the bootstrap calls this)")
     ar.add_argument("dir"); ar.add_argument("--bootstrap", action="store_true"); ar.set_defaults(fn=_cmd_apply_release)
+    ps = sub.add_parser("pin-selector", help="pin the selector one chain trades (or both): ID, none (that chain follows its newest deployable selector) or clear (drop that chain's own pin); no argument shows them")
+    ps.add_argument("what", nargs="?", default=None); ps.add_argument("--chain", choices=["sol", "rh"], default=None, help="one chain (default: the pin both share)")
+    ps.set_defaults(fn=_cmd_pin_selector)
     sub.add_parser("health", help="exit 0 when the database answers and workers run (container HEALTHCHECK)").set_defaults(fn=_cmd_health)
     sub.add_parser("ready-for-restart", help="exit 0 when no order is in flight").set_defaults(fn=_cmd_ready)
     mc = sub.add_parser("models", help="convert: rewrite this machine's own .joblib selectors as .skops (pickles can run code)")
@@ -472,6 +474,40 @@ def build_parser() -> argparse.ArgumentParser:
     kr = sub.add_parser("kalshi-reset-circuit"); kr.add_argument("--kill", action="store_true"); kr.set_defaults(fn=_cmd_kalshi_reset_circuit)
     return p
 
+
+
+def _cmd_pin_selector(args) -> None:
+    """Each chain trades its own selector (agent/selector_session.deployed): its pin, else its newest deployable one. A model
+    the console's engines run is switched within 10 minutes, mid-minute (agent/minute_engine MODEL_CHECK_S), no restart."""
+    import json as _json
+    import time as _time
+    from .agent.selector_session import chain_deployable, chain_pin, deployed, pin_key
+    from .db.connection import transaction
+    from .train import selector as sel
+    key = pin_key(args.chain)
+    with transaction() as conn:
+        if args.what is not None:
+            w = args.what.strip().lower()
+            if w == "clear":
+                if args.chain is None:
+                    raise SystemExit("clear drops one chain's own pin: name it with --chain (none unpins the shared pin)")
+                conn.execute("DELETE FROM ui_settings WHERE key = %s", (key,))
+            else:
+                sid = None if w == "none" else int(w)
+                if sid is not None:
+                    m = sel.load_snapshot(sid)
+                    if m is None:
+                        raise SystemExit(f"no selector snapshot #{sid} with its file on this machine")
+                    for c in ([args.chain] if args.chain else ["sol", "rh"]):
+                        ok, why = chain_deployable(m, c, pinned=True)
+                        if not ok:
+                            print(f"warning: #{sid} may not trade {c} ({why}); that chain's book will refuse it")
+                val = {"id": sid, "why": "operator (fly-trader pin-selector)", "pinned_at": _time.strftime("%Y-%m-%d %H:%M")}
+                conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                             (key, _json.dumps(val)))
+        for c in ("sol", "rh"):
+            r = deployed(conn, c); pin = chain_pin(conn, c)
+            print(f"{c}: trades #{r['id'] if r else '—'}" + (f" (pinned)" if pin is not None else " (its newest deployable selector)"))
 
 
 def _cmd_apply_release(args) -> None:

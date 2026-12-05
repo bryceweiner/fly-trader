@@ -64,10 +64,10 @@ def _rh_version() -> dict:
     from .. import config
     from ..rh.wallet_skill import skill_version as rh_skill
     return {"chains": "sol+rh-1", "rh_skill": rh_skill(),
-            "rh_costs": f"pons-kyber-1:{config.RH_ETH_PER_SOL:g}:{config.RH_LABEL_SIZE_ETH:g}:{config.RH_TX_FEE_ETH:g}:{config.RH_HOOK_FEE:g}"}
+            "rh_costs": f"pons-kyber-2:{config.RH_ETH_PER_SOL:g}:{config.RH_LABEL_SIZE_ETH:g}:{config.RH_TX_FEE_ETH:g}:{config.RH_HOOK_FEE:g}:{config.RH_HOP_FEE:g}:{config.RH_TX_FEE_MULTIHOP_ETH:g}"}
 
 
-DATA_VERSION = {"features": FEATURE_VERSION, "costs": "real-fees-sized-1", "selector": "multi-1",
+DATA_VERSION = {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "multi-2", "units": "sol-equiv-1",
                 "cols": hashlib.sha1(",".join(X_COLS).encode()).hexdigest()[:8], "skill": _skill_version(), "meta": "rug-1", **_rh_version()}
 WARMUP_DAYS, BLOCK_DAYS = 21, 7      # walk-forward: the first 21 days only train; every later day is tested, refit every 7 days
 MIN_AGE_H = 6.0                      # trade only tokens at least this long past graduation (unknown age = graduated before the archive); fitted, see decisions.HOLD_MIN
@@ -99,10 +99,11 @@ def creator_heavy(dev_share) -> bool:
 
 
 def in_universe(X: np.ndarray, cols: list[str]) -> np.ndarray:
-    """Rows the models may trade: age unknown (graduated before the archive) or at least ``MIN_AGE_H`` hours old; never
-    a serial rugger's coin, nor one whose creator owned more than ``CREATOR_HEAVY_SHARE`` of the supply -- its launch buy
-    (dev_share), or its holding at graduation with the launch block's wallets (dev_hold_share + bundle_share) -- nor one
-    whose launch (meta_known) or curve (curve_known) is unknown. Inputs a caller's columns lack leave their rule out."""
+    """Rows the models may trade: at least ``MIN_AGE_H`` hours past graduation (or unknown age when launch/curve metadata
+    are still known); never a serial rugger's coin, never one whose creator owned more than ``CREATOR_HEAVY_SHARE`` of
+    the supply (dev_share or dev_hold_share + bundle_share), and never one missing launch (meta_known) or curve
+    (curve_known) facts (so pre-archive coins lacking launch/curve facts are excluded). Inputs a caller's columns lack
+    leave their rule out."""
     X = np.atleast_2d(X); c = {n: i for i, n in enumerate(cols)}
     known = X[:, c["age_known"]] != 0; age = np.expm1(X[:, c["log_age_h"]])
     ok = ~known | (age >= MIN_AGE_H)
@@ -138,6 +139,108 @@ def is_current(meta: dict | None) -> bool:
 def is_deployable(meta: dict | None) -> bool:
     """Trained on the current definitions AND its evaluation half made money after costs and beat random picks."""
     return is_current(meta) and bool(meta.get("deployable"))
+
+
+CHAIN_PIN_MIN_TRADES = 15    # explicit operator pin still requires positive chain holdout beating random over >= 15 trades
+
+
+def chain_verdict(meta: dict | None, chain: str, *, pinned: bool = False) -> tuple[bool, str]:
+    """Whether a selector's holdout lets it trade ``chain``: every chain with markets.RULES 'chain_verdict' (both Solana
+    and Robinhood Chain) must show a positive holdout edge beating random on its own rows (score_holdout_by_chain).
+    An explicit operator pin (``pinned=True``) lowers only the trade-count floor from 30 to ``CHAIN_PIN_MIN_TRADES``;
+    a losing or untested chain is still refused."""
+    from .. import markets
+    if not markets.for_chain(chain).has("chain_verdict"):
+        return True, "ok"
+    chains = (meta or {}).get("chains") or {}
+    c = chains.get(chain)
+    if not c:
+        return False, f"the selector was not judged on {chain} rows"
+    dep = c.get("deployable")
+    if dep is None and chain == "sol":
+        dep = bool((meta or {}).get("deployable"))
+    if not dep and pinned:
+        n = int(c.get("n") or 0); m = c.get("mean"); rm = c.get("random_mean")
+        dep = bool(n >= CHAIN_PIN_MIN_TRADES and m is not None and m > 0 and (rm is None or m > rm))
+    return bool(dep), f"{chain} holdout: {c.get('n', 0)} trades, mean {(c.get('mean') or 0) * 100:+.2f}% (random {(c.get('random_mean') or 0) * 100:+.2f}%)"
+
+
+def chain_ok(meta: dict | None, chain: str) -> tuple[bool, str]:
+    """Whether a selector goes to work on ``chain`` without a pin: its ``chain_verdict``, and, where training compared it
+    with the selector that chain traded then (``versus_deployed``), only if it made more on that chain's holdout rows.
+    Each chain its own selector (Bryce, 2026-11-28): over 11-09..11-26 one model made −5.9 % a trade on Solana and
+    +12.9 % on Robinhood Chain, and weekly refits halved the Solana loss but cut Robinhood Chain to +7.9 %
+    (data/scratch/gap_20261127). A model saved before the comparison existed has no record and passes on it."""
+    ok, why = chain_verdict(meta, chain)
+    if not ok:
+        return ok, why
+    vs = (((meta or {}).get("chains") or {}).get(chain) or {}).get("vs") or {}
+    if vs.get("wins") is False:
+        return False, vs.get("why") or f"it made less on {chain}'s holdout than the selector that traded {chain}"
+    return True, why
+
+
+def versus_deployed(ds: DecisionSet, by_chain: dict, days: list, blind_models: dict | None = None) -> None:
+    """Give each chain's holdout record (``by_chain[c]``, train/strategies.score_holdout_by_chain) a ``vs``: the selector
+    that chain trades now (agent/selector_session.deployed), scored on the same days and that chain's rows the same way,
+    and whether the new model made more there (``wins``: its flat-stake total above the incumbent's; a tie keeps the
+    incumbent). ``chain_ok`` then puts a refit to work only on the chains where it wins; the others keep their selector.
+    An incumbent fit on some of those days (a holdout is new to the refit, not always to an older model) is favoured by
+    them, never the refit. No incumbent, or one that cannot be scored on these inputs (it could not trade them either):
+    the refit wins by default."""
+    from ..agent.selector_session import deployed
+    from .decisions import day_ords
+    from .strategies import score_holdout
+    from datetime import date as _date
+    ch = ds.chains()
+    days = sorted(days)
+    for c, h in by_chain.items():
+        with transaction() as conn:
+            r = deployed(conn, c)
+        if r is None:
+            h["vs"] = {"id": None, "wins": True, "why": f"no selector traded {c} when this one was trained"}
+            continue
+        sid = int(r["id"])
+        inc_in_sample = False
+        try:
+            m = load_snapshot(sid)
+            blind_m = (getattr(m, "blind", None) or {})
+            through_s = str(getattr(m, "trained_through", "") or "")
+            use_days = list(days)
+            # Fair blind-vs-blind comparison: prefer the incumbent's holdout-blind refit when it ends strictly before
+            # the comparison window; otherwise if full-fit overlaps the holdout, compare on post-training days when
+            # available so an in-sample incumbent does not unfairly defeat an out-of-sample challenger.
+            if blind_m.get("models", {}).get("strategies") and blind_m.get("fit_through") and _date.fromisoformat(str(blind_m["fit_through"])) < use_days[0]:
+                st = blind_m["models"]
+            else:
+                st = getattr(m, "stack", None) or {}
+                if through_s:
+                    tr_d = _date.fromisoformat(through_s)
+                    if tr_d >= use_days[0]:
+                        oos_days = [d for d in use_days if d > tr_d]
+                        if len(oos_days) >= 3:
+                            use_days = oos_days
+                        else:
+                            inc_in_sample = True
+            if not st.get("strategies") or any(col not in ds.cols for v in st["strategies"].values() for col in v["cols"]):
+                raise ValueError("it has no strategy stack on these inputs")
+            want = [d.toordinal() for d in use_days]              # the comparison days' rows of this chain only
+            mask = (ch == c) & np.isin(day_ords(ds), want); have = set(int(o) for o in np.unique(day_ords(ds)[mask]))
+            cmp_days = [d for d in use_days if d.toordinal() in have]
+            inc = score_holdout(ds.subset(mask), st, cmp_days)
+            if use_days != days and blind_models is not None:
+                a = float(score_holdout(ds.subset(mask), blind_models, cmp_days).get("total") or 0.0)
+            else:
+                a = float(h.get("total") or 0.0)
+        except Exception as e:
+            h["vs"] = {"id": sid, "wins": True, "why": f"#{sid} could not be scored on these days ({e})"}
+            continue
+        b = float(inc.get("total") or 0.0)
+        span = "..".join(inc.get("days") or h.get("days") or ["?", "?"])
+        h["vs"] = {"id": sid, "trained_through": str(getattr(m, "trained_through", "") or ""), "n": int(inc.get("n") or 0), "mean": inc.get("mean"), "total": b,
+                   "wins": a > b, "incumbent_in_sample": inc_in_sample,
+                   "why": f"{c} holdout {span}: {a:+.2f} against #{sid}'s {b:+.2f} (clipped flat stakes)" + (" [incumbent in-sample]" if inc_in_sample else "")}
+        log.info("versus the selector %s trades: %s — %s", c, h["vs"]["why"], "it wins there" if a > b else f"#{sid} keeps {c}")
 
 
 def deploy_decision(p: dict, rb: dict) -> tuple[bool, str]:
@@ -187,12 +290,16 @@ class SelectorModel:
 
 
 def fit(ds: DecisionSet, train: np.ndarray, seed: int = 0) -> SelectorModel:
-    """Regression of the net return (pessimistic fill, paper costs, clipped to ±100 %) on every eligible training minute."""
-    idx = np.flatnonzero(train)
+    """Regression of the net return (pessimistic fill, paper costs, clipped to ±100 %) on in-universe training minutes."""
+    uni = in_universe(ds.X, ds.cols) if "age_known" in ds.cols and "log_age_h" in ds.cols else np.ones(len(ds.y), bool)
+    mask = np.asarray(train, bool) & uni
+    if not mask.any():
+        mask = np.asarray(train, bool)
+    idx = np.flatnonzero(mask)
     scaler = RobustScaler.fit(ds.X[idx], seed=seed)
     gbm = HistGradientBoostingRegressor(**GBM_PARAMS, random_state=seed)
     gbm.fit(scaler.transform(ds.X[idx]), np.clip(ds.fwd_pess[idx], -1.0, 1.0))
-    return SelectorModel(gbm=gbm, scaler=scaler, cols=list(ds.cols), threshold=MIN_EV, horizon_min=int(ds.horizon_s // 60), trained_through=str(max(ds.day[train])))
+    return SelectorModel(gbm=gbm, scaler=scaler, cols=list(ds.cols), threshold=MIN_EV, horizon_min=int(ds.horizon_s // 60), trained_through=str(max(ds.day[mask])))
 
 
 def ic(ds: DecisionSet, scores: np.ndarray, rows: np.ndarray, seed: int = 0) -> float | None:
@@ -298,14 +405,20 @@ def save(m: SelectorModel, run_id: str | None = None) -> tuple[Path, int]:
     return path, int(row["id"])
 
 
-def latest_current(conn) -> dict | None:
-    """The newest deployable selector snapshot (current definitions, profitable backtest), or None."""
+def latest_current(conn, chain: str | None = None) -> dict | None:
+    """The newest deployable selector snapshot (current definitions, profitable backtest), or None. ``chain``: the newest
+    that may also go to work on that chain (``chain_ok``), so each chain keeps its own selector until a refit wins there."""
     for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = 'selector' ORDER BY id DESC").fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
         except ValueError:
             continue
-        if is_deployable(meta) and Path(r["path"]).exists():
+        if chain is None:
+            ok = is_deployable(meta)
+        else:
+            c_dep = bool(((meta.get("chains") or {}).get(chain) or {}).get("deployable"))
+            ok = is_current(meta) and (is_deployable(meta) or c_dep) and chain_ok(meta, chain)[0]
+        if ok and Path(r["path"]).exists():
             return dict(r)
     return None
 
@@ -317,9 +430,9 @@ def load_snapshot(snapshot_id: int) -> SelectorModel | None:
     return model_io.load_selector(row["path"]) if row and Path(row["path"]).exists() else None
 
 
-def load_latest() -> SelectorModel | None:
+def load_latest(chain: str | None = None) -> SelectorModel | None:
     with transaction() as conn:
-        r = latest_current(conn)
+        r = latest_current(conn, chain)
     return model_io.load_selector(r["path"]) if r else None
 
 
@@ -343,7 +456,9 @@ def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threa
     # scored with models refit without the holdout: the deployed ones above have seen those days and would score themselves
     blind = strategies.final_models(ds, stack, exclude_days=stack.holdout_days) if stack.holdout_days else None
     holdout = strategies.score_holdout(ds, blind, stack.holdout_days) if blind is not None else {}
-    by_chain = strategies.score_holdout_by_chain(ds, blind, stack.holdout_days) if blind is not None and ds.chain is not None else {}
+    by_chain = strategies.score_holdout_by_chain(ds, blind, stack.holdout_days) if blind is not None else {}
+    if by_chain:                                         # each chain keeps its selector unless this one makes more there (chain_ok)
+        versus_deployed(ds, by_chain, sorted(stack.holdout_days), blind_models=blind)
     if holdout.get("n"):
         log.info("holdout %s..%s (no fit ever saw these days): %d trades, %s winners, PF %s, %s per trade vs random %s",
                  holdout["days"][0], holdout["days"][1], holdout["n"],

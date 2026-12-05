@@ -3,6 +3,78 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## 2026-12-05, release 24: Autonomous K=6 connectome fly, per-chain plasticity & selectors, and refreshed models
+
+### Upgrading
+
+- **Nothing to do on a Docker install:** its updater installs this release within the hour and applies the new models automatically.
+- **New models shipped:** selector `#1507` (deployed for both Solana and Robinhood Chain), autonomous `K=6` connectome fly `#1530` (`flynet-4-auton`), and the `2026-12-06.parquet` wallet-skill table.
+
+### Fly
+
+- **End-to-end autonomous connectome fly (`K=6` hops, `flynet-4-auton`).** Replaced the runtime selector-gate veto with an autonomous `FlyNet` (`K=6` sparse connectome message-passing hops + mushroom-body KC→MBON plasticity layer) trained directly from selector `#1507` targets with hard negatives, per-chain regime conditioning, and a true two-stage decision/ranking architecture.
+- **Isolated per-chain replay & plasticity with frozen fallback.** `fly-replay` evaluates Solana and Robinhood Chain on isolated replay state so one chain's updates never contaminate the other, and allows falling back to the frozen bootstrap weights per chain when frozen passes the holdout gate while online plasticity does not (`#1530`: Solana runs plastic `alpha=0.003, 30d` at `+14.23%` over 51 trades; Robinhood Chain runs frozen fallback at `+8.84%` over 138 trades).
+- **The live seat goes to whichever paper book did better, re-checked every 24 hours, and the selector book never
+  retires.** The fly leads while its book returned more per SOL staked than the selector's over the race window; the
+  selector takes the lead back whenever it did better; a tie (within 0.25 points) keeps whoever leads. Return per SOL
+  staked, not SOL made: each book sizes from its own paper wealth, so on the same picks the richer one makes more in a
+  rising market and loses more in a falling one. Replayed on 2026-11-11..24, SOL made would have moved the seat 3 times
+  in 13 days on ~0.002 SOL gaps; return per SOL staked once. Until now the handover was one way: once the fly took the seat,
+  the selector stopped buying, exited to flat and was dropped, so its P&L froze.
+  - **The window:** the last `HANDOVER_DAYS` (14; 0 = the whole race). The fly still needs that many days of racing
+    and `HANDOVER_MIN_TRADES` (30) closed trades in the window to take the lead; the selector needs neither to take it
+    back. `SEAT_REVIEW_HOURS` (24) sets the cadence. `HANDOVER_BEAT_SELECTOR=0` now only gives the fly ties: it no longer
+    hands the seat to a fly that trails.
+  - **A seat the one-way handover gave** keeps the fly in the lead at the first review, and the window starts then,
+    when the selector book trades again.
+  - **The console's Seat card** says the lead is re-checked every 24 h. The last review is in
+    `ui_settings['handover_review']` (`handover_rh_review` on Robinhood Chain).
+- **The selector's would-be trades keep their features after they resolve.** The fly scores every eligible coin each
+  minute and dropped each row's feature vector once its outcome was known, so no live pick could ever train or test a
+  bad-coin veto (0 of 5,739 resolved picks kept it, 2026-11-18). A row the selector would trade keeps its features and
+  outcome for a year (about 240 a day, about 26 MB a year); every other row loses them as before and goes after 35 days.
+
+### Both chains
+
+- **Each chain trades its own selector.** Over 11-09..11-26 the one selector both chains shared made −5.9 % a trade on
+  Solana and +12.9 % on Robinhood Chain, and weekly refits of it halved the Solana loss but cut Robinhood Chain to
+  +7.9 %. A chain now trades its own pin, else the newest selector that may go to work on that chain. The fly stays one
+  network for both chains, and each chain's fly follows that chain's selector. Until now the Robinhood Chain fly copied
+  the Solana gate.
+  - **A refit goes to work only on the chains where it wins.** Training scores the selector each chain trades on the
+    new model's holdout days, on that chain's rows. The new model goes to work on a chain only if it made more there
+    (flat stakes; a tie keeps the old one). The record is in the snapshot's note (`chains.<chain>.vs`). A model saved
+    before this has no record and passes, and a model fit on Solana rows alone never trades Robinhood Chain.
+  - **Pins per chain:** `fly-trader pin-selector ID --chain sol` pins one chain. `none` makes that chain follow its
+    newest deployable selector whatever the shared pin says, and `clear` drops that chain's own pin. With no `--chain`
+    the command sets the pin both chains share; with no argument it shows what each chain trades. A running console
+    switches within 10 minutes, mid-minute, with no restart.
+  - **Releases carry each chain's selector** (`pinned_selector_by_chain`) and pin each one. A release that names none
+    clears the chains' own pins, so the shared pin governs as before.
+  - **The console's Model page** has the chain picker and shows the picked chain's model at work.
+- **A strategy can be switched off without a retrain: `STRATEGIES_OFF`.** A comma list of strategy names; a bare name
+  is off on both chains, `rh:ev` or `sol:capitulation` on that chain only (empty, the default: every strategy on, as
+  before). A switched-off strategy's picks are not bought by the selector book, the fly's gate or the wallet, and are
+  recorded as "capitulation off by setting". The book trades as if the strategy were not in it: a coin another strategy
+  still on would buy, it buys (on #791's recent RH rows, `rh:capitulation` left 83 of its 96 buys to ev). The models,
+  the fly's scores, the selector's holdout and the record of what the model itself would buy (the fly's line budget,
+  the quiet-bar trigger) stay as fitted, so switching it back on changes nothing else. An entry that names no strategy
+  is ignored with a warning in the log.
+  - **A model's strategy the code no longer defines never trades,** with one warning per name. Before, the selector's
+    decision failed on such a model and the fly's triggers fired on every row for it.
+  - **Each strategy is defined in one place** (`train/strategies.REGISTRY`: its candidates, trigger variables, high
+    windows and holds); adding one is one entry and a retrain. Decisions are unchanged: #791's decisions on 5,645 live
+    feature rows of both chains are identical before and after.
+
+### Platform
+
+- **The stream relay can keep graduated coins' token transfers.** Split wallets gathering supply before a dump (7rTNgVdQ,
+  Saturween, 519AMD) never show in the swaps, and the relay dropped every transfer. With `RELAY_TRANSFERS_DIR` set it
+  writes each transfer of a coin it has seen trade on PumpSwap, whole, to a gzipped file per UTC day, on its own thread,
+  within a daily size cap and a free-disk floor, and deletes files after 14 days. Nothing more is forwarded: the clients'
+  stream is unchanged. `stream_relay/pull_transfers.sh` copies the files to `data/corpus/transfers/`. Off until the
+  setting is made on the relay server.
+
 ## 2026-11-18, release 23: A held coin the model picks again under its entry is bought once more, and a crash-sold coin waits an hour
 
 ### Upgrading
@@ -65,6 +137,13 @@ ships signed releases built from this development line.
 
 ### Console
 
+- **The race card compares both books over the same days.** It set the selector book's last 14 days, frozen at the
+  handover (+0.197 SOL, 16 trades, all on 11-11; empty on RH), beside the fly's 14 live ones (-0.414 SOL, 133 trades): "the
+  fly is losing, the selector isn't". It now reads the seat review's window (the last 14 days, from the race's start and
+  from the first review, when the selector book trades again), shows each book's return per SOL staked beside its P&L, and
+  says who leads, on what figures, and when the lead was last checked.
+- **The Model page shows Robinhood Chain's own bets.** Its sizing bands took Solana's Kelly fraction for both chains, so
+  since 2026-11-18 they showed RH betting half of what it does. Each band now shows the Solana and the RH bet.
 - **The model at work is the selector the fly buys on: #791, not "#154, switching to #791".** The Selector tile, the
   Overview's description, its open positions' hold and the Model page took the newest selector session marked running.
   After the handover the selector book has no session, and three that died unclosed were still marked running, the

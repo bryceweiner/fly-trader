@@ -121,6 +121,7 @@ class Connectome:
         self.spectral_radius_raw = float(z["spectral_radius_raw"])
         self.content_sha256 = str(z["content_sha256"])
         self.s = float(scale["s"]) if scale and "s" in scale else float(z["s0"])
+        self.s_km = float(scale["s_km"]) if scale and "s_km" in scale else None
         self.device = device if isinstance(device, torch.device) else resolve_device(device)
 
     @classmethod
@@ -151,6 +152,7 @@ class SubConnectome:
             self.pop_ranges[name] = (int(new_index[lo]), int(new_index[hi - 1]) + 1)
         self.device = c.device
         self.s = getattr(c, "s", None)
+        self.s_km = getattr(c, "s_km", None)
         self.spectral_radius_raw = getattr(c, "spectral_radius_raw", None)
         self.content_sha256 = getattr(c, "content_sha256", None)
         lost = [p for p in MB_POPS if p in c.pop_ranges and not bool(keep[c.pop_ranges[p][0]:c.pop_ranges[p][1]].all())]

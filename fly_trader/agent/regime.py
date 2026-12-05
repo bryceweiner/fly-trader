@@ -15,7 +15,8 @@ own trigger. With under ``MIN_LONG_D`` days of history, or a failed read, the ma
 Live money first (CLAUDE.md): the rate is read in the paper phase, at most every ``REFRESH_S`` (one indexed query, ~0.35 s),
 after the wallet's orders; ``MinuteEngine.eligible`` reads the cached flag.
 
-The take-profit its recent trades favour (Robinhood Chain): ``ExitChoice``, below.
+The take-profit its recent trades favour (Robinhood Chain): ``ExitChoice``, below. Which chain has which rule: markets.RULES
+('quiet_bar', 'take_profit_choice'; agent/minute_engine builds them).
 """
 from __future__ import annotations
 

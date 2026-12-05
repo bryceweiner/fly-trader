@@ -158,33 +158,6 @@ def test_a_tripped_kill_switch_liquidates_when_asked_and_only_then(db_conn, clea
     assert sells["LIVE_K2"].slippage_bps == config.SLIPPAGE_EXIT_BPS                                  # the scheduled exit went first; not re-submitted
 
 
-def test_the_handover_gate_reads_its_thresholds_from_config(db_conn, monkeypatch):
-    """HANDOVER_DAYS=0 counts the whole race (a zero-length window would count nothing), HANDOVER_MIN_TRADES is the trade
-    count, and HANDOVER_BEAT_SELECTOR=0 drops the race against the paper selector."""
-    from fly_trader.agent import fly_session, handover
-    now = datetime(2026, 9, 22, 12, 0, tzinfo=timezone.utc); race = now - timedelta(days=2)
-    from fly_trader import markets
-    stub = SimpleNamespace(race_started_at=race.timestamp(), boot_id=62, chain="sol", market=markets.SOL, BOOK="paper_fly")
-    with transaction() as conn:
-        conn.execute("DELETE FROM ui_settings WHERE key = %s", (handover.KEY,)); conn.execute("DELETE FROM positions WHERE mint LIKE 'HAND_%%'")
-        for i in range(20):
-            conn.execute("INSERT INTO positions (book, mint, qty, cost_sol, realized_sol, status, closed_at) VALUES (%s, %s, 0, 0.1, -0.01, 'closed', %s)",
-                         (fly_session.BOOK, f"HAND_{i}", race + timedelta(hours=i)))                   # 20 losing trades: no selector to beat
-        try:
-            monkeypatch.setattr(config, "HANDOVER_DAYS", 14); monkeypatch.setattr(config, "HANDOVER_MIN_TRADES", 20); monkeypatch.setattr(config, "HANDOVER_BEAT_SELECTOR", True)
-            fly_session.FlyBook._handover_check(stub, conn, now.timestamp())
-            assert handover.state(conn) is None                                                     # two days into a 14-day race
-            monkeypatch.setattr(config, "HANDOVER_DAYS", 0)
-            fly_session.FlyBook._handover_check(stub, conn, now.timestamp())
-            assert handover.state(conn) is None                                                     # loses to a flat selector
-            monkeypatch.setattr(config, "HANDOVER_BEAT_SELECTOR", False)
-            fly_session.FlyBook._handover_check(stub, conn, now.timestamp())
-            st = handover.state(conn)
-            assert st and st["fly_trades"] == 20 and st["days"] == 0 and st["beat_selector"] is False
-        finally:
-            conn.execute("DELETE FROM ui_settings WHERE key = %s", (handover.KEY,)); conn.execute("DELETE FROM positions WHERE mint LIKE 'HAND_%%'")
-
-
 def test_live_calibration_spends_the_teachers_trade_budget(monkeypatch):
     """Live, the match rule sizes each day's line to the trades the teacher would have taken over the same resolved rows;
     rows scored before the teacher's decision was recorded cannot count."""

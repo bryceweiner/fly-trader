@@ -35,8 +35,8 @@ def test_per_position_holds_and_filter_reasons(db_conn, monkeypatch):
         mints = ["SHORTpump", "LONGpump", "BLOCKpump"]
         st = paper_trading.trade_minute(_ctx(conn, m0, mints), book=BOOK, run_id=run, beat_no=1, broker=broker, kind="selector", mints=mints,
                                         infos=[_info(m) for m in mints], scores=np.array([0.05, 0.05, 0.05]), threshold=np.array([0.01, 0.01, 0.01]), table=None,
-                                        horizon_s=7200.0, holds=np.array([600.0, 14400.0, 600.0]), strategies=np.array(["capitulation", "breakout", "ev"], dtype=object),
-                                        allow=np.array([True, True, False]), reasons=np.array(["trade", "trade", "dump veto"], dtype=object), tables=[table] * 3)
+                                        horizon_s=7200.0, rows=paper_trading.Rows(holds=np.array([600.0, 14400.0, 600.0]), strategies=np.array(["capitulation", "breakout", "ev"], dtype=object),
+                                        allow=np.array([True, True, False]), reasons=np.array(["trade", "trade", "dump veto"], dtype=object), tables=[table] * 3))
         assert st["entered"] == 2
         blk = conn.execute("SELECT rail FROM decisions WHERE run_id = %s AND kind = 'blocked' AND mint = 'BLOCKpump'", (run,)).fetchone()
         assert blk["rail"] == "dump veto"
@@ -129,8 +129,8 @@ def test_a_row_only_the_seat_holder_buys_is_planned_for_the_wallet_and_never_boo
         cash0 = ledger.paper_cash(conn, BOOK)
         st = paper_trading.trade_minute(_ctx(conn, m0, mints), book=BOOK, run_id=run, beat_no=1, broker=broker, kind="fly", mints=mints,
                                         infos=[_info(m) for m in mints], scores=np.array([0.05] * 3), threshold=0.01, table=table, horizon_s=600.0,
-                                        allow=np.array([True, False, False]), reasons=np.array(["trade", veto, "selector: dump veto"], dtype=object),
-                                        live_allow=np.array([True, True, False]))
+                                        rows=paper_trading.Rows(allow=np.array([True, False, False]), reasons=np.array(["trade", veto, "selector: dump veto"], dtype=object),
+                                                                live_allow=np.array([True, True, False])))
         rows = conn.execute("SELECT mint, kind, rail, book_targets FROM decisions WHERE run_id = %s ORDER BY id", (run,)).fetchall()
         opened = ledger.open_positions(conn, BOOK); cash1 = ledger.paper_cash(conn, BOOK)
         conn.execute("DELETE FROM positions WHERE book = %s", (BOOK,)); conn.execute("DELETE FROM wealth_marks WHERE book = %s", (BOOK,))
@@ -173,8 +173,8 @@ def test_the_plan_judges_each_token_it_keeps_again_at_the_minutes_price(db_conn,
         mints = kept + ["NEWpump"]
         plan = paper_trading.plan_minute(_ctx(conn, m0 + timedelta(minutes=1), mints, price=1.1), book=BOOK, run_id=run, beat_no=2, broker=broker, kind="selector",
                                          mints=mints, infos=[{**_info(m), "price": 1.1} for m in mints], scores=np.array([0.05, 0.005, 0.05, 0.05]), threshold=0.01,
-                                         table=table, horizon_s=600.0, allow=np.array([True, True, False, True]),
-                                         reasons=np.array(["trade", "trade", "dump veto", "trade"], dtype=object))
+                                         table=table, horizon_s=600.0, rows=paper_trading.Rows(allow=np.array([True, True, False, True]),
+                                                                                               reasons=np.array(["trade", "trade", "dump veto", "trade"], dtype=object)))
         conn.execute("DELETE FROM positions WHERE book = %s", (BOOK,)); conn.execute("DELETE FROM wealth_marks WHERE book = %s", (BOOK,))
         conn.execute("DELETE FROM decisions WHERE run_id = %s", (run,)); conn.execute("DELETE FROM fills WHERE book = %s", (BOOK,))
     again = plan["rebuy"]

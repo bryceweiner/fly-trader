@@ -310,17 +310,22 @@ class PlasticBank:
         y_fill, _ = self.predict(y_dn, u0, k, D=self._only(fill_any), s=s)
         return y_out, y_fill - self.frozen(y_dn, u0, s=s)[None]
 
-    def update(self, tags: Tags, r: torch.Tensor, t: float, pathway: str = "outcome") -> dict:
+    def update(self, tags: Tags, r: torch.Tensor, t: float, pathway: str = "outcome", y_pred: torch.Tensor | None = None) -> dict:
         """Capture ``tags`` with their target ``r`` [B] at event time ``t``; returns per-configuration statistics.
         ``pathway`` "outcome": ``r`` is the realized net return and the outcome pathway learns its error (with no fill
-        pathways: every own column, as before); "fill": ``r`` is the live fill residual and the fill pathways learn it."""
+        pathways: every own column, as before); "fill": ``r`` is the live fill residual and the fill pathways learn it.
+        ``y_pred``: optional [C, B] or [B] prediction computed by full end-to-end connectome propagation with D active."""
         self.decay_to(t)
         if len(tags) == 0:
             return {"n": 0}
         r = r.to(self.dev).float().clamp(-RET_CLIP, RET_CLIP)
         y_out, y_fill = self.pathway_scores(tags.y_dn, tags.u0, tags.k, s=tags.s)
         _, m = self.predict(tags.y_dn, tags.u0, tags.k, s=tags.s)                   # a column's activity depends on its own D only
-        yhat = y_fill if pathway == "fill" else y_out
+        if y_pred is not None and pathway == "outcome":
+            yp = y_pred.to(self.dev).float()
+            yhat = yp[None] if yp.dim() == 1 else yp
+        else:
+            yhat = y_fill if pathway == "fill" else y_out
         delta = (r[None] - yhat).clamp(-DELTA_CLIP, DELTA_CLIP)                     # [C, B]
         cols = self.fill if pathway == "fill" else self.learn & ~self.fill
         own = cols.float()[torch.as_tensor(tags.s, device=self.dev)] if cols.shape[0] > 1 else cols[0].float()[None]

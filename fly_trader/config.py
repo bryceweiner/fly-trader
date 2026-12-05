@@ -77,7 +77,7 @@ KELLY_FRACTION = env_float("KELLY_FRACTION", 0.25)                 # quarter Kel
 # Robinhood Chain's own fraction (agent/sizing.py; its paper books and the live_rh wallet), KELLY_FRACTION unless set. On
 # 2026-11-18 (data/scratch/bear_20261118) RH earned about 4x Solana's return on capital and its real fills cost ~2.7 %
 # a side almost regardless of size at today's 0.05-0.3 % pool shares: twice the stake added ~0.1-0.3 pts a trade.
-RH_KELLY_FRACTION = env_float("RH_KELLY_FRACTION", KELLY_FRACTION)
+RH_KELLY_FRACTION = env_float("RH_KELLY_FRACTION", KELLY_FRACTION)   # markets.RH.kelly_fraction()
 MAX_POSITION_FRACTION = env_float("MAX_POSITION_FRACTION", 0.10)   # of the deployable bankroll (wealth minus the gas reserve)
 MAX_POOL_SHARE = env_float("MAX_POOL_SHARE", 0.02)                 # of the pool's quote reserve (bounds price impact)
 CREATOR_HEAVY_CAP_FRACTION = env_float("CREATOR_HEAVY_CAP_FRACTION", 0.02)   # of the bankroll, most a buy of a creator-heavy coin stakes, 0.1 SOL of 5 (train/selector.CREATOR_HEAVY_SHARE): they rug often
@@ -107,7 +107,7 @@ ENTRY_MAX_LAG_S = env_float("ENTRY_MAX_LAG_S", 90.0)              # no entries (
 # on Solana in the selection, evaluation and holdout periods, and 23 / 9 % more on RH (evaluation, holdout).
 TAKE_PROFIT_X = env_float("TAKE_PROFIT_X", 2.0)                    # 0: no take-profit on new buys
 TAKE_PROFIT_DIP = env_float("TAKE_PROFIT_DIP", 0.5)
-TAKE_PROFIT_CHAINS = env_list("TAKE_PROFIT_CHAINS", ["sol", "rh"])
+TAKE_PROFIT_CHAINS = env_list("TAKE_PROFIT_CHAINS", ["sol", "rh"])       # read through markets.RULES 'take_profit', as every chain-scoped rule
 # Re-pick add (agent/paper_trading.plan_minute): a held position whose coin the book picks again at least REPICK_ADD_MIN_S
 # after its entry, at or below (1 - REPICK_ADD_DIP) x its entry price, is bought once more (one add per position, the
 # pick's own sizing, the position's total under the bankroll and label-size caps) and then held REPICK_ADD's hold from the
@@ -116,11 +116,18 @@ TAKE_PROFIT_CHAINS = env_list("TAKE_PROFIT_CHAINS", ["sol", "rh"])
 # +10..+12 % on RH; a dip without the model's re-pick did less on Solana in 4 of 5 books.
 REPICK_ADD_DIP = env_float("REPICK_ADD_DIP", 0.10)                 # 0: no adds
 REPICK_ADD_MIN_S = env_float("REPICK_ADD_MIN_S", 300.0)
-REPICK_ADD_CHAINS = env_list("REPICK_ADD_CHAINS", ["sol", "rh"])
+REPICK_ADD_CHAINS = env_list("REPICK_ADD_CHAINS", ["sol", "rh"])         # read through markets.RULES 'repick_add'
 # A coin a book sold in a crash exit (agent/crash_exit.py) is not bought again by it for this many minutes. Since the crash
 # exit went live (2026-11-07) the wallet's rebuys within 60 minutes of one lost -0.586 SOL on 29 buys, 4 winners, the same
 # in every Solana book (data/scratch/bear_20261118 v2_crash). 0: rebuys at once, as before.
 CRASH_REBUY_COOLDOWN_MIN = env_float("CRASH_REBUY_COOLDOWN_MIN", 60.0)
+# Memecoin entry strategies switched off without a retrain (train/strategies.decide_all), a comma list: a bare name is off
+# on both chains, "chain:name" on that chain only (chains sol, rh), e.g. "breakout,rh:ev". Its rows are not bought by
+# the selector book, the fly's gate or the wallet, and are recorded "<name> off by setting"; a row another strategy
+# still on would trade, it trades. The models, the fly's scores, the holdout and the record of what the model itself
+# would trade (fly_scored.teacher_allow: the match calibration's budget, the quiet-bar trigger) stay as fitted. Names are
+# those of train/strategies.REGISTRY; an entry that names none is ignored with a warning. Empty: every strategy on.
+STRATEGIES_OFF = env_str("STRATEGIES_OFF", "")
 EXECUTABILITY_MAX_IMPACT = env_float("EXECUTABILITY_MAX_IMPACT", 0.30)
 SLIPPAGE_ENTRY_BPS = env_int("SLIPPAGE_ENTRY_BPS", 150)
 SLIPPAGE_EXIT_BPS = env_int("SLIPPAGE_EXIT_BPS", 300)
@@ -152,16 +159,12 @@ FLY_CALIB_RULE = env_str("FLY_CALIB_RULE", "match")
 # calibrated bands, which flipped between Kelly 0.97, 0 and 0.15 on its few trades a week; the selector's bands are fitted
 # on its walk-forward and do not.)
 FLY_SIZING = env_str("FLY_SIZING", "kelly")
-# The fly buys only what its teacher (the deployed selector stack) would buy: the same trigger, line, win filter, gates,
-# dump veto and fail-closed rules. Its own learning (plastic score below its bootstrap score by FLY_LEARNED_VETO) can
-# only drop a teacher trade, never add one (2026-10-08: ungated, the fly bought rows the selector rejected and lost).
-FLY_TEACHER_GATE = env_bool("FLY_TEACHER_GATE", True)
+# End-to-end autonomous fly (default): the fly scores with its own connectome network (FLY_SCORE=own) and originates its
+# own trades on its calibrated lines (FLY_TEACHER_GATE=0). Set FLY_TEACHER_GATE=1 / FLY_SCORE=teacher only for explicit
+# legacy A/B comparisons where the selector gates or anchors the fly's score.
+FLY_TEACHER_GATE = env_bool("FLY_TEACHER_GATE", False)
 FLY_LEARNED_VETO = env_float("FLY_LEARNED_VETO", 0.02)
-# How the fly scores a row. teacher: its teacher's own score plus what its mushroom body has learned (the plastic change of
-# its KC->MBON synapses, zero at bootstrap), so it starts exactly as the selector and its learning only corrects the
-# selector. own: its distilled copy of the selector (until 2026-10-11): that copy ranked the selector's top 1 % of
-# candidates only ~0.6-correlated, so its own judgement at the line was half noise (fly #157 and #251 alike).
-FLY_SCORE = env_str("FLY_SCORE", "teacher")
+FLY_SCORE = env_str("FLY_SCORE", "own")
 # What the fly's mushroom body learns from (brain/plastic.py, agent/fly_session._learn). Its outcome pathway learns the
 # book's realized return of every row it traded (the market label only for a row it did not); its fill pathway learns
 # what the wallet's real fills added to that (live realized − outcome) at FLY_FILL_ALPHA (the share of a fill error one
@@ -184,10 +187,14 @@ LAMBDA_IMPACT_DLMM = env_float("LAMBDA_IMPACT_DLMM", 0.02)
 # ---- training lifecycle ----
 RESET_ON_START = env_bool("RESET_ON_START", True)  # wipe the paper book and its stats when the runner starts
 
-# ---- the fly's handover (agent/fly_session.py): when its paper race earns it the live seat ----
-HANDOVER_DAYS = env_int("HANDOVER_DAYS", 14)                        # days of racing first; 0 = as soon as the trades are in
-HANDOVER_MIN_TRADES = env_int("HANDOVER_MIN_TRADES", 30)            # closed paper_fly trades required
-HANDOVER_BEAT_SELECTOR = env_bool("HANDOVER_BEAT_SELECTOR", True)   # and realized P&L at least the paper selector's over the window
+# ---- the seat (agent/fly_session.py): whose decisions the live wallet trades, the fly's or the selector's ----
+# Reviewed every SEAT_REVIEW_HOURS on both paper books' return per unit staked over the window (not their P&L: each sizes
+# from its own paper wealth): the fly leads while it did better, the selector while it did better; a tie (within 0.25
+# points) keeps the holder (Bryce, 2026-11-07).
+HANDOVER_DAYS = env_int("HANDOVER_DAYS", 14)                        # the window: the last N days (and days of racing before the fly can lead); 0 = the whole race
+HANDOVER_MIN_TRADES = env_int("HANDOVER_MIN_TRADES", 30)            # closed fly-book trades in the window before the fly can take the lead
+HANDOVER_BEAT_SELECTOR = env_bool("HANDOVER_BEAT_SELECTOR", True)   # off: the fly also takes the lead on a tie
+SEAT_REVIEW_HOURS = env_float("SEAT_REVIEW_HOURS", 24.0)            # how often the lead is re-evaluated
 # Trade the wallet as soon as signing is allowed, without waiting for the handover: the seat holder's decisions are
 # mirrored onto the wallet -- the selector's buys and sizes until the fly wins its race (the fly's learned veto binds only
 # its paper book, which the race measures), the fly's teacher-gated decisions (less what its learning vetoes) after.
@@ -342,7 +349,7 @@ RH_V4_ENABLED = env_bool("RH_V4_ENABLED", True)                     # find, chec
 RH_V4_QUOTES = tuple(a.strip().lower() for a in env_str("RH_V4_QUOTES", RH_USDG).split(",") if a.strip())   # beside ETH and WETH: a plain memecoin's quote
 RH_V4_HOOKS = tuple(a.strip().lower() for a in env_str("RH_V4_HOOKS", "").split(",") if a.strip())          # hooks allowed besides none (fees outside the Swap event)
 RH_V4_CHECKS_PER_SLOT = env_int("RH_V4_CHECKS_PER_SLOT", 1)          # contract checks a minute (each ~10 reads of the public RPC)
-RH_V4_WALLET = env_bool("RH_V4_WALLET", False)                       # the wallet buys plain v4 coins (0: the paper books trade them, the wallet waits for the operator)
+RH_V4_WALLET = env_bool("RH_V4_WALLET", False)                       # the wallet buys plain v4 coins (0: the paper books trade them, the wallet waits for the operator; markets.RULES 'v4_wallet')
 RH_V4_BACKFILL_RPM = env_float("RH_V4_BACKFILL_RPM", 30)             # fly-trader rh-v4-backfill's own HyperSync pace (the console keeps its share)
 KYBER_API = env_str("KYBER_API", "https://aggregator-api.kyberswap.com/robinhood/api/v1")
 KYBER_ROUTER = env_str("KYBER_ROUTER", "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5")  # MetaAggregationRouterV2: the only router a built Kyber tx may call

@@ -298,3 +298,16 @@ def test_the_gap_check_leaves_out_a_trade_paper_added_to(db_conn, book):
         after = mirror.gap(conn)["trades"]
         conn.execute("DELETE FROM positions WHERE mint LIKE 'RPAGAP%%'")
     assert after == before - 1
+
+
+def test_the_model_page_shows_robinhood_chains_own_bets(monkeypatch):
+    """The Model page's sizing bands: Solana's bet and, when Robinhood Chain sizes at its own fraction, RH's beside it
+    (until 2026-11-24 it showed Solana's 0.125 for both, half RH's real bets)."""
+    from fly_trader.ui.api import model
+    meta = {"sizing": [{"lo": 0.0, "n": 100, "mean": 0.05, "win": 0.5, "kelly": 0.3}]}
+    monkeypatch.setattr(config, "KELLY_FRACTION", 0.125); monkeypatch.setattr(config, "RH_KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "RH_ENABLED", True)
+    s = model._sizing(meta)
+    assert s["bands"][0]["bet"] == pytest.approx(3.75) and s["bands"][0]["bet_rh"] == pytest.approx(7.5)
+    assert "0.125 × its growth-optimal share of the bankroll on Solana and 0.25 × on Robinhood Chain" in s["caption"]
+    monkeypatch.setattr(config, "RH_KELLY_FRACTION", 0.125)
+    assert "bet_rh" not in model._sizing(meta)["bands"][0]

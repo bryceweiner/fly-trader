@@ -31,7 +31,7 @@ from . import minutes, wallet_skill
 from .wallet_skill import FEAT_DIR, MATURE_DIR
 
 log = logging.getLogger(__name__)
-RH_AGG_VERSION = 1
+RH_AGG_VERSION = 2       # 2: causal per-minute fee_rate in mature.build_day (removed future-leaking all-time median fee query)
 AGG_COLS = ["mint", "ts", "open", "high", "low", "close", "buy_sol", "sell_sol", "n_buys", "n_sells", "n_traders", "resq_sol", "fee_rate",
             "n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol", "skill_buy"]
 
@@ -53,15 +53,14 @@ def aggregate(d: date) -> int:
 
 
 def _meta_extra() -> tuple[dict, dict, dict]:
-    """(graduations, supplies, TokenMeta extras) for every graduated launch. Its fee medians read all of rh_minutes (13 s on
-    2026-10-23): ``run_once`` reads it once a run, in the middle of a minute (``_quiet``)."""
+    """(graduations, supplies, TokenMeta extras) for every graduated launch. Initial ``pool_fee`` defaults to
+    ``RH_HOOK_FEE`` and ``mature.build_day`` updates it causally from each minute's observed ``fee_rate`` (no all-time
+    future median across ``rh_minutes``)."""
     k = config.RH_ETH_PER_SOL
     with transaction() as conn:
         g = conn.execute("SELECT mint, graduated_at, supply FROM rh_meta").fetchall()
-        fees = conn.execute("SELECT mint, percentile_cont(0.5) WITHIN GROUP (ORDER BY fee_rate) AS f FROM rh_minutes WHERE fee_rate IS NOT NULL GROUP BY mint").fetchall()
     grads = {r["mint"]: r["graduated_at"] for r in g}
-    fee = {r["mint"]: float(r["f"]) for r in fees}
-    extra = {m: {"ec_size": 0.1 * k, "pool_fee": fee.get(m, config.RH_HOOK_FEE)} for m in grads}
+    extra = {m: {"ec_size": 0.1 * k, "pool_fee": config.RH_HOOK_FEE} for m in grads}
     return grads, {r["mint"]: float(r["supply"]) if r["supply"] else 1e9 for r in g}, extra     # a plain v4 memecoin's own supply
 
 

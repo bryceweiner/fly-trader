@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))     # runnable as a script from any directory
 
 from fly_trader import config  # noqa: E402
-from fly_trader.agent.selector_session import pinned_snapshot
+from fly_trader.agent.selector_session import deployed
 from fly_trader.db.connection import transaction
 from fly_trader.train import fly_selector, selector
 
@@ -52,15 +52,19 @@ def main(out: Path) -> None:
         fly = fly_selector.latest_deployable(conn)
         if not fly:
             raise SystemExit("no deployable fly: bootstrap one first (fly-trader train-fly-selector) and run the replay")
-        pin = pinned_snapshot()
-        sel_id = pin if pin is not None else (selector.latest_current(conn) or {}).get("id")
+        by_chain = {}                                      # each chain its own selector (2026-11-28): the one each chain trades here
+        for c in ("sol", "rh"):
+            r = deployed(conn, c)
+            if r is not None:
+                by_chain[c] = int(r["id"])
+        sel_id = by_chain.get("sol")
         if sel_id is None:
-            raise SystemExit("no deployed selector: pin one (ui_settings.pinned_selector_snapshot) or train one that qualifies")
+            raise SystemExit("no deployed Solana selector: pin one (fly-trader pin-selector) or train one that qualifies")
         taught_by = (fly.get("meta") or {}).get("teacher_snapshot")
-        if taught_by is not None and int(taught_by) != int(sel_id):        # its gate would have no teacher on an install
-            raise SystemExit(f"fly #{fly['id']} was taught by selector #{taught_by}, not the selector being shipped (#{sel_id}): pin its "
-                             "teacher, or bootstrap a fly from the shipped selector")
-        rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM brain_snapshots WHERE id = ANY(%s)", ([int(fly["id"]), int(sel_id)],)).fetchall()}
+        if taught_by is not None and int(taught_by) not in by_chain.values():   # its gate would have no teacher on an install
+            raise SystemExit(f"fly #{fly['id']} was taught by selector #{taught_by}, not a selector being shipped ({sorted(set(by_chain.values()))}): pin its "
+                             "teacher, or bootstrap a fly from a shipped selector")
+        rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM brain_snapshots WHERE id = ANY(%s)", ([int(fly["id"]), *sorted(set(by_chain.values()))],)).fetchall()}
         verdict = conn.execute("SELECT value FROM ui_settings WHERE key = 'fly_replay'").fetchone()
         has_rh = conn.execute("SELECT to_regclass('rh_assets') IS NOT NULL AS ok").fetchone()["ok"]
         rh_assets = [{c: (str(r[c]) if c == "graduation_threshold_raw" and r[c] is not None else r[c]) for c in RH_ASSET_COLS}
@@ -84,7 +88,9 @@ def main(out: Path) -> None:
         cols = ("id", "ts", "run_id", "beat_id", "path", "sha256", "kind", "promoted_at", "promoted_by", "note")
         stmts.append(f"INSERT INTO brain_snapshots ({', '.join(cols)}) VALUES ({', '.join(_lit(r[c]) for c in cols)}) ON CONFLICT (id) DO NOTHING;")
     stmts.append("SELECT setval('brain_snapshots_id_seq', GREATEST((SELECT max(id) FROM brain_snapshots), 1));")
-    settings = {"fly_replay": v, "autostart": AUTOSTART}      # no pin: the book loads the newest deployable selector on its own
+    settings = {"fly_replay": v, "autostart": AUTOSTART}      # no shared pin: each chain loads its newest deployable selector on its own,
+    if len(set(by_chain.values())) > 1:                       # unless the chains trade different ones here: then each chain's own pin
+        settings.update({f"pinned_selector_snapshot_{c}": {"id": sid, "why": "seed"} for c, sid in by_chain.items()})
     for k, val in settings.items():
         stmts.append(f"INSERT INTO ui_settings (key, value) VALUES ({_lit(k)}, {_lit(val)}::jsonb) ON CONFLICT (key) DO NOTHING;")
     for a in rh_assets:
@@ -102,9 +108,11 @@ def main(out: Path) -> None:
         sub = "policies" if r["kind"] == "fly_selector" else "selectors"
         f = models / sub / Path(r["path"]).name
         snaps.append({"kind": r["kind"], "file": f.name, "sha256": _sha(f), "note": r["note"], "source_id": sid})
-    pin_sha = next(x["sha256"] for x in snaps if x["source_id"] == int(sel_id))
+    sha_of = {x["source_id"]: x["sha256"] for x in snaps}
+    pin_sha = sha_of[int(sel_id)]                             # the shared pin (an install on older code trades it on both chains)
     (out / "seed" / "release_seed.json").write_text(json.dumps(
-        {"snapshots": snaps, "verdict": v, "pinned_selector_sha256": pin_sha, "autostart": AUTOSTART, "rh_assets": rh_assets}, indent=1, default=str) + "\n")
+        {"snapshots": snaps, "verdict": v, "pinned_selector_sha256": pin_sha, "pinned_selector_by_chain": {c: sha_of[sid] for c, sid in by_chain.items()},
+         "autostart": AUTOSTART, "rh_assets": rh_assets}, indent=1, default=str) + "\n")
 
     cdir = config.BRAIN_DIR / "connectome"; current = (cdir / "current.txt").read_text().strip()
     for name in ("current.txt", "scale.json", current):
@@ -133,7 +141,7 @@ def main(out: Path) -> None:
     for f in sorted(models.rglob("*")):             # the server's apply-release refuses anything that could run code
         if f.is_file():
             model_io.check_file(f)
-    print(f"seed written to {out}/: fly #{fly['id']} ({Path(rows[int(fly['id'])]['path']).name}), selector #{sel_id}, connectome {current}, skill table {tables[-1].name}")
+    print(f"seed written to {out}/: fly #{fly['id']} ({Path(rows[int(fly['id'])]['path']).name}), selectors {by_chain}, connectome {current}, skill table {tables[-1].name}")
     print(f"  fly taught by: {fly['meta'].get('teacher')}")
     print(f"  replay verdict: {v.get('reason')}")
 

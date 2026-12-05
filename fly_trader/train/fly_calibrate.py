@@ -23,16 +23,18 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from scipy.stats import binom
+
 from ..agent import sizing
 from .decisions import taken_idx
 from .. import config
 from .selector import LINE_CANDIDATES, MIN_EV, MIN_LINE_TRADES
-from .strategies import PF_MIN, WIN_MIN
+from .strategies import PF_MIN, RANDOM_REMOVAL_CAP, SIGN_ALPHA, WIN_MIN
 
 WINDOW_DAYS = 7
 QUANTILES = (0.95, 0.98, 0.99, 0.995, 0.998, 0.999)
 RULE = config.FLY_CALIB_RULE
-RULES = ("total", "selector", "match")
+RULES = ("total", "selector", "match", "significance")
 
 
 @dataclass
@@ -52,20 +54,31 @@ def candidates(scores: np.ndarray) -> list[float]:
     return sorted({float(c) for c in (*LINE_CANDIDATES, *q)})
 
 
-def _stats(r: np.ndarray) -> dict:
+def _stats(r: np.ndarray, ts: np.ndarray | None = None) -> dict:
+    r = np.clip(np.asarray(r, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP)
     g, l = float(r[r > 0].sum()), float(-r[r <= 0].sum())
+    sign_ok = False
+    if ts is not None and len(r):
+        wk = np.floor((np.asarray(ts, dtype=np.float64) - float(np.min(ts))) / (7 * 86400.0)).astype(int)
+        tot = np.bincount(wk, weights=r); has = np.bincount(wk) > 0
+        weeks = int(has.sum()); pos = int(((tot > 0) & has).sum())
+        sign_ok = bool(weeks > 0 and float(binom.sf(pos - 1, weeks, 0.5)) <= SIGN_ALPHA)
     return {"trades": int(len(r)), "mean": float(r.mean()) if len(r) else None, "total": float(r.sum()),
-            "win": float((r > 0).mean()) if len(r) else None, "pf": (g / l if l > 0 else (float("inf") if g > 0 else None))}
+            "win": float((r > 0).mean()) if len(r) else None, "pf": (g / l if l > 0 else (float("inf") if g > 0 else None)),
+            "sign_ok": sign_ok}
 
 
 def match_line(ts, mint, horizon_s, scores, rows, target: int) -> float | None:
     """The lowest score line at which the taken trades over ``rows`` number at most ``target`` (bisection over the
-    rows' own scores, highest first: the count only grows as the line falls, give or take a re-entry)."""
+    rows' own scores, highest first, guarding both the base invariant n(0) ≤ target and local non-monotonicities from
+    one-position-per-token lockup re-entry shifts)."""
     s = np.sort(np.unique(scores[rows]))[::-1]
     if target <= 0 or not len(s):
         return float(s[0]) + 1e-9 if len(s) else None
     n = lambda k: len(taken_idx(ts, mint, horizon_s, rows[scores[rows] >= s[k]]))
-    lo, hi = 0, len(s) - 1                       # n(lo) ≤ target is the invariant; find the largest such k
+    if n(0) > target:
+        return float(s[0]) + 1e-9
+    lo, hi = 0, len(s) - 1                       # n(lo) ≤ target is verified; find the largest such k
     if n(hi) <= target:
         return float(s[hi])
     while hi - lo > 1:
@@ -74,29 +87,40 @@ def match_line(ts, mint, horizon_s, scores, rows, target: int) -> float | None:
             lo = mid
         else:
             hi = mid
+    while lo > 0 and n(lo) > target:
+        lo -= 1
     return float(s[lo])
 
 
 def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.ndarray, rets: np.ndarray, prev_line: float | None = None,
               prev_sizing: list | None = None, min_trades: int = MIN_LINE_TRADES, rule: str | None = None,
-              target_trades: int | None = None) -> Calibration:
+              target_trades: int | None = None, allow_unfilled: bool = False) -> Calibration:
     """Line and sizing from one window of (ts, mint, score, realized net return) rows. ``rule``: see the module
-    docstring (default ``total``); ``match`` needs ``target_trades`` (the teacher's trades over the same window)."""
+    docstring (default ``total``); ``match`` needs ``target_trades`` (the teacher's trades over the window).
+    ``allow_unfilled``: for resting maker orders whose unfilled rows carry NaN returns, keep unfilled rows inside
+    ``taken_idx`` so resting-order TTL lockups apply honestly, then filter to finite filled returns afterwards."""
     rule = rule or "total"
     if rule not in RULES:
         raise ValueError(f"unknown calibration rule {rule!r}: one of {RULES}")
     scores = np.asarray(scores, dtype=np.float64); rets = np.asarray(rets, dtype=np.float64)
-    rows = np.flatnonzero(np.isfinite(scores) & np.isfinite(rets))
+    rows = np.flatnonzero(np.isfinite(scores)) if allow_unfilled else np.flatnonzero(np.isfinite(scores) & np.isfinite(rets))
     table = []
     for c in candidates(scores[rows]):
         tr = taken_idx(ts, mint, horizon_s, rows[scores[rows] >= c])
-        table.append({"line": c, **_stats(rets[tr])})
+        if allow_unfilled:
+            tr = tr[np.isfinite(rets[tr])]
+        table.append({"line": c, **_stats(rets[tr], ts[tr])})
     fallback = prev_line if prev_line is not None else MIN_EV
     if rule == "match":
         if target_trades is None:
             raise ValueError("the match rule needs target_trades (the teacher's trades over the window)")
         m = match_line(ts, mint, horizon_s, scores, rows, int(target_trades)) if len(rows) else None
         line = m if m is not None else fallback
+    elif rule == "significance":
+        ok = [t for t in table if t["trades"] >= min_trades and (t["mean"] or 0) > 0 and t["sign_ok"]]
+        if not ok:
+            ok = [t for t in table if t["trades"] >= min_trades and (t["mean"] or 0) > 0 and t["total"] > 0]
+        line = max(ok, key=lambda t: t["total"])["line"] if ok else fallback
     elif rule == "selector":
         # train/strategies.better: (admissible, profit-factor bar met, total); nothing meeting the bar keeps the old line
         key = lambda t: (t["trades"] >= min_trades and (t["pf"] or 0) >= PF_MIN and (t["win"] or 0) >= WIN_MIN,
@@ -108,7 +132,11 @@ def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.nda
         # enough trades is the lowest line, and on 2026-09-23 it took the live fly from 4.1 % to 0.25 % on 119 losing trades.
         ok = [t for t in table if t["trades"] >= min_trades and t["total"] > 0]
         line = max(ok, key=lambda t: t["total"])["line"] if ok else fallback
-    tr = taken_idx(ts, mint, horizon_s, rows[scores[rows] >= line]); r = rets[tr]
-    table_s = sizing.build_table(scores[tr] - line, r) or list(prev_sizing or [])
+    tr = taken_idx(ts, mint, horizon_s, rows[scores[rows] >= line])
+    if allow_unfilled:
+        tr = tr[np.isfinite(rets[tr])]
+    r_raw = rets[tr]
+    r = np.clip(r_raw, -1.0, RANDOM_REMOVAL_CAP)
+    table_s = sizing.build_table(scores[tr] - line, r_raw) or list(prev_sizing or [])
     return Calibration(line=float(line), sizing=table_s, trades=int(len(r)), mean=float(r.mean()) if len(r) else None, total=float(r.sum()),
                        changed=prev_line is None or float(line) != float(prev_line), lines=table)

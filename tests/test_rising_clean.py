@@ -144,7 +144,8 @@ def _info(m, price, hhi):
 
 class _Model:
     """A selector whose picks are every row, one strategy, one table."""
-    metrics = {"groups": []}; threshold = 0.01; horizon_min = 240; sizing = TABLE; cols = []
+    metrics = {"groups": [], "chains": {"sol": {"n": 40, "mean": 0.1, "random_mean": 0.0, "deployable": True}}}
+    threshold = 0.01; horizon_min = 240; sizing = TABLE; cols = []
     stack = {"strategies": {"ev": {}}}
 
     def decide(self, X, cols, t):
@@ -154,9 +155,9 @@ class _Model:
 
 
 def _book(monkeypatch, cls=rc.RisingBook):
-    from fly_trader.train import selector as sel
-    monkeypatch.setattr(selector_session, "pinned_snapshot", lambda: None); monkeypatch.setattr(sel, "load_latest", lambda: _Model())
-    monkeypatch.setattr(sel, "latest_current", lambda conn: {"id": None})
+    from fly_trader.train import model_io
+    monkeypatch.setattr(selector_session, "deployed", lambda conn, chain: {"id": None, "path": __file__})   # the chain's selector: a file that exists
+    monkeypatch.setattr(model_io, "load_selector", lambda path: _Model())
     return cls()
 
 
@@ -181,7 +182,7 @@ def test_in_a_flat_market_the_book_is_the_selectors_to_the_lamport(test_row, mon
             ctx = _ctx(conn, M0, prices, 0.0); ctx.infos = infos
             b.on_minute(ctx)
             paper_trading.trade_minute(ctx, book=plain, run_id=run, beat_no=1, broker=PaperBroker(plain), kind="selector", mints=list(prices), infos=infos, scores=np.full(2, 0.05),
-                                       threshold=0.01, table=TABLE, horizon_s=14400.0, holds=np.full(2, 14400.0), strategies=["ev", "ev"], tables=[TABLE, TABLE])
+                                       threshold=0.01, table=TABLE, horizon_s=14400.0, rows=paper_trading.Rows(holds=np.full(2, 14400.0), strategies=["ev", "ev"], tables=[TABLE, TABLE]))
             got = {b_: {p["mint"]: (float(p["cost_sol"]), int(p["qty"])) for p in ledger.open_positions(conn, b_)} for b_ in (rc.BOOK, plain)}
         assert got[rc.BOOK] == got[plain]
     finally:

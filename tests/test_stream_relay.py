@@ -220,9 +220,11 @@ def test_the_tap_keeps_graduated_coins_transfers_on_disk_and_forwards_none(tmp_p
     tap = relay.TransferTap(str(tmp_path), start=False)
     with_tap, without = relay.Relay(size=16, tap=tap), relay.Relay(size=16)
     swap = {"action": "buy", "pool": "pump-amm", "mint": "Gpump", "quoteMint": WSOL, "timestamp": M * 1000, "price": 1.0, "quoteInPool": 50.0}
-    early = {"action": "transfer", "pool": None, "mint": "Gpump", "timestamp": (M - 5) * 1000, "from": "a", "to": "b", "amount": 1}
-    later = {"action": "transfer", "pool": None, "mint": "Gpump", "timestamp": (M + 5) * 1000, "from": "c", "to": "d", "amount": 2, "extra": {"x": 1}}
-    curve = {"action": "transfer", "pool": None, "mint": "Cpump", "timestamp": (M + 6) * 1000, "from": "e", "to": "f", "amount": 3}
+    leg = lambda mint, a: {"from": "a", "to": "b", "amount": a, "isSolana": False, "mint": mint, "programsUsed": []}   # noqa: E731  (PumpAPI's shape)
+    early = {"action": "transfer", "signature": "s1", "txSigner": "a", "transfers": [leg("Gpump", 1)], "timestamp": (M - 5) * 1000}
+    later = {"action": "transfer", "signature": "s2", "txSigner": "c", "transfers": [leg("So11111111111111111111111111111111111111111", 0.01), leg("Gpump", 2)],
+             "preBalances": {"c": {"sol": 1.0}}, "timestamp": (M + 5) * 1000}
+    curve = {"action": "transfer", "signature": "s3", "txSigner": "e", "transfers": [leg("Cpump", 3)], "timestamp": (M + 6) * 1000}
     for e in (early, swap, later, curve):
         with_tap.add(dict(e)); without.add(dict(e))
     while not tap.q.empty():
@@ -240,7 +242,7 @@ def test_the_tap_stops_at_its_daily_cap_and_counts_what_it_drops(tmp_path):
     tap = relay.TransferTap(str(tmp_path), max_mb=0.0002, start=False)                  # 200 bytes a day
     tap.note("Gpump")
     for k in range(10):
-        tap.write({"action": "transfer", "mint": "Gpump", "timestamp": M * 1000, "from": "a" * 20, "to": "b" * 20, "amount": k})
+        tap.write({"action": "transfer", "timestamp": M * 1000, "transfers": [{"from": "a" * 20, "to": "b" * 20, "amount": k, "mint": "Gpump"}]})
     tap.close()
     assert tap.stats["tap_written"] >= 1 and tap.stats["tap_dropped"] >= 1 and tap.stats["tap_written"] + tap.stats["tap_dropped"] == 10
     assert tap.stats["tap_bytes_today"] <= 200

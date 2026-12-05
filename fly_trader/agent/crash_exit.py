@@ -6,7 +6,7 @@ the position was held to its 240 minutes and sold at -82 % (-0.195 SOL). Replaye
 (data/scratch/crash_exit_20261107): selling the moment a held coin is 25 % under its high of the last 5 minutes made
 live +0.30 SOL since 10-28 instead of -0.24, and 519AMD -25 % instead of -82 %; the same rule read once a minute, on
 the minute's close, made nothing (-0.22). So it watches every swap, not the minutes. On Robinhood Chain it lost in every
-variant: not used there.
+variant: not used there (markets.RULES 'crash_exit', 'crash_rebuy_cooldown').
 
 - ``observe`` (ingest/pumpstream.Aggregator.ingest, each PumpSwap leg it keeps): a coin a Solana book holds keeps its
   prices of the last ``WINDOW_S``; a price ``DROP`` or more under their high (the entry price counted while inside the
@@ -30,6 +30,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
+from .. import markets
 from ..db.apilog import record_event
 from ..db.connection import transaction
 
@@ -91,10 +92,11 @@ class Watch:
     # -------------------------------------------------------------- its own threads
     def _refresh(self) -> None:
         try:
-            with transaction() as conn:
+            with transaction() as conn:                     # the open positions of the chains with a crash exit (markets.RULES)
                 rows = conn.execute("""SELECT mint, min(extract(epoch FROM opened_at)) AS t0,
                                               (array_agg(entry_price ORDER BY opened_at))[1] AS px
-                                       FROM positions WHERE status = 'open' AND COALESCE(chain, 'sol') = 'sol' GROUP BY mint""").fetchall()
+                                       FROM positions WHERE status = 'open' AND COALESCE(chain, 'sol') = ANY(%s) GROUP BY mint""",
+                                    (list(markets.chains_with("crash_exit")),)).fetchall()
             held = {r["mint"]: (float(r["t0"]), float(r["px"] or 0.0)) for r in rows}
             with self.lock:
                 self.held = held

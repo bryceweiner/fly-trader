@@ -12,10 +12,10 @@ from ... import config, markets
 from ...db.queries import q
 from ...train import pipeline
 from ...train.fly_governance import DRIFT_MAX
-from ...train.selector import is_current, is_deployable
+from ...train.selector import chain_ok, is_current, is_deployable
 from .. import runtime
 from ..hub import ActionError, action, topic
-from ..state import backtest_line, jv, latest_snapshot, loaded_model, parse_note, pct, runs_elsewhere, setting, until
+from ..state import backtest_line, jv, latest_snapshot, loaded_model, market_param, parse_note, pct, runs_elsewhere, setting, until
 
 FLY_COMMANDS = ("pause", "resume", "rollback")
 
@@ -38,8 +38,8 @@ def _training(alive: bool, ps: dict) -> bool:
     return alive and str(ps.get("stage", "")).startswith("training")
 
 
-def _model_at_work() -> dict | None:
-    return loaded_model() if runtime.sup().alive("runner") else None
+def _model_at_work(market: markets.MarketSpec | None = None) -> dict | None:
+    return loaded_model(market) if runtime.sup().alive("runner") else None
 
 
 # ---------------------------------------------------------------- Model at work
@@ -66,11 +66,15 @@ def _sizing(meta: dict) -> dict:
     tbl = meta.get("sizing") or []; bk = meta.get("bankroll") or {}
     if not tbl:
         return {"caption": f"Fixed {config.MAX_POSITION_SOL:g} SOL per buy: this model was trained before sizing and has no certainty bands.", "bands": [], "bankroll": None}
+    rh = config.RH_ENABLED and config.RH_KELLY_FRACTION != config.KELLY_FRACTION     # Robinhood Chain sizes at its own fraction (agent/sizing.py)
     caption = (f"Each buy's size comes from how certain the model is. Its backtest trades are split into bands by how far the score cleared the buy line; "
-               f"each band gets {config.KELLY_FRACTION:g} × its growth-optimal share of the bankroll (wealth minus the {config.GAS_RESERVE_SOL:g} SOL gas reserve), "
+               f"each band gets {config.KELLY_FRACTION:g} × its growth-optimal share of the bankroll"
+               + (f" on Solana and {config.RH_KELLY_FRACTION:g} × on Robinhood Chain" if rh else "")
+               + f" (wealth minus the gas reserve, {config.GAS_RESERVE_SOL:g} SOL), "
                f"at most {config.MAX_POSITION_FRACTION:.0%} of the bankroll and {config.MAX_POOL_SHARE:.0%} of the pool. Buys under {config.MIN_POSITION_SOL:g} SOL are skipped.")
     bands = [{"band": f"+{float(b.get('lo') or 0):.3f} and up", "n": b.get("n"), "mean": (b.get("mean") or 0) * 100, "win": (b.get("win") or 0) * 100,
-              "bet": min(config.KELLY_FRACTION * float(b.get("kelly") or 0), config.MAX_POSITION_FRACTION) * 100} for b in tbl]
+              "bet": min(config.KELLY_FRACTION * float(b.get("kelly") or 0), config.MAX_POSITION_FRACTION) * 100,
+              **({"bet_rh": min(config.RH_KELLY_FRACTION * float(b.get("kelly") or 0), config.MAX_POSITION_FRACTION) * 100} if rh else {})} for b in tbl]
     s, f = bk.get("sized") or {}, bk.get("fixed") or {}
     bankroll = (f"The backtest's trades replayed from {s.get('start_sol', 0):g} SOL: with this sizing → {s.get('final_sol', 0):.2f} SOL (worst drawdown {s.get('max_drawdown', 0):.0%}); "
                 f"at a fixed {config.MAX_POSITION_SOL:g} SOL → {f.get('final_sol', 0):.2f} SOL (worst drawdown {f.get('max_drawdown', 0):.0%}).") if s and f else None
@@ -111,9 +115,11 @@ def _halves(meta: dict) -> list[dict]:
 
 @topic("model.loaded", every=10)
 def loaded(params: dict) -> dict:
-    """The model at work (the running selector session's snapshot) and the newest model on the current definitions."""
-    m, latest = _model_at_work(), latest_snapshot("selector")
-    out: dict = {"model": None, "latest": None}
+    """The model at work on the chain asked about (``chain``: each chain trades its own selector) and the newest model
+    on the current definitions, with whether it may go to work on that chain (train/selector.chain_ok)."""
+    mk = market_param(params)
+    m, latest = _model_at_work(mk), latest_snapshot("selector")
+    out: dict = {"model": None, "latest": None, "chain": mk.chain, "chain_name": mk.name}
     if m:
         meta = m["meta"]; d: dict = {"id": m["id"], "current": is_current(meta)}
         if d["current"]:
@@ -124,7 +130,10 @@ def loaded(params: dict) -> dict:
                      random_mean=rb.get("mean"), backtest_line=backtest_line(meta), sizing=_sizing(meta), stack=_stack(meta), halves=_halves(meta))
         out["model"] = d
     if latest:
-        out["latest"] = {"id": latest["id"], "ts": latest["ts"], "deployable": is_deployable(latest["meta"]), "deploy_reason": latest["meta"].get("deploy_reason")}
+        ok, why = chain_ok(latest["meta"], mk.chain)
+        dep = is_deployable(latest["meta"])
+        out["latest"] = {"id": latest["id"], "ts": latest["ts"], "deployable": dep and ok,
+                         "deploy_reason": latest["meta"].get("deploy_reason") if not dep or ok else f"not on {mk.name}: {why}"}
     return out
 
 

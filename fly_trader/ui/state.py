@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from .. import config, markets
 from ..db.queries import q, q1
-from ..train.selector import DATA_VERSION, is_current, is_deployable
+from ..train.selector import DATA_VERSION, chain_ok, is_current, is_deployable
 from . import runtime
 from .cache import ttl_cache
 
@@ -131,12 +131,13 @@ def snapshot(sid: int) -> dict | None:
     return _snap(q1("SELECT id, ts, kind, note FROM brain_snapshots WHERE id = %s", (sid,)))
 
 
-def latest_snapshot(kind: str = "selector", deployable: bool = False) -> dict | None:
+def latest_snapshot(kind: str = "selector", deployable: bool = False, chain: str | None = None) -> dict | None:
     """The newest snapshot of this kind trained on the current data definitions (older ones are never loaded);
-    with ``deployable`` only one whose backtest qualified it to trade."""
+    with ``deployable`` only one whose backtest qualified it to trade, and with ``chain`` as well one that may go to work
+    on that chain (train/selector.chain_ok: each chain its own selector)."""
     for r in q("SELECT id, ts, kind, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 50", (kind,)):
         s = _snap(r)
-        if (is_deployable if deployable else is_current)(s["meta"]):
+        if (is_deployable if deployable else is_current)(s["meta"]) and (not deployable or chain is None or chain_ok(s["meta"], chain)[0]):
             return s
     return None
 
@@ -281,7 +282,7 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
     money_book = m.live_book if live_money else (m.fly_book if ho else m.selector_book)
     return {"market": m, "workers": ws, "runner": runner, "trading": trading, "trading_why": why, "live_money": live_money, "money_book": money_book,
             "fly": fly, "fly_at": fly_at, "handover": ho or None, "replay": rp or None,
-            "model": loaded_model(m) if runner else None, "latest": latest_snapshot("selector"), "deployable": latest_snapshot("selector", deployable=True),
+            "model": loaded_model(m) if runner else None, "latest": latest_snapshot("selector"), "deployable": latest_snapshot("selector", deployable=True, chain=m.chain),
             "training": training, "train_status": tr, "train_at": tr_at,
             "train_external": training and not ws["train"]["alive"], "selector": sel, "selector_at": sel_at, "feed": ps, "feed_ok": feed_ok, "feed_age": feed_age,
             "circuit": circuit}
@@ -357,7 +358,7 @@ def memecoin_widgets() -> list[dict]:
     m, latest, dep = s["model"], s["latest"], s["deployable"]
     from ..agent.selector_session import pinned_snapshot
     sub = None; color = "violet" if m else "gray"
-    if m and dep and dep["id"] > m["id"] and pinned_snapshot() is None:          # a pinned model stays at work
+    if m and dep and dep["id"] > m["id"] and pinned_snapshot(s["market"].chain) is None:          # a pinned model stays at work
         sub = f"switching to #{dep['id']}"
     elif latest and not is_deployable(latest["meta"]) and (not m or latest["id"] > m["id"]):
         sub = f"#{latest['id']} not put to work"; color = "orange" if not m else color
@@ -378,7 +379,8 @@ def memecoin_widgets() -> list[dict]:
         out.append(widget("fly", "Plastic fly", "Not trading", "gray", "neurology", f"bootstrap #{fly['bootstrap']}" if fly.get("bootstrap") else None,
                           fly.get("detail") or "The trading engine is stopped."))
     if s["handover"]:
-        out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", "the selector stands aside", "The fly won the race; the selector no longer trades while the fly can."))
+        out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", f"re-checked every {config.SEAT_REVIEW_HOURS:g} h",
+                          "The fly made more than the selector over the race window. The selector keeps racing on paper and takes the seat back if it makes more."))
     tr = s["train_status"]
     out.append(widget("training", "Training", "Running" if s["training"] else "Idle", "blue" if s["training"] else "gray", "model_training",
                       str(tr.get("stage") or "") if s["training"] else "not training", None))
@@ -402,7 +404,7 @@ def rh_widgets() -> list[dict]:
     else:
         out.append(widget("fly", "RH fly", "Not trading", "gray", "neurology", None, fly.get("detail") or s["trading_why"]))
     if s["handover"]:
-        out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", "the selector stands aside"))
+        out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", f"re-checked every {config.SEAT_REVIEW_HOURS:g} h"))
     if ix.get("mode") == "backfill":
         out.append(widget("feed", "RH indexer", "Backfilling", "blue", "history", f"{int(ix.get('behind_blocks') or 0):,} blocks behind"))
     else:

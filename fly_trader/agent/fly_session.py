@@ -30,9 +30,9 @@ first (CLAUDE.md): ``on_minute`` runs before any other book's minute, ``after_mi
 Hourly: learning statistics (``fly_updates``), a snapshot of the plastic state (kind 'fly_plastic'; hourly for 7 days,
 then one per day), the rollback checks (``train/fly_governance.py``: they judge what learning did, against the frozen
 shadow; a rollback restores the newest good snapshot at least a day old, or D = 0, pauses the checks a day, and the
-third within 7 days freezes that strategy's learning -- not the other strategies' -- and requests a re-bootstrap), and
-the handover (``HANDOVER_DAYS`` of racing, at least ``HANDOVER_MIN_TRADES`` trades, realized P&L
-at least the selector's). The state file ``data/brain/plastic/state.pt`` is written atomically every minute, before
+third within 7 days freezes that strategy's learning -- not the other strategies' -- and requests a re-bootstrap), and,
+every ``SEAT_REVIEW_HOURS``, the seat review: the paper book that made more over the window leads, the other keeps
+racing (``_handover_check``). The state file ``data/brain/plastic/state.pt`` is written atomically every minute, before
 tags are marked resolved: on restart, pending tags at or before its watermark count as applied.
 """
 from __future__ import annotations
@@ -47,6 +47,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -70,6 +71,7 @@ NEXT_OPEN_S = 120.0          # entry at the next traded minute's open when it co
 JUMP = 50.0
 LABEL_LAG_S = 120.0          # a row teaches a minute after its exit minute, when the book has sold it
 OUTCOME_WAIT_S = 600.0       # a traded row whose book position is still open waits up to this long past its hold, else its label
+SEAT_TIE = 0.0025            # the seat review: books within 0.25 points of return per SOL staked are tied (the holder keeps the lead)
 FILL_RETRY_S = 60.0          # a row whose live position is still open is looked at again a minute later
 FILL_WAIT_S = 4 * 3600.0     # ... until this long after its hold (a live position unsold 3 h past its hold is a dead-bag)
 FILL_IC_DAYS, FILL_IC_MIN = 7, 30   # the fill pathway's check: its predictions against the fills it learned
@@ -125,12 +127,14 @@ def resolve_label(bars: list, t: float, horizon_s: float) -> float | None:
 
 
 def chain_passed(v: dict, chain: str) -> tuple[bool, str]:
-    """Whether the replay lets this chain's book trade: its own per-chain verdict (a combined replay), else the one verdict
-    for Solana (a Solana-only replay says nothing about another chain)."""
+    """Whether the replay lets this chain's book trade: its own per-chain verdict when markets.RULES 'chain_verdict'
+    holds for ``chain`` (a combined replay or a replay that records ``chains``), else the overall verdict."""
     if "chains" in v:
         c = v["chains"].get(chain)
         return (bool(c and c.get("passed")), (c or {}).get("reason") or f"the replay has no {chain} verdict")
-    return (bool(v.get("passed")) and chain == "sol", v.get("reason") if chain == "sol" else f"the replay judged no {chain} trades")
+    if markets.for_chain(chain).has("chain_verdict"):
+        return False, f"the replay judged no {chain} trades"
+    return bool(v.get("passed")), v.get("reason") or ""
 
 
 def try_start(live: bool = False, chain: str = "sol", brain: "FlyBook | None" = None) -> tuple["FlyBook | None", str]:
@@ -179,22 +183,58 @@ class FlyBook:
                          (self.run_id, self.KIND, json.dumps({"channels": self.cfg, "book": self.BOOK, "chain": chain}, default=str), self.boot_id))
             self._restore_tags(conn)
             self.has_seat = handover.state(conn, chain) is not None     # whose decision the wallet trades (on_minute); refreshed after each minute's live orders
-            self.rising_live = chain == "sol" and rising_clean.wallet_doubles(conn)   # the wallet doubles rising + clean picks; refreshed the same way
+            self.rising_live = self.market.has("rising_clean") and rising_clean.wallet_doubles(conn)   # the wallet doubles rising + clean picks; refreshed the same way
         record_event("info", "fly", "fly session started", {"run_id": self.run_id, "bootstrap": self.boot_id, "channels": self.cfg, "lines": self.lines["plastic"],
                                                             "pending": len(self.pending), "learning_frozen": self.learning_frozen})
         log.info("fly session: bootstrap %d on %s, channels %s, lines %s, %d pending tags", self.boot_id, brain_device.describe(self.fly.net.dev), self.cfg,
                  self.lines["plastic"], len(self.pending))
 
     # ---- model and state ----
+    def _apply_plastic_init(self) -> bool:
+        """Initialise nu and fill pathways deterministically from the bootstrap's large-sample calibration if present."""
+        pi = getattr(self.fly, "plastic_init", None)
+        if not (pi and pi.get("nu")):
+            return False
+        self.bank.nu = float(pi["nu"])
+        self.nu_set = True
+        if config.FLY_FILL_PATHWAY and pi.get("fill") is not None:
+            fm = torch.as_tensor(pi["fill"], dtype=torch.bool, device=self.bank.dev)
+            if tuple(fm.shape) == tuple(self.bank.fill.shape):
+                self.bank.fill = fm & self.bank.learn
+                if pi.get("nu_fill") is not None and len(pi["nu_fill"]) == self.bank.nu_fill.shape[0]:
+                    self.bank.nu_fill = torch.as_tensor(pi["nu_fill"], dtype=torch.float32, device=self.bank.dev)
+                for s_k, rho in (pi.get("outcome_rate_x") or {}).items():
+                    s_i = int(s_k)
+                    if 0 <= s_i < self.bank.learn.shape[0]:
+                        self.bank.alpha[:, self.bank.learn[s_i] & ~self.bank.fill[s_i]] *= float(rho)
+                self._channel_rates(outcome=False)
+                self.fill_choice = False
+        return True
+
+    @staticmethod
+    def _chain_cfg(verdict: dict, chain: str, names: list[str]) -> dict[str, tuple[float, float | None]]:
+        """Resolve per-strategy (alpha, half_life_days) for ``chain`` from its own chain verdict first (so a chain
+        that fell back to frozen runs alpha=0 while another chain may run plastic), else legacy top-level verdict."""
+        ch_v = (verdict.get("chains") or {}).get(chain) or {}
+        per = ch_v.get("per_strategy") or verdict.get("per_strategy")
+        if not per:
+            a = ch_v.get("alpha") if "alpha" in ch_v else verdict.get("alpha", 0.0)
+            h = ch_v.get("half_life_days") if "half_life_days" in ch_v else verdict.get("half_life_days")
+            per = {names[0]: {"alpha": a, "half_life_days": h}}
+        return {k: (float((per.get(k) or {}).get("alpha") or 0.0), (per.get(k) or {}).get("half_life_days")) for k in names}
+
     def _load_bootstrap(self, boot: dict | None) -> None:
         b = self.brain
-        if b is not None:        # another chain's book: the Solana book's fly and plastic memory, this chain's own lines and tags
+        if b is not None:        # another chain's book: shares the read-only FlyNet weights/lock, owns its own plastic memory & governance
             self.boot_id = b.boot_id; self.fly = b.fly; self.connectome_name = b.connectome_name; self.capture_ok = False
             self.fly_lock = b.fly_lock                       # the chains' live phases run at once: one model, one at a time
             self.teacher_models = b.teacher_models; self.idx = b.idx; self.names = b.names; self.holds = b.holds; self.H = b.H
-            self.teacher_live, self.teacher_groups, self.gate_sid = b.teacher_live, b.teacher_groups, b.gate_sid
-            self.cfg = b.cfg; self.alpha = b.alpha; self.half_life = b.half_life; self.bank = b.bank
+            self._follow_deployed(initial=True)              # the gate: this chain's own selector (each chain its own, 2026-11-28)
+            self.cfg = self._chain_cfg(self.verdict, self.chain, self.names)
+            self.alpha = self.cfg[self.names[0]][0]; self.half_life = float(self.cfg[self.names[0]][1]) if self.cfg[self.names[0]][1] is not None else math.inf
             net = self.fly.net
+            self.bank = plastic.PlasticBank(net, [(self.alpha, self.half_life)], fly_selector.SCALE, learn=net.learn.cpu().numpy(), read=net.read.cpu().numpy())
+            self._channel_rates()
         else:
             self.boot_id = int(boot["id"])
             self.fly = fly_selector.load(boot["path"]); self.fly_lock = threading.Lock()
@@ -208,15 +248,16 @@ class FlyBook:
             self.names = list(self.fly.strategies); self.holds = {k: float(self.fly.rules[k]["hold_min"]) * 60.0 for k in self.names}
             self.H = max(self.holds.values())
             self._follow_deployed(initial=True)                  # the gate: the selector the selector book trades
-            per = self.verdict.get("per_strategy") or {self.names[0]: {"alpha": self.verdict.get("alpha", 0.0), "half_life_days": self.verdict.get("half_life_days")}}
-            self.cfg = {k: (float((per.get(k) or {}).get("alpha") or 0.0), (per.get(k) or {}).get("half_life_days")) for k in self.names}
+            self.cfg = self._chain_cfg(self.verdict, self.chain, self.names)
             self.alpha = self.cfg[self.names[0]][0]; self.half_life = float(self.cfg[self.names[0]][1]) if self.cfg[self.names[0]][1] is not None else math.inf
             net = self.fly.net
             self.bank = plastic.PlasticBank(net, [(self.alpha, self.half_life)], fly_selector.SCALE, learn=net.learn.cpu().numpy(), read=net.read.cpu().numpy())
             self._channel_rates()
         self.pending = plastic.PendingTags(net.n_kc, net.k_active)
         self.pending_fill = plastic.PendingTags(net.n_kc, net.k_active); self.fill_base: dict[tuple, float] = {}    # rows waiting for their live fill: their outcome
-        self.fill_choice = False                                 # the fill pathways are chosen at the first scored minute (the Solana book's memory)
+        self._tag_holds: dict[tuple, float] = {}                 # per-tag active hold horizon (tracks live selector hold overrides when gated)
+        self._warmup_u0: list = []; self._warmup_k: list = []    # fallback row buffer if a legacy checkpoint lacks bootstrap plastic_init
+        self.fill_choice = False
         self.bars: dict[str, deque] = {}; self.watch: dict[str, int] = {}
         own = {k: self.fly.line_for(k, self.chain) for k in self.names}; own_s = {k: list(self.fly.sizing_for(k, self.chain)) for k in self.names}
         if config.FLY_SCORE == "teacher" and self.teacher_live:   # it scores on its teacher's scale: it starts on its teacher's lines and bands
@@ -230,15 +271,13 @@ class FlyBook:
         self.race_started_at: float | None = None; self.last_day: int | None = None; self.last_hour: int | None = None
         self.rollbacks: dict = {k: [] for k in self.names}; self.nu_set = False; self.hour_stats = self._empty_stats(); self.last_checks: dict = {}
         s = self._read_state()
-        if b is not None:
-            self.nu_set = True                                   # the shared memory is the Solana book's to load and save
         if s and s.get("bootstrap_id") == self.boot_id and s.get("cfg") == self.cfg and s.get("score", "own") != config.FLY_SCORE:
             self._archive_state(s)                               # learned under another scoring: it starts from its bootstrap
             s = None
         if s and s.get("bootstrap_id") == self.boot_id and s.get("cfg") == self.cfg:
-            if b is None:
+            if s.get("bank") is not None:
                 self.bank.load_state(s["bank"])
-            self.nu_set = True
+                self.nu_set = True
             self.lines, self.sizing = s["lines"], s["sizing"]
             self.applied_through, self.learning_frozen, self.checks_paused_until = s["applied_through"], s["learning_frozen"], s["checks_paused_until"]
             self.frozen = [k for k in s.get("frozen") or [] if k in self.names]
@@ -252,24 +291,27 @@ class FlyBook:
             if s.get("bootstrap_id") != self.boot_id:
                 self._new_race(s.get("bootstrap_id"))              # another bootstrap's state: this fly is untested
         self._own_seat()
-        if b is None:                                            # its fill pathways: kept from the state, switched off, or chosen at the first scored minute
-            if bool(self.bank.fill.any()) and not config.FLY_FILL_PATHWAY:
-                self.bank.drop_fill(); self._channel_rates()
-                record_event("info", "fly", "fill pathways switched off (FLY_FILL_PATHWAY=0): their compartments learn outcomes again from the bootstrap")
-            elif bool(self.bank.fill.any()):
-                self._channel_rates(outcome=False)
-            self.fill_choice = config.FLY_FILL_PATHWAY and not bool(self.bank.fill.any())
+        if not self.nu_set:
+            self._apply_plastic_init()
+        if bool(self.bank.fill.any()) and not config.FLY_FILL_PATHWAY:
+            self.bank.drop_fill(); self._channel_rates()
+            record_event("info", "fly", f"{self.chain}: fill pathways switched off (FLY_FILL_PATHWAY=0): their compartments learn outcomes again from the bootstrap")
+        elif bool(self.bank.fill.any()):
+            self._channel_rates(outcome=False)
+        self.fill_choice = config.FLY_FILL_PATHWAY and not bool(self.bank.fill.any())
 
     def _channel_rates(self, outcome: bool = True) -> None:
         """Each strategy's learning rates: its outcome pathway's the replay chose (``outcome``: set them; else they keep
         the saved ones, raised by the energy their fill pathway took), its fill pathway's this run's configuration (no
-        replay has fills to choose them by)."""
+        replay has fills to choose them by). A strategy frozen by replay (alpha == 0) keeps its fill pathway frozen too."""
         for j, k in enumerate(self.names):
             fc = self.bank.fill[j]
+            a, h = self.cfg[k]
             if outcome:
-                a, h = self.cfg[k]; cols = self.bank.learn[j] & ~fc
+                cols = self.bank.learn[j] & ~fc
                 self.bank.alpha[0, cols] = a; self.bank.half_life_s[0, cols] = float(h) * 86400.0 if h is not None else float("inf")
-            self.bank.alpha[0, fc] = config.FLY_FILL_ALPHA; self.bank.half_life_s[0, fc] = config.FLY_FILL_HALF_LIFE_DAYS * 86400.0
+            self.bank.alpha[0, fc] = config.FLY_FILL_ALPHA if a > 0.0 else 0.0
+            self.bank.half_life_s[0, fc] = config.FLY_FILL_HALF_LIFE_DAYS * 86400.0 if a > 0.0 else float("inf")
 
     def _choose_fill(self, u0: torch.Tensor, k: torch.Tensor) -> None:
         """Choose the fill pathways on this minute's rows (brain/plastic.PlasticBank.choose_fill), once; the state keeps them."""
@@ -287,23 +329,27 @@ class FlyBook:
 
     def _follow_deployed(self, initial: bool = False) -> bool:
         """The gate (``teacher_live``: the selector decision every buy of this book needs, the wallet's included) is the
-        selector the selector book trades -- its pin, else the newest deployable snapshot -- not only the one that taught this
-        fly. Live money follows the seat, and until this fly wins its race the wallet trades that selector's decisions;
-        weekly refits deploy when they win (Bryce, 2026-10-24), so the gate moves with them. The fly's network, its learned
+        selector this chain's selector book trades (agent/selector_session.deployed: this chain's pin, else the newest
+        snapshot that may go to work on this chain) -- not only the one that taught this fly. Live money follows the seat,
+        and until this fly wins its race the wallet trades that selector's decisions; weekly refits deploy when they win
+        (Bryce, 2026-10-24), chain by chain (2026-11-28), so the gate moves with its chain's. Another chain's book shares
+        the Solana book's network and plastic memory (``brain``) but has its own gate. The fly's network, its learned
         correction and its race stay; its bootstrap teacher still sets the match rule's budget (``teacher_models``). The
         current gate stays when the deployed selector cannot be loaded or wants an input this engine lacks."""
-        from .selector_session import pinned_snapshot
-        pin = pinned_snapshot()
+        from .selector_session import deployed
         with transaction() as conn:
-            r = (conn.execute("SELECT id, path FROM brain_snapshots WHERE id = %s", (pin,)).fetchone() if pin is not None
-                 else selector.latest_current(conn))
+            r = deployed(conn, self.chain)
         if not r or self.gate_sid == int(r["id"]):
             return False
-        try:
-            m = selector.load_snapshot(int(r["id"]))
-        except Exception:
-            log.exception("fly #%s: deployed selector #%s could not be loaded; the gate stays on #%s", self.boot_id, r["id"], self.gate_sid)
-            return False
+        b = getattr(self, "brain", None)
+        if b is not None and b.gate_sid == int(r["id"]) and b.teacher_live is not None:      # the same selector as the Solana book's: its loaded copy
+            m = SimpleNamespace(stack=b.teacher_live, metrics={"groups": sorted(b.teacher_groups)})
+        else:
+            try:
+                m = selector.load_snapshot(int(r["id"]))
+            except Exception:
+                log.exception("fly #%s: deployed selector #%s could not be loaded; the gate stays on #%s", self.boot_id, r["id"], self.gate_sid)
+                return False
         live = getattr(m, "stack", None)
         if not live or not live.get("strategies") or any(c not in X_COLS for v in live["strategies"].values() for c in v["cols"]):
             log.warning("fly #%s: selector #%s has no usable strategy stack; the gate stays on #%s", self.boot_id, r["id"], self.gate_sid)
@@ -350,11 +396,13 @@ class FlyBook:
         return models
 
     def _teacher_allow(self, X: np.ndarray, t: float) -> dict[str, np.ndarray]:
-        """Per strategy: would the teacher trade each row (trigger, line and every filter)? Empty when unknown."""
+        """Per strategy: would the teacher trade each row (trigger, line and every filter)? Empty when unknown. The model's
+        own decision, whatever config.STRATEGIES_OFF switches off: stored as ``teacher_allow``, it is the match rule's
+        budget and the quiet-bar trigger's pass rate (agent/regime.py), which measure the selector, not the switch."""
         if self.teacher_models is None:
             return {}
         try:
-            per = strategies.decide_all(self.teacher_models, X, X_COLS, t)
+            per = strategies.decide_all(self.teacher_models, X, X_COLS, t, off="")
             return {k: np.asarray(v["allow"], bool) for k, v in per.items()}
         except Exception:
             log.exception("teacher decisions failed for this minute (the fly still trades)")
@@ -405,7 +453,7 @@ class FlyBook:
             log.exception("could not set the old fly state aside")
 
     def _state(self) -> dict:
-        return {"bootstrap_id": self.boot_id, "cfg": self.cfg, "score": config.FLY_SCORE, "bank": self.bank.state() if self.brain is None else None, "lines": self.lines, "sizing": self.sizing,
+        return {"bootstrap_id": self.boot_id, "cfg": self.cfg, "score": config.FLY_SCORE, "bank": self.bank.state(), "lines": self.lines, "sizing": self.sizing,
                 "applied_through": self.applied_through, "learning_frozen": self.learning_frozen, "frozen": self.frozen, "checks_paused_until": self.checks_paused_until,
                 "race_started_at": self.race_started_at, "last_day": self.last_day, "last_hour": self.last_hour, "rollbacks": self.rollbacks,
                 "saved_at": time.time()}
@@ -473,11 +521,9 @@ class FlyBook:
 
     def maybe_reload(self) -> bool:
         """A newer deployable bootstrap (a re-bootstrap) replaces this one at once: D = 0, pending tags dropped, the book carries on.
-        Another chain's book follows its brain (the Solana book reloads first)."""
+        Another chain's book follows its brain's bootstrap (the Solana book reloads first) and its own chain's selector."""
         if self.brain is not None:
-            gate = self.brain.gate_sid != self.gate_sid
-            if gate:                                     # the Solana book's gate moved: this chain's follows it
-                self.teacher_live, self.teacher_groups, self.gate_sid = self.brain.teacher_live, self.brain.teacher_groups, self.brain.gate_sid
+            gate = self._follow_deployed()               # this chain's selector moved: its gate follows (not the Solana book's)
             if self.brain.boot_id == self.boot_id:
                 return gate
             self._write_state(); self._load_bootstrap(None)
@@ -531,17 +577,29 @@ class FlyBook:
                 self.race_started_at = ctx.m1_epoch
             self.beat_no += 1
             d = scored["decision"]; vetoed = d.get("vetoed")
-            # until the fly has won its race the selector holds the seat: its decision goes live, and the fly's learned veto
-            # binds only the paper book (the race measures it)
+            # Whoever holds the seat decides what the wallet buys.
+            # - Teacher-gated mode: before handover, lift the fly's learned veto for live entries so the wallet trades the selector.
+            # - Autonomous mode: paper_fly always trades the fly's own decision (for the handover race), while before handover
+            #   live orders stay on the seat holder (the deployed selector) rather than an unproven fly.
             live_allow = d["allow"] | vetoed if vetoed is not None and vetoed.any() and not self.has_seat else None
             plan = paper_trading.plan_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND, mints=ctx.mints,
                                              infos=ctx.infos, scores=d["score"], threshold=d["threshold"], table=None, horizon_s=self.holds[self.names[0]],
-                                             holds=d["hold_s"], strategies=d["strategy"], tables=d["tables"], flat=config.FLY_SIZING == "flat",
-                                             allow=d.get("allow"), reasons=d.get("reason"), live_allow=live_allow,
-                                             size_margins=d.get("size_margin"), correctness=d.get("pclean"))
+                                             flat=config.FLY_SIZING == "flat", rows=paper_trading.Rows.of(d, live_allow=live_allow))
             if self.trades_live(conn):
-                failed = self._double(ctx, plan["entries"]) if self.rising_live and plan["entries"] else None
-                live = self._go_live(ctx, plan["beat_id"], plan["entries"], plan["rebuy"])
+                live_entries, live_rebuy = plan["entries"], plan["rebuy"]
+                if not self.has_seat and not config.FLY_TEACHER_GATE and hasattr(self, "teacher_live"):
+                    td_seat = self._teacher_decision(ctx) if self.teacher_live is not None and len(ctx.mints) else None
+                    if td_seat is None:
+                        live_entries, live_rebuy = [], {}
+                    else:
+                        live_plan = paper_trading.plan_minute(ctx, book=self.market.selector_book, run_id=self.run_id, beat_no=self.beat_no,
+                                                              broker=PaperBroker(self.market.selector_book), kind="selector", mints=ctx.mints, infos=ctx.infos,
+                                                              scores=td_seat["score"], threshold=td_seat["threshold"], table=None,
+                                                              horizon_s=self.holds[self.names[0]], flat=config.FLY_SIZING == "flat",
+                                                              rows=paper_trading.Rows.of(td_seat))
+                        live_entries, live_rebuy = live_plan["entries"], live_plan["rebuy"]
+                failed = self._double(ctx, live_entries) if self.rising_live and plan and live_entries else None
+                live = self._go_live(ctx, plan["beat_id"], live_entries, live_rebuy)
                 timing["orders_s"] = time.time() - ctx.m1_epoch                          # the wallet's orders queued
                 if failed:
                     record_event("error", "fly_live", f"rising + clean stakes failed: {failed}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
@@ -586,7 +644,7 @@ class FlyBook:
         elif hour > self.last_hour:
             self.last_hour = hour; self._hourly(conn, ctx.m1_epoch)
         self.has_seat = handover.state(conn, self.chain) is not None     # for the next live phase: a handover, or the seat cleared by hand
-        self.rising_live = self.chain == "sol" and rising_clean.wallet_doubles(conn)     # the go-live passed or moved: from the next live phase
+        self.rising_live = self.market.has("rising_clean") and rising_clean.wallet_doubles(conn)     # the go-live passed or moved: from the next live phase
         self._write_capture()
         self._write_state()
         if learned.get("keys"):          # a row still waiting for its live fill keeps its features (tags survive restarts)
@@ -695,7 +753,9 @@ class FlyBook:
                 h_ = tags.subset(later); self.pending.push(h_.keys, h_.ts, now + FILL_RETRY_S, h_.y_dn, h_.u0, h_.k, h_.w, s=h_.s)
                 tags = tags.subset(~later)
         if tags is not None and len(tags):
-            labels = np.array([np.nan if (lb := resolve_label(list(self.bars.get(m, ())), t, self.holds[name])) is None else lb for t, m, name in tags.keys], dtype=np.float64)
+            th = getattr(self, "_tag_holds", {})
+            labels = np.array([np.nan if (lb := resolve_label(list(self.bars.get(m, ())), t, th.pop((t, m, name), self.holds[name]))) is None else lb
+                               for t, m, name in tags.keys], dtype=np.float64)
             r = np.array([b[1] if config.FLY_OUTCOME_FROM_BOOK and (b := book.get(key, (None, None)))[0] == "closed" and b[1] is not None else lb
                           for key, lb in zip(tags.keys, labels)], dtype=np.float64)
             ok = np.isfinite(r)
@@ -746,12 +806,13 @@ class FlyBook:
 
     def _teach(self, tags, r: np.ndarray, now: float, pathway: str) -> dict | None:
         """One update of ``pathway`` by the tags of strategies that may learn (None when none may: the memory only decays).
-        A strategy the rollback limit froze keeps decaying but learns nothing; the operator's pause freezes all. Another
-        chain's book teaches the Solana book's memory, so that book's freezes are the ones that hold."""
+        A strategy frozen by this chain's rollback limit or by the operator's pause on the lead book keeps decaying but
+        learns nothing."""
         owner = self.brain if self.brain is not None else self
-        held = [self.names.index(k) for k in owner.frozen if k in self.names]
+        held_names = set(getattr(self, "frozen", []) or []) | set(getattr(owner, "frozen", []) or [])
+        held = [self.names.index(k) for k in held_names if k in self.names]
         keep = ~np.isin(np.asarray(tags.s), held) if held else np.ones(len(tags), bool)
-        if owner.learning_frozen or not keep.any():
+        if getattr(self, "learning_frozen", False) or getattr(owner, "learning_frozen", False) or not keep.any():
             self.bank.decay_to(now)
             return None
         if not keep.all():
@@ -774,15 +835,26 @@ class FlyBook:
         if not keys:
             return {}, {}
         ts = sorted({datetime.fromtimestamp(t + 60.0, timezone.utc) for t, _, _ in keys}); mints = sorted({m for _, m, _ in keys})
-        rows = conn.execute("SELECT d.ts, d.mint, d.detail->>'strategy' AS strategy, p.book, p.status, p.realized_sol / NULLIF(p.cost_sol, 0) AS ret "
+        rows = conn.execute("SELECT d.ts, d.mint, d.detail->>'strategy' AS strategy, p.book, p.status, p.forced_exit_kind, "
+                            "p.realized_sol / NULLIF(p.cost_sol, 0) AS ret "
                             "FROM decisions d JOIN positions p ON p.entry_decision_id = d.id AND p.book = ANY(%s) "     # an aborted RH buy (no tokens, gas only) was no trade,
                             "AND COALESCE(p.forced_exit_kind, '') NOT IN ('aborted', 'operator') "                    # an operator's Sell Now no fill of the fly's
                             "WHERE d.kind = %s AND d.ts = ANY(%s) AND d.mint = ANY(%s)",
                             ([self.BOOK, self.market.live_book], f"{self.KIND}_enter", ts, mints)).fetchall()
-        book: dict = {}; live: dict = {}
+        book: dict = {}; live: dict = {}; b_exit: dict = {}; l_exit: dict = {}
         for r in rows:
             key = (r["ts"].timestamp() - 60.0, r["mint"], r["strategy"])
-            (book if r["book"] == self.BOOK else live)[key] = (r["status"], float(r["ret"]) if r["status"] == "closed" and r["ret"] is not None else None)
+            val = (r["status"], float(r["ret"]) if r["status"] == "closed" and r["ret"] is not None else None)
+            fk = r.get("forced_exit_kind") or ""
+            if r["book"] == self.BOOK:
+                book[key] = val; b_exit[key] = fk
+            else:
+                live[key] = val; l_exit[key] = fk
+        # Fill residuals must isolate execution quality (slippage/fees), not exit-rule divergence (e.g. live crash/TP exit
+        # vs paper hold exit): drop live fills whose exit mechanism differed from the paper book's.
+        for key in list(live):
+            if live[key][0] == "closed" and l_exit.get(key, "") != b_exit.get(key, ""):
+                live.pop(key, None)
         return book, live
 
     def _fast(self) -> bool:
@@ -807,8 +879,8 @@ class FlyBook:
             Xn = ctx.X[need]; trig = self.fly.triggers(Xn, X_COLS)
             with self.fly_lock:                               # another chain's live phase may be scoring on the same model
                 Y, u0, k = self.fly.parts_all(Xn[:, self.idx])
-                for j, name in enumerate(self.names):         # as _score: the row's strategy, where the fly's trigger fires and its teacher scores it
-                    q = np.asarray([p for p, i in enumerate(need) if td["strategy"][i] == name and trig[p, j] and (tv is None or np.isfinite(tv[i, j]))], dtype=int)
+                for j, name in enumerate(self.names):         # score every teacher-allowed row even if a newer selector moved triggers
+                    q = np.asarray([p for p, i in enumerate(need) if td["strategy"][i] == name and (tv is None or np.isfinite(tv[i, j]))], dtype=int)
                     if not len(q):
                         continue
                     li = torch.as_tensor(q, device=Y.device); s = np.full(len(q), j)
@@ -828,12 +900,37 @@ class FlyBook:
         if not n:
             return {"decision": empty, "picks": 0}
         X = ctx.X[:, self.idx]
-        Y, u0, k, H = self.fly.parts_all_h(X); trig = self.fly.triggers(ctx.X, X_COLS)
+        own_mode = config.FLY_SCORE == "own"
+        bank_D = getattr(self.bank, "D", None)
+        has_plastic_D = bool(own_mode and bank_D is not None and bool((bank_D[0] != 0).any()))
+        if has_plastic_D:
+            # End-to-end autonomous mode: propagate plastic KC→MBON weights D through the full connectome into DESCENDING
+            Y_p, u_p, _k_p, H = self.fly.parts_all_h(X, D=bank_D[0])
+            Y, u0, k = self.fly.parts_all(X)
+        else:
+            Y, u0, k, H = self.fly.parts_all_h(X)
+            Y_p, u_p = Y, u0
+        trig = self.fly.triggers(ctx.X, X_COLS)
         self._capture(H, trig, ctx.t_start); del H
-        if not self.nu_set:
-            self.bank.estimate_nu(Y[:, 0], u0, k); self.nu_set = True
-        if self.fill_choice:
-            self._choose_fill(u0, k)
+        if not self.nu_set or self.fill_choice:
+            # Avoid estimating nu or choosing fill compartments on one tiny minute: buffer at least 256 rows if legacy
+            # checkpoints lacked bootstrap plastic_init.
+            wu = getattr(self, "_warmup_u0", None); wk = getattr(self, "_warmup_k", None)
+            if wu is not None and wk is not None:
+                wu.append(u0.detach().cpu()); wk.append(k.detach().cpu())
+                tot_w = sum(len(x) for x in wu)
+                if tot_w >= 256:
+                    u_buf = torch.cat(wu).to(u0.device); k_buf = torch.cat(wk).to(k.device)
+                    wu.clear(); wk.clear()
+                    if not self.nu_set:
+                        self.bank.estimate_nu(Y[:, 0], u_buf, k_buf); self.nu_set = True
+                    if self.fill_choice:
+                        self._choose_fill(u_buf, k_buf)
+            else:
+                if not self.nu_set:
+                    self.bank.estimate_nu(Y[:, 0], u0, k); self.nu_set = True
+                if self.fill_choice:
+                    self._choose_fill(u0, k)
         t = ctx.t_start; ts = datetime.fromtimestamp(t, timezone.utc); rows = []; ta = self._teacher_allow(ctx.X, t)
         fill_on = bool(self.bank.fill.any())
         V = np.full((n, len(self.names)), -np.inf); F = np.full((n, len(self.names)), np.nan)
@@ -845,8 +942,12 @@ class FlyBook:
         else:
             td = self._teacher_decision(ctx) if gated and self.teacher_live is not None else None
             tv = self._teacher_scores(ctx.X, t)
+        th_map = getattr(self, "_tag_holds", None)
         for j, name in enumerate(self.names):
-            loc = np.flatnonzero(trig[:, j])
+            cand = trig[:, j]
+            if td is not None:
+                cand = cand | ((td["strategy"] == name) & td["allow"])
+            loc = np.flatnonzero(cand)
             if tv is not None:
                 loc = loc[np.isfinite(tv[loc, j])]                   # a candidate its teacher scores
             if not len(loc):
@@ -854,22 +955,38 @@ class FlyBook:
             li = torch.as_tensor(loc, device=Y.device)
             y = self._head(Y[li, j], tv, loc, j, u0[li])
             with torch.no_grad():
-                sc, _ = self.bank.predict(y, u0[li], k[li], s=np.full(len(loc), j)); sc = sc[0]
+                if has_plastic_D:
+                    sc = self.fly.net.readout(Y_p[li, j], u_p[li], k[li], D=None, s=j) / self.fly.net.scale
+                else:
+                    sc, _ = self.bank.predict(y, u0[li], k[li], s=np.full(len(loc), j)); sc = sc[0]
                 fr = self.bank.frozen(y, u0[li], s=np.full(len(loc), j))
                 fd = self.bank.pathway_scores(y, u0[li], k[li], s=np.full(len(loc), j))[1][0].float().cpu().numpy() if fill_on else None
             v, f = sc.float().cpu().numpy(), fr.float().cpu().numpy(); V[loc, j] = v; F[loc, j] = f
             line, fline = self.lines["plastic"][name], self.lines["frozen"][name]
             al = ta.get(name)
-            rows += [(ts, ctx.mints[i], name, int(self.holds[name] // 60), ctx.X[i].tolist(), float(v[q]), float(f[q]), line, fline, self.boot_id,
+            if al is None and td is not None:
+                al = (td["strategy"] == name) & td["allow"]
+            # Use active selector hold when gated and a newer deployed selector moved the strategy's hold
+            row_holds = np.array([float(td["hold_s"][i]) if (td is not None and td.get("hold_s") is not None and td["strategy"][i] == name and td["hold_s"][i] > 0)
+                                  else self.holds[name] for i in loc], dtype=np.float64)
+            rows += [(ts, ctx.mints[i], name, int(row_holds[q] // 60), ctx.X[i].tolist(), float(v[q]), float(f[q]), line, fline, self.boot_id,
                       None if al is None else bool(al[i]), None if fd is None else float(fd[q])) for q, i in enumerate(loc)]
-            if td is not None:   # gated: its decisions are the teacher's trades of this strategy (before its own vetoes), so it learns from those
-                mine = np.array([td["strategy"][i] == name and bool(td["allow"][i]) for i in loc], dtype=np.float32)
+            if td is not None:   # gated: learn from the trades actually taken (teacher allowed minus learned veto)
+                mine = np.array([td["strategy"][i] == name and bool(td["allow"][i]) and not (np.isfinite(v[q]) and np.isfinite(f[q]) and v[q] < f[q] - config.FLY_LEARNED_VETO)
+                                 for q, i in enumerate(loc)], dtype=np.float32)
                 w = torch.as_tensor(mine[None], dtype=sc.dtype, device=sc.device)
             elif gated:          # the gate is on but its teacher is not loaded: nothing to learn from until it is
                 w = torch.zeros((1, len(loc)), dtype=sc.dtype, device=sc.device)
             else:
                 w = plastic.row_weights(sc[None], torch.tensor([line], dtype=sc.dtype, device=sc.device))
-            self.pending.push([(t, ctx.mints[i], name) for i in loc], np.full(len(loc), t), t + self.holds[name] + LABEL_LAG_S, y, u0[li], k[li], w, s=j)
+            for h_val in np.unique(row_holds):
+                sub = np.flatnonzero(row_holds == h_val)
+                sli = torch.as_tensor(sub, device=y.device); lsub = loc[sub]
+                keys_sub = [(t, ctx.mints[i], name) for i in lsub]
+                if th_map is not None and h_val != self.holds[name]:
+                    for ky in keys_sub:
+                        th_map[ky] = float(h_val)
+                self.pending.push(keys_sub, np.full(len(sub), t), t + float(h_val) + LABEL_LAG_S, y[sli], u0[li[sli]], k[li[sli]], w[:, sli], s=j)
             for i in loc:
                 m = ctx.mints[i]; self.watch[m] = self.watch.get(m, 0) + 1
                 q_ = self.bars.setdefault(m, deque(maxlen=BAR_KEEP)); b = ctx.bars.get(m)
@@ -999,12 +1116,14 @@ class FlyBook:
             if rule == "match":
                 al = np.array([bool(r["teacher_allow"]) for r in rows]) & np.isfinite(lab)
                 target = len(fly_calibrate.taken_idx(ts, mint, self.holds[name], np.flatnonzero(al)))
-            for arm, col in (("plastic", "score"), ("frozen", "frozen_score")):
-                cal = fly_calibrate.calibrate(ts, mint, self.holds[name], np.array([r[col] for r in rows], dtype=np.float64), lab,
-                                              prev_line=self.lines[arm][name], prev_sizing=self.sizing[arm][name], rule=rule, target_trades=target)
-                if cal.changed:
-                    record_event("info", "fly", f"{name} {arm} line {self.lines[arm][name] * 100:+.2f}% → {cal.line * 100:+.2f}%",
-                                 {"trades": cal.trades, "mean": cal.mean, "total": cal.total, "rule": rule, "teacher_trades": target})
+            # Calibrate ONCE on the frozen shadow's scores and share the line/sizing across plastic and frozen arms
+            # (matching train/fly_replay._recalibrate so shadow governance compares plastic weights, not separate lines).
+            cal = fly_calibrate.calibrate(ts, mint, self.holds[name], np.array([r["frozen_score"] for r in rows], dtype=np.float64), lab,
+                                          prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name], rule=rule, target_trades=target)
+            if cal.changed:
+                record_event("info", "fly", f"{self.chain} {name} line {self.lines['frozen'][name] * 100:+.2f}% → {cal.line * 100:+.2f}%",
+                             {"chain": self.chain, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "rule": rule, "teacher_trades": target})
+            for arm in ("plastic", "frozen"):
                 self.lines[arm][name], self.sizing[arm][name] = cal.line, cal.sizing
                 conn.execute("INSERT INTO fly_calibrations (day, arm, line, sizing, trades, total, mean, window_days) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
                              "ON CONFLICT (day, arm) DO UPDATE SET line = EXCLUDED.line, sizing = EXCLUDED.sizing, trades = EXCLUDED.trades, total = EXCLUDED.total, mean = EXCLUDED.mean",
@@ -1020,64 +1139,69 @@ class FlyBook:
         whose labels are fine: counted, it would read as the plastic fly trailing its shadow); ``_fill_checks`` judges that."""
         out = {}
         for j, name in enumerate(self.names):
-            rows = self._resolved(conn, now - gov.SHADOW_DAYS * 86400.0, "ts, mint, score, fill_score, line, frozen_score, frozen_line, label", name)
+            rows = self._resolved(conn, now - gov.SHADOW_DAYS * 86400.0, "ts, mint, score, fill_score, line, frozen_score, frozen_line, label, teacher_allow", name)
             if rows:
                 ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["mint"] for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
                 g = lambda c: np.array([np.nan if r[c] is None else r[c] for r in rows], dtype=np.float64)
-                H = self.holds[name]; sc = g("score") - np.nan_to_num(g("fill_score"))
-                rp = gov.picks_returns(ts, mint, H, sc, g("line"), lab); rf = gov.picks_returns(ts, mint, H, g("frozen_score"), g("frozen_line"), lab)
+                H = self.holds[name]; sc = g("score") - np.nan_to_num(g("fill_score")); fsc = g("frozen_score")
+                if config.FLY_TEACHER_GATE and any(r.get("teacher_allow") is not None for r in rows):
+                    ta = np.array([bool(r.get("teacher_allow")) for r in rows], dtype=bool)
+                    veto = np.isfinite(sc) & np.isfinite(fsc) & (sc < fsc - config.FLY_LEARNED_VETO)
+                    rp = lab[fly_calibrate.taken_idx(ts, mint, H, np.flatnonzero(ta & ~veto & np.isfinite(lab)))]
+                    rf = lab[fly_calibrate.taken_idx(ts, mint, H, np.flatnonzero(ta & np.isfinite(lab)))]
+                else:
+                    rp = gov.picks_returns(ts, mint, H, sc, g("line"), lab); rf = gov.picks_returns(ts, mint, H, fsc, g("frozen_line"), lab)
                 recent = ts + H + LABEL_LAG_S > now - gov.IC_HOURS * 3600.0
-                out[name] = gov.check((rp, rf), (sc[recent], lab[recent]), self._drift(j), ic_frozen_rows=(g("frozen_score")[recent], lab[recent]))
+                out[name] = gov.check((rp, rf), (sc[recent], lab[recent]), self._drift(j), ic_frozen_rows=(fsc[recent], lab[recent]))
             else:
                 out[name] = gov.check(None, None, self._drift(j))
         return out
 
     def _fill_checks(self, conn, now: float) -> dict:
-        """The fill pathways against the fills they learned (every chain: the memory is shared): over ``FILL_IC_DAYS``, a
-        strategy's fill pathway whose score changes correlate negatively with the live fill residuals that followed (at
-        least ``FILL_IC_MIN`` of them) goes back to its bootstrap."""
+        """The fill pathways against this chain's live fills: over ``FILL_IC_DAYS``, a strategy's fill pathway whose
+        score changes correlate negatively with the live fill residuals that followed (at least ``FILL_IC_MIN`` of them)
+        goes back to its bootstrap."""
         out: dict = {}
         if not bool(self.bank.fill.any()):
             return out
         for j, name in enumerate(self.names):
             rows = conn.execute("SELECT fill_score, fill FROM fly_scored WHERE fill IS NOT NULL AND fill_score IS NOT NULL AND bootstrap_id = %s AND strategy = %s "
-                                "AND ts >= %s", (self.boot_id, name, datetime.fromtimestamp(now - FILL_IC_DAYS * 86400.0, timezone.utc))).fetchall()
+                                "AND chain = %s AND ts >= %s", (self.boot_id, name, self.chain, datetime.fromtimestamp(now - FILL_IC_DAYS * 86400.0, timezone.utc))).fetchall()
             a = np.array([r["fill_score"] for r in rows], dtype=np.float64); b = np.array([r["fill"] for r in rows], dtype=np.float64)
             ic = float(np.corrcoef(a, b)[0, 1]) if len(rows) >= 3 and a.std() > 0 and b.std() > 0 else None
             out[name] = {"n": len(rows), "ic": ic, "drift": float(self.bank.drift(j, pathway="fill")[0])}
             if len(rows) >= FILL_IC_MIN and ic is not None and ic < 0 and not self.learning_frozen and name not in self.frozen:
                 self.bank.reset_columns(self.bank.fill[j]); out[name]["reset"] = True
-                record_event("warning", "fly", f"{name} fill pathway back to its bootstrap: its fill predictions ran against the fills (IC {ic:+.2f} over {len(rows)})", out[name])
+                record_event("warning", "fly", f"{self.chain} {name} fill pathway back to its bootstrap: its fill predictions ran against the fills (IC {ic:+.2f} over {len(rows)})", out[name])
         return out
 
     def _hourly(self, conn, now: float) -> None:
-        if self.brain is not None:
-            # another chain's book: its own handover; the shared memory's checks, snapshots and rollbacks are the Solana book's
-            self._handover_check(conn, now)
-            return
         hour = datetime.fromtimestamp(math.floor(now / 3600) * 3600 - 3600, timezone.utc)
         checks = self._checks(conn, now); self.last_checks = checks; fills = self._fill_checks(conn, now)
         h = self.hour_stats; first = checks.get(self.names[0]) or {}
-        conn.execute("INSERT INTO fly_updates (hour, n, mean_delta, mean_abs_delta, step, capped, drift, ic, detail) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (hour) DO NOTHING",
-                     (hour, h["n"], h["sum_delta"] / h["n"] if h["n"] else None, h["sum_abs"] / h["n"] if h["n"] else None, h["step"], h["capped"],
-                      max((c["drift"] for c in checks.values()), default=0.0), first.get("ic"),
-                      json.dumps({"unknown": h["unknown"], "checks": checks, "fill": {"n": h["fill_n"], "mean_delta": h["fill_sum_delta"] / h["fill_n"] if h["fill_n"] else None,
-                                                                                     "checks": fills}}, default=str)))
+        if self.brain is None:
+            conn.execute("INSERT INTO fly_updates (hour, n, mean_delta, mean_abs_delta, step, capped, drift, ic, detail) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (hour) DO NOTHING",
+                         (hour, h["n"], h["sum_delta"] / h["n"] if h["n"] else None, h["sum_abs"] / h["n"] if h["n"] else None, h["step"], h["capped"],
+                          max((c["drift"] for c in checks.values()), default=0.0), first.get("ic"),
+                          json.dumps({"unknown": h["unknown"], "checks": checks, "chain": self.chain,
+                                      "fill": {"n": h["fill_n"], "mean_delta": h["fill_sum_delta"] / h["fill_n"] if h["fill_n"] else None, "checks": fills}}, default=str)))
         self.hour_stats = self._empty_stats()
         good = not any(c["triggers"] for c in checks.values())
         sid = self._snapshot(conn, now, good, checks)
         for name, c in checks.items():
             if c["triggers"] and now >= self.checks_paused_until.get(name, 0.0) and not self.learning_frozen and name not in self.frozen:
                 self._rollback(conn, now, c, sid, name=name)
-        self._prune(conn, now)
-        activity.prune(activity_dir(), now - activity.KEEP_S)
+        if self.brain is None:
+            self._prune(conn, now)
+            activity.prune(activity_dir(), now - activity.KEEP_S)
         self._handover_check(conn, now)
 
     def _snapshot(self, conn, now: float, good: bool, checks: dict) -> int:
         d = fly_state_dir(); d.mkdir(parents=True, exist_ok=True)
-        path = d / f"snap_{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M')}.pt"
-        torch.save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing}, path)
-        note = {"bootstrap_id": self.boot_id, "data": fly_selector.FLY_VERSION, "score": config.FLY_SCORE, "good": good, "checks": checks,
+        prefix = "snap" if self.chain == "sol" else f"snap_{self.chain}"
+        path = d / f"{prefix}_{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M')}.pt"
+        torch.save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing, "chain": self.chain}, path)
+        note = {"bootstrap_id": self.boot_id, "chain": self.chain, "data": fly_selector.FLY_VERSION, "score": config.FLY_SCORE, "good": good, "checks": checks,
                 "drift": max((c["drift"] for c in checks.values()), default=0.0), "ic24": {k: c.get("ic") for k, c in checks.items()}}
         return int(conn.execute("INSERT INTO brain_snapshots (run_id, path, kind, note) VALUES (%s,%s,'fly_plastic',%s) RETURNING id",
                                 (self.run_id, str(path), json.dumps(note, default=str))).fetchone()["id"])
@@ -1117,7 +1241,7 @@ class FlyBook:
                               (datetime.fromtimestamp(now - ROLLBACK_MIN_AGE_S, timezone.utc),)).fetchall():
             n = json.loads(r["note"] or "{}")
             ok = n.get("good") or not ((n.get("checks") or {}).get(name) or {}).get("triggers")
-            if ok and n.get("bootstrap_id") == self.boot_id and n.get("score", "own") == config.FLY_SCORE and Path(r["path"]).exists():
+            if ok and n.get("bootstrap_id") == self.boot_id and n.get("chain", "sol") == self.chain and n.get("score", "own") == config.FLY_SCORE and Path(r["path"]).exists():
                 target = r; break
         if target is not None:
             snap = plastic.PlasticBank(self.fly.net, [(0.0, math.inf)], fly_selector.SCALE, learn=self.bank.learn.cpu().numpy(), read=self.bank.read.cpu().numpy())
@@ -1157,21 +1281,55 @@ class FlyBook:
         prune_scored(conn, now)
 
     def _handover_check(self, conn, now: float) -> None:
-        """The fly takes the selector's seat once it has raced ``config.HANDOVER_DAYS`` (0: no minimum, the window is the
-        whole race), closed ``config.HANDOVER_MIN_TRADES`` paper trades and, when ``config.HANDOVER_BEAT_SELECTOR``,
-        realized at least the paper selector's P&L over that window."""
-        days = config.HANDOVER_DAYS
-        if handover.state(conn, self.chain) is not None or self.race_started_at is None or now - self.race_started_at < days * 86400.0:
+        """The seat review (Bryce, 2026-11-07: "If the fly underperforms the selector, the selector should take the lead. If
+        the fly outperforms the selector, the fly should lead. This should be re-evaluated every 24 hours.").
+
+        Every ``config.SEAT_REVIEW_HOURS`` it compares the return per unit staked (realized P&L over cost) of the positions this
+        chain's fly book and selector book closed in the window -- not the P&L itself: the books size from their own paper
+        wealth, so on the same picks the richer book made more in a rising market and lost more in a falling one, and the
+        seat would follow the market (3 changes in 13 days on 2026-11-11..24, each on ~0.002 SOL) --: the last ``config.HANDOVER_DAYS`` (0: the whole race), never before this race began. The fly
+        takes the lead once it has raced ``HANDOVER_DAYS``, closed ``HANDOVER_MIN_TRADES`` trades in the window and made more
+        (as much, with ``HANDOVER_BEAT_SELECTOR`` off); the selector takes it back whenever it made more; a tie keeps the
+        holder (``SEAT_TIE``). Both books trade throughout (agent/selector_session), so the two cover the same minutes. A seat the
+        one-way handover gave (held, never reviewed: the selector book was retired since) keeps the fly in the lead and
+        starts the window at the first review, when the selector book trades again."""
+        if self.race_started_at is None:
             return
-        since = datetime.fromtimestamp(self.race_started_at if days <= 0 else now - days * 86400.0, timezone.utc)
+        last = handover.last_review(conn, self.chain)
+        if last is not None and now - float(last.get("at") or 0.0) < config.SEAT_REVIEW_HOURS * 3600.0:
+            return
+        seat = handover.state(conn, self.chain); fly_leads = seat is not None; unit = self.market.unit
+        at = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        if last is None and fly_leads:
+            handover.record_review(conn, {"at": now, "at_iso": at, "window_from": now, "lead": "fly", "changed": False, "chain": self.chain, "unit": unit}, self.chain)
+            record_event("info", "handover", f"seat reviews start on {self.market.name}: the fly keeps the lead, the selector book trades again "
+                         "and the race window starts now", {"chain": self.chain, "seat": seat})
+            return
+        days = config.HANDOVER_DAYS
+        since_s = max(self.race_started_at if days <= 0 else now - days * 86400.0, self.race_started_at, float((last or {}).get("window_from") or 0.0))
+        since = datetime.fromtimestamp(since_s, timezone.utc)
         fb, sb = self.BOOK, self.market.selector_book                 # this chain's race: its fly book against its selector book
-        pnl = {b: conn.execute("SELECT COALESCE(sum(realized_sol), 0) AS s, count(*) AS n FROM positions WHERE book = %s AND status = 'closed' AND closed_at >= %s",
+        pnl = {b: conn.execute("SELECT COALESCE(sum(realized_sol), 0) AS s, COALESCE(sum(cost_sol), 0) AS c, count(*) AS n FROM positions "
+                               "WHERE book = %s AND status = 'closed' AND closed_at >= %s AND cost_sol > 0 AND COALESCE(forced_exit_kind, '') <> 'aborted'",
                                (b, since)).fetchone() for b in (fb, sb)}
-        fly_pnl, sel_pnl, n = float(pnl[fb]["s"]), float(pnl[sb]["s"]), int(pnl[fb]["n"])
-        if n >= config.HANDOVER_MIN_TRADES and (fly_pnl >= sel_pnl or not config.HANDOVER_BEAT_SELECTOR):
-            detail = {"at": datetime.fromtimestamp(now, timezone.utc).isoformat(), "fly_pnl_sol": fly_pnl, "selector_pnl_sol": sel_pnl, "fly_trades": n,
-                      "selector_trades": int(pnl[sb]["n"]), "days": days, "beat_selector": config.HANDOVER_BEAT_SELECTOR, "bootstrap": self.boot_id,
-                      "chain": self.chain, "unit": self.market.unit}
-            handover.record(conn, detail, self.chain)
-            record_event("info", "handover", f"the fly takes the selector's seat: {fly_pnl:+.3f} SOL vs {sel_pnl:+.3f} SOL over {n} trades"
-                         + (f" in {days} days" if days > 0 else ""), detail)
+        fly_pnl, sel_pnl = float(pnl[fb]["s"]), float(pnl[sb]["s"]); n_fly, n_sel = int(pnl[fb]["n"]), int(pnl[sb]["n"])
+        fly_ret = fly_pnl / float(pnl[fb]["c"]) if float(pnl[fb]["c"]) > 0 else 0.0
+        sel_ret = sel_pnl / float(pnl[sb]["c"]) if float(pnl[sb]["c"]) > 0 else 0.0
+        gap = fly_ret - sel_ret if abs(fly_ret - sel_ret) > SEAT_TIE else 0.0     # the same picks a few hundredths of a point apart are a tie
+        raced = now - self.race_started_at >= days * 86400.0
+        fly_ahead = raced and n_fly >= config.HANDOVER_MIN_TRADES and (gap > 0 or (gap == 0 and not config.HANDOVER_BEAT_SELECTOR))
+        lead = "fly" if fly_ahead else "selector" if gap < 0 else ("fly" if fly_leads else "selector")
+        detail = {"at": now, "at_iso": at, "since": since.isoformat(), "fly_pnl": fly_pnl, "selector_pnl": sel_pnl, "fly_return": fly_ret, "selector_return": sel_ret,
+                  "fly_trades": n_fly, "selector_trades": n_sel,
+                  "lead": lead, "changed": (lead == "fly") != fly_leads, "days": days, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit,
+                  "window_from": (last or {}).get("window_from")}
+        tally = (f"{100 * fly_ret:+.2f} % per {unit} staked ({fly_pnl:+.4f} {unit}) on {n_fly} trades vs the selector's {100 * sel_ret:+.2f} % "
+                 f"({sel_pnl:+.4f} {unit}) on {n_sel} since {since:%Y-%m-%d %H:%M} UTC")
+        if lead == "fly" and not fly_leads:
+            handover.record(conn, {"at": at, "fly_pnl_sol": fly_pnl, "selector_pnl_sol": sel_pnl, "fly_trades": n_fly, "selector_trades": n_sel, "days": days,
+                                   "beat_selector": config.HANDOVER_BEAT_SELECTOR, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit}, self.chain)
+            record_event("info", "handover", f"the fly takes the lead on {self.market.name}: {tally}", detail)
+        elif lead == "selector" and fly_leads:
+            handover.clear(conn, self.chain)
+            record_event("info", "handover", f"the selector takes the lead back on {self.market.name}: {tally}", detail)
+        handover.record_review(conn, detail, self.chain)

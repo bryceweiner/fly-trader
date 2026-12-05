@@ -22,8 +22,9 @@ def _part(root, mint, resq, logvol, n=200, ec=0.01, px0=1e-6, drift=0.001, more=
     rows = []
     for mint, resq, logvol in [(mint, resq, logvol), *more]:
         rows += _rows(mint, resq, logvol, n, ec, px0, drift)
+    from fly_trader.rh.corpus import RH_AGG_VERSION
     write_part(pa.Table.from_pylist(rows, schema=SCHEMA), root / T0.date().isoformat() / "part.parquet", FEATURE_VERSION,
-               {"fly_agg": AGG_VERSION, "fly_chain": "rh", "fly_rh_agg": 1})
+               {"fly_agg": AGG_VERSION, "fly_chain": "rh", "fly_rh_agg": RH_AGG_VERSION})
     return root
 
 
@@ -65,6 +66,8 @@ def test_both_chains_one_set(two_chains):
     c = {n: ds.X[:, ds.cols.index(n)] for n in decisions.CHAIN_COLS}
     assert (c["chain_rh"] == (ch == "rh")).all() and (c["qc_stock"][ch == "rh"] == 1).all() and (c["qc_stock"][ch == "sol"] == 0).all()
     assert ds.X[ch == "rh", ds.cols.index("ttg_min")].max() == 30.0                        # RH launch facts on RH rows only
+    assert ds.X[ch == "rh", ds.cols.index("logvol_15m")].mean() == pytest.approx(np.log1p(20.0), rel=1e-5)   # SOL-equivalent normalized
+    assert ds.X[ch == "rh", ds.cols.index("dev_sol")].mean() == pytest.approx(0.01 / two_chains, rel=1e-5)
     assert ds.subset(ch == "rh").chains().tolist() == ["rh"] * int((ch == "rh").sum())
 
 

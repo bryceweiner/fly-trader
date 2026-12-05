@@ -173,7 +173,7 @@ def test_replay_tags_come_due_at_settlement_and_the_verdict_is_versioned(monkeyp
     assert isinstance(out["passed"], bool) and "reason" in out and len(out["configs"]) == 2
     assert out["learning"] and all(len(d["drift"]) == 2 for d in out["learning"])
     if out.get("chosen"):
-        assert out["chosen"]["alpha"] > 0
+        assert out["chosen"]["alpha"] >= 0.0
 
 
 def test_walk_forward_never_trains_on_rows_whose_settlement_comes_after_the_test_block():

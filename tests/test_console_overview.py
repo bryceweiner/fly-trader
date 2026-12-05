@@ -91,7 +91,7 @@ def _state(**kw) -> dict:
 
 
 def test_narrative_says_what_the_streamlit_page_said(monkeypatch):
-    monkeypatch.setattr(overview, "pinned_snapshot", lambda: None)
+    monkeypatch.setattr(overview, "pinned_snapshot", lambda chain=None: None)
     paras = overview.narrative(_state()).split("\n\n")
     assert paras[0] == ("**Trading every minute.** The selector is paper trading with model **#154** (trained through 2026-10-02). Every minute it predicts the net "
                         "120-minute return of each PumpSwap token that traded, at least 6.0 hours past graduation, with a pool of at least 10.0 SOL and 5.0 SOL traded "
@@ -101,10 +101,10 @@ def test_narrative_says_what_the_streamlit_page_said(monkeypatch):
     assert "you pinned it" not in paras[1] and len(paras) == 3
     assert paras[2] == ("**The plastic fly** races the selector on its own paper book: it buys at a predicted +16.1% and learns every minute from each scored "
                         "token's realized return, two hours later.")
-    monkeypatch.setattr(overview, "pinned_snapshot", lambda: 154)
+    monkeypatch.setattr(overview, "pinned_snapshot", lambda chain=None: 154)
     paras = overview.narrative(_state(live_money=True, handover={"at": "x"}, training=True, train_status={"stage": "training", "step": 3, "total": 10})).split("\n\n")
     assert paras[0].endswith("Trades spend real SOL from the bot wallet.")
-    assert paras[1].endswith(" **It trades because you pinned it** (Model page); unpin it to let a current model take over.")
+    assert paras[1].endswith(" **It trades because you pinned it** (`fly-trader pin-selector`); unpin it to let a current model take over.")
     assert paras[0].startswith("**Trading every minute.** The selector races the fly on paper with model **#154**")
     assert paras[2].startswith("**The plastic fly** holds the seat and trades the bot wallet live; its paper book is the mirror.") and paras[3] == "Training is running: training (3/10)."
     live = overview.narrative(_state(live_money=True)).split("\n\n")                   # live money without the handover (LIVE_WITHOUT_HANDOVER)
@@ -177,17 +177,29 @@ def test_race_hidden_racing_and_handed_over(console, monkeypatch):
             d = _ok(console.topic("overview.race", chain="sol"))
             with setting("handover", {"at": (now - timedelta(hours=3)).isoformat(), "fly_pnl_sol": 0.5, "selector_pnl_sol": 0.25, "days": 14}):
                 h = _ok(console.topic("overview.race", chain="sol"))
+                review = {"at": (now - timedelta(hours=1)).timestamp(), "at_iso": (now - timedelta(hours=1)).isoformat(), "lead": "fly",
+                          "window_from": (now - timedelta(days=1)).timestamp(), "fly_return": 0.2, "selector_return": 0.8}
+                with setting("handover_review", review):                    # the seat review's window: both books from its start
+                    w = _ok(console.topic("overview.race", chain="sol"))
     assert d["hidden"] is False and d["handover"] is False and d["success"] is None
-    assert re.fullmatch(r"The fly takes the seat when its realized P&L over the last 14 days is at least the selector's, with at least 30 trades · racing for \d+\.\d days\.", d["caption"])
+    assert re.fullmatch(rf"The fly takes the lead when it returns more per SOL staked than the selector over the last 14 days, with at least {config.HANDOVER_MIN_TRADES} "
+                        r"trades · racing for \d+\.\d days\.", d["caption"])
     m = {x["book"]: x for x in d["metrics"]}
-    assert [x["title"] for x in d["metrics"]] == ["Selector · 14 days", "Fly · 14 days"]
+    assert [x["title"].split(" · ")[0] for x in d["metrics"]] == ["Selector", "Fly"]           # "14 days", or "since" the race began
     assert m["paper_selector"]["n"] == base.get("paper_selector", {}).get("n", 0) + 1 and m["paper_fly"]["n"] == base.get("paper_fly", {}).get("n", 0) + 2
     assert m["paper_fly"]["pnl"] == pytest.approx((base.get("paper_fly", {}).get("pnl") or 0) + 0.2)
-    assert len(d["days"]) == 15 and all(len(x["daily"]) == 15 for x in d["metrics"])
+    assert 1 <= len(d["days"]) <= 15 and all(len(x["daily"]) == len(d["days"]) for x in d["metrics"])
     assert sum(m["paper_fly"]["daily"]) == pytest.approx(m["paper_fly"]["pnl"]) and sum(m["paper_selector"]["daily"]) == pytest.approx(m["paper_selector"]["pnl"])
     names = [s["name"] for s in d["series"]]
     assert names == [b for b in ("paper_selector", "paper_fly", "live") if b in names] and {"paper_selector", "paper_fly"} <= set(names)
-    assert h["handover"] is True and h["caption"] is None and [x["title"] for x in h["metrics"]][-1] == "Live · 14 days"
+    assert m["paper_fly"]["ret"] is not None and m["paper_selector"]["ret"] is not None
+    assert h["handover"] is True and h["caption"] is None and [x["title"] for x in h["metrics"]][-1].startswith("Live · ")
+    wm = {x["book"]: x for x in w["metrics"]}                                  # the seeded trades closed 2 days ago: before the window
+    assert w["success"] is None and w["caption"].startswith("The fly leads, re-checked every 24 h on return per SOL staked over the window")
+    assert "the fly +20.00 % per SOL staked vs the selector's +80.00 %" in w["caption"]
+    assert all(x["title"].startswith(("Selector · since", "Fly · since", "Live · since")) for x in w["metrics"])
+    assert wm["paper_selector"]["n"] <= base.get("paper_selector", {}).get("n", 0) and wm["paper_fly"]["n"] <= base.get("paper_fly", {}).get("n", 0)
+    assert len(w["days"]) == 2 and all(len(x["daily"]) == 2 for x in w["metrics"])
     assert h["success"] == ("The fly took the selector's seat 3.0 h ago: +0.5 SOL vs +0.25 SOL over 14 days. "
                             "Live trading waits for LIVE_ENABLED=1, the live prerequisites and a funded wallet.")
 

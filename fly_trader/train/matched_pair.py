@@ -59,7 +59,7 @@ def _save_fly(fly, info: dict, path: Path) -> None:
     n = fly.net
     model_io.torch_save({"state_dict": n.state_dict(), "scaler": fly.scaler.state(), "cols": fly.cols, "threshold": fly.threshold, "sizing": fly.sizing,
                          "horizon_min": fly.horizon_min, "rules": fly.rules, "lines": fly.lines, "sizings": fly.sizings, "combine": fly.combine,
-                         "chain_lines": fly.chain_lines, "chain_sizings": fly.chain_sizings,
+                         "chain_lines": fly.chain_lines, "chain_sizings": fly.chain_sizings, "plastic_init": getattr(fly, "plastic_init", None),
                          "config": {"k_steps": n.k_steps, "leak": n.leak, "hidden": n.hidden, "obs_dim": n.obs_dim, "kc_active": n.kc_active, "scale": n.scale,
                                     "n_strategies": n.n_strategies, "aff_rows": None}, "metrics": info}, path)
 
@@ -227,11 +227,19 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
     if fly_f is None:
         return {**summary, "stopped": "fly_full"}
     if not (info_f.get("oos") or {}).get("evidence"):
-        src = "the blind pair on the holdout days (fly_blind)" if rep["chains"]["all"].get("fly") else \
-            "the blind selector's own picks on the holdout days (no test fly)"         # the book the report's evidence is
-        info_f = {**info_f, "oos": {"days": rep["days"], "evidence": rep["evidence"], "source": src},
-                  "calibration": {"trades": rep["evidence"]["trades"], "mean": rep["evidence"]["mean"], "total": rep["evidence"]["total"],
-                                  "source": f"out of sample ({src})"}}
+        from .. import config
+        has_blind_fly = bool(rep["chains"]["all"].get("fly"))
+        allow_selector_proxy = (not has_blind_fly) and config.FLY_SCORE == "teacher" and config.FLY_TEACHER_GATE
+        if has_blind_fly or allow_selector_proxy:
+            src = "the blind pair on the holdout days (fly_blind)" if has_blind_fly else \
+                "the blind selector's own picks on the holdout days (legacy teacher-gated mode, no test fly)"
+            info_f = {**info_f, "oos": {"days": rep["days"], "evidence": rep["evidence"], "source": src},
+                      "calibration": {"trades": rep["evidence"]["trades"], "mean": rep["evidence"]["mean"], "total": rep["evidence"]["total"],
+                                      "source": f"out of sample ({src})"}}
+        else:
+            # Under autonomous fly scoring, never certify a neural fly using the selector's out-of-sample picks.
+            info_f = {**info_f, "oos": {"days": rep["days"], "evidence": None,
+                                        "source": "untested (no blind fly was trained; selector picks cannot certify an autonomous fly)"}}
         _save_fly(fly_f, info_f, out / "fly_full" / "fly.pt"); _write_json(out / "fly_full" / "note.json", {**info_f, "data": FS.FLY_VERSION})
     ok, why = FS.deployable({**info_f, "data": FS.FLY_VERSION})
     summary["fly_full"] = {"lines": info_f.get("lines"), "chain_lines": info_f.get("chain_lines"), "gates_ok": info_f.get("gates_ok"), "deployable": ok, "why": why}

@@ -55,8 +55,8 @@ type Minute = {
   top: Top[]
   eligible_help: string
 }
-type RaceBook = { book: string; title: string; pnl: number | null; n: number; daily: number[] }
-type Race = { hidden: boolean; unit: string; handover?: boolean; success?: string | null; caption?: string | null; metrics?: RaceBook[]; series?: Series[]; days?: string[] }
+type RaceBook = { book: string; title: string; pnl: number | null; n: number; ret?: number | null; daily: number[] }
+type Race = { hidden: boolean; unit: string; handover?: boolean; success?: string | null; caption?: string | null; since?: string; metrics?: RaceBook[]; series?: Series[]; days?: string[] }
 type RisingStat = { closed: number; open: number; pnl: number; mean: number | null }
 type Rising = { hidden: boolean; running?: boolean; observer?: boolean; days?: number; unit?: string; started_at?: string; go_live_at?: string | null
   live_since?: string | null; held?: { trades: number; pnl_sol: number; go_live_at: string } | null; breadth_chg?: number | null; rise?: number; rising?: boolean | null
@@ -186,8 +186,10 @@ function RacePanel() {
       <div className="col-12 col-xl-4">
         <div className="d-flex flex-column gap-4 mb-4">
           {(d.metrics ?? []).map((m) => (
-            <Widget key={m.book} label={m.title} icon={BOOK_ICON[bookKind(m.book)]} value={amount(m.pnl, u, 4, true)} delta={`${m.n} trades`} tone="off"
-              help="Realized P&L of closed trades (bars: each day's)." spark={m.daily.some((x) => x !== 0) ? m.daily : null} sparkType="bar"
+            <Widget key={m.book} label={m.title.endsWith('· since') && d.since ? `${m.title} ${localText(d.since).slice(5)}` : m.title} icon={BOOK_ICON[bookKind(m.book)]} value={amount(m.pnl, u, 4, true)}
+              delta={`${m.n} trades` + (m.ret != null ? ` · ${m.ret >= 0 ? '+' : ''}${(m.ret * 100).toFixed(2)} % per ${u} staked` : '')} tone="off"
+              help={`Realized P&L of the trades closed in the window, and the return per ${u} staked, which the seat review compares (each book sizes from its own paper wealth). Bars: each day's P&L.`}
+              spark={m.daily.some((x) => x !== 0) ? m.daily : null} sparkType="bar"
               color={bookKind(m.book) === 'live' ? 'danger' : null} />
           ))}
         </div>

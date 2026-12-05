@@ -169,12 +169,10 @@ def test_admission_per_chain_and_the_rh_fly_shares_the_solana_brain(db_conn, mon
     with transaction() as conn:
         conn.execute("DELETE FROM ui_settings WHERE key = 'handover_rh'")
         handover.record(conn, {"why": "test"}, "rh")
-        sol_handed = handover.state(conn) is not None
     new = me.admit_books(me.MinuteEngine(), live=False)
     assert calls == [("sol", None), ("rh", "fly")]
     names = [b.name for b in new]
-    assert "fly" in names and "fly_rh" in names and "selector_rh" not in names         # RH handed over: its selector stays off
-    assert ("selector" in names) == (not sol_handed)
+    assert "fly" in names and "fly_rh" in names and "selector_rh" in names and "selector" in names   # the fly leads RH: its selector still races
     with transaction() as conn:
         conn.execute("DELETE FROM ui_settings WHERE key = 'handover_rh'")
 

@@ -21,12 +21,21 @@ def _own_scoring(monkeypatch):
 
 def test_unit_bearing_trigger_is_exactly_rescaled_on_rh_rows(monkeypatch):
     monkeypatch.setattr(config, "RH_ETH_PER_SOL", 0.05)
-    cols = ["log_org_vol_15m", "chain_rh"]
-    X = np.array([[np.log1p(10.0), 0.0], [np.log1p(0.5), 1.0]], dtype=np.float32)     # 10 SOL, and 0.5 ETH = 10 SOL at K = 0.05
-    v = strategies.trigger_value("breakout", "log_org_vol_15m", X, cols)
-    assert v[0] == X[0, 0] and v[1] == pytest.approx(np.log1p(10.0), rel=1e-6)
-    Xs = X[:1]; assert strategies.trigger_value("breakout", "log_org_vol_15m", Xs, cols) is not None
-    assert np.shares_memory(strategies.trigger_value("breakout", "log_org_vol_15m", Xs, cols), Xs)     # Solana-only: untouched
+    cols = ["log_org_vol_15m", "logvol_5m", "logvol_1h", "vol_divergence", "dev_sol", "chain_rh"]
+    v5_sol, v1h_sol = 15.0, 120.0
+    vd_sol = np.log1p(v5_sol / 5.0) - np.log1p(v1h_sol / 60.0)
+    vd_eth = np.log1p(v5_sol * 0.05 / 5.0) - np.log1p(v1h_sol * 0.05 / 60.0)
+    X_raw = np.array([[np.log1p(10.0), np.log1p(v5_sol), np.log1p(v1h_sol), vd_sol, 2.0, 0.0],
+                      [np.log1p(0.5), np.log1p(v5_sol * 0.05), np.log1p(v1h_sol * 0.05), vd_eth, 0.1, 1.0]], dtype=np.float32)
+    X_norm = decisions.normalize_chain_units(X_raw, cols)
+    assert np.array_equal(X_norm[0], X_raw[0])                                          # Solana: bit-identical
+    assert X_norm[1, 0] == pytest.approx(np.log1p(10.0), rel=1e-5)                      # 0.5 ETH -> 10 SOL
+    assert X_norm[1, 3] == pytest.approx(vd_sol, rel=1e-5)                              # vol_divergence restored to SOL scale
+    assert X_norm[1, 4] == pytest.approx(2.0, rel=1e-5)                                 # dev_sol 0.1 ETH -> 2.0 SOL
+    # Strategy trigger reads already-normalized X without double-converting
+    v = strategies.trigger_value("breakout", "log_org_vol_15m", X_norm, cols)
+    assert v[0] == X_norm[0, 0] and v[1] == pytest.approx(np.log1p(10.0), rel=1e-5)
+    assert np.shares_memory(strategies.trigger_value("breakout", "log_org_vol_15m", X_norm[:1], cols), X_norm[:1])
 
 
 def _two_chain_ds(days=16, per_day=600):
@@ -63,7 +72,7 @@ def test_solana_only_replay_has_no_chain_split():
     fly, boot = fly_selector.bootstrap(ds, ds.days[9], graph=_graph(), device="cpu")
     assert fly.chain_lines == {}
     out = fly_replay.run(ds=ds, fly=fly, boot=boot, start_day=9, configs=[(0.0, math.inf), (1e-3, 3.0)], save_verdict=False)
-    assert "chains" not in out
+    assert set(out["chains"]) == {"sol"}
 
 
 def test_row_weights_take_one_line_per_row():
@@ -81,8 +90,9 @@ def test_a_new_fly_may_race_on_the_races_own_trade_minimum():
     from fly_trader.kalshi import fly as KF
     from fly_trader.train import fly_selector
     meta = lambda n, mean=0.03, data=fly_selector.FLY_VERSION: {"data": data, "gates_ok": True, "calibration": {"trades": n, "mean": mean}}
-    assert fly_selector.deployable(meta(88))[0] and fly_selector.deployable(meta(config.HANDOVER_MIN_TRADES), fly_selector.FLY_VERSION)[0]
-    ok, why = fly_selector.deployable(meta(config.HANDOVER_MIN_TRADES - 1)); assert not ok and "too few" in why
+    min_cal = min(fly_selector.CALIB_MIN_TRADES, config.HANDOVER_MIN_TRADES)
+    assert fly_selector.deployable(meta(88))[0] and fly_selector.deployable(meta(min_cal), fly_selector.FLY_VERSION)[0]
+    ok, why = fly_selector.deployable(meta(min_cal - 1)); assert not ok and "too few" in why
     assert not fly_selector.deployable(meta(88, mean=-0.01))[0]
     assert not KF.deployable(meta(88, data=KF.KALSHI_FLY_VERSION))[0] and KF.deployable(meta(100, data=KF.KALSHI_FLY_VERSION))[0]
 

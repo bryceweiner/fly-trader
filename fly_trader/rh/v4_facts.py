@@ -167,7 +167,7 @@ def facts(rpc, codes: Codes, c: dict, head: int) -> dict:
     if creator is None:
         raise RuntimeError(f"mint transaction {f['mint_tx']} of {token} not found")
     g, created = block_time(rpc, f["L"]), block_time(rpc, f["mint_block"])
-    own = f["owned"]; dev = float(own.get(creator, 0.0)); total = sum(own.values()); supply = f["minted"] / 1e18
+    own = f["owned"]; dev = float(own.get(creator, 0.0)); total = sum(own.values()); supply = f["minted"] / float(10 ** int(c.get("decimals") or 18))
     out = {"graduated_at": g, "create_ts": created, "creator": creator, "supply": supply, "ttg_min": max(0.0, (g - created).total_seconds() / 60.0), "dev_sol": 0.0,
            "dev_tokens": dev * supply, "dev_share": dev, "bundle_share": max(0.0, total - dev), "dev_hold_share": dev, "dev_sold_frac": 0.0, "grad_hhi": f["hhi"],
            "curve_known": 1.0, "owned": own, "rq0": None}
