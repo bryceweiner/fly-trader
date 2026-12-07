@@ -79,6 +79,11 @@ KELLY_FRACTION = env_float("KELLY_FRACTION", 0.25)                 # quarter Kel
 # a side almost regardless of size at today's 0.05-0.3 % pool shares: twice the stake added ~0.1-0.3 pts a trade.
 RH_KELLY_FRACTION = env_float("RH_KELLY_FRACTION", KELLY_FRACTION)   # markets.RH.kelly_fraction()
 MAX_POSITION_FRACTION = env_float("MAX_POSITION_FRACTION", 0.10)   # of the deployable bankroll (wealth minus the gas reserve)
+# Per-chain position cap overrides (markets.MarketSpec.max_position_fraction); 0 uses MAX_POSITION_FRACTION.
+# Solana defaults to 5% (0% drag across May-Oct #640 OOS; cuts Oct-Dec live drawdown 57% and bounds #1507 Kelly 0.81 & repick_add);
+# Robinhood Chain and Kalshi stay at MAX_POSITION_FRACTION (10%).
+SOL_MAX_POSITION_FRACTION = env_float("SOL_MAX_POSITION_FRACTION", 0.05)
+RH_MAX_POSITION_FRACTION = env_float("RH_MAX_POSITION_FRACTION", 0.0)
 MAX_POOL_SHARE = env_float("MAX_POOL_SHARE", 0.02)                 # of the pool's quote reserve (bounds price impact)
 CREATOR_HEAVY_CAP_FRACTION = env_float("CREATOR_HEAVY_CAP_FRACTION", 0.02)   # of the bankroll, most a buy of a creator-heavy coin stakes, 0.1 SOL of 5 (train/selector.CREATOR_HEAVY_SHARE): they rug often
 # The training label charges what an exit really costs at the size the book takes. market/features.py prices

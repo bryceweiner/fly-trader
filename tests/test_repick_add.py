@@ -19,7 +19,7 @@ from fly_trader.execution.broker_live import FillResult
 
 BOOK = "replay_repick_add_test"
 TABLE = [{"lo": 0.0, "n": 100, "mean": 0.02, "win": 0.7, "kelly": 0.4}]
-PAPER_TABLE = [{**TABLE[0], "kelly": 0.2}]       # a first buy under the bankroll cap, so an add has room
+PAPER_TABLE = [{**TABLE[0], "kelly": 0.1}]       # a first buy under the 5 % Solana bankroll cap, so an add has room
 M0 = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 H = 14400.0
 
@@ -68,12 +68,12 @@ def test_rh_buys_take_their_own_kelly_fraction_and_an_add_counts_the_position_ag
     assert sol == pytest.approx(0.125 * 0.4 * (5.0 - config.GAS_RESERVE_SOL)) and "× 0.125" in why_s
     assert rh == pytest.approx(0.25 * 0.2 * (0.25 - RH.gas_reserve())) and "× 0.25" in why_r and "capped" not in why_r
     # an add: the position's cost comes off the bankroll cap and the label size
-    monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.06)
+    monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.06)
     held = 0.2; cap = 0.06 * (5.0 - config.GAS_RESERVE_SOL)
     add, why = sizing.size_position(0.05, 0.01, TABLE, 5.0, 5.0, 1000.0, held_cost=held)
     assert add == pytest.approx(cap - held) and "capped by bankroll cap" in why
     assert sizing.size_position(0.05, 0.01, TABLE, 5.0, 5.0, 1000.0, held_cost=cap)[0] == 0.0       # a full position gets no add
-    monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.5)
+    monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.5)
     add, why = sizing.size_position(0.05, 0.01, TABLE, 5.0, 5.0, 1000.0, held_cost=0.45)              # label size 0.5 SOL (2 % of 1000 = 20)
     assert add == pytest.approx(config.LABEL_SIZE_SOL - 0.45) and "capped by label size" in why
 
@@ -309,5 +309,5 @@ def test_the_model_page_shows_robinhood_chains_own_bets(monkeypatch):
     s = model._sizing(meta)
     assert s["bands"][0]["bet"] == pytest.approx(3.75) and s["bands"][0]["bet_rh"] == pytest.approx(7.5)
     assert "0.125 × its growth-optimal share of the bankroll on Solana and 0.25 × on Robinhood Chain" in s["caption"]
-    monkeypatch.setattr(config, "RH_KELLY_FRACTION", 0.125)
+    monkeypatch.setattr(config, "RH_KELLY_FRACTION", 0.125); monkeypatch.setattr(config, "RH_MAX_POSITION_FRACTION", 0.05)
     assert "bet_rh" not in model._sizing(meta)["bands"][0]

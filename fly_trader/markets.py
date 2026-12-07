@@ -32,7 +32,7 @@ SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT = 1, 2, 3
 RULES: dict[str, dict[str, bool | str]] = {
     # rule                    Solana                         Robinhood Chain                read at
     "take_profit":          {"sol": "TAKE_PROFIT_CHAINS",  "rh": "TAKE_PROFIT_CHAINS"},   # agent/paper_trading.take_profit_base / take_profit_x
-    "take_profit_choice":   {"sol": False,                 "rh": True},                   # agent/regime.ExitChoice, built by agent/minute_engine
+    "take_profit_choice":   {"sol": True,                  "rh": True},                   # agent/regime.ExitChoice, built by agent/minute_engine
     "repick_add":           {"sol": "REPICK_ADD_CHAINS",   "rh": "REPICK_ADD_CHAINS"},    # agent/paper_trading.add_due
     "crash_exit":           {"sol": True,                  "rh": False},                  # agent/crash_exit.Watch: the open positions it watches
     "crash_rebuy_cooldown": {"sol": True,                  "rh": False},                  # agent/paper_trading.cooling (PICK_BLOCKS 'crashed')
@@ -68,6 +68,7 @@ class MarketSpec:
     _gas_reserve: str
     _kill_drawdown: str
     _kelly_fraction: str             # config name of the chain's share of each band's Kelly fraction (agent/sizing.py)
+    _max_position_fraction: str      # config name of the chain's optional max-position cap override (0 -> MAX_POSITION_FRACTION)
     _k: str | None                   # config name of ETH-per-SOL, None for SOL (k = 1)
     test_books: tuple[str, ...] = () # paper books on trial beside the race (agent/rising_clean.py)
 
@@ -100,6 +101,10 @@ class MarketSpec:
     def kelly_fraction(self) -> float:
         return float(getattr(config, self._kelly_fraction))
 
+    def max_position_fraction(self) -> float:
+        v = float(getattr(config, self._max_position_fraction))
+        return v if v > 0 else float(config.MAX_POSITION_FRACTION)
+
     def has(self, rule: str) -> bool:
         """Whether chain-scoped rule ``rule`` applies on this chain (``RULES``; a setting's cell is read now). An unknown
         rule is a KeyError, not False: a misspelt rule must not switch itself off."""
@@ -122,12 +127,12 @@ SOL = MarketSpec(chain="sol", name="Solana", unit="SOL", circuit_id=SOLANA_CIRCU
                  live_book="live", handover_key="handover", fly_status_key="fly_status", selector_status_key="selector_status",
                  stream_status_key="pumpstream_status", program_label="Pump.fun Amm", _capital="CAPITAL_SOL", _label_size="LABEL_SIZE_SOL",
                  _min_position="MIN_POSITION_SOL", _gas_reserve="GAS_RESERVE_SOL", _kill_drawdown="KILL_SWITCH_DRAWDOWN",
-                 _kelly_fraction="KELLY_FRACTION", _k=None, test_books=("paper_rising",))
+                 _kelly_fraction="KELLY_FRACTION", _max_position_fraction="SOL_MAX_POSITION_FRACTION", _k=None, test_books=("paper_rising",))
 RH = MarketSpec(chain="rh", name="Robinhood Chain", unit="ETH", circuit_id=RH_CIRCUIT, selector_book="paper_rh_selector", fly_book="paper_rh_fly",
                 live_book="live_rh", handover_key="handover_rh", fly_status_key="fly_status_rh", selector_status_key="selector_status_rh",
                 stream_status_key="rh_stream_status", program_label="Pons v4", _capital="RH_CAPITAL_ETH", _label_size="RH_LABEL_SIZE_ETH",
                 _min_position="RH_MIN_POSITION_ETH", _gas_reserve="RH_GAS_RESERVE_ETH", _kill_drawdown="RH_KILL_SWITCH_DRAWDOWN",
-                _kelly_fraction="RH_KELLY_FRACTION", _k="RH_ETH_PER_SOL")
+                _kelly_fraction="RH_KELLY_FRACTION", _max_position_fraction="RH_MAX_POSITION_FRACTION", _k="RH_ETH_PER_SOL")
 MARKETS = {"sol": SOL, "rh": RH}
 
 

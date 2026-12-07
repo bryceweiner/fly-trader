@@ -309,7 +309,8 @@ def test_model_at_work(console, selector_at_work):
     assert m["id"] == selector_at_work and m["current"] and m["threshold"] == 0.06 and m["horizon_min"] == 120 and m["min_age_h"] == 6.0  # the session's line wins
     assert m["wf"]["n"] == 400 and m["random_mean"] == -0.03 and m["backtest_line"].startswith("Backtest on 20 held-out days")
     assert [b["band"] for b in m["sizing"]["bands"]] == ["+0.000 and up", "+0.020 and up"]
-    assert m["sizing"]["bands"][1]["bet"] == pytest.approx(min(config.KELLY_FRACTION * 0.8, config.MAX_POSITION_FRACTION) * 100)
+    from fly_trader import markets
+    assert m["sizing"]["bands"][1]["bet"] == pytest.approx(min(config.KELLY_FRACTION * 0.8, markets.SOL.max_position_fraction()) * 100)
     assert "7.50 SOL (worst drawdown 20%)" in m["sizing"]["bankroll"] and m["sizing"]["caption"].startswith("Each buy's size")
     st = m["stack"]
     assert st["fallback"] and st["components"][0]["win_eval"] == pytest.approx(60) and st["components"][0]["pf_eval"] is None

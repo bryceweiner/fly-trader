@@ -22,7 +22,7 @@ def test_bands_rank_by_margin_and_higher_certainty_bets_more(monkeypatch):
     table = sizing.build_table(m, r)
     assert len(table) == sizing.N_BANDS and table[0]["lo"] == 0.0 and [b["lo"] for b in table] == sorted(b["lo"] for b in table)
     assert table[-1]["kelly"] > table[0]["kelly"]
-    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 1.0)
+    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 1.0); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.0)
     monkeypatch.setattr(config, "MAX_POOL_SHARE", 1.0); monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.0); monkeypatch.setattr(config, "LABEL_SIZE_SOL", 1e9)
     lo, _ = sizing.size_position(0.5 + 0.001, 0.5, table, 10.3, 10.3, 1000.0)
     hi, _ = sizing.size_position(0.5 + 0.099, 0.5, table, 10.3, 10.3, 1000.0)
@@ -31,7 +31,7 @@ def test_bands_rank_by_margin_and_higher_certainty_bets_more(monkeypatch):
 
 def test_caps_minimum_and_fallback(monkeypatch):
     table = [{"lo": 0.0, "n": 100, "mean": 0.05, "win": 0.7, "kelly": 0.8}]
-    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10)
+    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.0)
     monkeypatch.setattr(config, "MAX_POOL_SHARE", 0.02); monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.02); monkeypatch.setattr(config, "MAX_POSITION_SOL", 0.1)
     monkeypatch.setattr(config, "LABEL_SIZE_SOL", 0.5)
     s, why = sizing.size_position(0.9, 0.8, table, 5.3, 5.3, 1000.0)
@@ -45,7 +45,7 @@ def test_caps_minimum_and_fallback(monkeypatch):
 
 
 def test_bankroll_replay_enforces_cash_and_compounds(monkeypatch):
-    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10)
+    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "KELLY_FRACTION", 0.25); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.0)
     monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.02); monkeypatch.setattr(config, "MAX_POSITION_SOL", 0.1)
     ts = np.arange(200) * 3600.0; m = np.full(200, 0.05); r = np.full(200, 0.05)                  # every trade +5 %, one at a time
     table = [{"lo": 0.0, "n": 200, "mean": 0.05, "win": 1.0, "kelly": 0.99}]
@@ -59,7 +59,7 @@ def test_bankroll_replay_enforces_cash_and_compounds(monkeypatch):
 def test_flat_sizing_ignores_the_bands(monkeypatch):
     """A selective fly resolves too few trades a week for bands (they flipped between Kelly 0.97, 0 and 0.15): every buy
     that cleared the line gets the same share of the bankroll."""
-    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.02)
+    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.0); monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.02)
     monkeypatch.setattr(config, "LABEL_SIZE_SOL", 0.5); monkeypatch.setattr(config, "MAX_POOL_SHARE", 0.02)
     dead = [{"lo": 0.0, "n": 52, "mean": -0.01, "win": 0.4, "kelly": 0.0}]
     assert sizing.size_position(0.9, 0.8, dead, 3.3, 3.3, 1000.0)[0] == 0.0                   # the band says no edge
@@ -71,7 +71,7 @@ def test_flat_sizing_ignores_the_bands(monkeypatch):
 def test_a_bigger_bankroll_never_buys_bigger_than_the_labels(monkeypatch, flat):
     """In the 2026-09-26 replay a 500 SOL book sized past the label size lost 426 SOL over 60 days; capped at it, it made
     the same +13 SOL as a 5 or 50 SOL book. From 5 SOL up, the same pool gets the same buy."""
-    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.02)
+    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.0); monkeypatch.setattr(config, "MIN_POSITION_SOL", 0.02)
     monkeypatch.setattr(config, "KELLY_FRACTION", 1.0); monkeypatch.setattr(config, "LABEL_SIZE_SOL", 0.5); monkeypatch.setattr(config, "MAX_POOL_SHARE", 0.02)
     table = [{"lo": 0.0, "n": 500, "mean": 0.2, "win": 0.9, "kelly": 0.99}]
     for pool, want in ((10.0, 0.2), (100.0, 0.5), (10_000.0, 0.5)):
@@ -86,3 +86,17 @@ def test_labels_are_priced_at_a_fixed_size_not_a_share_of_the_bankroll(monkeypat
     monkeypatch.setattr(config, "CAPITAL_SOL", 500.0)
     assert exit_cost.cost_at_size(0.02, 200.0) == pytest.approx(a)                          # a bigger bankroll does not change the labels
     assert exit_cost.label_size(200.0) == pytest.approx(0.5) and exit_cost.label_size(10.0) == pytest.approx(0.2) and exit_cost.label_size(None) == 0.5
+
+
+def test_per_chain_max_position_fraction_caps_solana_without_shrinking_rh(monkeypatch):
+    from fly_trader import markets
+    table = [{"lo": 0.0, "n": 100, "mean": 0.16, "win": 0.55, "kelly": 0.81}]
+    monkeypatch.setattr(config, "GAS_RESERVE_SOL", 0.3); monkeypatch.setattr(config, "RH_GAS_RESERVE_ETH", 0.005)
+    monkeypatch.setattr(config, "KELLY_FRACTION", 0.125); monkeypatch.setattr(config, "RH_KELLY_FRACTION", 0.25)
+    monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.05)
+    monkeypatch.setattr(config, "RH_MAX_POSITION_FRACTION", 0.0); monkeypatch.setattr(config, "LABEL_SIZE_SOL", 0.5)
+    monkeypatch.setattr(config, "RH_LABEL_SIZE_ETH", 0.5); monkeypatch.setattr(config, "MAX_POOL_SHARE", 1.0)
+    sol_s, sol_why = sizing.size_position(0.9, 0.8, table, 5.3, 5.3, 1000.0, market=markets.SOL)
+    rh_s, rh_why = sizing.size_position(0.9, 0.8, table, 1.005, 1.005, 1000.0, market=markets.RH)
+    assert sol_s == pytest.approx(0.25) and "bankroll cap" in sol_why        # 5% of 5.0 deployable SOL
+    assert rh_s == pytest.approx(0.10) and "bankroll cap" in rh_why          # 10% of 1.0 deployable ETH (unchanged!)

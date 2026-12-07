@@ -76,3 +76,18 @@ def test_the_match_rule_takes_as_many_trades_as_the_teacher():
         assert 0 < c.trades <= target and c.trades >= 0.8 * target                             # as selective as the teacher, give or take a re-entry
     with pytest.raises(ValueError):
         fc.calibrate(ts, mint, 60.0, sc, r, rule="match")                                        # the budget must be given
+
+
+def test_the_match_rule_keeps_prev_line_when_teacher_took_zero_trades():
+    """On a quiet window where the teacher took 0 trades, match_line returns max(scores) + 1e-9; overwriting prev_line
+    slashed the live fly's bootstrap lines on 2026-12-06 (sol:ev 0.3037 → 0.1892, rh:ev 0.2543 → 0.0697)."""
+    from fly_trader.train import fly_calibrate as fc
+    rng = np.random.default_rng(7); n = 500
+    ts = np.arange(n, dtype=float) * 60.0; mint = np.array([f"m{i % 50}" for i in range(n)], dtype=object)
+    quiet_scores = rng.uniform(-0.05, 0.18, n); rets = rng.normal(0.0, 0.1, n)
+    prev_sizing = [{"lo": 0.0, "n": 60, "mean": 0.04, "win": 0.5, "kelly": 0.2}]
+    c = fc.calibrate(ts, mint, 4 * 3600.0, quiet_scores, rets, prev_line=0.3037, prev_sizing=prev_sizing, rule="match", target_trades=0)
+    assert c.line == pytest.approx(0.3037) and not c.changed and c.sizing == prev_sizing
+    # Without a prior line, target=0 still sets the line above every observed score.
+    fresh = fc.calibrate(ts, mint, 4 * 3600.0, quiet_scores, rets, prev_line=None, rule="match", target_trades=0)
+    assert fresh.line > float(quiet_scores.max()) and fresh.trades == 0

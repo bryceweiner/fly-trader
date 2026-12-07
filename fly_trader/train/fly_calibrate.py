@@ -114,8 +114,14 @@ def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.nda
     if rule == "match":
         if target_trades is None:
             raise ValueError("the match rule needs target_trades (the teacher's trades over the window)")
-        m = match_line(ts, mint, horizon_s, scores, rows, int(target_trades)) if len(rows) else None
-        line = m if m is not None else fallback
+        # On a quiet window where the teacher took 0 trades, match_line returns max(scores) + 1e-9, which would
+        # collapse prev_line down to a quiet day's ceiling (2026-12-06: sol:ev 0.3037 → 0.1892, rh:ev 0.2543 → 0.0697).
+        # Keep prev_line when one exists; only fall back to match_line(target=0) when calibrating from scratch.
+        if int(target_trades) <= 0 and prev_line is not None:
+            line = fallback
+        else:
+            m = match_line(ts, mint, horizon_s, scores, rows, int(target_trades)) if len(rows) else None
+            line = m if m is not None else fallback
     elif rule == "significance":
         ok = [t for t in table if t["trades"] >= min_trades and (t["mean"] or 0) > 0 and t["sign_ok"]]
         if not ok:

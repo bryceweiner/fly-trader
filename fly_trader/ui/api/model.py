@@ -66,15 +66,18 @@ def _sizing(meta: dict) -> dict:
     tbl = meta.get("sizing") or []; bk = meta.get("bankroll") or {}
     if not tbl:
         return {"caption": f"Fixed {config.MAX_POSITION_SOL:g} SOL per buy: this model was trained before sizing and has no certainty bands.", "bands": [], "bankroll": None}
-    rh = config.RH_ENABLED and config.RH_KELLY_FRACTION != config.KELLY_FRACTION     # Robinhood Chain sizes at its own fraction (agent/sizing.py)
+    sol_cap = markets.SOL.max_position_fraction(); rh_cap = markets.RH.max_position_fraction()
+    rh = config.RH_ENABLED and (config.RH_KELLY_FRACTION != config.KELLY_FRACTION or rh_cap != sol_cap)     # Robinhood Chain sizes at its own fraction/cap (agent/sizing.py)
     caption = (f"Each buy's size comes from how certain the model is. Its backtest trades are split into bands by how far the score cleared the buy line; "
                f"each band gets {config.KELLY_FRACTION:g} × its growth-optimal share of the bankroll"
-               + (f" on Solana and {config.RH_KELLY_FRACTION:g} × on Robinhood Chain" if rh else "")
+               + (f" on Solana and {config.RH_KELLY_FRACTION:g} × on Robinhood Chain" if config.RH_ENABLED and config.RH_KELLY_FRACTION != config.KELLY_FRACTION else "")
                + f" (wealth minus the gas reserve, {config.GAS_RESERVE_SOL:g} SOL), "
-               f"at most {config.MAX_POSITION_FRACTION:.0%} of the bankroll and {config.MAX_POOL_SHARE:.0%} of the pool. Buys under {config.MIN_POSITION_SOL:g} SOL are skipped.")
+               f"at most {sol_cap:.0%} of the bankroll"
+               + (f" ({rh_cap:.0%} on Robinhood Chain)" if config.RH_ENABLED and rh_cap != sol_cap else "")
+               + f" and {config.MAX_POOL_SHARE:.0%} of the pool. Buys under {config.MIN_POSITION_SOL:g} SOL are skipped.")
     bands = [{"band": f"+{float(b.get('lo') or 0):.3f} and up", "n": b.get("n"), "mean": (b.get("mean") or 0) * 100, "win": (b.get("win") or 0) * 100,
-              "bet": min(config.KELLY_FRACTION * float(b.get("kelly") or 0), config.MAX_POSITION_FRACTION) * 100,
-              **({"bet_rh": min(config.RH_KELLY_FRACTION * float(b.get("kelly") or 0), config.MAX_POSITION_FRACTION) * 100} if rh else {})} for b in tbl]
+              "bet": min(config.KELLY_FRACTION * float(b.get("kelly") or 0), sol_cap) * 100,
+              **({"bet_rh": min(config.RH_KELLY_FRACTION * float(b.get("kelly") or 0), rh_cap) * 100} if rh else {})} for b in tbl]
     s, f = bk.get("sized") or {}, bk.get("fixed") or {}
     bankroll = (f"The backtest's trades replayed from {s.get('start_sol', 0):g} SOL: with this sizing → {s.get('final_sol', 0):.2f} SOL (worst drawdown {s.get('max_drawdown', 0):.0%}); "
                 f"at a fixed {config.MAX_POSITION_SOL:g} SOL → {f.get('final_sol', 0):.2f} SOL (worst drawdown {f.get('max_drawdown', 0):.0%}).") if s and f else None

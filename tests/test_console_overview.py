@@ -96,7 +96,7 @@ def test_narrative_says_what_the_streamlit_page_said(monkeypatch):
     assert paras[0] == ("**Trading every minute.** The selector is paper trading with model **#154** (trained through 2026-10-02). Every minute it predicts the net "
                         "120-minute return of each PumpSwap token that traded, at least 6.0 hours past graduation, with a pool of at least 10.0 SOL and 5.0 SOL traded "
                         "in the last 15 minutes, and buys those predicted to make at least **+11.5%** — sized by how certain the model is (up to "
-                        f"{config.MAX_POSITION_FRACTION:.0%} of the bankroll, never the {markets.SOL.gas_reserve():g} SOL gas reserve) — and sells it **120 minutes** "
+                        f"{markets.SOL.max_position_fraction():.0%} of the bankroll, never the {markets.SOL.gas_reserve():g} SOL gas reserve) — and sells it **120 minutes** "
                         "later. No real money is at risk.")
     assert "you pinned it" not in paras[1] and len(paras) == 3
     assert paras[2] == ("**The plastic fly** races the selector on its own paper book: it buys at a predicted +16.1% and learns every minute from each scored "

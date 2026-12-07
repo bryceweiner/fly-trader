@@ -9,7 +9,7 @@ from fly_trader import config, markets
 CHAINS = ("sol", "rh")
 TABLE = {                    # rule: (Solana, Robinhood Chain), at the code's defaults
     "take_profit":          (True,  True),       # TAKE_PROFIT_CHAINS
-    "take_profit_choice":   (False, True),
+    "take_profit_choice":   (True,  True),
     "repick_add":           (True,  True),       # REPICK_ADD_CHAINS
     "crash_exit":           (True,  False),
     "crash_rebuy_cooldown": (True,  False),
@@ -22,6 +22,7 @@ TABLE = {                    # rule: (Solana, Robinhood Chain), at the code's de
     "v4_wallet":            (False, False),      # RH_V4_WALLET
 }
 KELLY = (0.25, 0.25)         # KELLY_FRACTION, RH_KELLY_FRACTION (tests/conftest.py pins both to the code's default)
+MAX_POS = (0.05, 0.10)       # SOL_MAX_POSITION_FRACTION (5% Solana), RH_MAX_POSITION_FRACTION -> MAX_POSITION_FRACTION (10% RH)
 
 
 @pytest.fixture
@@ -34,10 +35,12 @@ def code_defaults(monkeypatch):
 def test_the_rule_by_chain_table(code_defaults, capsys):
     got = {r: tuple(markets.MARKETS[c].has(r) for c in CHAINS) for r in markets.RULES}
     kelly = tuple(markets.MARKETS[c].kelly_fraction() for c in CHAINS)
+    max_pos = tuple(markets.MARKETS[c].max_position_fraction() for c in CHAINS)
     with capsys.disabled():
         print("\n" + "\n".join([f"{'rule':22} {'sol':>6} {'rh':>6}"] + [f"{r:22} {str(s):>6} {str(h):>6}" for r, (s, h) in got.items()]
-                               + [f"{'kelly_fraction':22} {kelly[0]:>6g} {kelly[1]:>6g}"]))
-    assert got == TABLE and kelly == KELLY
+                               + [f"{'kelly_fraction':22} {kelly[0]:>6g} {kelly[1]:>6g}",
+                                  f"{'max_position_fraction':22} {max_pos[0]:>6g} {max_pos[1]:>6g}"]))
+    assert got == TABLE and kelly == KELLY and max_pos == MAX_POS
     assert {r: markets.chains_with(r) for r in TABLE} == {r: tuple(c for c, on in zip(CHAINS, v) if on) for r, v in TABLE.items()}
 
 
@@ -50,8 +53,10 @@ def test_every_rule_has_a_cell_on_every_chain_and_a_misspelt_one_is_an_error():
 def test_a_settings_cell_is_read_at_call_time(monkeypatch):
     monkeypatch.setattr(config, "TAKE_PROFIT_CHAINS", ["rh"]); monkeypatch.setattr(config, "REPICK_ADD_CHAINS", [])
     monkeypatch.setattr(config, "RH_V4_WALLET", True); monkeypatch.setattr(config, "KELLY_FRACTION", 0.125); monkeypatch.setattr(config, "RH_KELLY_FRACTION", 0.5)
+    monkeypatch.setattr(config, "MAX_POSITION_FRACTION", 0.10); monkeypatch.setattr(config, "SOL_MAX_POSITION_FRACTION", 0.05); monkeypatch.setattr(config, "RH_MAX_POSITION_FRACTION", 0.0)
     assert markets.chains_with("take_profit") == ("rh",) and markets.chains_with("repick_add") == () and markets.RH.has("v4_wallet")
     assert (markets.SOL.kelly_fraction(), markets.RH.kelly_fraction()) == (0.125, 0.5)
+    assert (markets.SOL.max_position_fraction(), markets.RH.max_position_fraction()) == (0.05, 0.10)
 
 
 def test_a_flipped_cell_reaches_its_call_sites(monkeypatch):

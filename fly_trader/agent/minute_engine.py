@@ -157,7 +157,7 @@ class MinuteEngine:
         self.market = MarketWindow()                 # mkt_vol_1h over every traded mint (as mature._market_windows)
         self.breadth = BreadthWindow()               # the share of coins rising (agent/rising_clean.py), warm-up included
         self.quiet = regime.QuietBar() if self.spec.has("quiet_bar") else None          # few young coins pass the bar: old coins are not bought (agent/regime.py)
-        self.exits = regime.ExitChoice() if self.spec.has("take_profit_choice") else None   # the take-profit RH's recent trades favour (agent/regime.py)
+        self.exits = regime.ExitChoice(self.spec) if self.spec.has("take_profit_choice") else None   # the take-profit each chain's recent trades favour (agent/regime.py)
         self.refused: set[str] = set(); self.refused_at = -math.inf   # RH: plain v4 coins refused after they went live (rh/token_check)
 
     def has_book(self, name: str) -> bool:

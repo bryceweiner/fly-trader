@@ -74,15 +74,17 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
     creator bought most of its supply at launch (train/selector.creator_heavy) -- at most ``CREATOR_HEAVY_CAP_FRACTION`` of
     the bankroll. ``stake_x``: a multiple of the stake, under the same caps. ``held_cost``: what the position this buy adds
     to already cost; the bankroll cap, the label size and the creator-heavy cap bound the position, so they shrink by it."""
-    rh = market is not None and market.chain != "sol"; unit = market.unit if rh else "SOL"
-    kf = (market or markets.SOL).kelly_fraction()       # the chain's own (fly_trader/markets: KELLY_FRACTION, RH_KELLY_FRACTION)
-    reserve = market.gas_reserve() if rh else config.GAS_RESERVE_SOL; free = cash_sol - reserve
-    min_pos = market.min_position() if rh else config.MIN_POSITION_SOL
+    mk = market or markets.SOL
+    rh = mk.chain != "sol"; unit = mk.unit if rh else "SOL"
+    kf = mk.kelly_fraction()                             # the chain's own (fly_trader/markets: KELLY_FRACTION, RH_KELLY_FRACTION)
+    max_frac = mk.max_position_fraction()                # per-chain cap override if set, else MAX_POSITION_FRACTION
+    reserve = mk.gas_reserve() if rh else config.GAS_RESERVE_SOL; free = cash_sol - reserve
+    min_pos = mk.min_position() if rh else config.MIN_POSITION_SOL
     deployable = max(0.0, bankroll_sol - reserve)
     if flat:
-        size = config.MAX_POSITION_FRACTION * deployable; why = f"flat {config.MAX_POSITION_FRACTION:g} of {deployable:.2f} {unit}"
+        size = max_frac * deployable; why = f"flat {max_frac:g} of {deployable:.2f} {unit}"
     elif not table:
-        size = config.MAX_POSITION_SOL * (market.k() if rh else 1.0); why = f"fixed {size:g} {unit} (model has no sizing table)"
+        size = config.MAX_POSITION_SOL * (mk.k() if rh else 1.0); why = f"fixed {size:g} {unit} (model has no sizing table)"
     else:
         by_c = margin is not None and np.isfinite(margin)
         b = band_for(table, float(margin) if by_c else score - threshold)
@@ -93,8 +95,8 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
     if stake_x != 1.0:
         size *= stake_x; why += f" × {stake_x:g}"
     # the label size is the largest buy any backtest measured: past it the edge is an extrapolation that impact eats
-    caps = {"bankroll cap": config.MAX_POSITION_FRACTION * deployable - held_cost, "free cash": free,
-            "label size": label_size(res_quote_sol, market if rh else None) - held_cost}
+    caps = {"bankroll cap": max_frac * deployable - held_cost, "free cash": free,
+            "label size": label_size(res_quote_sol, mk if rh else None) - held_cost}
     if creator_heavy:
         caps["creator-heavy cap"] = config.CREATOR_HEAVY_CAP_FRACTION * bankroll_sol - held_cost      # a share, so in the book's unit (ETH on RH)
     limit = min(caps, key=caps.get)

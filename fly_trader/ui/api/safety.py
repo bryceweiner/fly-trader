@@ -421,7 +421,9 @@ def _sol_settings(pol: dict) -> list[dict]:
                   ("Starting capital", f"{config.CAPITAL_SOL:g} SOL", "Paper books start here (`fly-trader reset-paper` restarts them from it when live funds arrive)."),
                   ("Position sizing", f"{config.KELLY_FRACTION:g} × Kelly" + (f" (Robinhood Chain {config.RH_KELLY_FRACTION:g} ×)" if config.RH_KELLY_FRACTION != config.KELLY_FRACTION else ""),
                    "Each buy is sized from how certain the model is: this share of the growth-optimal bet for its score band."),
-                  ("Largest position", f"{config.MAX_POSITION_FRACTION:.0%} of the bankroll", "Bankroll = wealth at cost minus the gas reserve."),
+                  ("Largest position", f"{markets.SOL.max_position_fraction():.0%} of the bankroll"
+                   + (f" (Robinhood Chain {markets.RH.max_position_fraction():.0%})" if markets.RH.max_position_fraction() != markets.SOL.max_position_fraction() else ""),
+                   "Bankroll = wealth at cost minus the gas reserve."),
                   ("Pool share cap", f"{config.MAX_POOL_SHARE:.0%} of the pool", "Bounds the price impact of larger buys."),
                   ("Smallest position", f"{config.MIN_POSITION_SOL:g} SOL", "Smaller sized buys are skipped."),
                   ("Fixed size (older models)", f"{config.MAX_POSITION_SOL:g} SOL", "Models trained before sizing trade this size."),

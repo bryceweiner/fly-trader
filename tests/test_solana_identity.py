@@ -96,7 +96,7 @@ def _engine_vectors(db_conn):
 
 
 def _compute(db_conn, tmp_path):
-    monkey = {"LABEL_SIZE_SOL": 0.5, "MAX_POOL_SHARE": 0.02, "GAS_RESERVE_SOL": 0.30, "MAX_POSITION_FRACTION": 0.10, "KELLY_FRACTION": 0.25,
+    monkey = {"LABEL_SIZE_SOL": 0.5, "MAX_POOL_SHARE": 0.02, "GAS_RESERVE_SOL": 0.30, "MAX_POSITION_FRACTION": 0.10, "SOL_MAX_POSITION_FRACTION": 0.0, "KELLY_FRACTION": 0.25,
               "MIN_POSITION_SOL": 0.02, "MAX_POSITION_SOL": 0.1}
     for k, v in monkey.items():
         setattr(config, k, v)
@@ -114,7 +114,7 @@ def _compute(db_conn, tmp_path):
 
 
 def test_solana_is_bit_identical(db_conn, tmp_path, monkeypatch):
-    for k in ("LABEL_SIZE_SOL", "MAX_POOL_SHARE", "GAS_RESERVE_SOL", "MAX_POSITION_FRACTION", "KELLY_FRACTION", "MIN_POSITION_SOL", "MAX_POSITION_SOL"):
+    for k in ("LABEL_SIZE_SOL", "MAX_POOL_SHARE", "GAS_RESERVE_SOL", "MAX_POSITION_FRACTION", "SOL_MAX_POSITION_FRACTION", "KELLY_FRACTION", "MIN_POSITION_SOL", "MAX_POSITION_SOL"):
         monkeypatch.setattr(config, k, getattr(config, k))          # restored after the test
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM corpus_meta WHERE mint LIKE 'M_pump' OR mint = 'GOLDENpump'")

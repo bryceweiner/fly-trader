@@ -20,7 +20,7 @@ from fly_trader.train.flow import BreadthWindow
 from test_fly_live import _Rpc, _Worker
 
 M0 = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
-TABLE = [{"lo": 0.0, "n": 100, "mean": 0.02, "win": 0.7, "kelly": 0.4}]
+TABLE = [{"lo": 0.0, "n": 100, "mean": 0.02, "win": 0.7, "kelly": 0.2}]
 START = datetime(2026, 9, 1, tzinfo=timezone.utc)
 
 
@@ -125,7 +125,7 @@ def test_the_multiple_is_on_the_stake_and_every_cap_still_binds():
     assert x2 == pytest.approx(2 * base) and "× 2" in why2 and "×" not in why.replace("× 0", "")
     deployable = 5.3 - config.GAS_RESERVE_SOL
     big = [{**TABLE[0], "kelly": 0.99}]
-    assert sizing.size_position(0.9, 0.8, big, 5.3, 5.3, 1000.0, stake_x=50.0)[0] == pytest.approx(config.MAX_POSITION_FRACTION * deployable)   # bankroll cap
+    assert sizing.size_position(0.9, 0.8, big, 5.3, 5.3, 1000.0, stake_x=50.0)[0] == pytest.approx(markets.SOL.max_position_fraction() * deployable)   # bankroll cap
     assert sizing.size_position(0.9, 0.8, TABLE, 5.3, 5.3, 10.0, stake_x=2.0)[0] == pytest.approx(0.02 * 10.0)                                  # label size
     assert sizing.size_position(0.9, 0.8, TABLE, 5.3, config.GAS_RESERVE_SOL + 0.05, 1000.0, stake_x=2.0)[0] == pytest.approx(0.05)             # free cash
     assert sizing.size_position(0.9, 0.8, TABLE, 5.3, 5.3, 1000.0, creator_heavy=True, stake_x=2.0)[0] == pytest.approx(config.CREATOR_HEAVY_CAP_FRACTION * 5.3)

@@ -146,14 +146,68 @@ def test_new_rh_buys_take_the_line_that_beat_the_base_rule(db_conn):
         _rh_clear(db_conn)
 
 
-def test_the_take_profit_line_is_the_choice_on_rh_and_the_base_rule_on_solana():
+def test_the_take_profit_line_is_the_choice_on_both_chains():
     from types import SimpleNamespace
     from fly_trader import markets
     from fly_trader.agent import minute_engine as me, paper_trading as pt
     rh = me.MinuteEngine(market=markets.RH); sol = me.MinuteEngine()
-    assert sol.exits is None and rh.exits is not None
+    assert sol.exits is not None and sol.exits.chain == "sol" and sol.exits.base_max == 0.0
+    assert rh.exits is not None and rh.exits.chain == "rh" and rh.exits.base_max is None
     ctx = lambda e, hi: SimpleNamespace(engine=e, high=lambda m: hi)
     assert pt.take_profit_x(ctx(rh, 3.0), markets.RH, "m", 1.0) == 2.0 and pt.take_profit_x(ctx(rh, 1.2), markets.RH, "m", 1.0) is None
     rh.exits.x = 1.3
     assert pt.take_profit_x(ctx(rh, 1.2), markets.RH, "m", 1.0) == 1.3 and pt.take_profit_base(ctx(rh, 1.2), markets.RH, "m", 1.0) is None
-    assert pt.take_profit_x(ctx(sol, 3.0), markets.SOL, "m", 1.0) == 2.0
+    assert pt.take_profit_x(ctx(sol, 3.0), markets.SOL, "m", 1.0) == 2.0 and pt.take_profit_x(ctx(sol, 1.2), markets.SOL, "m", 1.0) is None
+    sol.exits.x = 1.5
+    assert pt.take_profit_x(ctx(sol, 1.2), markets.SOL, "m", 1.0) == 1.5 and pt.take_profit_base(ctx(sol, 1.2), markets.SOL, "m", 1.0) is None
+
+
+def _sol_trade(conn, mint, t0, closes, realized, used=None, forced=None, close_min=240):
+    from psycopg.types.json import Jsonb
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM pump_minutes WHERE mint = %s", (mint,))
+        for k, c in enumerate(closes):
+            cur.execute("INSERT INTO pump_minutes (mint, ts, close) VALUES (%s, %s, %s)", (mint, datetime.fromtimestamp(t0 + 60.0 * k, timezone.utc), c))
+        d = cur.execute("INSERT INTO decisions (ts, kind, mint, detail) VALUES (%s, 'selector_enter', %s, %s) RETURNING id",
+                        (datetime.fromtimestamp(t0, timezone.utc), mint, Jsonb({"hold_s": 14400.0, "take_profit_x": used}))).fetchone()["id"]
+        cur.execute("""INSERT INTO positions (book, mint, opened_at, closed_at, qty, cost_sol, entry_price, realized_sol, status, forced_exit_kind, chain, entry_decision_id, hold_s)
+                       VALUES ('paper_selector', %s, %s, %s, 1, 0.2, 1.0, %s, 'closed', %s, 'sol', %s, 14400)""",
+                    (mint, datetime.fromtimestamp(t0, timezone.utc), datetime.fromtimestamp(t0 + 60.0 * close_min, timezone.utc), 0.2 * realized, forced, d))
+    conn.commit()
+
+
+def _sol_clear(conn):
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM positions WHERE book = 'paper_selector' AND mint LIKE 'SOLRG%%'")
+        cur.execute("DELETE FROM decisions WHERE mint LIKE 'SOLRG%%'"); cur.execute("DELETE FROM pump_minutes WHERE mint LIKE 'SOLRG%%'")
+    conn.commit()
+
+
+def test_solana_exit_choice_is_bear_gated_and_includes_crash_exits(db_conn):
+    """Solana stays on the base rule whenever 21d base mean >= 0 (bull market), even if a TP beat it; when base < 0
+    (bear/chop) over >= 10 trades (including crash exits truncated at closed_at), it picks the best TP in (1.3, 1.5, 2.0)."""
+    from fly_trader import markets
+    _sol_clear(db_conn); q = regime.ExitChoice(markets.SOL)
+    try:
+        # 1) Bull regime: 10 trades that popped to +35% and finished +5% (base=+3% >= 0 -> stays on base!)
+        bull_closes = [1.0] + [1.35] * 10 + [1.05] * 230
+        for k in range(10):
+            _sol_trade(db_conn, f"SOLRGB{k}", NOW - (k + 1) * DAY, bull_closes, realized=1.05 * 0.98 - 1.0)
+        q.refresh(db_conn, NOW)
+        assert q.n == 10 and q.means["base"] > 0 and q.means[1.3] > q.means["base"]
+        assert q.x is None and q.line(None) is None                                              # bear gate keeps bull runners uncapped
+
+        # 2) Bear regime: 6 hold4h fades (+35% then -25%) + 4 crash exits (popped +35% at min 20, crashed -30% at min 60)
+        _sol_clear(db_conn)
+        fade = [1.0] + [1.1] * 20 + [1.35] * 10 + [0.75] * 210
+        crash_path = [1.0] + [1.1] * 15 + [1.35] * 10 + [0.70] * 40 + [1.80] * 175               # +80% AFTER crash must NOT be seen
+        for k in range(6):
+            _sol_trade(db_conn, f"SOLRGF{k}", NOW - (k + 1) * DAY, fade, realized=0.75 * 0.98 - 1.0)
+        for k in range(4):
+            _sol_trade(db_conn, f"SOLRGC{k}", NOW - (k + 7) * DAY, crash_path, realized=0.70 * 0.98 - 1.0, forced="crash", close_min=60)
+        q.refresh(db_conn, NOW)
+        assert q.n == 10 and q.means["base"] < 0 and q.x == 1.3 and q.line(None) == 1.3
+        # +50% never fired on fade or before min-60 crash (the post-crash 1.80 bounce was truncated at closed_at)
+        assert math.isclose(q.means[1.5], q.means["base"])
+    finally:
+        _sol_clear(db_conn)
