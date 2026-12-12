@@ -122,10 +122,11 @@ def aggregate(conn, t0: int, t1: int, skill: dict | None = None, quote_asset: st
     for (mint, m), r in sorted(best.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         if mint not in insiders:
             insiders[mint] = frozenset(x["wallet"] for x in conn.execute("SELECT wallet FROM rh_insiders WHERE mint = %s", (mint,)).fetchall())
-        wc = minute_wallet_cols(r.wallets, insiders[mint], skill)
+        wc = minute_wallet_cols(r.wallets, insiders[mint], skill, whale_sol=2.0 * config.RH_ETH_PER_SOL)
         out.append((mint, datetime.fromtimestamp(m, timezone.utc), r.pool, r.asset, r.cls, r.open, r.high, r.low, r.close, r.close_q, r.base, r.buy, r.sell,
                     r.nb, r.ns, len(r.traders), r.resq_eth, r.resq_q, (r.fee_w / r.fee_v) if r.fee_v > 0 else None,
-                    wc["n_buyers"], wc["wash_sol"], wc["wash_buy_sol"], wc["top_sell_sol"], wc["insider_sell_sol"], wc["skill_buy"]))
+                    wc["n_buyers"], wc["wash_sol"], wc["wash_buy_sol"], wc["top_sell_sol"], wc["insider_sell_sol"], wc["skill_buy"],
+                    wc["buy_sq_sol"], wc["sell_sq_sol"], wc["whale_buy_sol"], wc["whale_sell_sol"], wc["skill_sell"]))
     return out
 
 
@@ -133,13 +134,16 @@ def write(conn, rows: list[tuple]) -> int:
     if rows:
         conn.cursor().executemany(
             "INSERT INTO rh_minutes (mint, ts, pool_id, quote_asset, quote_class, open, high, low, close, close_q, base_eth, buy_eth, sell_eth, n_buys, n_sells, "
-            "n_traders, resq_eth, resq_q, fee_rate, n_buyers, wash_eth, wash_buy_eth, top_sell_eth, insider_sell_eth, skill_buy, fee_v) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,2) ON CONFLICT (mint, ts) DO UPDATE SET fee_v = 2, "
+            "n_traders, resq_eth, resq_q, fee_rate, n_buyers, wash_eth, wash_buy_eth, top_sell_eth, insider_sell_eth, skill_buy, "
+            "buy_sq_eth, sell_sq_eth, whale_buy_eth, whale_sell_eth, skill_sell, fee_v) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,2) ON CONFLICT (mint, ts) DO UPDATE SET fee_v = 2, "
             "pool_id = EXCLUDED.pool_id, open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, close_q = EXCLUDED.close_q, "
             "base_eth = EXCLUDED.base_eth, buy_eth = EXCLUDED.buy_eth, sell_eth = EXCLUDED.sell_eth, n_buys = EXCLUDED.n_buys, n_sells = EXCLUDED.n_sells, "
             "n_traders = EXCLUDED.n_traders, resq_eth = EXCLUDED.resq_eth, resq_q = EXCLUDED.resq_q, fee_rate = EXCLUDED.fee_rate, n_buyers = EXCLUDED.n_buyers, "
             "wash_eth = EXCLUDED.wash_eth, wash_buy_eth = EXCLUDED.wash_buy_eth, top_sell_eth = EXCLUDED.top_sell_eth, insider_sell_eth = EXCLUDED.insider_sell_eth, "
-            "skill_buy = EXCLUDED.skill_buy, revised = rh_minutes.revised OR (rh_minutes.close IS DISTINCT FROM EXCLUDED.close)", rows)
+            "skill_buy = EXCLUDED.skill_buy, buy_sq_eth = EXCLUDED.buy_sq_eth, sell_sq_eth = EXCLUDED.sell_sq_eth, "
+            "whale_buy_eth = EXCLUDED.whale_buy_eth, whale_sell_eth = EXCLUDED.whale_sell_eth, skill_sell = EXCLUDED.skill_sell, "
+            "revised = rh_minutes.revised OR (rh_minutes.close IS DISTINCT FROM EXCLUDED.close)", rows)
     return len(rows)
 
 

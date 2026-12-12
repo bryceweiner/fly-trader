@@ -29,8 +29,8 @@ def test_a_chains_own_pin_wins_over_the_shared_one_and_none_means_its_newest(db_
     assert ss.chain_pin(db_conn, "rh") is None                                # its own "none": its newest deployable, whatever the shared pin
 
 
-def _meta(**chains):
-    return {"data": sel.DATA_VERSION, "deployable": True, "chains": chains}
+def _meta(chain: str = "sol", **chains):
+    return {"chain": chain, "data": sel.data_version(chain), "deployable": True, "chains": chains}
 
 
 def test_a_refit_goes_to_work_only_on_the_chains_where_it_won(db_conn, tmp_path):
@@ -41,29 +41,34 @@ def test_a_refit_goes_to_work_only_on_the_chains_where_it_won(db_conn, tmp_path)
     def snap(meta):
         return db_conn.execute("INSERT INTO brain_snapshots (path, sha256, kind, note) VALUES (%s, %s, 'selector', %s) RETURNING id",
                                (str(f), "t", json.dumps(meta))).fetchone()["id"]
-    old = snap(_meta(sol={"n": 50}, rh=edge))                                  # saved before the comparison existed: no record, passes
-    new = snap(_meta(sol={"n": 60, "vs": {"id": old, "wins": True}}, rh={**edge, "vs": {"id": old, "wins": False, "why": "rh holdout: +1.00 against #old's +2.00"}}))
-    assert sel.latest_current(db_conn, "sol")["id"] == new and sel.latest_current(db_conn, "rh")["id"] == old
-    assert sel.latest_current(db_conn)["id"] == new                           # no chain: the newest deployable, as before
-    assert ss.deployed(db_conn, "sol")["id"] == new and ss.deployed(db_conn, "rh")["id"] == old
-    _pin(db_conn, ss.pin_key("rh"), new)
-    assert ss.deployed(db_conn, "rh")["id"] == new                            # a pin overrides the comparison
-    solo = snap({"data": sel.DATA_VERSION, "deployable": True, "chains": {"sol": {"n": 70, "vs": {"id": new, "wins": True}}}})
+    old_sol = snap(_meta("sol", sol={"n": 50}))
+    old_rh = snap(_meta("rh", rh=edge))
+    new_sol = snap(_meta("sol", sol={"n": 60, "vs": {"id": old_sol, "wins": True}}))
+    new_rh_lose = snap(_meta("rh", rh={**edge, "vs": {"id": old_rh, "wins": False, "why": "rh holdout: +1.00 against #old's +2.00"}}))
+    assert sel.latest_current(db_conn, "sol")["id"] == new_sol and sel.latest_current(db_conn, "rh")["id"] == old_rh
+    assert sel.latest_current(db_conn)["id"] == new_rh_lose                    # no chain: the newest deployable of any current chain
+    assert ss.deployed(db_conn, "sol")["id"] == new_sol and ss.deployed(db_conn, "rh")["id"] == old_rh
+    _pin(db_conn, ss.pin_key("rh"), new_rh_lose)
+    assert ss.deployed(db_conn, "rh")["id"] == new_rh_lose                     # a pin overrides the comparison on the same chain
+    solo = snap(_meta("sol", sol={"n": 70, "vs": {"id": new_sol, "wins": True}}))
     db_conn.execute("DELETE FROM ui_settings WHERE key LIKE 'pinned_selector_snapshot%%'")
-    assert ss.deployed(db_conn, "sol")["id"] == solo and ss.deployed(db_conn, "rh")["id"] == old    # a Solana-only fit never trades Robinhood Chain
+    assert ss.deployed(db_conn, "sol")["id"] == solo and ss.deployed(db_conn, "rh")["id"] == old_rh    # a Solana fit never trades Robinhood Chain
 
 
 def test_chain_ok_needs_the_verdict_and_the_win():
     edge = {"n": 40, "mean": 0.1, "random_mean": -0.03, "deployable": True}
     assert markets.RH.has("chain_verdict") and markets.SOL.has("chain_verdict")
-    assert sel.chain_ok(_meta(rh=edge), "rh") == (True, "rh holdout: 40 trades, mean +10.00% (random -3.00%)")
-    assert sel.chain_ok(_meta(rh={**edge, "deployable": False}), "rh")[0] is False
-    assert sel.chain_ok(_meta(), "rh") == (False, "the selector was not judged on rh rows")
-    assert sel.chain_ok(_meta(), "sol") == (False, "the selector was not judged on sol rows")
-    assert sel.chain_ok(_meta(sol=edge), "sol") == (True, "sol holdout: 40 trades, mean +10.00% (random -3.00%)")
-    assert sel.chain_ok(_meta(sol={**edge, "deployable": False}), "sol")[0] is False
-    assert sel.chain_ok(_meta(sol={**edge, "vs": {"wins": False, "why": "lost"}}), "sol") == (False, "lost")
-    model = SimpleNamespace(metrics=_meta(sol={**edge, "vs": {"wins": False}}))
+    assert markets.RH.has("own_selector") and markets.SOL.has("own_selector")
+    assert sel.chain_ok(_meta("rh", rh=edge), "rh") == (True, "rh holdout: 40 trades, mean +10.00% (random -3.00%)")
+    assert sel.chain_ok(_meta("rh", rh={**edge, "deployable": False}), "rh")[0] is False
+    assert sel.chain_ok(_meta("rh"), "rh") == (False, "the selector was not judged on rh rows")
+    assert sel.chain_ok(_meta("sol"), "sol") == (False, "the selector was not judged on sol rows")
+    assert sel.chain_ok(_meta("sol", sol=edge), "sol") == (True, "sol holdout: 40 trades, mean +10.00% (random -3.00%)")
+    assert sel.chain_ok(_meta("sol", sol={**edge, "deployable": False}), "sol")[0] is False
+    assert sel.chain_ok(_meta("sol", sol={**edge, "vs": {"wins": False, "why": "lost"}}), "sol") == (False, "lost")
+    assert sel.chain_verdict(_meta("sol", rh=edge), "rh", pinned=True)[0] is False   # wrong-chain selector refused even when pinned
+    assert sel.chain_verdict(_meta("rh", sol=edge), "sol", pinned=True)[0] is False
+    model = SimpleNamespace(metrics=_meta("sol", sol={**edge, "vs": {"wins": False}}))
     assert ss.chain_deployable(model, "sol")[0] is True                       # a pin is judged by the verdict alone
 
 
@@ -129,8 +134,8 @@ def test_explicit_pin_allows_positive_chain_holdout_from_15_trades_and_refuses_l
     sparse_win = {"n": 20, "mean": 0.21, "random_mean": -0.04, "deployable": False}
     sparse_lose = {"n": 20, "mean": -0.05, "random_mean": -0.04, "deployable": False}
     too_few = {"n": 10, "mean": 0.21, "random_mean": -0.04, "deployable": False}
-    assert sel.chain_verdict(_meta(rh=sparse_win), "rh")[0] is False
-    assert sel.chain_verdict(_meta(rh=sparse_win), "rh", pinned=True)[0] is True
-    assert sel.chain_verdict(_meta(rh=sparse_lose), "rh", pinned=True)[0] is False
-    assert sel.chain_verdict(_meta(rh=too_few), "rh", pinned=True)[0] is False
-    assert sel.chain_verdict(_meta(), "rh", pinned=True)[0] is False
+    assert sel.chain_verdict(_meta("rh", rh=sparse_win), "rh")[0] is False
+    assert sel.chain_verdict(_meta("rh", rh=sparse_win), "rh", pinned=True)[0] is True
+    assert sel.chain_verdict(_meta("rh", rh=sparse_lose), "rh", pinned=True)[0] is False
+    assert sel.chain_verdict(_meta("rh", rh=too_few), "rh", pinned=True)[0] is False
+    assert sel.chain_verdict(_meta("rh"), "rh", pinned=True)[0] is False

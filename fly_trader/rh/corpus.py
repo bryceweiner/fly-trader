@@ -31,9 +31,10 @@ from . import minutes, wallet_skill
 from .wallet_skill import FEAT_DIR, MATURE_DIR
 
 log = logging.getLogger(__name__)
-RH_AGG_VERSION = 2       # 2: causal per-minute fee_rate in mature.build_day (removed future-leaking all-time median fee query)
+RH_AGG_VERSION = 3       # 3: bidirectional smart-money selling, HHI numerators and whale flow (train/flow.py)
 AGG_COLS = ["mint", "ts", "open", "high", "low", "close", "buy_sol", "sell_sol", "n_buys", "n_sells", "n_traders", "resq_sol", "fee_rate",
-            "n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol", "skill_buy"]
+            "n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol",
+            "buy_sq_sol", "sell_sq_sol", "whale_buy_sol", "whale_sell_sol", "skill_buy", "skill_sell"]
 
 
 def aggregate(d: date) -> int:
@@ -43,9 +44,12 @@ def aggregate(d: date) -> int:
         rows = minutes.aggregate(conn, t0, t0 + 86400, skill)
     recs = [{"mint": r[0], "ts": r[1], "open": r[5], "high": r[6], "low": r[7], "close": r[8], "buy_sol": r[11], "sell_sol": r[12], "n_buys": r[13],
              "n_sells": r[14], "n_traders": r[15], "resq_sol": r[16], "fee_rate": r[18], "n_buyers": r[19], "wash_sol": r[20], "wash_buy_sol": r[21],
-             "top_sell_sol": r[22], "insider_sell_sol": r[23], "skill_buy": r[24]} for r in rows]
+             "top_sell_sol": r[22], "insider_sell_sol": r[23], "skill_buy": r[24],
+             "buy_sq_sol": r[25], "sell_sq_sol": r[26], "whale_buy_sol": r[27], "whale_sell_sol": r[28], "skill_sell": r[29]} for r in rows]
     MATURE_DIR.mkdir(parents=True, exist_ok=True)
-    schema = pa.schema([("mint", pa.string()), ("ts", pa.timestamp("us", tz="UTC"))] + [(c, pa.float64()) for c in AGG_COLS[2:-1]] + [("skill_buy", pa.list_(pa.float64()))])
+    schema = pa.schema([("mint", pa.string()), ("ts", pa.timestamp("us", tz="UTC"))]
+                       + [(c, pa.float64()) for c in AGG_COLS[2:-2]]
+                       + [("skill_buy", pa.list_(pa.float64())), ("skill_sell", pa.list_(pa.float64()))])
     t = pa.Table.from_pylist(recs, schema=schema).replace_schema_metadata({b"fly_version": str(mature.AGG_VERSION).encode(), b"fly_chain": b"rh",
                                                                           b"fly_rh_agg": str(RH_AGG_VERSION).encode(), b"fly_skill": wallet_skill.skill_version().encode()})
     tmp = MATURE_DIR / f"{d.isoformat()}.parquet.tmp"; pq.write_table(t, tmp, compression="zstd"); tmp.replace(MATURE_DIR / f"{d.isoformat()}.parquet")
@@ -76,7 +80,7 @@ def build_day(d: date, meta: tuple | None = None) -> int:
     """Day ``d``'s feature rows; ``meta``: ``_meta_extra()``'s result, read here when not given."""
     grads, supplies, extra = meta if meta is not None else _meta_extra()
     return mature.build_day(d, grads=grads, supplies=supplies, src_dir=MATURE_DIR, out_dir=FEAT_DIR, program_label=PONS_LABEL, meta_extra=extra,
-                            extra_md={"fly_chain": "rh", "fly_rh_agg": RH_AGG_VERSION})
+                            extra_md={"fly_chain": "rh", "fly_rh_agg": RH_AGG_VERSION}, unit_scale=1.0 / config.RH_ETH_PER_SOL)
 
 
 def part_current(path) -> bool:

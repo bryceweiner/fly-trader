@@ -175,4 +175,10 @@ RH_DDL: list[str] = [
     # and an install still on the distribution's older ladder may carry it
     "ALTER TABLE circuit_state DROP CONSTRAINT IF EXISTS circuit_state_id_check",
     "INSERT INTO circuit_state (id) VALUES (3) ON CONFLICT DO NOTHING",
+    # bidirectional smart-money selling, HHI numerators and whale flow on rh_minutes (train/flow.py)
+    "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS buy_sq_eth double precision",
+    "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS sell_sq_eth double precision",
+    "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS whale_buy_eth double precision",
+    "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS whale_sell_eth double precision",
+    "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS skill_sell real[]",
 ]

@@ -27,7 +27,8 @@ def narrative(s: dict) -> str:
     if m:
         run = m.get("run") or {}; meta = m["meta"]; mm = meta.get("model") or {}
         money = "No real money is at risk." if not s["live_money"] else f"Trades spend real {u} from the bot wallet."
-        what = "graduated Pons pool on Robinhood Chain (prices in ETH, a non-ETH quote converted at the minute's base price)" if rh else "PumpSwap token"
+        what = (f"graduated {'Montra' if mk.chain == 'ely' else 'Pons'} pool on {mk.name} (prices in {u}, a non-{u} quote converted at the minute's base price)"
+                if rh else "PumpSwap token")
         resq = f"{mk.min_resq():.3g}" if rh else mm.get("min_resq_sol", "—"); vol = f"{mk.min_vol_15m():.3g}" if rh else mm.get("min_vol_15m_sol", "—")
         who = ("The selector picks what the bot wallet trades, live," if s["live_money"] and not s["handover"]
                else "The selector races the fly on paper" if s["live_money"] else "The selector is paper trading")
@@ -44,14 +45,20 @@ def narrative(s: dict) -> str:
     fly = s["fly"]
     if fly.get("stage") and fly.get("stage") != "not trading":
         if s["live_money"]:
-            seat = ("holds the seat and trades the bot wallet live" if s["handover"] else
-                    "trades the bot wallet live: it buys what the selector buys and sizes it the same, unless its learning vetoes the row")
-            lines.append(f"**The plastic fly** {seat}; its paper book is the mirror. It learns every minute from each scored token's realized return, "
-                         "two hours later" + (". The selector keeps racing it on paper and takes the seat back if it makes more." if s["handover"]
-                                                else ", and still races the selector for the seat."))
+            if s["handover"]:
+                lines.append("**The plastic fly** holds the seat and trades the bot wallet live; its paper book is the mirror. It learns every minute from each scored token's realized return, "
+                             "two hours later. The selector keeps racing it on paper and takes the seat back if it makes more.")
+            elif s.get("selector_live"):
+                lines.append("**The plastic fly** races the selector on its own paper book to earn the live seat: "
+                             f"it buys at a predicted {pct(fly.get('line'), 1)} and learns every minute from each scored token's realized return, two hours later.")
+            else:
+                lines.append("**The plastic fly** trades the bot wallet live: it buys what the selector buys and sizes it the same, unless its learning vetoes the row; "
+                             "its paper book is the mirror. It learns every minute from each scored token's realized return, two hours later, and still races the selector for the seat.")
         else:
             lines.append("**The plastic fly** " + ("holds the seat" if s["handover"] else "races the selector on its own paper book")
                          + f": it buys at a predicted {pct(fly.get('line'), 1)} and learns every minute from each scored token's realized return, two hours later.")
+    elif s.get("runner") and m:
+        lines.append(f"**The plastic fly** is not trading yet ({fly.get('detail') or 'waiting for its replay'}).")
     else:
         lines.append(f"**{s['trading_why']}** Start the trading engine on the Processes page to trade.")
     if s["training"]:
@@ -93,7 +100,7 @@ def summary(params: dict) -> dict:
     wealth, realized P&L, closed (wins), open, drawdown, with sparklines (wealth and drawdown over the book's whole
     history, realized P&L cumulative over the last 180 trades). A live book's capital and realized P&L are its wallet's
     (ops/wallets.money), so they hold what the trade ledger never sees."""
-    mk = market_param(params); s = system_state(mk); live = bool(s["live_money"]); BOOK = s["money_book"]; u = mk.unit
+    mk = market_param(params); s = system_state(mk); live = bool(s.get("live_wallet", s["live_money"])); BOOK = s["money_book"]; u = mk.unit
     money = wallets.money(mk) if live else None
     cap = money["start"] if money else mk.capital()
     w = q1("SELECT wealth, exposure, n_open, drawdown FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (BOOK,)) or {}
@@ -169,14 +176,15 @@ def race(params: dict) -> dict:
         caption = (f"{lead[0].upper() + lead[1:]} leads, re-checked every {config.SEAT_REVIEW_HOURS:g} h on return per {u} staked over the window "
                    f"(last check {ago(review.get('at_iso'))}{tally}). Both paper books trade throughout; the wallet trades the leader's decisions.")
     elif ho:
+        live_env = f"{mk.chain.upper()}_LIVE_ENABLED" if mk.chain != "sol" else "LIVE_ENABLED"
         success = (f"The fly took the selector's seat {ago(ho.get('at'))}: {float(ho.get('fly_pnl_sol') or 0):+.4g} {u} vs {float(ho.get('selector_pnl_sol') or 0):+.4g} {u} "
                    f"over {ho.get('days')} days. " + ("It trades the bot wallet; its paper book is the mirror." if s["live_money"]
-                                                      else f"Live trading waits for {'RH_LIVE_ENABLED' if mk.chain != 'sol' else 'LIVE_ENABLED'}=1, the live prerequisites and a funded wallet."))
+                                                      else f"Live trading waits for {live_env}=1, the live prerequisites and a funded wallet."))
     else:
         raced = (now - start).total_seconds() / 86400 if start else 0.0
         caption = (f"The fly takes the lead when it returns more per {u} staked than the selector over the last {days} days, with at least "
                    f"{config.HANDOVER_MIN_TRADES} trades" + (f" · racing for {raced:.1f} days." if start else " · the race starts when the fly first trades."))
-    titles = ((mk.selector_book, f"Selector · {span}"), (mk.fly_book, f"Fly · {span}")) + (((mk.live_book, f"Live · {span}"),) if ho or s["live_money"] else ())
+    titles = ((mk.selector_book, f"Selector · {span}"), (mk.fly_book, f"Fly · {span}")) + (((mk.live_book, f"Live · {span}"),) if ho or s["live_money"] or s.get("live_wallet") else ())
     def ret(b):
         r = pnl.get(b) or {}
         return float(r["pnl"]) / float(r["cost"]) if r and float(r.get("cost") or 0) > 0 else None
@@ -192,7 +200,7 @@ def book(params: dict) -> dict:
     """The money's book — live while live money trades, else the paper book in the seat: its whole wealth history and
     its open positions (held, exits in, cost, gross return). A live position can be sold now (``sell_now``) at the exit's
     slippage stepping up to the forced one (``sell``, in percent)."""
-    mk = market_param(params); s = system_state(mk); live = bool(s["live_money"]); BOOK = s["money_book"]; u = mk.unit
+    mk = market_param(params); s = system_state(mk); live = bool(s.get("live_wallet", s["live_money"])); BOOK = s["money_book"]; u = mk.unit
     hist = _series(marks([BOOK]), [BOOK])
     rows = q("""SELECT p.id, p.mint, p.opened_at, p.cost_sol, p.entry_price, p.last_mark_price, p.hold_s, p.strategy,
                        (d.detail->>'correctness')::float AS correctness

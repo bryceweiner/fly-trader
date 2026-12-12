@@ -22,9 +22,9 @@ from ..db.apilog import record_event
 from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
-SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT = 1, 2, 3
-HALF_OPEN = (SOLANA_CIRCUIT, RH_CIRCUIT)
-DRAWDOWN_KEY = {SOLANA_CIRCUIT: "drawdown_sol", KALSHI_CIRCUIT: "drawdown_kalshi", RH_CIRCUIT: "drawdown_rh"}
+SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT = 1, 2, 3, 4
+HALF_OPEN = (SOLANA_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT)
+DRAWDOWN_KEY = {SOLANA_CIRCUIT: "drawdown_sol", KALSHI_CIRCUIT: "drawdown_kalshi", RH_CIRCUIT: "drawdown_rh", ELY_CIRCUIT: "drawdown_ely"}
 DRAWDOWN_MIN, DRAWDOWN_MAX = 0.01, 0.99
 _UNSET = object()
 
@@ -33,19 +33,21 @@ def default_drawdown_limit(circuit_id: int = SOLANA_CIRCUIT) -> float:
     """Configured .env drawdown limit for ``circuit_id`` (fraction of peak wealth, e.g. 0.30)."""
     if circuit_id == RH_CIRCUIT:
         return float(config.RH_KILL_SWITCH_DRAWDOWN)
+    if circuit_id == ELY_CIRCUIT:
+        return float(config.ELY_KILL_SWITCH_DRAWDOWN)
     if circuit_id == KALSHI_CIRCUIT:
         return float(config.KALSHI_KILL_SWITCH_DRAWDOWN)
     return float(config.KILL_SWITCH_DRAWDOWN)
 
 
 def circuit_for_book(book: str) -> int:
-    """Which circuit owns ``book``: Kalshi books on 2, Robinhood Chain books on 3, every other book on 1."""
+    """Which circuit owns ``book``: Kalshi books on 2, RH books on 3, Elysium books on 4, every other book on 1."""
     if "kalshi" in book:
         return KALSHI_CIRCUIT
     from .. import markets
-    rh_books = [b for m in markets.MARKETS.values() if m.circuit_id == RH_CIRCUIT for b in m.books]
-    if book in rh_books or book.startswith("paper_rh_") or book == "live_rh":
-        return RH_CIRCUIT
+    for m in markets.MARKETS.values():
+        if m.circuit_id != SOLANA_CIRCUIT and (book in m.books or book.startswith(f"paper_{m.chain}_") or book == f"live_{m.chain}"):
+            return m.circuit_id
     return SOLANA_CIRCUIT
 
 

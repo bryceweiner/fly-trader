@@ -211,7 +211,7 @@ def test_the_engine_admits_the_book_only_while_a_test_exists(test_row, monkeypat
     monkeypatch.setattr(fly_session, "try_start", lambda live, chain="sol", brain=None: (NS(name="fly", chain=chain), ""))
     monkeypatch.setattr(selector_session, "SelectorBook", lambda chain="sol": NS(name="selector", chain=chain))
     monkeypatch.setattr(rc, "RisingBook", lambda: NS(name=rc.KIND, chain="sol"))
-    monkeypatch.setattr(config, "RH_ENABLED", False)
+    monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
     assert rc.KIND not in [b.name for b in me.admit_books(me.MinuteEngine(), live=False)]
     with transaction() as conn:
         rc.start(conn)
@@ -224,7 +224,7 @@ def test_a_book_that_cannot_start_never_stops_the_runner(test_row, monkeypatch):
     from types import SimpleNamespace as NS
     monkeypatch.setattr(fly_session, "try_start", lambda live, chain="sol", brain=None: (NS(name="fly", chain=chain), ""))
     monkeypatch.setattr(selector_session, "SelectorBook", lambda chain="sol": NS(name="selector", chain=chain))
-    monkeypatch.setattr(config, "RH_ENABLED", False)
+    monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
 
     def boom():
         raise RuntimeError("no")

@@ -31,7 +31,7 @@ def _token_params(params: dict) -> tuple[str, str]:
     mint = str(params.get("mint") or "").strip()
     if not MINT_RE.match(mint):
         raise TopicError("mint must be a token address")
-    return chain, (mint.lower() if chain == "rh" else mint)
+    return chain, (mint.lower() if chain != "sol" else mint)
 
 
 def _ticker_param(params: dict) -> str:
@@ -129,7 +129,12 @@ def _minute_bar(chain: str, mint: str, at) -> dict | None:
     """The token's minute at ``at`` (the newest scored minute; None: its newest traded minute): its close and its volume
     (buys + sells, in its chain's unit), with the close five minutes earlier and the mean volume of the five minutes before
     it (a minute without trades counts as none) -- the inspector's up/down arrows."""
-    tbl, vol = ("rh_minutes", "COALESCE(buy_eth, 0) + COALESCE(sell_eth, 0)") if chain == "rh" else ("pump_minutes", "COALESCE(buy_sol, 0) + COALESCE(sell_sol, 0)")
+    if chain != "sol":
+        from ... import evm
+        es = evm.spec_for(chain)
+        tbl, vol = es.t("minutes"), f"COALESCE(buy_{es.u}, 0) + COALESCE(sell_{es.u}, 0)"
+    else:
+        tbl, vol = "pump_minutes", "COALESCE(buy_sol, 0) + COALESCE(sell_sol, 0)"
     cur = q1(f"SELECT ts, close, {vol} AS volume FROM {tbl} WHERE mint = %s{' AND ts <= %s' if at else ''} ORDER BY ts DESC LIMIT 1", (mint, at) if at else (mint,))
     if not cur:
         return None
@@ -149,8 +154,9 @@ def token(params: dict) -> dict:
     meta = q1("""SELECT COALESCE(NULLIF(cm.symbol, ''), NULLIF(t.symbol, '')) AS symbol, COALESCE(NULLIF(cm.name, ''), NULLIF(t.name, '')) AS name,
                         COALESCE(cm.graduated_at, t.graduated_at) AS graduated_at, cm.creator
                  FROM (SELECT %s::text AS mint) x LEFT JOIN corpus_meta cm ON cm.mint = x.mint LEFT JOIN tokens t ON t.mint = x.mint""", (mint,)) or {}
-    if chain == "rh" and not meta.get("graduated_at"):
-        rt = q1("SELECT NULLIF(symbol, '') AS symbol, NULLIF(name, '') AS name, graduated_at, creator FROM rh_tokens WHERE token = %s", (mint,))
+    if chain != "sol" and not meta.get("graduated_at"):
+        from ... import evm
+        rt = q1(f"SELECT NULLIF(symbol, '') AS symbol, NULLIF(name, '') AS name, graduated_at, creator FROM {evm.spec_for(chain).t('tokens')} WHERE token = %s", (mint,))
         meta = {k: v for k, v in (rt or {}).items()}
     series = q("""SELECT ts, strategy, hold_min, score, frozen_score, line, frozen_line, label, state, teacher_allow, bootstrap_id
                   FROM fly_scored WHERE mint = %s AND chain = %s ORDER BY ts DESC LIMIT %s""", (mint, chain, SERIES_ROWS))

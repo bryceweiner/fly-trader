@@ -125,7 +125,7 @@ def test_a_switched_off_strategy_leaves_the_book_as_if_it_were_not_in_it(monkeyp
 def test_a_misspelt_switch_is_ignored_with_a_warning(caplog):
     S.strategies_off.cache_clear()
     with caplog.at_level(logging.WARNING, logger=S.log.name):
-        assert S.strategies_off(" Capitulation , rh:ev,") == {("sol", "capitulation"), ("rh", "capitulation"), ("rh", "ev")}
+        assert S.strategies_off(" Capitulation , rh:ev,") == {("sol", "capitulation"), ("rh", "capitulation"), ("ely", "capitulation"), ("rh", "ev")}
         assert S.strategies_off("capitulaton,eth:ev") == frozenset()
     assert sum("ignored" in r.message for r in caplog.records) == 2
     X = _minute(); assert S.decide(_models(), X, X_COLS, 0.0, off="capitulaton")["allow"].all()

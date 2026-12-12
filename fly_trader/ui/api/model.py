@@ -12,7 +12,7 @@ from ... import config, markets
 from ...db.queries import q
 from ...train import pipeline
 from ...train.fly_governance import DRIFT_MAX
-from ...train.selector import chain_ok, is_current, is_deployable
+from ...train.selector import SELECTOR_VERSIONS, chain_ok, is_current, is_deployable, universe_version
 from .. import runtime
 from ..hub import ActionError, action, topic
 from ..state import backtest_line, jv, latest_snapshot, loaded_model, market_param, parse_note, pct, runs_elsewhere, setting, until
@@ -26,8 +26,8 @@ def _pipeline() -> dict:
     return setting(pipeline.KEY)[0]
 
 
-def _fly_status() -> dict:
-    return setting(markets.SOL.fly_status_key)[0]
+def _fly_status(market: markets.MarketSpec | None = None) -> dict:
+    return setting((market or markets.SOL).fly_status_key)[0]
 
 
 def _fly_running(fly: dict) -> bool:
@@ -40,6 +40,25 @@ def _training(alive: bool, ps: dict) -> bool:
 
 def _model_at_work(market: markets.MarketSpec | None = None) -> dict | None:
     return loaded_model(market) if runtime.sup().alive("runner") else None
+
+
+def _chain_versions(chain: str) -> dict:
+    """Current expected selector, universe, and FlyNet definition versions for ``chain``."""
+    from ...train.fly_selector import FLY_VERSIONS
+    sd = SELECTOR_VERSIONS.get(chain) or SELECTOR_VERSIONS["sol"]
+    fd = FLY_VERSIONS.get(chain) or FLY_VERSIONS["sol"]
+    return {
+        "chain": chain,
+        "selector": sd["selector"],
+        "features": sd["features"],
+        "costs": sd["costs"],
+        "universe": universe_version(chain),
+        "fly": fd["fly"],
+        "plastic": fd["plastic"],
+        "train_days": markets.for_chain(chain).train_days(),
+        "min_hold_min": markets.for_chain(chain).min_hold_min(),
+        "pf_min": markets.for_chain(chain).pf_min(),
+    }
 
 
 # ---------------------------------------------------------------- Model at work
@@ -119,23 +138,25 @@ def _halves(meta: dict) -> list[dict]:
 @topic("model.loaded", every=10)
 def loaded(params: dict) -> dict:
     """The model at work on the chain asked about (``chain``: each chain trades its own selector) and the newest model
-    on the current definitions, with whether it may go to work on that chain (train/selector.chain_ok)."""
+    on the current definitions for that chain, with whether it may go to work on that chain (train/selector.chain_ok)."""
     mk = market_param(params)
-    m, latest = _model_at_work(mk), latest_snapshot("selector")
-    out: dict = {"model": None, "latest": None, "chain": mk.chain, "chain_name": mk.name}
+    m, latest = _model_at_work(mk), latest_snapshot("selector", chain=mk.chain)
+    out: dict = {"model": None, "latest": None, "chain": mk.chain, "chain_name": mk.name, "versions": _chain_versions(mk.chain)}
     if m:
-        meta = m["meta"]; d: dict = {"id": m["id"], "current": is_current(meta)}
+        meta = m["meta"]; data = meta.get("data") or {}
+        d: dict = {"id": m["id"], "current": is_current(meta, chain=mk.chain), "version": data.get("selector")}
         if d["current"]:
             wf = meta.get("walk_forward") or {}; rb = meta.get("random_baseline") or {}; run = m.get("run") or {}; mi = meta.get("model") or {}
             d.update(ts=m["ts"], since=m["since"], first_day=meta.get("first_day"), trained_through=meta.get("trained_through"),
                      threshold=float(run.get("threshold") or meta.get("threshold") or 0), horizon_min=run.get("horizon_min") or meta.get("horizon_min"),
                      min_age_h=mi.get("min_age_h"), wf={k: wf.get(k) for k in ("n", "days", "mean", "win", "pf", "days_positive", "weeks", "weeks_pos")},
-                     random_mean=rb.get("mean"), backtest_line=backtest_line(meta), sizing=_sizing(meta), stack=_stack(meta), halves=_halves(meta))
+                     random_mean=rb.get("mean"), backtest_line=backtest_line(meta, chain=mk.chain), sizing=_sizing(meta), stack=_stack(meta), halves=_halves(meta))
         out["model"] = d
     if latest:
         ok, why = chain_ok(latest["meta"], mk.chain)
-        dep = is_deployable(latest["meta"])
+        dep = is_deployable(latest["meta"], chain=mk.chain)
         out["latest"] = {"id": latest["id"], "ts": latest["ts"], "deployable": dep and ok,
+                         "version": (latest["meta"].get("data") or {}).get("selector"),
                          "deploy_reason": latest["meta"].get("deploy_reason") if not dep or ok else f"not on {mk.name}: {why}"}
     return out
 
@@ -143,16 +164,18 @@ def loaded(params: dict) -> dict:
 # ---------------------------------------------------------------- Automatic retraining
 @topic("model.retraining", every=3)
 def retraining(params: dict) -> dict:
-    alive = runtime.sup().alive("train"); ps = _pipeline(); tr, _ = setting("training_status"); ho, _ = setting(markets.SOL.handover_key)
-    stage = ps.get("stage"); running = _training(alive, ps); sel = latest_snapshot("selector"); nxt = ps.get("next_run_at")
+    mk = market_param(params)
+    alive = runtime.sup().alive("train"); ps = _pipeline(); tr, _ = setting("training_status"); ho, _ = setting(mk.handover_key)
+    stage = ps.get("stage"); running = _training(alive, ps); sel = latest_snapshot("selector", chain=mk.chain); nxt = ps.get("next_run_at")
     progress = None
     if running and tr.get("step") is not None and tr.get("total"):
         progress = {"value": min(1.0, float(tr["step"]) / max(float(tr["total"]), 1.0)),
                     "text": f"{tr.get('stage', '')}" + (f" · about {float(tr['eta_s']) / 60:.0f} min left" if tr.get("eta_s") else "")}
     return {"handover": bool(ho), "interval_days": pipeline.INTERVAL_DAYS, "alive": alive, "running": running, "stage": stage,
+            "child_pid": ps.get("child_pid"), "active_chain": ps.get("active_chain"),
             "status": str(stage or "idle").capitalize() if alive else "Off", "last_run_at": ps.get("last_run_at"),
             "next_run": until(nxt) if nxt else ("as soon as the data is ready" if alive else "—"),
-            "latest": {"id": sel["id"], "deployable": is_deployable(sel["meta"]), "backtest_line": backtest_line(sel["meta"])} if sel else None,
+            "latest": {"id": sel["id"], "deployable": is_deployable(sel["meta"], chain=mk.chain), "backtest_line": backtest_line(sel["meta"], chain=mk.chain)} if sel else None,
             "progress": progress,
             "waiting": (f"Waiting for the training data: {ps['waiting']}. Checking again {until(ps.get('retry_after'))}."
                         if stage == "waiting for data" and ps.get("waiting") else None),
@@ -194,10 +217,12 @@ def train_stop(body: dict) -> dict:
 # ---------------------------------------------------------------- Latest selector backtest, day by day
 @topic("model.results", every=15)
 def results(params: dict) -> dict:
-    wfd = q("SELECT detail FROM events WHERE source = 'selector' AND message LIKE 'walk-forward%%' ORDER BY id")
+    mk = market_param(params)
+    wfd = q("SELECT detail FROM events WHERE source = 'selector' AND message LIKE 'walk-forward%%' AND COALESCE(detail->>'chain', 'sol') = %s ORDER BY id", (mk.chain,))
     if not wfd:
         return {"hidden": False, "rows": []}
-    if not latest_snapshot("selector"):
+    snap = latest_snapshot("selector") if mk.chain == "sol" else latest_snapshot("selector", chain=mk.chain)
+    if not snap:
         return {"hidden": True, "rows": []}
     rows = [{"day": d.get("day"), "half": d.get("half"), "ic": d.get("ic"), "n": d.get("n"),
              "model": (d["mean"] * 100) if d.get("mean") is not None else None, "random": (d["random_mean"] * 100) if d.get("random_mean") is not None else None,
@@ -206,14 +231,14 @@ def results(params: dict) -> dict:
 
 
 # ---------------------------------------------------------------- The plastic fly
-def _fly_bootstrap() -> dict | None:
-    """The newest bootstrap on the current fly definitions, with its network diagnostics and whether it may trade."""
+def _fly_bootstrap(chain: str = "sol") -> dict | None:
+    """The newest bootstrap on the current fly definitions for ``chain``, with its network diagnostics and whether it may trade."""
     from ...train import fly_selector
-    for r in q("SELECT id, ts, note FROM brain_snapshots WHERE kind = 'fly_selector' ORDER BY id DESC LIMIT 10"):
+    for r in q("SELECT id, ts, note FROM brain_snapshots WHERE kind = 'fly_selector' ORDER BY id DESC LIMIT 20"):
         m = parse_note(r["note"])
-        if fly_selector.is_current(m):
-            d = m.get("diagnostics") or {}; ok, why = fly_selector.deployable(m)
-            return {"id": r["id"], "ts": r["ts"], "ok": ok,
+        if fly_selector.is_current(m, chain=chain):
+            d = m.get("diagnostics") or {}; ok, why = fly_selector.deployable(m, chain=chain)
+            return {"id": r["id"], "ts": r["ts"], "ok": ok, "version": (m.get("data") or {}).get("fly"),
                     "text": (f"the mushroom body carries {pct(d.get('mbon_share'), 0, False)} of the score, {pct(d.get('mbon_saturated'), 0, False)} of MBONs saturated, "
                              f"{pct(d.get('kc_active'), 0, False)} of Kenyon cells active, slope {d.get('slope') or 0:.2f} against its teacher. "
                              + ("May trade: " if ok else "May not trade: ") + why + ".")}
@@ -235,9 +260,12 @@ def _per_strategy(f: dict) -> list[dict]:
 
 @topic("model.fly", every=15)
 def fly(params: dict) -> dict:
-    f = _fly_status(); rp, _ = setting("fly_replay"); running = _fly_running(f)
+    mk = market_param(params)
+    f = _fly_status() if mk.chain == "sol" else _fly_status(mk)
+    rp, _ = setting(mk.replay_key); running = _fly_running(f)
     out: dict = {"running": running, "frozen": bool(f.get("learning_frozen")), "runner_alive": runtime.sup().alive("runner"), "replay": None, "live": None,
-                 "detail": None, "updates": [], "rollbacks": [], "bootstrap": _fly_bootstrap()}
+                 "detail": None, "updates": [], "rollbacks": [], "bootstrap": _fly_bootstrap(mk.chain), "chain": mk.chain, "chain_name": mk.name,
+                 "versions": _chain_versions(mk.chain)}
     if rp:
         ev, rnd, fr = rp.get("evaluation") or {}, rp.get("random") or {}, rp.get("frozen") or {}
         out["replay"] = {"passed": bool(rp.get("passed")), "reason": rp.get("reason"), "n": ev.get("n"), "mean": ev.get("mean"), "random_mean": rnd.get("mean"),
@@ -263,10 +291,15 @@ def fly_command(body: dict) -> dict:
     cmd = body.get("cmd")
     if cmd not in FLY_COMMANDS:
         raise ActionError(f"cmd must be one of {', '.join(FLY_COMMANDS)}", 400)
-    if not _fly_running(_fly_status()) or not (runtime.sup().alive("runner") or runs_elsewhere("runner")):
+    mk = market_param(body)
+    f = _fly_status() if mk.chain == "sol" else _fly_status(mk)
+    if not _fly_running(f) or not (runtime.sup().alive("runner") or runs_elsewhere("runner")):
         raise ActionError("The fly is not running: start the trading engine first.")    # its status outlives a stopped engine
     from ...agent import fly_session
-    fly_session.send_command(cmd)
+    if mk.chain == "sol":
+        fly_session.send_command(cmd)
+    else:
+        fly_session.send_command(cmd, chain=mk.chain)
     return {"message": "Sent: applied at the next minute"}
 
 
@@ -297,18 +330,22 @@ def fly_reset(body: dict) -> dict:
 def history(params: dict) -> dict:
     from ...train import fly_selector
     snaps = q("SELECT id, ts, kind, note FROM brain_snapshots WHERE kind IN ('selector', 'fly_selector') ORDER BY id DESC LIMIT 30")
-    in_use = (_model_at_work() or {}).get("id")
+    in_use = {(_model_at_work(mk) or {}).get("id") for mk in markets.enabled()}
     rows = []
     for r in snaps:
         m = parse_note(r["note"]); wf = m.get("walk_forward") or m.get("fly") or {}; rb = m.get("random_baseline") or m.get("random") or {}
+        data = m.get("data") or {}
         sel = r["kind"] == "selector"; ok = is_current(m) if sel else fly_selector.is_current(m)
+        ver = data.get("selector") if sel else data.get("fly")
+        ch = m.get("chain") or data.get("chain") or ("shared" if str(data.get("selector") or "").startswith("multi-") else "sol")
         if not sel:
             cal = m.get("calibration") or {}
             wf, rb = {"n": cal.get("trades"), "mean": cal.get("mean")}, {}
-        rows.append({"id": r["id"], "model": f"#{r['id']}", "type": "selector" if sel else "fly bootstrap", "saved": r["ts"], "data": "current" if ok else "outdated",
+        rows.append({"id": r["id"], "model": f"#{r['id']}", "type": "selector" if sel else "fly bootstrap", "chain": ch, "version": ver,
+                     "saved": r["ts"], "data": "current" if ok else "outdated",
                      "trades": wf.get("n") if ok else None, "mean": (wf["mean"] * 100) if ok and wf.get("mean") is not None else None,
                      "random": (rb["mean"] * 100) if ok and rb.get("mean") is not None else None, "pf": wf.get("pf") if ok else None,
-                     "deployed": (bool(m.get("deployable")) if sel else fly_selector.deployable(m)[0]) if ok else None, "in_use": r["id"] == in_use})
+                     "deployed": (bool(m.get("deployable")) if sel else fly_selector.deployable(m)[0]) if ok else None, "in_use": r["id"] in in_use})
     return {"rows": rows}
 
 

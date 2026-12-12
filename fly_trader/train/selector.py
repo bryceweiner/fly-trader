@@ -56,19 +56,81 @@ def _skill_version() -> str:
     return skill_version()
 
 
-def _rh_version() -> dict:
-    """The Robinhood Chain half of the combined dataset: its skill space and cost constants (a model trained before RH
-    rows existed, or on other RH definitions, is not current). Not RH_ENABLED: whether an install indexes and
-    trades RH is its own choice, and a combined model trades Solana alone (until 2026-10-10 an install with RH off
-    computed "chains": "sol", refused the shipped combined models and crash-looped at boot)."""
+def _rh_costs() -> str:
     from .. import config
+    return f"pons-kyber-2:{config.RH_ETH_PER_SOL:g}:{config.RH_LABEL_SIZE_ETH:g}:{config.RH_TX_FEE_ETH:g}:{config.RH_HOOK_FEE:g}:{config.RH_HOP_FEE:g}:{config.RH_TX_FEE_MULTIHOP_ETH:g}"
+
+
+def _rh_version() -> dict:
+    """The Robinhood Chain definitions: its skill space and cost constants."""
     from ..rh.wallet_skill import skill_version as rh_skill
-    return {"chains": "sol+rh-1", "rh_skill": rh_skill(),
-            "rh_costs": f"pons-kyber-2:{config.RH_ETH_PER_SOL:g}:{config.RH_LABEL_SIZE_ETH:g}:{config.RH_TX_FEE_ETH:g}:{config.RH_HOOK_FEE:g}:{config.RH_HOP_FEE:g}:{config.RH_TX_FEE_MULTIHOP_ETH:g}"}
+    return {"rh_skill": rh_skill(), "rh_costs": _rh_costs()}
 
 
-DATA_VERSION = {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "multi-2", "units": "sol-equiv-1",
-                "cols": hashlib.sha1(",".join(X_COLS).encode()).hexdigest()[:8], "skill": _skill_version(), "meta": "rug-1", **_rh_version()}
+def _ely_costs() -> str:
+    from .. import config
+    return (f"montra-kyber-1:{config.ELY_HYPE_PER_SOL:g}:{config.ELY_LABEL_SIZE_HYPE:g}:{config.ELY_TX_FEE_HYPE:g}:"
+            f"{config.ELY_HOOK_FEE:g}:{config.ELY_HOP_FEE:g}:{config.ELY_HOP_FEE_STABLE:g}:{config.ELY_HOP_FEE_MONTRA:g}:"
+            f"{config.ELY_TX_FEE_MULTIHOP_HYPE:g}:{config.ELY_MAX_FEE_RATE:g}")
+
+
+def _ely_version() -> dict:
+    """The Elysium L2 definitions: its skill space, cost constants, and max fee gate."""
+    from .. import ely
+    return {"ely_skill": ely.skill_version(), "ely_costs": _ely_costs()}
+
+
+# Per-chain selector definition registries (permanent multi-chain rule: bumping one chain's selector, costs, features,
+# meta, or universe version retires ONLY that chain's snapshots and walk-forward caches, never another chain's).
+SELECTOR_VERSIONS: dict[str, dict] = {
+    "sol": {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-1", "units": "sol-equiv-1", "meta": "rug-1"},
+    "rh":  {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-1", "units": "sol-equiv-1", "meta": "rug-1"},
+    "ely": {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-1", "units": "sol-equiv-1", "meta": "rug-1"},
+}
+UNIVERSE_VERSION = "creator-3"      # default universe version; override per chain in UNIVERSE_VERSIONS below
+UNIVERSE_VERSIONS: dict[str, str] = {
+    "sol": UNIVERSE_VERSION,
+    "rh":  UNIVERSE_VERSION,
+    "ely": UNIVERSE_VERSION,
+}
+
+
+def universe_version(chain: str | None = None) -> str:
+    """The walk-forward cache universe version for ``chain`` (independent per chain)."""
+    c = chain or "sol"
+    return UNIVERSE_VERSIONS.get(c, UNIVERSE_VERSION)
+
+
+def data_version(chain: str | None = None) -> dict:
+    """The data and model definitions a selector for ``chain`` was trained on.
+
+    Permanent multi-chain rule (2026-12-08): every enabled chain trains its own independent selector strictly on its own
+    rows and curve, and owns its own entry in ``SELECTOR_VERSIONS``. Each chain carries its own ``chain`` tag and only
+    its own cost/skill/version definitions, so bumping or tuning one chain never contaminates or invalidates another's.
+    """
+    c = chain or "sol"
+    defs = SELECTOR_VERSIONS.get(c) or SELECTOR_VERSIONS["sol"]
+    base = {
+        **defs,
+        "cols": hashlib.sha1(",".join(X_COLS).encode()).hexdigest()[:8],
+        "chain": c,
+    }
+    if c == "sol":
+        base["skill"] = _skill_version()
+    elif c == "rh":
+        base.update(_rh_version())
+    elif c == "ely":
+        base.update(_ely_version())
+    return base
+
+
+def all_data_versions() -> dict[str, dict]:
+    """Current selector definition versions for every registered chain."""
+    from .. import markets
+    return {c: data_version(c) for c in markets.MARKETS}
+
+
+DATA_VERSION = data_version("sol")
 WARMUP_DAYS, BLOCK_DAYS = 21, 7      # walk-forward: the first 21 days only train; every later day is tested, refit every 7 days
 MIN_AGE_H = 6.0                      # trade only tokens at least this long past graduation (unknown age = graduated before the archive); fitted, see decisions.HOLD_MIN
 # Creator rules (2026-10-28, after the USDP rug: its creator bought 79 % of the supply in the launch transaction, which
@@ -85,7 +147,6 @@ MIN_AGE_H = 6.0                      # trade only tokens at least this long past
 # exclusion raised selector #640's out-of-sample growth in the selection half, the evaluation half and the holdout.
 CREATOR_HEAVY_SHARE = 0.7
 SERIAL_RUG_SHARE = 0.5
-UNIVERSE_VERSION = "creator-3"      # keys the walk-forward caches (train/strategies._cache_path): a changed universe refits them
 MIN_EV = 0.01                       # the buy line of a model before its walk-forward chose one
 LINE_CANDIDATES = (0.0, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03)
 MIN_LINE_TRADES = 100
@@ -98,12 +159,10 @@ def creator_heavy(dev_share) -> bool:
     return dev_share is not None and np.isfinite(float(dev_share)) and float(dev_share) > CREATOR_HEAVY_SHARE
 
 
-def in_universe(X: np.ndarray, cols: list[str]) -> np.ndarray:
-    """Rows the models may trade: at least ``MIN_AGE_H`` hours past graduation (or unknown age when launch/curve metadata
-    are still known); never a serial rugger's coin, never one whose creator owned more than ``CREATOR_HEAVY_SHARE`` of
-    the supply (dev_share or dev_hold_share + bundle_share), and never one missing launch (meta_known) or curve
-    (curve_known) facts (so pre-archive coins lacking launch/curve facts are excluded). Inputs a caller's columns lack
-    leave their rule out."""
+def in_universe(X: np.ndarray, cols: list[str], *, chain: str | None = None, fee_rate: np.ndarray | None = None) -> np.ndarray:
+    """Rows the models may trade: at least ``MIN_AGE_H`` hours past graduation, never a serial rugger's coin,
+    never creator-heavy, never missing launch/curve metadata. On Elysium, also enforces ``ELY_MAX_FEE_RATE`` as a buy
+    gate (keeping all fee tiers in training while gating entries symmetrically with live ``MinuteEngine.eligible``)."""
     X = np.atleast_2d(X); c = {n: i for i, n in enumerate(cols)}
     known = X[:, c["age_known"]] != 0; age = np.expm1(X[:, c["log_age_h"]])
     ok = ~known | (age >= MIN_AGE_H)
@@ -114,6 +173,20 @@ def in_universe(X: np.ndarray, cols: list[str]) -> np.ndarray:
             ok &= X[:, c[flag]] > 0.5
     share = lambda n: np.nan_to_num(X[:, c[n]]) if n in c else np.zeros(len(X), np.float32)
     ok &= ~(np.maximum(share("dev_share"), share("dev_hold_share") + share("bundle_share")) > CREATOR_HEAVY_SHARE)
+    if chain is not None and config.ELY_MAX_FEE_RATE > 0:
+        is_ely = np.full(len(X), chain == "ely", dtype=bool) if isinstance(chain, str) else (np.asarray(chain) == "ely")
+        if is_ely.any():
+            cap = float(config.ELY_MAX_FEE_RATE) + 1e-6
+            if fee_rate is not None:
+                fr = np.asarray(fee_rate, dtype=float)
+                ok &= (~is_ely) | (~np.isfinite(fr)) | (fr <= cap)
+            elif "exit_cost_0p1" in c and "log_liquidity_sol" in c:
+                # Recover causal pool fee from normalized SOL-equiv liquidity (2*resq_sol) and exit_cost_0p1
+                resq_nat = 0.5 * np.expm1(np.clip(X[:, c["log_liquidity_sol"]].astype(np.float64), 0.0, 80.0)) * config.ELY_HYPE_PER_SOL
+                ref = 0.1 * config.ELY_HYPE_PER_SOL
+                imp01 = np.where(resq_nat > 0, ref / (ref + resq_nat), 1.0)
+                est_fee = np.clip(X[:, c["exit_cost_0p1"]].astype(np.float64) - imp01 - config.ELY_TX_FEE_HYPE / ref, 0.0, 1.0)
+                ok &= (~is_ely) | (est_fee <= cap)
     return ok
 
 
@@ -129,16 +202,21 @@ def defs_match(stored, current: dict) -> bool:
     return {k: v for k, v in stored.items() if k in current or k not in RETIRED_KEYS} == current
 
 
-def is_current(meta: dict | None) -> bool:
-    """Trained on every definition in ``DATA_VERSION``. Keys a model carries that are no longer definitions (the fly's,
-    which moved to ``FLY_VERSION``; the corpus build versions) are ignored; a model saved before the column hash existed is judged on the rest."""
+def is_current(meta: dict | None, chain: str | None = None) -> bool:
+    """Trained on every definition in ``data_version(chain)``. When ``chain`` is given, the snapshot must match that
+    chain's own definitions (a Solana selector is never current for Robinhood Chain or any other chain). When ``chain``
+    is None, checks against the snapshot's own chain (defaulting to 'sol')."""
     d = (meta or {}).get("data")
-    return bool(meta) and isinstance(d, dict) and all(d.get(k) == v for k, v in DATA_VERSION.items() if k != "cols" or "cols" in d)
+    if not (meta and isinstance(d, dict)):
+        return False
+    target = chain or meta.get("chain") or d.get("chain") or "sol"
+    cur = data_version(target)
+    return all(d.get(k) == v for k, v in cur.items() if k != "cols" or "cols" in d)
 
 
-def is_deployable(meta: dict | None) -> bool:
+def is_deployable(meta: dict | None, chain: str | None = None) -> bool:
     """Trained on the current definitions AND its evaluation half made money after costs and beat random picks."""
-    return is_current(meta) and bool(meta.get("deployable"))
+    return is_current(meta, chain=chain) and bool(meta.get("deployable"))
 
 
 CHAIN_PIN_MIN_TRADES = 15    # explicit operator pin still requires positive chain holdout beating random over >= 15 trades
@@ -146,10 +224,14 @@ CHAIN_PIN_MIN_TRADES = 15    # explicit operator pin still requires positive cha
 
 def chain_verdict(meta: dict | None, chain: str, *, pinned: bool = False) -> tuple[bool, str]:
     """Whether a selector's holdout lets it trade ``chain``: every chain with markets.RULES 'chain_verdict' (both Solana
-    and Robinhood Chain) must show a positive holdout edge beating random on its own rows (score_holdout_by_chain).
+    and Robinhood Chain) must show a positive holdout edge beating random on its own rows (score_holdout_by_chain), and
+    a per-chain selector trained for another chain is always refused (permanent multi-chain rule).
     An explicit operator pin (``pinned=True``) lowers only the trade-count floor from 30 to ``CHAIN_PIN_MIN_TRADES``;
-    a losing or untested chain is still refused."""
+    a losing, untested, or wrong-chain selector is still refused."""
     from .. import markets
+    model_chain = (meta or {}).get("chain") or ((meta or {}).get("data") or {}).get("chain")
+    if model_chain is not None and model_chain != chain:
+        return False, f"selector was trained for {model_chain}, not {chain}"
     if not markets.for_chain(chain).has("chain_verdict"):
         return True, "ok"
     chains = (meta or {}).get("chains") or {}
@@ -271,15 +353,16 @@ class SelectorModel:
 
     def score(self, X: np.ndarray) -> np.ndarray:
         """Predicted net return over the hold."""
-        return self.gbm.predict(self.scaler.transform(X))
+        from .strategies import predict_gbm
+        return predict_gbm(self.gbm, self.scaler.transform(X))
 
-    def decide(self, X: np.ndarray, cols: list[str], t_start: float) -> dict:
+    def decide(self, X: np.ndarray, cols: list[str], t_start: float, chain: str | None = None) -> dict:
         """Per row: the strategy that trades it, score, hold, line, sizing table, allowed or the filter's reason
         (train/strategies.decide); a model without a stack decides with its single ev model."""
         from . import strategies
         st = getattr(self, "stack", None) or {}
         if st.get("strategies"):
-            return strategies.decide(st, X, cols, t_start)
+            return strategies.decide(st, X, cols, t_start, chain=chain)
         idx = [cols.index(c) for c in self.cols]; sc = self.score(np.atleast_2d(X)[:, idx]); n = len(sc)
         return {"strategy": np.full(n, "ev", dtype=object), "score": sc, "hold_s": np.full(n, self.horizon_min * 60.0), "threshold": np.full(n, self.threshold),
                 "tables": [self.sizing] * n, "allow": np.ones(n, bool), "reason": np.full(n, "trade", dtype=object),
@@ -291,7 +374,8 @@ class SelectorModel:
 
 def fit(ds: DecisionSet, train: np.ndarray, seed: int = 0) -> SelectorModel:
     """Regression of the net return (pessimistic fill, paper costs, clipped to ±100 %) on in-universe training minutes."""
-    uni = in_universe(ds.X, ds.cols) if "age_known" in ds.cols and "log_age_h" in ds.cols else np.ones(len(ds.y), bool)
+    uni = (in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+           if "age_known" in ds.cols and "log_age_h" in ds.cols else np.ones(len(ds.y), bool))
     mask = np.asarray(train, bool) & uni
     if not mask.any():
         mask = np.asarray(train, bool)
@@ -394,20 +478,25 @@ def walk_forward(ds: DecisionSet, warmup_days: int = WARMUP_DAYS, block_days: in
     return out
 
 
-def save(m: SelectorModel, run_id: str | None = None) -> tuple[Path, int]:
+def save(m: SelectorModel, run_id: str | None = None, chain: str | None = None) -> tuple[Path, int]:
     SELECTOR_DIR.mkdir(parents=True, exist_ok=True)
-    path = SELECTOR_DIR / f"selector_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.skops"
+    c = chain or (m.metrics or {}).get("chain") or ((m.metrics or {}).get("data") or {}).get("chain")
+    prefix = f"selector_{c}" if c and c != "sol" else "selector"
+    path = SELECTOR_DIR / f"{prefix}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.skops"
     model_io.save_selector(m, path); sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    note = {"threshold": m.threshold, "horizon_min": m.horizon_min, "trained_through": m.trained_through, **m.metrics}
+    if c is not None:
+        note.setdefault("chain", c)
     with transaction() as conn:
         row = conn.execute("INSERT INTO brain_snapshots (run_id, path, sha256, kind, note) VALUES (%s,%s,%s,'selector',%s) RETURNING id",
-                           (run_id, str(path), sha, json.dumps({"threshold": m.threshold, "horizon_min": m.horizon_min, "trained_through": m.trained_through,
-                                                                **m.metrics}, default=str))).fetchone()
+                           (run_id, str(path), sha, json.dumps(note, default=str))).fetchone()
     return path, int(row["id"])
 
 
 def latest_current(conn, chain: str | None = None) -> dict | None:
     """The newest deployable selector snapshot (current definitions, profitable backtest), or None. ``chain``: the newest
-    that may also go to work on that chain (``chain_ok``), so each chain keeps its own selector until a refit wins there."""
+    trained for that chain that may go to work on it (``is_deployable(..., chain=chain)`` and ``chain_ok``), so each
+    chain keeps its own independent selector until a refit on its own curve wins there."""
     for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = 'selector' ORDER BY id DESC").fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
@@ -416,8 +505,7 @@ def latest_current(conn, chain: str | None = None) -> dict | None:
         if chain is None:
             ok = is_deployable(meta)
         else:
-            c_dep = bool(((meta.get("chains") or {}).get(chain) or {}).get("deployable"))
-            ok = is_current(meta) and (is_deployable(meta) or c_dep) and chain_ok(meta, chain)[0]
+            ok = is_deployable(meta, chain=chain) and chain_ok(meta, chain)[0]
         if ok and Path(r["path"]).exists():
             return dict(r)
     return None
@@ -436,22 +524,36 @@ def load_latest(chain: str | None = None) -> SelectorModel | None:
     return model_io.load_selector(r["path"]) if r else None
 
 
-def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None) -> dict:
-    """The strategy stack (train/strategies.py) fitted, judged and saved; ``days``: None = the whole corpus."""
+def _train_chain(chain: str, days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None) -> dict:
+    """Train, judge, and save an independent strategy stack strictly on ``chain``'s own corpus and curve."""
     from . import strategies
+    from .. import markets
     from ..ops.reset import reset_training_stats
-    reset_training_stats("selector", reason="selector training")
+    mk = markets.for_chain(chain)
+    train_win = days if days is not None else mk.train_days()
+    # When a chain uses a rolling training window (e.g. Solana SOL_TRAIN_DAYS=120), load enough prior history so SEL
+    # starts with a full rolling window behind it instead of starving on a 21-day warmup; every walk-forward block and
+    # the final deployed refit then train on the exact same trailing ``train_win`` days. Chains with train_win=None
+    # (RH, ELY) load their full corpus and use the expanding walk-forward unchanged.
+    load_days = (int(train_win) + strategies.ROLLING_WF_EVAL_DAYS + strategies.HOLDOUT_DAYS) if (train_win and int(train_win) > 0) else None
+    reset_training_stats("selector", reason=f"selector training ({mk.chain})", chain=mk.chain)
     prog.set_stop_event(stop_event); prog.clear()
-    prog.update("selector: building decision points", 0, 1, force=True)
-    t0 = time.time(); ds = build(days=days, horizon_min=horizon_min, holds=strategies.HOLDS_MIN)
-    log.info("decision points: %d rows, %d days, universe mean %+.2f%% (%.0fs)", len(ds.y), len(ds.days), ds.fwd_pess.mean() * 100, time.time() - t0)
+    prog.update(f"selector ({mk.chain}): building decision points", 0, 1, force=True)
+    t0 = time.time(); ds = build(days=load_days, horizon_min=horizon_min, holds=strategies.HOLDS_MIN, tb_holds=strategies.TB_HOLDS, chain=mk.chain)
+    if train_win and int(train_win) > 0:
+        ds.train_window_days = int(train_win)
+    pf_bar = mk.pf_min()
+    if pf_bar is not None:
+        ds.pf_min = pf_bar
+    log.info("[%s] decision points: %d rows, %d days%s, universe mean %+.2f%% (%.0fs)", mk.chain, len(ds.y), len(ds.days),
+             f" (rolling {int(train_win)}d window)" if (train_win and int(train_win) > 0) else "", ds.fwd_pess.mean() * 100, time.time() - t0)
     stack = strategies.fit_stack(ds, stop_event)
     for c in stack.components:
-        log.info("component %-28s %s — %s", c["name"], "PASSED" if c["passed"] else "dropped", c["reason"])
-        record_event("info", "selector", f"component {c['name']}: {'passed' if c['passed'] else 'dropped'}", c)
+        log.info("[%s] component %-28s %s — %s", mk.chain, c["name"], "PASSED" if c["passed"] else "dropped", c["reason"])
+        record_event("info", "selector", f"[{mk.chain}] component {c['name']}: {'passed' if c['passed'] else 'dropped'}", {**c, "chain": mk.chain})
     if stop_event is not None and stop_event.is_set():
-        return {"stopped": True}
-    prog.update("selector: fitting the deployable models on every day", 0, 1, force=True)
+        return {"chain": mk.chain, "stopped": True}
+    prog.update(f"selector ({mk.chain}): fitting the deployable models on every day", 0, 1, force=True)
     models = strategies.final_models(ds, stack) if stack.fits else {"strategies": {}}
     # scored with models refit without the holdout: the deployed ones above have seen those days and would score themselves
     blind = strategies.final_models(ds, stack, exclude_days=stack.holdout_days) if stack.holdout_days else None
@@ -460,17 +562,17 @@ def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threa
     if by_chain:                                         # each chain keeps its selector unless this one makes more there (chain_ok)
         versus_deployed(ds, by_chain, sorted(stack.holdout_days), blind_models=blind)
     if holdout.get("n"):
-        log.info("holdout %s..%s (no fit ever saw these days): %d trades, %s winners, PF %s, %s per trade vs random %s",
-                 holdout["days"][0], holdout["days"][1], holdout["n"],
+        log.info("[%s] holdout %s..%s (no fit ever saw these days): %d trades, %s winners, PF %s, %s per trade vs random %s",
+                 mk.chain, holdout["days"][0], holdout["days"][1], holdout["n"],
                  f"{holdout['win'] * 100:.1f}%" if holdout.get("win") is not None else "-",
                  f"{holdout['pf']:.2f}" if holdout.get("pf") is not None else "-",
                  f"{holdout['mean'] * 100:+.2f}%" if holdout.get("mean") is not None else "-",
                  f"{(holdout.get('random_mean') or 0) * 100:+.2f}%")
     elif stack.holdout_days:
-        log.info("holdout %s: the book took no trades there", holdout.get("days"))
+        log.info("[%s] holdout %s: the book took no trades there", mk.chain, holdout.get("days"))
     ev = (models["strategies"] or {}).get("ev") or next(iter((models["strategies"] or {}).values()), None)
     if ev is None:
-        final = fit(ds, np.ones(len(ds.y), bool), seed=99)
+        final = fit(ds, strategies.fit_keep(ds), seed=99)
     else:
         final = SelectorModel(gbm=ev["gbm"], scaler=ev["scaler"], cols=ev["cols"], threshold=ev["line"], horizon_min=ev["hold_min"], trained_through=str(ds.days[-1]),
                               sizing=ev["sizing"])
@@ -478,35 +580,68 @@ def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threa
     if blind is not None and blind["strategies"]:          # kept, not thrown away: the fly's honest teacher for its calibration week
         hd = sorted(stack.holdout_days)
         final.blind = {"models": blind, "fit_through": str(hd[0] - timedelta(days=1)), "holdout_days": [str(hd[0]), str(hd[-1])]}
-    final.metrics = {"walk_forward": {**stack.evaluation, "days": None}, "selection": stack.selection, "random_baseline": {"mean": stack.evaluation.get("random_mean")},
-                     "components": stack.components, "strategies": {k: {x: v[x] for x in ("line", "hold_min", "thr", "high", "hours", "regimes", "sizing", "selection", "evaluation")}
+    costs_desc = "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact" if mk.chain == "sol" else f"{mk.program_label} pool fee + routing/gas impact ({mk.unit})"
+    final.metrics = {"chain": mk.chain, "walk_forward": {**stack.evaluation, "days": None}, "selection": stack.selection, "random_baseline": {"mean": stack.evaluation.get("random_mean")},
+                     "components": stack.components, "strategies": {k: {x: v.get(x) for x in ("line", "hold_min", "thr", "high", "hours", "regimes", "sizing", "selection", "evaluation", "groups")}
                                                                     for k, v in models["strategies"].items()},
                      "groups": stack.groups, "combine": stack.combine, "veto": {k: v for k, v in (stack.veto or {}).items() if k not in ("p",)} or None,
-                     "fallback": stack.fallback, "holdout": holdout, "chains": by_chain, "line": final.threshold, "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact",
-                     "data": DATA_VERSION, "deployable": stack.deployable, "deploy_reason": stack.reason, "sizing": final.sizing,
+                     "fallback": stack.fallback, "holdout": holdout, "chains": by_chain, "line": final.threshold, "costs": costs_desc,
+                     "data": data_version(mk.chain), "deployable": stack.deployable, "deploy_reason": stack.reason, "sizing": final.sizing,
                      "model": {"kind": "stack", "min_age_h": MIN_AGE_H, "min_resq_sol": MIN_RESQ_SOL, "min_vol_15m_sol": MIN_VOL_15M_SOL},
-                     "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1])}
-    path, sid = save(final)
-    record_event("info", "selector", f"selector saved (snapshot {sid})", {"path": str(path), "deployable": stack.deployable, "reason": stack.reason,
-                                                                         "fallback": stack.fallback, **stack.evaluation})
-    prog.update("selector: saved", 1, 1, force=True, snapshot_id=sid, deployable=stack.deployable, deploy_reason=stack.reason)
-    log.info("selector saved: %s (snapshot %d) — %s: %s", path, sid, "put to work" if stack.deployable else "NOT put to work", stack.reason)
-    return {"snapshot_id": sid, "deployable": stack.deployable, "deploy_reason": stack.reason, "line": final.threshold, "components": stack.components}
+                     "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1]),
+                     "train_window_days": getattr(ds, "train_window_days", None), "pf_min": getattr(ds, "pf_min", None)}
+    path, sid = save(final, chain=mk.chain)
+    record_event("info", "selector", f"[{mk.chain}] selector saved (snapshot {sid})", {"chain": mk.chain, "path": str(path), "deployable": stack.deployable, "reason": stack.reason,
+                                                                                      "fallback": stack.fallback, **stack.evaluation})
+    prog.update(f"selector ({mk.chain}): saved", 1, 1, force=True, chain=mk.chain, snapshot_id=sid, deployable=stack.deployable, deploy_reason=stack.reason)
+    log.info("[%s] selector saved: %s (snapshot %d) — %s: %s", mk.chain, path, sid, "put to work" if stack.deployable else "NOT put to work", stack.reason)
+    return {"chain": mk.chain, "snapshot_id": sid, "deployable": stack.deployable, "deploy_reason": stack.reason, "line": final.threshold, "components": stack.components,
+            "holdout": holdout, "chains": by_chain}
 
 
-def main_single(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None) -> dict:
+def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None, chain: str | None = None) -> dict:
+    """The strategy stack (train/strategies.py) fitted, judged and saved per chain; ``days``: None = the whole corpus.
+    When ``chain`` is given, trains only that chain on its own curve. When ``chain`` is None, trains every enabled chain
+    independently on its own curve (permanent multi-chain rule: chains are never pooled)."""
+    if chain is not None:
+        return _train_chain(chain, days=days, horizon_min=horizon_min, stop_event=stop_event)
+    from .. import markets
+    chains = [m.chain for m in markets.enabled()]
+    if len(chains) == 1:
+        return _train_chain(chains[0], days=days, horizon_min=horizon_min, stop_event=stop_event)
+    out: dict[str, dict] = {}
+    for c in chains:
+        if stop_event is not None and stop_event.is_set():
+            return {"stopped": True, "chains": out}
+        try:
+            res = _train_chain(c, days=days, horizon_min=horizon_min, stop_event=stop_event)
+        except (RuntimeError, ValueError) as e:
+            if c == "sol":
+                raise
+            log.warning("[%s] selector skipped (young/incomplete corpus): %s", c, e)
+            record_event("warning", "selector", f"[{c}] selector skipped: {e}", {"chain": c, "reason": str(e)})
+            out[c] = {"chain": c, "deployable": False, "skipped": True, "reason": str(e)}
+            continue
+        out[c] = res
+        if res.get("stopped"):
+            return {"stopped": True, "chains": out}
+    lead = out.get("sol") or next(iter(out.values()))
+    return {**lead, "chains": out}
+
+
+def main_single(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None, chain: str = "sol") -> dict:
     """The single-strategy selector (before 2026-09-15); kept for comparison runs. ``days``: None = the whole corpus."""
     from ..ops.reset import reset_training_stats
-    reset_training_stats("selector", reason="selector training")
+    reset_training_stats("selector", reason=f"selector training ({chain})", chain=chain)
     prog.set_stop_event(stop_event); prog.clear()
-    prog.update("selector: building decision points", 0, 1, force=True)
-    t0 = time.time(); ds = build(days=days, horizon_min=horizon_min)
+    prog.update(f"selector ({chain}): building decision points", 0, 1, force=True)
+    t0 = time.time(); ds = build(days=days, horizon_min=horizon_min, chain=chain)
     prog.update("selector: decision points ready", 1, 1, force=True, rows=int(len(ds.y)), tokens=int(len(set(ds.mint.tolist()))), days=len(ds.days),
                 universe_mean=float(ds.fwd_pess.mean()))
-    log.info("decision points: %d rows, %d days, universe mean %+.2f%% (%.0fs)", len(ds.y), len(ds.days), ds.fwd_pess.mean() * 100, time.time() - t0)
+    log.info("[%s] decision points: %d rows, %d days, universe mean %+.2f%% (%.0fs)", chain, len(ds.y), len(ds.days), ds.fwd_pess.mean() * 100, time.time() - t0)
     wf = walk_forward(ds, stop=stop_event)
     p = wf["pooled"]; rb = wf["random"]
-    log.info("selector walk-forward, evaluation half at line %s: n=%s mean %s median %s win %s PF %s days positive %s/%s | random %s", _pct(wf["line"]), p["n"],
+    log.info("[%s] selector walk-forward, evaluation half at line %s: n=%s mean %s median %s win %s PF %s days positive %s/%s | random %s", chain, _pct(wf["line"]), p["n"],
              _pct(p["mean"]), _pct(p["median"]), _pct(p["win"], ".0f"), f"{p['pf']:.2f}" if p["pf"] else "-", p["days_positive"], p["days"], _pct(rb["mean"]))
     prog.update("selector: walk-forward done", 1, 1, force=True, walk_forward=p, random_baseline=rb, line=wf["line"])
     if stop_event is not None and stop_event.is_set():
@@ -518,13 +653,13 @@ def main_single(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event
     if bk:
         log.info("bankroll replay of the backtest trades: sized %.2fx (worst drawdown %.0f%%) vs fixed %g SOL %.2fx (worst drawdown %.0f%%)",
                  bk["sized"]["multiple"] or 0, bk["sized"]["max_drawdown"] * 100, config.MAX_POSITION_SOL, bk["fixed"]["multiple"] or 0, bk["fixed"]["max_drawdown"] * 100)
-    final.metrics = {"walk_forward": p, "random_baseline": rb, "line": wf["line"], "lines": wf["lines"], "selection_days": wf.get("selection_days"),
-                     "evaluation_days": wf.get("evaluation_days"), "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact", "data": DATA_VERSION, "deployable": deployable, "deploy_reason": why,
+    final.metrics = {"chain": chain, "walk_forward": p, "random_baseline": rb, "line": wf["line"], "lines": wf["lines"], "selection_days": wf.get("selection_days"),
+                     "evaluation_days": wf.get("evaluation_days"), "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact", "data": data_version(chain), "deployable": deployable, "deploy_reason": why,
                      "sizing": wf["sizing"], "bankroll": bk, "model": {"kind": "ev", "line": wf["line"], "min_age_h": MIN_AGE_H,
                                                                                "min_resq_sol": MIN_RESQ_SOL, "min_vol_15m_sol": MIN_VOL_15M_SOL},
                      "ic_by_day": wf["ic"], "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1])}
-    path, sid = save(final)
-    record_event("info", "selector", f"selector saved (snapshot {sid})", {"path": str(path), "line": final.threshold, "deployable": deployable, "reason": why, **p})
-    prog.update("selector: saved", 1, 1, force=True, snapshot_id=sid, path=str(path), line=final.threshold, deployable=deployable, deploy_reason=why)
-    log.info("selector saved: %s (snapshot %d, line %s) — %s: %s", path, sid, _pct(final.threshold), "put to work" if deployable else "NOT put to work", why)
-    return {**wf, "snapshot_id": sid, "deployable": deployable, "deploy_reason": why}
+    path, sid = save(final, chain=chain)
+    record_event("info", "selector", f"[{chain}] selector saved (snapshot {sid})", {"chain": chain, "path": str(path), "line": final.threshold, "deployable": deployable, "reason": why, **p})
+    prog.update("selector: saved", 1, 1, force=True, chain=chain, snapshot_id=sid, path=str(path), line=final.threshold, deployable=deployable, deploy_reason=why)
+    log.info("[%s] selector saved: %s (snapshot %d, line %s) — %s: %s", chain, path, sid, _pct(final.threshold), "put to work" if deployable else "NOT put to work", why)
+    return {**wf, "chain": chain, "snapshot_id": sid, "deployable": deployable, "deploy_reason": why}

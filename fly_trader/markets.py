@@ -1,5 +1,9 @@
-"""The two memecoin markets the one selector and fly trade: Solana (pump.fun graduates, SOL) and Robinhood Chain (Pons
-graduates, native ETH).
+"""The memecoin markets: Solana (pump.fun graduates, SOL) and Robinhood Chain (Pons graduates, native ETH), plus any
+future chains registered in ``MARKETS``.
+
+Permanent multi-chain rule (2026-12-08): every enabled chain trains its own independent selector, FlyNet bootstrap,
+and replay strictly on its own rows and curve (``RULES['own_selector']``). Chains are never pooled into one shared
+selector or FlyNet.
 
 A ``MarketSpec`` is everything that differs between them in the trading and accounting path: the unit its books keep
 their money in, the book names, the rails circuit, the ui_settings keys, and the money settings (capital, the label size
@@ -20,7 +24,7 @@ from dataclasses import dataclass
 
 from . import config
 
-SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT = 1, 2, 3
+SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT = 1, 2, 3, 4
 
 # Which chain-scoped rule applies on which chain. A cell is True / False, fixed since the rule's study, or the name of the
 # config setting that decides it, read at call time (an .env change and a test's monkeypatch both reach it): a list of
@@ -30,21 +34,23 @@ SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT = 1, 2, 3
 # quiet bar's trigger reads Solana's picks and RH's eligibility returns before it; the rising book trades Solana; the
 # take-profit choice replays RH's selector book): turning one on elsewhere needs that logic made the chain's too.
 RULES: dict[str, dict[str, bool | str]] = {
-    # rule                    Solana                         Robinhood Chain                read at
-    "take_profit":          {"sol": "TAKE_PROFIT_CHAINS",  "rh": "TAKE_PROFIT_CHAINS"},   # agent/paper_trading.take_profit_base / take_profit_x
-    "take_profit_choice":   {"sol": True,                  "rh": True},                   # agent/regime.ExitChoice, built by agent/minute_engine
-    "repick_add":           {"sol": "REPICK_ADD_CHAINS",   "rh": "REPICK_ADD_CHAINS"},    # agent/paper_trading.add_due
-    "crash_exit":           {"sol": True,                  "rh": False},                  # agent/crash_exit.Watch: the open positions it watches
-    "crash_rebuy_cooldown": {"sol": True,                  "rh": False},                  # agent/paper_trading.cooling (PICK_BLOCKS 'crashed')
-    "creator_held_filter":  {"sol": True,                  "rh": False},                  # agent/minute_engine.eligible: CREATOR_HELD_MAX
-    "quiet_bar":            {"sol": True,                  "rh": False},                  # agent/regime.QuietBar, built by agent/minute_engine
-    "clean_gate":           {"sol": True,                  "rh": False},                  # train/strategies: correctness's P(clean) bands and gate
-    "rising_clean":         {"sol": True,                  "rh": False},                  # agent/fly_session (the wallet's doubling), ui/api/overview.rising
-    "chain_verdict":        {"sol": True,                  "rh": True},                   # each chain trades only on its own per-chain holdout verdict:
-                                                                                          # agent/selector_session.chain_deployable, fly_session.chain_passed
-    "plain_v4":             {"sol": False,                 "rh": True},                   # plain v4 coins (rh/v4_universe: contract check, known-good
-                                                                                          # templates, creator probe; minute_engine's refused list)
-    "v4_wallet":            {"sol": False,                 "rh": "RH_V4_WALLET"},         # rh/live: the wallet buys plain v4 coins
+    # rule                    Solana                         Robinhood Chain                Elysium L2                     read at
+    "take_profit":          {"sol": "TAKE_PROFIT_CHAINS",  "rh": "TAKE_PROFIT_CHAINS",  "ely": "TAKE_PROFIT_CHAINS"},  # agent/paper_trading.take_profit_base / take_profit_x
+    "take_profit_choice":   {"sol": True,                  "rh": True,                  "ely": True},                  # agent/regime.ExitChoice, built by agent/minute_engine
+    "repick_add":           {"sol": "REPICK_ADD_CHAINS",   "rh": "REPICK_ADD_CHAINS",   "ely": "REPICK_ADD_CHAINS"},   # agent/paper_trading.add_due
+    "crash_exit":           {"sol": True,                  "rh": False,                 "ely": False},                 # agent/crash_exit.Watch: the open positions it watches
+    "crash_rebuy_cooldown": {"sol": True,                  "rh": False,                 "ely": False},                 # agent/paper_trading.cooling (PICK_BLOCKS 'crashed')
+    "creator_held_filter":  {"sol": True,                  "rh": False,                 "ely": False},                 # agent/minute_engine.eligible: CREATOR_HELD_MAX
+    "quiet_bar":            {"sol": True,                  "rh": False,                 "ely": False},                 # agent/regime.QuietBar, built by agent/minute_engine
+    "clean_gate":           {"sol": True,                  "rh": False,                 "ely": False},                 # train/strategies: correctness's P(clean) bands and gate
+    "rising_clean":         {"sol": True,                  "rh": False,                 "ely": False},                 # agent/fly_session (the wallet's doubling), ui/api/overview.rising
+    "chain_verdict":        {"sol": True,                  "rh": True,                  "ely": True},                  # each chain trades only on its own per-chain holdout verdict:
+                                                                                                                       # agent/selector_session.chain_deployable, fly_session.chain_passed
+    "own_selector":         {"sol": True,                  "rh": True,                  "ely": True},                  # permanent rule (2026-12-08): every chain trains its own
+                                                                                                                       # selector, FlyNet bootstrap, and replay on its own curve only
+    "plain_v4":             {"sol": False,                 "rh": True,                  "ely": True},                  # plain v4 coins (evm/v4_universe: contract check, templates,
+                                                                                                                       # creator probe; minute_engine's refused list)
+    "v4_wallet":            {"sol": False,                 "rh": "RH_V4_WALLET",        "ely": "ELY_V4_WALLET"},       # live: the wallet buys plain v4 coins
 }
 
 
@@ -71,6 +77,11 @@ class MarketSpec:
     _max_position_fraction: str      # config name of the chain's optional max-position cap override (0 -> MAX_POSITION_FRACTION)
     _k: str | None                   # config name of ETH-per-SOL, None for SOL (k = 1)
     test_books: tuple[str, ...] = () # paper books on trial beside the race (agent/rising_clean.py)
+    replay_key: str = "fly_replay"   # ui_settings key of this chain's fly_replay verdict
+    fly_command_key: str = "fly_command"  # ui_settings key of operator pause/resume/rollback commands for this chain's fly
+    _train_days: str | None = None   # config name of rolling training lookback in days (0 / None = full corpus)
+    _min_hold_min: str | None = None # config name of minimum walk-forward hold in minutes (0 / None = full hold grid)
+    _pf_min: str | None = None       # config name of minimum walk-forward profit factor (0 / None = strategies.PF_MIN)
 
     @property
     def books(self) -> tuple[str, str, str]:
@@ -105,6 +116,27 @@ class MarketSpec:
         v = float(getattr(config, self._max_position_fraction))
         return v if v > 0 else float(config.MAX_POSITION_FRACTION)
 
+    def train_days(self) -> int | None:
+        """Default rolling training lookback in days for this chain (None = full corpus)."""
+        if not self._train_days:
+            return None
+        v = int(getattr(config, self._train_days, 0) or 0)
+        return v if v > 0 else None
+
+    def min_hold_min(self) -> int:
+        """Minimum strategy hold (minutes) searched during walk-forward selection (0 = full hold grid)."""
+        if not self._min_hold_min:
+            return 0
+        v = int(getattr(config, self._min_hold_min, 0) or 0)
+        return v if v > 0 else 0
+
+    def pf_min(self) -> float | None:
+        """Minimum profit-factor bar for walk-forward selection & evaluation (None = default strategies.PF_MIN)."""
+        if not self._pf_min:
+            return None
+        v = float(getattr(config, self._pf_min, 0.0) or 0.0)
+        return v if v > 0 else None
+
     def has(self, rule: str) -> bool:
         """Whether chain-scoped rule ``rule`` applies on this chain (``RULES``; a setting's cell is read now). An unknown
         rule is a KeyError, not False: a misspelt rule must not switch itself off."""
@@ -127,13 +159,23 @@ SOL = MarketSpec(chain="sol", name="Solana", unit="SOL", circuit_id=SOLANA_CIRCU
                  live_book="live", handover_key="handover", fly_status_key="fly_status", selector_status_key="selector_status",
                  stream_status_key="pumpstream_status", program_label="Pump.fun Amm", _capital="CAPITAL_SOL", _label_size="LABEL_SIZE_SOL",
                  _min_position="MIN_POSITION_SOL", _gas_reserve="GAS_RESERVE_SOL", _kill_drawdown="KILL_SWITCH_DRAWDOWN",
-                 _kelly_fraction="KELLY_FRACTION", _max_position_fraction="SOL_MAX_POSITION_FRACTION", _k=None, test_books=("paper_rising",))
+                 _kelly_fraction="KELLY_FRACTION", _max_position_fraction="SOL_MAX_POSITION_FRACTION", _k=None, test_books=("paper_rising",),
+                 _train_days="SOL_TRAIN_DAYS", _min_hold_min="SOL_MIN_HOLD_MIN", _pf_min="SOL_PF_MIN")
 RH = MarketSpec(chain="rh", name="Robinhood Chain", unit="ETH", circuit_id=RH_CIRCUIT, selector_book="paper_rh_selector", fly_book="paper_rh_fly",
                 live_book="live_rh", handover_key="handover_rh", fly_status_key="fly_status_rh", selector_status_key="selector_status_rh",
                 stream_status_key="rh_stream_status", program_label="Pons v4", _capital="RH_CAPITAL_ETH", _label_size="RH_LABEL_SIZE_ETH",
                 _min_position="RH_MIN_POSITION_ETH", _gas_reserve="RH_GAS_RESERVE_ETH", _kill_drawdown="RH_KILL_SWITCH_DRAWDOWN",
-                _kelly_fraction="RH_KELLY_FRACTION", _max_position_fraction="RH_MAX_POSITION_FRACTION", _k="RH_ETH_PER_SOL")
-MARKETS = {"sol": SOL, "rh": RH}
+                _kelly_fraction="RH_KELLY_FRACTION", _max_position_fraction="RH_MAX_POSITION_FRACTION", _k="RH_ETH_PER_SOL",
+                replay_key="fly_replay_rh", fly_command_key="fly_command_rh", _train_days="RH_TRAIN_DAYS", _min_hold_min="RH_MIN_HOLD_MIN",
+                _pf_min="RH_PF_MIN")
+ELY = MarketSpec(chain="ely", name="Elysium", unit="HYPE", circuit_id=ELY_CIRCUIT, selector_book="paper_ely_selector", fly_book="paper_ely_fly",
+                 live_book="live_ely", handover_key="handover_ely", fly_status_key="fly_status_ely", selector_status_key="selector_status_ely",
+                 stream_status_key="ely_stream_status", program_label="Montra v4", _capital="ELY_CAPITAL_HYPE", _label_size="ELY_LABEL_SIZE_HYPE",
+                 _min_position="ELY_MIN_POSITION_HYPE", _gas_reserve="ELY_GAS_RESERVE_HYPE", _kill_drawdown="ELY_KILL_SWITCH_DRAWDOWN",
+                 _kelly_fraction="ELY_KELLY_FRACTION", _max_position_fraction="ELY_MAX_POSITION_FRACTION", _k="ELY_HYPE_PER_SOL",
+                 replay_key="fly_replay_ely", fly_command_key="fly_command_ely", _train_days="ELY_TRAIN_DAYS", _min_hold_min="ELY_MIN_HOLD_MIN",
+                 _pf_min="ELY_PF_MIN")
+MARKETS = {"sol": SOL, "rh": RH, "ely": ELY}
 
 
 def chains_with(rule: str) -> tuple[str, ...]:
@@ -155,5 +197,5 @@ def for_book(book: str) -> MarketSpec:
 
 
 def enabled() -> list[MarketSpec]:
-    """The markets this install trades: Solana always, RH when ``RH_ENABLED``."""
-    return [SOL] + ([RH] if config.RH_ENABLED else [])
+    """The markets this install trades: Solana always, RH when ``RH_ENABLED``, Elysium when ``ELY_ENABLED``."""
+    return [SOL] + ([RH] if config.RH_ENABLED else []) + ([ELY] if config.ELY_ENABLED else [])

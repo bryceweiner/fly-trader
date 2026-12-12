@@ -13,7 +13,7 @@ import Model from './pages/Model'
 import NotFound from './pages/NotFound'
 import Overview from './pages/Overview'
 import Processes from './pages/Processes'
-import RH from './pages/RH'
+import RH, { Elysium } from './pages/RH'
 import Safety from './pages/Safety'
 import Trades from './pages/Trades'
 
@@ -29,6 +29,7 @@ export function App() {
               <Route path="/model" element={<Model />} />
               <Route path="/data" element={<Data />} />
               <Route path="/rh" element={<RH />} />
+              <Route path="/ely" element={<Elysium />} />
               <Route path="/kalshi" element={<KalshiOverview />} />
               <Route path="/kalshi-trades" element={<KalshiTrades />} />
               <Route path="/kalshi-model" element={<KalshiModel />} />

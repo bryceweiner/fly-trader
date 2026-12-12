@@ -14,7 +14,8 @@ from collections import OrderedDict
 from contextlib import contextmanager
 
 from ... import config, markets
-from ...agent import rails
+from ...agent import live_first, rails
+from ...db.apilog import record_event
 from ...db.connection import transaction
 from ...db.queries import q, q1
 from ...logging_setup import scrub
@@ -24,15 +25,19 @@ from ..cache import ttl_cache
 from ..hub import ActionError, TopicError, action, topic
 from ..state import amount, kalshi_enabled, runs_elsewhere, usd
 
-BASE_UNITS = {"sol": config.LAMPORTS_PER_SOL, "rh": 10 ** 18}
-PRICE_SOURCE = {"sol": "Jupiter", "rh": "KyberSwap ETH→USDG"}
+BASE_UNITS = {"sol": config.LAMPORTS_PER_SOL, "rh": 10 ** 18, "ely": 10 ** 18}
+PRICE_SOURCE = {"sol": "Jupiter", "rh": "KyberSwap ETH→USDG", "ely": "KyberSwap HYPE→USDC"}
 NO_WALLET = {"sol": "No wallet yet: run `fly-trader wallet new`, then fund it with SOL.",
-             "rh": "No wallet yet: run `fly-trader rh-wallet new`, then fund it with ETH on Robinhood Chain."}
+             "rh": "No wallet yet: run `fly-trader rh-wallet new`, then fund it with ETH on Robinhood Chain.",
+             "ely": "No wallet yet: run `fly-trader ely-wallet new`, then fund it with HYPE on Elysium."}
 CIRCUITS = {   # id → (section, card title, what it guards)
     rails.SOLANA_CIRCUIT: ("Memecoins", "Trading rails", "Solana memecoin"),
     rails.RH_CIRCUIT: ("Robinhood Chain memecoins", "Robinhood Chain trading rails", "Robinhood Chain memecoin"),
+    rails.ELY_CIRCUIT: ("Elysium memecoins", "Elysium trading rails", "Elysium memecoin"),
     rails.KALSHI_CIRCUIT: ("Prediction markets", "Kalshi trading rails", "Kalshi"),
 }
+CIRCUIT_CHAIN = {rails.SOLANA_CIRCUIT: "sol", rails.RH_CIRCUIT: "rh", rails.ELY_CIRCUIT: "ely", rails.KALSHI_CIRCUIT: "kalshi"}
+CIRCUIT_NAME = {rails.SOLANA_CIRCUIT: "Solana", rails.RH_CIRCUIT: "Robinhood Chain", rails.ELY_CIRCUIT: "Elysium", rails.KALSHI_CIRCUIT: "Kalshi"}
 _WD = threading.Lock()                     # guards the two sets below
 _WD_INFLIGHT: set[str] = set()             # chains with a withdrawal being sent right now
 _WD_USED: OrderedDict[str, None] = OrderedDict()     # dialog openings that already sent (one withdrawal per opening)
@@ -211,8 +216,11 @@ def withdraw(body: dict) -> dict:
 
 # ---------------------------------------------------------------- rails
 def _circuits() -> list[int]:
-    """The circuits this install trades: Solana always, Robinhood Chain when RH_ENABLED, Kalshi once it is set up."""
-    return [rails.SOLANA_CIRCUIT] + ([rails.RH_CIRCUIT] if config.RH_ENABLED else []) + ([rails.KALSHI_CIRCUIT] if kalshi_enabled() else [])
+    """The circuits this install trades: Solana always, RH when RH_ENABLED, Elysium when ELY_ENABLED, Kalshi once set up."""
+    return ([rails.SOLANA_CIRCUIT]
+            + ([rails.RH_CIRCUIT] if config.RH_ENABLED else [])
+            + ([rails.ELY_CIRCUIT] if config.ELY_ENABLED else [])
+            + ([rails.KALSHI_CIRCUIT] if kalshi_enabled() else []))
 
 
 def _in_circuit(book: str, cid: int) -> bool:
@@ -223,6 +231,17 @@ def _in_circuit(book: str, cid: int) -> bool:
 def _drawdown_policies(cids: list[int]) -> dict[int, dict]:
     with transaction() as conn:
         return {cid: rails.drawdown_policy(conn, cid) for cid in cids}
+
+
+def _open_live_count(cid: int) -> int:
+    try:
+        if cid == rails.KALSHI_CIRCUIT:
+            r = q1("SELECT count(*) AS n FROM kalshi_positions WHERE book LIKE 'live_kalshi%%' AND status = 'open'")
+        else:
+            r = q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (LIVE_BOOK[cid][0],))
+        return int((r or {}).get("n") or 0)
+    except Exception:
+        return 0
 
 
 @topic("safety.rails", every=2)
@@ -236,16 +255,18 @@ def rails_panel(params: dict) -> dict:
         c = rows.get(cid) or {}; section, title, scope = CIRCUITS[cid]; pol = pols[cid]
         ks = bool(c.get("kill_switch")); kr = c.get("kill_reason")
         st = rails.CircuitState(kill_switch=ks, kill_reason=kr)
-        out.append({"id": cid, "section": section, "title": title, "scope": scope, "kill_switch": ks, "kill_reason": kr,
-                    "drawdown_kill": rails.is_drawdown_kill(st),
+        out.append({"id": cid, "chain": CIRCUIT_CHAIN[cid], "network": CIRCUIT_NAME[cid], "section": section, "title": title, "scope": scope,
+                    "kill_switch": ks, "kill_reason": kr, "drawdown_kill": rails.is_drawdown_kill(st),
                     "tripped": bool(c.get("tripped")), "fail_count": int(c.get("fail_count") or 0), "entries_paused": bool(c.get("entries_paused")),
+                    "open_live": _open_live_count(cid), "can_liquidate": cid != rails.KALSHI_CIRCUIT,
                     "halted": [b for b in halted if _in_circuit(b["book"], cid)],
                     "drawdown_limit": float(pol["limit"]), "drawdown_default": float(pol["default"]),
                     "drawdown_custom": pol["custom_limit"], "drawdown_ignored": bool(pol["ignore"])})
     return {"circuits": out, "observer": _observer()}
 
 
-LIVE_BOOK = {rails.SOLANA_CIRCUIT: ("live", "SOL"), rails.RH_CIRCUIT: ("live_rh", "ETH"), rails.KALSHI_CIRCUIT: ("live_kalshi", "USD")}
+LIVE_BOOK = {rails.SOLANA_CIRCUIT: ("live", "SOL"), rails.RH_CIRCUIT: ("live_rh", "ETH"),
+             rails.ELY_CIRCUIT: ("live_ely", "HYPE"), rails.KALSHI_CIRCUIT: ("live_kalshi", "USD")}
 
 
 @topic("safety.live_books", every=30)
@@ -316,6 +337,61 @@ def entries(body: dict) -> dict:
             raise ActionError("New entries are already paused." if paused else "New entries are already allowed.")
         rails.set_entries_paused(paused, circuit_id=cid)
     return {"message": "New entries paused" if paused else "New entries resumed"}
+
+
+@action("safety.network_trading")
+def network_trading(body: dict) -> dict:
+    """Per-network emergency Stop / Start switch for immediate operator capital protection.
+
+    ``active=False`` pauses all new entries on that network immediately (and when ``liquidate=True`` on memecoin chains,
+    also sends immediate market exits for open live positions on that network via ``live_first.sell_now``).
+    ``active=True`` re-enables entries (without silently clearing automated kill-switch or circuit-breaker trips).
+    """
+    active = body.get("active")
+    liquidate = body.get("liquidate", False)
+    if not isinstance(active, bool):
+        raise ActionError("active must be true or false", 400)
+    if not isinstance(liquidate, bool):
+        raise ActionError("liquidate must be true or false", 400)
+    with _RAILS:
+        cid, c = _circuit(body)
+        name = CIRCUIT_NAME[cid]; chain = CIRCUIT_CHAIN[cid]
+        if active:
+            if not c["entries_paused"]:
+                raise ActionError(f"{name} trading is already enabled.")
+            rails.set_entries_paused(False, circuit_id=cid)
+            still = [w for w, flag in (("kill switch", c["kill_switch"]), ("circuit breaker", c["tripped"])) if flag]
+        else:
+            if c["entries_paused"] and not liquidate:
+                raise ActionError(f"{name} trading is already stopped.")
+            if not c["entries_paused"]:
+                rails.set_entries_paused(True, circuit_id=cid)
+            still = []
+    if active:
+        record_event("info", "safety", f"trading started on {name}", {"circuit": cid, "chain": chain})
+        note = f" (note: {', '.join(still)} still tripped — clear below to allow live orders)" if still else ""
+        return {"message": f"{name} trading enabled{note}", "active": True, "circuit": cid, "still_blocked": still}
+
+    record_event("warning", "safety", f"emergency stop on {name}", {"circuit": cid, "chain": chain, "liquidate": liquidate})
+    sold = 0; errors: list[str] = []
+    if liquidate and cid != rails.KALSHI_CIRCUIT:
+        book = LIVE_BOOK[cid][0]
+        pids = [int(r["id"]) for r in q("SELECT id FROM positions WHERE book = %s AND status = 'open' ORDER BY id", (book,))]
+        for pid in pids:
+            try:
+                res = live_first.sell_now(chain, pid)
+                if res.get("booked"):
+                    sold += 1
+                else:
+                    errors.append(f"#{pid}: {res.get('error') or 'not filled yet'}")
+            except Exception as e:
+                errors.append(f"#{pid}: {e}")
+        extra = f"; liquidated {sold}/{len(pids)} open live position(s)" if pids else "; no open live positions"
+        if errors:
+            extra += f" ({len(errors)} failed: {'; '.join(errors[:3])})"
+        return {"message": f"Emergency stop on {name}: new entries paused{extra}.", "active": False, "circuit": cid, "liquidated": sold, "errors": errors}
+    settle = "open positions still run to settlement" if cid == rails.KALSHI_CIRCUIT else "open positions still exit on schedule"
+    return {"message": f"Emergency stop on {name}: new entries paused ({settle}).", "active": False, "circuit": cid, "liquidated": 0, "errors": []}
 
 
 @action("safety.clear_halt")
@@ -393,10 +469,11 @@ def _rows(rows) -> list[dict]:
 
 
 def _money(live_on: bool, unit: str) -> tuple[str, str]:
-    """What the Money row says: live without waiting for the seat (LIVE_WITHOUT_HANDOVER), or paper until the handover."""
+    """What the Money row says: selector in the live seat by default (LIVE_WITHOUT_HANDOVER), or paper until the handover."""
     if live_on and config.LIVE_WITHOUT_HANDOVER:
-        return ("live: the wallet trades whoever holds the seat", f"The fly's teacher-gated buys (the selector's, less what its learning vetoes) trade the "
-                f"{unit} wallet now; the paper books keep running as mirrors and the race still decides the seat.")
+        return ("live: the wallet trades whoever holds the seat",
+                f"The selector holds the live seat by default and trades the {unit} wallet now; once a plastic fly passes "
+                f"replay and wins its {config.HANDOVER_DAYS}-day race against the selector, it earns the seat.")
     return ("paper, then live once the fly holds the seat" if not live_on else "live once the fly holds the seat",
             f"The race runs on paper books; after the handover the fly also trades the {unit} wallet, its paper book as the mirror.")
 
@@ -414,9 +491,8 @@ def _dd_value(pol: dict) -> str:
 def _sol_settings(pol: dict) -> list[dict]:
     mv, mm = _money(config.LIVE_ENABLED, "SOL")
     return _rows([("Money", mv, mm),
-                  ("LIVE_ENABLED", "1" if config.LIVE_ENABLED else "0", "Allows signing real transactions" + (": the wallet trades now (LIVE_WITHOUT_HANDOVER=1)."
-                   if config.LIVE_WITHOUT_HANDOVER else ": the fly trades the bot wallet once it holds the selector's seat.")),
-                  ("LIVE_WITHOUT_HANDOVER", "1" if config.LIVE_WITHOUT_HANDOVER else "0", "1: live money trades whoever holds the seat; 0: only once the fly has won it."),
+                  ("LIVE_ENABLED", "1" if config.LIVE_ENABLED else "0", "On by default: trades the Solana wallet live whenever configured and funded (set 0 or Stop above to turn off)."),
+                  ("LIVE_WITHOUT_HANDOVER", "1" if config.LIVE_WITHOUT_HANDOVER else "0", "On by default (1): the selector holds the live seat until the fly earns it; 0 waits for handover."),
                   ("Cluster", config.SOLANA_CLUSTER, "Solana network for live orders."),
                   ("Starting capital", f"{config.CAPITAL_SOL:g} SOL", "Paper books start here (`fly-trader reset-paper` restarts them from it when live funds arrive)."),
                   ("Position sizing", f"{config.KELLY_FRACTION:g} × Kelly" + (f" (Robinhood Chain {config.RH_KELLY_FRACTION:g} ×)" if config.RH_KELLY_FRACTION != config.KELLY_FRACTION else ""),
@@ -434,9 +510,9 @@ def _sol_settings(pol: dict) -> list[dict]:
 
 def _rh_settings(pol: dict) -> list[dict]:
     missing = config.rh_live_prerequisites_missing()
-    mv, mm = _money(not missing and config.LIVE_ENABLED, "ETH")
+    mv, mm = _money(not missing, "ETH")
     return _rows([("Money", mv if not missing else "paper; live gated: " + ", ".join(missing), mm),
-                  ("RH_LIVE_ENABLED", "1" if config.RH_LIVE_ENABLED else "0", "Allows signing real Robinhood Chain transactions (live_rh)."),
+                  ("RH_LIVE_ENABLED", "1" if config.RH_LIVE_ENABLED else "0", "On by default: trades the Robinhood Chain wallet live whenever configured and funded (set 0 or Stop above to turn off)."),
                   ("Chain", f"{config.RH_EXPECTED_CHAIN_ID}" + (" (testnet)" if config.RH_TESTNET else ""), "The guard refuses any other chain id."),
                   ("Bot address", config.RH_BOT_ADDRESS or "not set", "RH_BOT_PRIVATE_KEY must derive to it."),
                   ("Starting capital", f"{config.RH_CAPITAL_ETH:g} ETH", "The RH paper books start here."),
@@ -446,6 +522,24 @@ def _rh_settings(pol: dict) -> list[dict]:
                   ("Fee cap", f"{config.RH_MAX_FEE_GWEI:g} gwei", "A transaction never offers more per gas; a spike refuses instead."),
                   ("Drawdown halt", _dd_value(pol), "On live RH wealth (circuit 3) and RH paper books; editable above without restarting."),
                   ("Routes", "KyberSwap atomic, Uniswap v4 fallback, two legs through the base last", "Every round trip returns to ETH; no base inventory is kept.")])
+
+
+def _ely_settings(pol: dict) -> list[dict]:
+    missing = config.ely_live_prerequisites_missing()
+    mv, mm = _money(not missing, "HYPE")
+    fee_cap = f"{config.ELY_MAX_FEE_RATE * 100:g}%" if config.ELY_MAX_FEE_RATE > 0 else "disabled"
+    return _rows([("Money", mv if not missing else "paper; live gated: " + ", ".join(missing), mm),
+                  ("ELY_LIVE_ENABLED", "1" if config.ELY_LIVE_ENABLED else "0", "On by default: trades the Elysium wallet live whenever configured and funded (set 0 or Stop above to turn off)."),
+                  ("Chain", f"{config.ELY_EXPECTED_CHAIN_ID}", "The guard refuses any other chain id."),
+                  ("Bot address", config.ELY_BOT_ADDRESS or "not set", "ELY_BOT_PRIVATE_KEY must derive to it."),
+                  ("Starting capital", f"{config.ELY_CAPITAL_HYPE:g} HYPE", "The Elysium paper books start here."),
+                  ("Largest buy", f"{config.ELY_LABEL_SIZE_HYPE:g} HYPE", "The label size (0.5 SOL equiv): no Elysium buy is bigger."),
+                  ("Smallest position", f"{config.ELY_MIN_POSITION_HYPE:g} HYPE", "Smaller sized buys are skipped."),
+                  ("Gas reserve", f"{config.ELY_GAS_RESERVE_HYPE:g} HYPE", "Never spent on positions."),
+                  ("Max pool fee gate", fee_cap, "Live and backtest buy gate (ELY_MAX_FEE_RATE); training keeps all tiers."),
+                  ("Fee cap", f"{config.ELY_MAX_FEE_GWEI:g} gwei", "A transaction never offers more per gas; a spike refuses instead."),
+                  ("Drawdown halt", _dd_value(pol), "On live Elysium wealth (circuit 4) and Elysium paper books; editable above without restarting."),
+                  ("Routes", "KyberSwap atomic, LaunchRouter / Uniswap v4 fallback, two legs through the base last", "Every round trip returns to HYPE; no base inventory is kept.")])
 
 
 def _kalshi_settings(pol: dict) -> list[dict]:
@@ -470,6 +564,8 @@ def settings(params: dict) -> dict:
     tables = {"sol": {"title": "Mode and limits", "rows": _sol_settings(pols[rails.SOLANA_CIRCUIT])}}
     if config.RH_ENABLED:
         tables["rh"] = {"title": "Robinhood Chain mode and limits", "rows": _rh_settings(pols[rails.RH_CIRCUIT])}
+    if config.ELY_ENABLED:
+        tables["ely"] = {"title": "Elysium mode and limits", "rows": _ely_settings(pols[rails.ELY_CIRCUIT])}
     if kalshi_enabled():
         tables["kalshi"] = {"title": "Kalshi mode and limits", "rows": _kalshi_settings(pols[rails.KALSHI_CIRCUIT])}
     return {"tables": tables, "caption": "Set in the project .env (restart required), except Drawdown halt which applies immediately from Safety."}

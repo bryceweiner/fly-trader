@@ -19,7 +19,7 @@ from .connection import connect, database_name, database_url
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 13          # 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
+SCHEMA_VERSION = 14          # 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
 _LOCK_KEY = 0x666C795F6D6967  # "fly_mig"
 # Applying the DDL takes ACCESS EXCLUSIVE on the tables it touches (Postgres takes it for ALTER TABLE ... ADD COLUMN IF NOT
 # EXISTS even when the column exists) and holds it to the end of the transaction, while live workers write those tables.
@@ -384,6 +384,13 @@ MIGRATIONS: dict[int, list[str]] = {
     # 13: the quote asset a pump.fun graduation's pool was seeded in (its PumpSwap pool's quote mint): a graduation in USDC,
     # a stock token or another coin keeps rq0 and dev_sol in those units, so they are not SOL inputs (corpus_meta.sol_select)
     13: ["ALTER TABLE corpus_meta ADD COLUMN IF NOT EXISTS grad_quote text"],
+    # 14: bidirectional smart-money selling (skill_sell), per-minute buy/sell HHI numerators (buy_sq_sol/sell_sq_sol),
+    # and >= 2 SOL whale flow (whale_buy_sol/whale_sell_sol) on pump_minutes (train/flow.py)
+    14: ["ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS buy_sq_sol double precision",
+         "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS sell_sq_sol double precision",
+         "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS whale_buy_sol double precision",
+         "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS whale_sell_sol double precision",
+         "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS skill_sell real[]"],
 }
 
 
@@ -402,10 +409,11 @@ def ensure_database(url: str | None = None) -> bool:
 
 
 def ddl_fingerprint() -> str:
-    """sha256 of every statement apply_schema runs (the ladder, the idempotent RH DDL) and SCHEMA_VERSION."""
+    """sha256 of every statement apply_schema runs (the ladder, the idempotent RH/ELY DDL) and SCHEMA_VERSION."""
+    from ..ely import ELY_DDL
     from ..rh.schema import RH_DDL
     h = hashlib.sha256()
-    for stmt in [str(SCHEMA_VERSION), *BASE_DDL, *(x for v in sorted(MIGRATIONS) for x in MIGRATIONS[v]), *RH_DDL]:
+    for stmt in [str(SCHEMA_VERSION), *BASE_DDL, *(x for v in sorted(MIGRATIONS) for x in MIGRATIONS[v]), *RH_DDL, *ELY_DDL]:
         h.update(stmt.encode()); h.update(b"\0")
     return h.hexdigest()
 
@@ -439,6 +447,9 @@ def _apply_all(conn, fp: str) -> int:
                 current = v
         from ..rh.schema import RH_DDL           # idempotent, outside the ladder: the Robinhood Chain market (fly_trader/rh)
         for stmt in RH_DDL:
+            cur.execute(stmt)
+        from ..ely import ELY_DDL                # idempotent, outside the ladder: the Elysium L2 market (fly_trader/ely)
+        for stmt in ELY_DDL:
             cur.execute(stmt)
         target = max(current, SCHEMA_VERSION)
         cur.execute(

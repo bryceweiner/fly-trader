@@ -64,7 +64,7 @@ def _save_fly(fly, info: dict, path: Path) -> None:
                                     "n_strategies": n.n_strategies, "aff_rows": None}, "metrics": info}, path)
 
 
-def _selector(ds, out: Path, stop) -> tuple[object | None, list]:
+def _selector(ds, out: Path, stop, chain: str = "sol") -> tuple[object | None, list]:
     """Stage 1: the stack, its full and blind fits, saved; (model, holdout days), or (None, []) when stopped."""
     from . import model_io, selector as SEL, strategies as S
     path = out / "selector.skops"
@@ -85,19 +85,19 @@ def _selector(ds, out: Path, stop) -> tuple[object | None, list]:
     models = S.final_models(ds, stack)
     blind = S.final_models(ds, stack, exclude_days=stack.holdout_days)
     holdout = S.score_holdout(ds, blind, stack.holdout_days)
-    by_chain = S.score_holdout_by_chain(ds, blind, stack.holdout_days) if ds.chain is not None else {}
+    by_chain = S.score_holdout_by_chain(ds, blind, stack.holdout_days)
     ev = models["strategies"].get("ev") or next(iter(models["strategies"].values()))
     final = SEL.SelectorModel(gbm=ev["gbm"], scaler=ev["scaler"], cols=ev["cols"], threshold=ev["line"], horizon_min=ev["hold_min"],
                               trained_through=str(ds.days[-1]), sizing=ev["sizing"])
     hd = sorted(stack.holdout_days)
     final.stack = models
     final.blind = {"models": blind, "fit_through": str(hd[0] - timedelta(days=1)), "holdout_days": [str(hd[0]), str(hd[-1])]}
-    final.metrics = {"walk_forward": {**stack.evaluation, "days": None}, "selection": stack.selection, "random_baseline": {"mean": stack.evaluation.get("random_mean")},
+    final.metrics = {"chain": chain, "walk_forward": {**stack.evaluation, "days": None}, "selection": stack.selection, "random_baseline": {"mean": stack.evaluation.get("random_mean")},
                      "components": stack.components, "strategies": {k: {x: v[x] for x in ("line", "hold_min", "thr", "high", "hours", "regimes", "sizing", "selection", "evaluation")}
                                                                     for k, v in models["strategies"].items()},
                      "groups": stack.groups, "combine": stack.combine, "veto": {k: v for k, v in (stack.veto or {}).items() if k not in ("p",)} or None,
                      "fallback": stack.fallback, "holdout": holdout, "chains": by_chain, "line": final.threshold,
-                     "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact", "data": SEL.DATA_VERSION,
+                     "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact", "data": SEL.data_version(chain),
                      "deployable": stack.deployable, "deploy_reason": stack.reason, "sizing": final.sizing, "matched": True,
                      "model": {"kind": "stack", "min_age_h": SEL.MIN_AGE_H, "min_resq_sol": SEL.MIN_RESQ_SOL, "min_vol_15m_sol": SEL.MIN_VOL_15M_SOL},
                      "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1])}
@@ -109,7 +109,7 @@ def _selector(ds, out: Path, stop) -> tuple[object | None, list]:
     return final, hd
 
 
-def _fly(ds, out: Path, sub: str, models: dict, exclude_days, epochs, match_days, stop) -> tuple[object | None, dict | None, object]:
+def _fly(ds, out: Path, sub: str, models: dict, exclude_days, epochs, match_days, stop, chain: str = "sol") -> tuple[object | None, dict | None, object]:
     """A matched fly, trained once and loaded on a rerun: (fly with its teacher, its note, the teacher)."""
     from . import fly_selector as FS
     d = out / sub; d.mkdir(exist_ok=True)
@@ -121,7 +121,8 @@ def _fly(ds, out: Path, sub: str, models: dict, exclude_days, epochs, match_days
     fly, info = FS.bootstrap_matched(ds, teacher, fit, epochs=epochs, stop=stop, teacher_note=note, checkpoint=d / "bootstrap.ckpt.pt", match_days=match_days)
     if fly is None:
         return None, None, teacher
-    _save_fly(fly, info, d / "fly.pt"); _write_json(d / "note.json", {**info, "data": FS.FLY_VERSION})
+    info["chain"] = chain
+    _save_fly(fly, info, d / "fly.pt"); _write_json(d / "note.json", {**info, "data": FS.fly_version(chain)})
     (d / "bootstrap.ckpt.pt").unlink(missing_ok=True)
     return fly, info, teacher
 
@@ -166,8 +167,8 @@ def report_text(rep: dict) -> str:
 
 
 def main(out, last_day, epochs: int | None = None, match_days: int | None = None, replay: bool = False, stop: threading.Event | None = None,
-         blind_fly: bool = True) -> dict:
-    """Stages 1-5 of the module docstring into ``out`` on the set ending ``last_day``; the summary (also summary.json).
+         blind_fly: bool = True, chain: str = "sol") -> dict:
+    """Stages 1-5 of the module docstring into ``out`` on the set ending ``last_day`` for ``chain``; the summary (also summary.json).
     ``blind_fly`` False (Bryce, 2026-10-24: "skip the test fly"): no stage 2 and no replay. The report scores the selector's
     book alone, and the full fly's evidence is that book: at bootstrap the live fly trades exactly the selector's picks,
     and its learning is judged by its live race, not by its network's own picks."""
@@ -175,18 +176,19 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
     from ..brain import device as brain_device
     out = Path(out); out.mkdir(parents=True, exist_ok=True); _quiet_progress()
     last = date.fromisoformat(str(last_day)); epochs = FS.EPOCHS if epochs is None else int(epochs)
-    t0 = time.time(); ds = D.build(days=None, horizon_min=D.HOLD_MIN, holds=S.HOLDS_MIN, last_day=last)
+    t0 = time.time(); ds = D.build(days=None, horizon_min=D.HOLD_MIN, holds=S.HOLDS_MIN, last_day=last, tb_holds=S.TB_HOLDS, chain=chain)
     if ds.days[-1] != last:
-        raise RuntimeError(f"the corpus ends {ds.days[-1]}, not {last}: build that day first, or pin the last day it has")
-    log.info("decision points: %d rows, %d days (%s..%s), %.0f s", len(ds.y), len(ds.days), ds.days[0], ds.days[-1], time.time() - t0)
-    summary: dict = {"last_day": str(last), "rows": int(len(ds.y)), "days": [str(ds.days[0]), str(ds.days[-1])]}
-    sel, hold = _selector(ds, out, stop)
+        raise RuntimeError(f"the {chain} corpus ends {ds.days[-1]}, not {last}: build that day first, or pin the last day it has")
+    log.info("[%s] decision points: %d rows, %d days (%s..%s), %.0f s", chain, len(ds.y), len(ds.days), ds.days[0], ds.days[-1], time.time() - t0)
+    summary: dict = {"chain": chain, "last_day": str(last), "rows": int(len(ds.y)), "days": [str(ds.days[0]), str(ds.days[-1])]}
+    sel, hold = _selector(ds, out, stop) if chain == "sol" else _selector(ds, out, stop, chain=chain)
     if sel is None:
         return {**summary, "stopped": "selector"}
     summary["selector"] = {"holdout_days": sel.blind["holdout_days"], "holdout": sel.metrics.get("holdout"), "deployable": sel.metrics.get("deployable")}
     fly_b, info_b = None, None
     if blind_fly:
-        fly_b, info_b, _ = _fly(ds, out, "fly_blind", sel.blind["models"], hold, epochs, match_days, stop)
+        fly_b, info_b, _ = (_fly(ds, out, "fly_blind", sel.blind["models"], hold, epochs, match_days, stop) if chain == "sol"
+                            else _fly(ds, out, "fly_blind", sel.blind["models"], hold, epochs, match_days, stop, chain=chain))
         if fly_b is None:
             return {**summary, "stopped": "fly_blind"}
     oos_path = out / "oos.json"
@@ -207,15 +209,15 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
                         stack_rec.get("n"), stack_rec.get("mean"))
         _write_json(oos_path, rep); (out / "oos.txt").write_text(report_text(rep))
         if fly_b is not None:
-            info_b = {**info_b, "oos": {"days": rep["days"], "evidence": rep["evidence"]},
+            info_b = {**info_b, "chain": chain, "oos": {"days": rep["days"], "evidence": rep["evidence"]},
                       "calibration": {"trades": rep["evidence"]["trades"], "mean": rep["evidence"]["mean"], "total": rep["evidence"]["total"], "source": "out of sample"}}
-            _write_json(out / "fly_blind" / "note.json", {**info_b, "data": FS.FLY_VERSION})
+            _write_json(out / "fly_blind" / "note.json", {**info_b, "data": FS.fly_version(chain)})
     log.info("out of sample:\n%s", report_text(rep))
     summary["oos"] = {"evidence": rep["evidence"], "selector": rep["chains"]["all"]["selector"]["all"], "fly": (rep["chains"]["all"].get("fly") or {}).get("all")}
     if replay and fly_b is not None and not (out / "replay.json").exists() and not (stop is not None and stop.is_set()):
         from . import fly_replay as FR
         FR.TRADES_DIR = out / "replay"
-        res = FR.run(ds=ds, fly=fly_b, boot=info_b, start_day=ds.days.index(hold[0]), stop=stop, save_verdict=False, dump_trades=True)
+        res = FR.run(ds=ds, fly=fly_b, boot=info_b, start_day=ds.days.index(hold[0]), stop=stop, save_verdict=False, dump_trades=True, chain=chain)
         if res.get("stopped"):
             return {**summary, "stopped": "replay"}
         _write_json(out / "replay.json", res)
@@ -223,7 +225,8 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
         r = json.loads((out / "replay.json").read_text())
         summary["replay"] = {k: r.get(k) for k in ("passed", "reason", "S", "chains")}
     del fly_b; brain_device.empty_cache(brain_device.resolve())
-    fly_f, info_f, _ = _fly(ds, out, "fly_full", sel.stack, None, epochs, match_days, stop)
+    fly_f, info_f, _ = (_fly(ds, out, "fly_full", sel.stack, None, epochs, match_days, stop) if chain == "sol"
+                        else _fly(ds, out, "fly_full", sel.stack, None, epochs, match_days, stop, chain=chain))
     if fly_f is None:
         return {**summary, "stopped": "fly_full"}
     if not (info_f.get("oos") or {}).get("evidence"):
@@ -233,18 +236,18 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
         if has_blind_fly or allow_selector_proxy:
             src = "the blind pair on the holdout days (fly_blind)" if has_blind_fly else \
                 "the blind selector's own picks on the holdout days (legacy teacher-gated mode, no test fly)"
-            info_f = {**info_f, "oos": {"days": rep["days"], "evidence": rep["evidence"], "source": src},
+            info_f = {**info_f, "chain": chain, "oos": {"days": rep["days"], "evidence": rep["evidence"], "source": src},
                       "calibration": {"trades": rep["evidence"]["trades"], "mean": rep["evidence"]["mean"], "total": rep["evidence"]["total"],
                                       "source": f"out of sample ({src})"}}
         else:
             # Under autonomous fly scoring, never certify a neural fly using the selector's out-of-sample picks.
-            info_f = {**info_f, "oos": {"days": rep["days"], "evidence": None,
-                                        "source": "untested (no blind fly was trained; selector picks cannot certify an autonomous fly)"}}
-        _save_fly(fly_f, info_f, out / "fly_full" / "fly.pt"); _write_json(out / "fly_full" / "note.json", {**info_f, "data": FS.FLY_VERSION})
-    ok, why = FS.deployable({**info_f, "data": FS.FLY_VERSION})
+            info_f = {**info_f, "chain": chain, "oos": {"days": rep["days"], "evidence": None,
+                                                        "source": "untested (no blind fly was trained; selector picks cannot certify an autonomous fly)"}}
+        _save_fly(fly_f, info_f, out / "fly_full" / "fly.pt"); _write_json(out / "fly_full" / "note.json", {**info_f, "data": FS.fly_version(chain)})
+    ok, why = FS.deployable({**info_f, "data": FS.fly_version(chain)}, chain=chain)
     summary["fly_full"] = {"lines": info_f.get("lines"), "chain_lines": info_f.get("chain_lines"), "gates_ok": info_f.get("gates_ok"), "deployable": ok, "why": why}
     _write_json(out / "summary.json", summary)
-    log.info("matched pair done in %s: the full fly is %s (%s)", out, "deployable" if ok else "NOT deployable", why)
+    log.info("matched pair (%s) done in %s: the full fly is %s (%s)", chain, out, "deployable" if ok else "NOT deployable", why)
     return summary
 
 
@@ -257,4 +260,5 @@ def cli(args) -> dict:
         h.setFormatter(fmt); root.addHandler(h)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    return main(out, args.last_day, epochs=args.epochs, match_days=args.match_days, replay=args.replay, stop=stop, blind_fly=not args.no_blind_fly)
+    return main(out, args.last_day, epochs=args.epochs, match_days=args.match_days, replay=args.replay, stop=stop,
+                blind_fly=not args.no_blind_fly, chain=getattr(args, "chain", "sol") or "sol")

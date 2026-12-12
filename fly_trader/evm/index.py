@@ -1,0 +1,303 @@
+"""Generalized EVM Uniswap v4 + Launchpad indexer (works for Montra on Elysium and any future EVM chain)."""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+
+from ..db.connection import transaction
+from . import abi, blocktime, scan, v4
+from .rpc import EvmChainRpc, logs_rpc
+from .spec import EvmChainSpec
+
+log = logging.getLogger(__name__)
+
+IDS_PER_REQUEST = 200
+TOKENS_PER_REQUEST = 200
+TOKENS_PER_REQUEST_BULK = 5000
+IDS_PER_REQUEST_BULK = 5000
+LIVE_SPAN_BULK = 20_000
+FEE_OBS = 20
+TRANSFER = abi.event_topic("Transfer(address,address,uint256)")
+V4_TOPICS0 = [v4.TOPIC["Initialize"], v4.TOPIC["Swap"], v4.TOPIC["ModifyLiquidity"]]
+DECIMALS = 18
+STABLES = ("USDG", "USDC", "USDT", "PYUSD", "USDE", "DAI")
+
+
+def ensure_asset(conn, rpc, spec: EvmChainSpec, asset: str) -> dict:
+    """The ``<prefix>assets`` row of a quote asset (decimals, symbol, class), created on first sight."""
+    tbl = spec.t("assets")
+    asset = asset.lower()
+    r = conn.execute(f"SELECT asset, symbol, class, decimals FROM {tbl} WHERE asset = %s", (asset,)).fetchone()
+    if r:
+        return dict(r)
+    if int(asset, 16) == 0:
+        row = {"asset": asset, "symbol": spec.market.unit, "class": spec.native_class, "decimals": 18}
+    elif asset == spec.wrapped_native():
+        row = {"asset": asset, "symbol": "W" + spec.market.unit, "class": spec.native_class, "decimals": 18}
+    else:
+        dec = abi.decode(["uint8"], bytes.fromhex(rpc.eth_call(asset, "0x" + abi.selector("decimals()").hex())[2:]))[0]
+        try:
+            sym = abi.decode(["string"], bytes.fromhex(rpc.eth_call(asset, "0x" + abi.selector("symbol()").hex())[2:]))[0]
+        except Exception:
+            sym = asset[:10]
+        s = sym.upper()
+        cls = spec.known_quote_classes.get(s.lower())
+        if cls is None:
+            if s in STABLES:
+                cls = "stable"
+            elif "BTC" in s:
+                cls = "btc"
+            elif s in (spec.market.unit.upper(), "W" + spec.market.unit.upper()):
+                cls = spec.native_class
+            elif s.endswith("3L") or s.endswith("3S"):
+                cls = "leveraged" if "leveraged" in spec.asset_classes else "stock"
+            else:
+                cls = "stock"
+        row = {"asset": asset, "symbol": sym, "class": cls, "decimals": int(dec)}
+    conn.execute(f"INSERT INTO {tbl} (asset, symbol, class, decimals) VALUES (%(asset)s, %(symbol)s, %(class)s, %(decimals)s) ON CONFLICT (asset) DO NOTHING", row)
+    return row
+
+
+def block_at(rpc, ts: float) -> int:
+    lo, hi = 0, rpc.block_number()
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if int(rpc.block(mid)["timestamp"], 16) >= ts:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def _get_logs(rpc, addresses, lo: int, hi: int, topics):
+    try:
+        out = rpc.get_logs_multi(addresses, lo, hi, topics)
+    except Exception as e:
+        msg = str(e).lower()
+        if ("exceeds limit" in msg or "too many" in msg or "timed out" in msg or "timeout" in msg) and hi > lo:
+            mid = (lo + hi) // 2
+            return _get_logs(rpc, addresses, lo, mid, topics) + _get_logs(rpc, addresses, mid + 1, hi, topics)
+        raise
+    if not getattr(rpc, "served_last", False):
+        scan.pause(getattr(rpc, "spec", None))
+    return out
+
+
+def _order(logs: list[dict]) -> list[dict]:
+    return sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16)))
+
+
+def _not_trader(spec: EvmChainSpec) -> set[str]:
+    base = {spec.pool_manager(), spec.universal_router(), spec.kyber_router(), spec.permit2(), "0x" + "00" * 20}
+    if spec.adapter is not None:
+        base.update(a.lower() for a in spec.adapter.launchpad_addresses())
+    return base
+
+
+def traders_from_transfers(transfers: list[dict], swaps: list[dict], tokens: dict[str, str], spec: EvmChainSpec) -> dict[tuple, str]:
+    skip = _not_trader(spec); net: dict[tuple, dict[str, int]] = {}
+    for t in transfers:
+        tok = t["address"].lower(); tx = t["transactionHash"]
+        a, b = "0x" + t["topics"][1][-40:].lower(), "0x" + t["topics"][2][-40:].lower(); v = int(t["data"], 16)
+        d = net.setdefault((tx, tok), {})
+        d[a] = d.get(a, 0) - v; d[b] = d.get(b, 0) + v
+    out = {}
+    for s in swaps:
+        tok = tokens[s["pool_id"]]; d = net.get((s["tx_hash"], tok)) or {}
+        cands = [(v, a) for a, v in d.items() if a not in skip and a != tok]
+        if not cands:
+            continue
+        v, a = (max(cands) if s["side"] > 0 else min(cands))
+        if (s["side"] > 0 and v > 0) or (s["side"] < 0 and v < 0):
+            out[(s["tx_hash"], s["pool_id"])] = a
+    return out
+
+
+def fill_timestamps(rpc, events: list[dict], lo: int, hi: int) -> None:
+    need = [e for e in events if not e.get("ts")]
+    if not need:
+        return
+    t = blocktime.times(rpc, lo, hi, sorted({e["block"] for e in need}))
+    for e in need:
+        e["ts"] = t[e["block"]]
+
+
+def apply_v4(conn, rpc, spec: EvmChainSpec, logs: list[dict], fees: list[dict], pool_ids: list[str] | None = None) -> dict:
+    """Apply Uniswap v4 PoolManager logs + launchpad fee logs -> ``<prefix>swaps``, ``<prefix>liquidity``, ``<prefix>pools``."""
+    p_tbl, a_tbl, s_tbl, l_tbl = spec.t("pools"), spec.t("assets"), spec.t("swaps"), spec.t("liquidity")
+    sel = "p.pool_id = ANY(%s)" if pool_ids is not None else "p.indexed"
+    pools = {r["pool_id"]: dict(r) for r in conn.execute(
+        f"SELECT p.pool_id, p.token, p.token_is_0, p.quote_asset, p.hook_fee, p.hook_fee_v, p.is_launchpad, p.anti_snipe_end, "
+        f"a.decimals AS qdec FROM {p_tbl} p JOIN {a_tbl} a ON a.asset = p.quote_asset WHERE {sel}",
+        (list(pool_ids),) if pool_ids is not None else ()).fetchall()}
+    fee_q: dict[tuple, list] = {}
+    for f in fees:
+        fee_q.setdefault((f["tx_hash"], f["pool_id"]), []).append(f)
+    evs = [v4.decode(x) for x in _order(logs)]
+    evs = [e for e in evs if e is not None]
+    if evs:
+        fill_timestamps(rpc, evs, min(e["block"] for e in evs), max(e["block"] for e in evs))
+    swaps = [e for e in evs if e and e["event"] == "Swap" and e["pool_id"] in pools]
+    for s_ in swaps:
+        ti0 = bool(pools[s_["pool_id"]]["token_is_0"]); s_["side"] = 1 if (s_["amount0"] if ti0 else s_["amount1"]) > 0 else -1
+    toks = sorted({pools[s_["pool_id"]]["token"] for s_ in swaps})
+    transfers = []
+    if swaps:
+        lo_b, hi_b = min(s_["block"] for s_ in swaps), max(s_["block"] for s_ in swaps)
+        per = TOKENS_PER_REQUEST_BULK if hasattr(rpc, "hs") else TOKENS_PER_REQUEST
+        for i in range(0, len(toks), per):
+            transfers += _get_logs(rpc, toks[i:i + per], lo_b, hi_b, [TRANSFER])
+    senders = traders_from_transfers(transfers, swaps, {k: v["token"] for k, v in pools.items()}, spec)
+    n = {"swaps": 0, "liquidity": 0}
+    last_state: dict[str, dict] = {}
+    observed: dict[str, int] = {}
+    for e in evs:
+        if e is None or e["pool_id"] not in pools:
+            continue
+        p = pools[e["pool_id"]]
+        if e["event"] == "Initialize":
+            conn.execute(f"UPDATE {p_tbl} SET sqrt_price_x96 = %s, tick = %s, fee = %s, tick_spacing = %s, hooks = %s, updated_block = %s "
+                         "WHERE pool_id = %s AND (updated_block IS NULL OR updated_block <= %s)",
+                         (e["sqrt_price_x96"], e["tick"], e["fee"], e["tick_spacing"], e["hooks"], e["block"], e["pool_id"], e["block"]))
+        elif e["event"] == "ModifyLiquidity":
+            conn.execute(f"INSERT INTO {l_tbl} (block, log_index, tx_hash, ts, pool_id, sender, tick_lower, tick_upper, liquidity_delta, salt) "
+                         "VALUES (%s, %s, %s, to_timestamp(%s), %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                         (e["block"], e["log_index"], e["tx_hash"], e["ts"], e["pool_id"], e["sender"], e["tick_lower"], e["tick_upper"], e["liquidity_delta"], e["salt"]))
+            n["liquidity"] += 1
+        elif e["event"] == "Swap":
+            ti0 = bool(p["token_is_0"]); qdec = int(p["qdec"])
+            tok_amt, q_amt = (e["amount0"], e["amount1"]) if ti0 else (e["amount1"], e["amount0"])
+            side = 1 if tok_amt > 0 else -1
+            fq = fee_q.get((e["tx_hash"], e["pool_id"])) or []
+            fee_ev = fq.pop(0) if fq else None
+            price_q = v4.token_price_in_quote(e["sqrt_price_x96"], ti0, DECIMALS, qdec)
+            is_snipe = False
+            if p["is_launchpad"] and spec.adapter is not None:
+                fee_frac, fee_v, h_fee, h_tax, is_snipe = spec.adapter.swap_fee(p, e, fee_ev, tok_amt, q_amt)
+                if fee_ev is not None and not is_snipe and fee_frac is not None:
+                    observed[e["pool_id"]] = observed.get(e["pool_id"], 0) + 1
+            else:
+                fee_frac = float(e.get("fee") or 0) / 1e6; fee_v = 2; h_fee = None; h_tax = None
+            resq_q = v4.quote_reserve(e["sqrt_price_x96"], e["liquidity"], ti0, qdec)
+            conn.execute(
+                f"INSERT INTO {s_tbl} (block, log_index, tx_hash, block_hash, ts, pool_id, token, trader, side, token_raw, quote_raw, hook_fee_raw, hook_tax_raw, "
+                "sqrt_price_x96, liquidity, tick, price_q, resq_q, fee_frac, fee_v, is_anti_snipe) "
+                "VALUES (%s,%s,%s,%s,to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                (e["block"], e["log_index"], e["tx_hash"], e["block_hash"], e["ts"], e["pool_id"], p["token"], senders.get((e["tx_hash"], e["pool_id"])),
+                 side, abs(tok_amt), abs(q_amt), h_fee, h_tax, e["sqrt_price_x96"], e["liquidity"], e["tick"], price_q, resq_q, fee_frac, fee_v, is_snipe))
+            last_state[e["pool_id"]] = e; n["swaps"] += 1
+    for pid, k in observed.items():
+        r = conn.execute(f"UPDATE {p_tbl} SET fee_obs = fee_obs + %s WHERE pool_id = %s RETURNING fee_obs, hook_fee", (k, pid)).fetchone()
+        if r and r["fee_obs"] >= FEE_OBS and r["hook_fee"] is None:
+            conn.execute(f"UPDATE {p_tbl} SET hook_fee = (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY fee_frac) FROM {s_tbl} "
+                         "WHERE pool_id = %s AND NOT is_anti_snipe AND fee_frac IS NOT NULL), hook_fee_v = 2 WHERE pool_id = %s", (pid, pid))
+    for pid, e in last_state.items():
+        conn.execute(f"UPDATE {p_tbl} SET sqrt_price_x96 = %s, liquidity = %s, tick = %s, updated_block = %s WHERE pool_id = %s "
+                     "AND (updated_block IS NULL OR updated_block <= %s)", (e["sqrt_price_x96"], e["liquidity"], e["tick"], e["block"], pid, e["block"]))
+    return n
+
+
+def _backfill_curve(conn, rpc, spec: EvmChainSpec, grad_pids: list[str], upto_block: int) -> dict:
+    """Backfill pre-graduation curve swaps/liquidity ONCE for newly graduated launchpad pools (so ungraduated spam
+    launches never bloat ``<prefix>swaps`` or slow down ``PoolManager`` queries, while every graduated token still
+    gets 100% exact ``<prefix>meta`` curve facts)."""
+    if not grad_pids or upto_block < 0:
+        return {"swaps": 0, "liquidity": 0, "hook_fees": 0}
+    p_tbl = spec.t("pools")
+    rows = conn.execute(f"SELECT pool_id, init_block FROM {p_tbl} WHERE pool_id = ANY(%s) AND init_block IS NOT NULL AND init_block <= %s",
+                        (list(grad_pids), upto_block)).fetchall()
+    if not rows:
+        return {"swaps": 0, "liquidity": 0, "hook_fees": 0}
+    fee_emitter, fee_topic = spec.adapter.fee_emitter_and_topic()
+    tot = {"swaps": 0, "liquidity": 0, "hook_fees": 0}
+    for r in rows:
+        pid, ib = r["pool_id"], int(r["init_block"])
+        v4_logs = _get_logs(rpc, [spec.pool_manager()], ib, upto_block, [V4_TOPICS0, [pid]])
+        fee_logs = _get_logs(rpc, [fee_emitter], ib, upto_block, [[fee_topic], [pid]]) if (fee_emitter and fee_topic and v4_logs) else []
+        fees = [e for e in (spec.adapter.decode_fee(x) for x in _order(fee_logs)) if e is not None]
+        res = apply_v4(conn, rpc, spec, v4_logs, fees, pool_ids=[pid])
+        tot["swaps"] += res.get("swaps", 0); tot["liquidity"] += res.get("liquidity", 0); tot["hook_fees"] += len(fees)
+    return tot
+
+
+def step(conn, rpc, spec: EvmChainSpec, lo: int, hi: int) -> dict:
+    assert spec.adapter is not None, f"{spec.chain} requires a LaunchpadAdapter"
+    bulk = hasattr(rpc, "hs")
+    main = _get_logs(rpc, spec.adapter.launchpad_addresses(), lo, hi, spec.adapter.launchpad_topics())
+    evs = [e for e in (spec.adapter.decode_launchpad(x) for x in _order(main)) if e is not None]
+    fill_timestamps(rpc, evs, lo, hi)
+    n = spec.adapter.apply_launchpad(conn, rpc, evs, spec)
+    # One-time pre-graduation curve backfill for pools that graduated in this range
+    grad_pids = sorted({e["pool_id"] for e in evs if e.get("event") == "Graduated"})
+    curve_n = _backfill_curve(conn, rpc, spec, grad_pids, lo - 1) if grad_pids and lo > 0 else {"swaps": 0, "liquidity": 0, "hook_fees": 0}
+    p_tbl = spec.t("pools")
+    # Track swaps only for graduated / indexed pools (keeps backfill & live O(graduated) instead of O(all launches))
+    ids = [r["pool_id"] for r in conn.execute(f"SELECT pool_id FROM {p_tbl} WHERE indexed ORDER BY pool_id").fetchall()]
+    v4_logs, fee_logs = [], []
+    if ids:
+        if bulk and hi - lo + 1 <= LIVE_SPAN_BULK:
+            mine = set(ids)
+            v4_logs = [g for g in _get_logs(rpc, [spec.pool_manager()], lo, hi, [V4_TOPICS0]) if len(g["topics"]) > 1 and g["topics"][1].lower() in mine]
+        else:
+            per = IDS_PER_REQUEST_BULK if bulk else IDS_PER_REQUEST
+            for i in range(0, len(ids), per):
+                v4_logs += _get_logs(rpc, [spec.pool_manager()], lo, hi, [V4_TOPICS0, ids[i:i + per]])
+    fee_emitter, fee_topic = spec.adapter.fee_emitter_and_topic()
+    if fee_emitter and fee_topic and v4_logs:
+        swapped_pids = sorted({g["topics"][1].lower() for g in v4_logs if len(g.get("topics") or []) > 1 and g["topics"][0].lower() == v4.TOPIC["Swap"]})
+        if swapped_pids:
+            if bulk and hi - lo + 1 <= LIVE_SPAN_BULK:
+                want = set(swapped_pids)
+                fee_logs = [g for g in _get_logs(rpc, [fee_emitter], lo, hi, [[fee_topic]]) if len(g["topics"]) > 1 and g["topics"][1].lower() in want]
+            else:
+                per = IDS_PER_REQUEST_BULK if bulk else IDS_PER_REQUEST
+                for i in range(0, len(swapped_pids), per):
+                    fee_logs += _get_logs(rpc, [fee_emitter], lo, hi, [[fee_topic], swapped_pids[i:i + per]])
+    fees = [e for e in (spec.adapter.decode_fee(x) for x in _order(fee_logs)) if e is not None]
+    v4_n = apply_v4(conn, rpc, spec, v4_logs, fees)
+    n["swaps"] = v4_n.get("swaps", 0) + curve_n["swaps"]
+    n["liquidity"] = v4_n.get("liquidity", 0) + curve_n["liquidity"]
+    n["hook_fees"] = len(fees) + curve_n["hook_fees"]
+    return n
+
+
+def start_block(rpc, spec: EvmChainSpec) -> int:
+    sb = spec.start_block()
+    if sb:
+        return sb
+    return block_at(rpc, datetime.fromisoformat(spec.start_day()).replace(tzinfo=timezone.utc).timestamp())
+
+
+def run_once(spec: EvmChainSpec, rpc: EvmChainRpc | None = None, *, head_margin: int | None = None, max_ranges: int = 1, head: int | None = None) -> dict:
+    rpc = rpc or logs_rpc(spec)
+    margin = spec.confirmations() if head_margin is None else head_margin
+    head = rpc.block_number() - margin if head is None else head
+    total: dict = {}; done = 0
+    with transaction() as conn:
+        at, rng = scan.cursor(conn, spec, spec.cursor_name, -1)
+    if at < 0:
+        sb = start_block(rpc, spec)
+        with transaction() as conn:
+            scan.set_cursor(conn, spec, spec.cursor_name, sb - 1, rng, {"start_block": sb}); at = sb - 1
+    for _ in range(max_ranges):
+        r = scan.next_range(at, rng, head)
+        if r is None:
+            break
+        lo, hi = r
+        try:
+            with transaction() as conn:
+                c = step(conn, rpc, spec, lo, hi)
+                rng = scan.grow(rng); at = hi
+                scan.set_cursor(conn, spec, spec.cursor_name, at, rng)
+            for k, v in c.items():
+                total[k] = total.get(k, 0) + v
+            done += 1
+        except Exception as e:
+            rng = scan.shrink(rng) if not scan.is_rate_limit(e) else rng
+            with transaction() as conn:
+                scan.set_cursor(conn, spec, spec.cursor_name, at, rng)
+            log.warning("%s index %d..%d: %s (range now %d)", spec.chain, lo, hi, str(e)[:200], rng)
+            time.sleep(scan.BACKOFF_S)
+            break
+    return {"through": at, "head": head, "ranges": done, "counts": total}

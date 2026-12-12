@@ -4,12 +4,14 @@ chain/prices.py), their withdrawals, and the withdrawal itself (chain/withdraw.p
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 
-from .. import config
+from .. import config, evm
 from ..chain import withdraw as sol_withdraw
 from ..chain.cluster_guard import SigningRefused
 from ..chain.keys import WalletKeyError
 from ..db.connection import transaction
+from ..evm import guard as evm_guard, wallet as evm_wallet, withdraw as evm_withdraw
 from ..execution import ledger
 from ..logging_setup import scrub
 from ..markets import MARKETS
@@ -18,22 +20,46 @@ from ..rh.wallet import FeeTooHigh, SendFailed
 from ..chain import prices
 
 # a withdrawal that raises one of these sent nothing
-REFUSALS = (sol_withdraw.WithdrawRefused, SigningRefused, WalletKeyError, rh_withdraw.WithdrawRefused, rh_guard.SigningRefused, FeeTooHigh, SendFailed)
-SETTINGS = {"sol": "FUNDING_ADDRESSES", "rh": "RH_FUNDING_ADDRESSES"}
+REFUSALS = (sol_withdraw.WithdrawRefused, SigningRefused, WalletKeyError, rh_withdraw.WithdrawRefused, rh_guard.SigningRefused, FeeTooHigh, SendFailed,
+            evm_withdraw.WithdrawRefused, evm_guard.SigningRefused, evm_wallet.FeeTooHigh, evm_wallet.SendFailed)
+SETTINGS = {"sol": "FUNDING_ADDRESSES", "rh": "RH_FUNDING_ADDRESSES", "ely": "ELY_FUNDING_ADDRESSES"}
+_HYPE_USD: tuple[float | None, float] = (None, 0.0)
+
+
+def _hype_usd() -> tuple[float | None, float]:
+    """HYPE/USD spot price via KyberSwap 1 HYPE -> USDC quote on Elysium (60 s TTL cache)."""
+    global _HYPE_USD
+    px, at = _HYPE_USD
+    now = time.time()
+    if px is not None and now - at < 60.0:
+        return px, at
+    try:
+        from ..evm import kyber
+        rt = kyber.Kyber(evm.spec_for("ely")).get_route(kyber.NATIVE, config.ELY_USDC, 10**18)
+        out = int((rt.get("routeSummary") or {}).get("amountOut") or 0)
+        if out > 0:
+            px = out / 1e6
+            _HYPE_USD = (px, now)
+            return px, now
+    except Exception:
+        pass
+    return px, at
 
 
 def explorer(chain: str, kind: str, value: str) -> str:
     """The block explorer's page of an address (``kind`` 'address') or a transaction ('tx')."""
     if chain == "sol":
         return f"https://solscan.io/{'account' if kind == 'address' else 'tx'}/{value}"
+    if chain == "ely":
+        return evm.spec_for("ely").explorer_url(kind, value)
     base = "https://explorer.testnet.chain.robinhood.com" if config.RH_TESTNET else "https://robinhoodchain.blockscout.com"
     return f"{base}/{kind}/{value}"
 
 
 def address(chain: str) -> str | None:
-    """The bot wallet's address: Solana's from its key (else the last one created), RH's pinned RH_BOT_ADDRESS."""
-    if chain == "rh":
-        return (config.RH_BOT_ADDRESS or "").lower() or None
+    """The bot wallet's address: Solana's from its key (else the last one created), EVM's pinned BOT_ADDRESS."""
+    if chain != "sol":
+        return (evm.spec_for(chain).bot_address() or "").lower() or None
     from ..chain.keys import bot_pubkey
     try:
         return bot_pubkey()
@@ -57,8 +83,9 @@ def money(spec) -> dict | None:
             out = float(conn.execute("SELECT COALESCE(sum((detail->>'sol')::float8), 0) AS s FROM wallet_events WHERE kind = 'withdrawal' AND detail->>'status' = 'confirmed'").fetchone()["s"])
             held = ledger.deposits_held(conn, book)
         else:
-            out = float(conn.execute("SELECT COALESCE(sum(wei), 0) AS w FROM rh_wallet_flows WHERE kind IN ('withdrawal', 'payout')").fetchone()["w"]) / rh_withdraw.WEI
-            held = float(conn.execute("SELECT COALESCE(sum(basis_eth), 0) AS s FROM rh_base_lots WHERE status = 'open'").fetchone()["s"])
+            es = evm.spec_for(spec.chain)
+            out = float(conn.execute(f"SELECT COALESCE(sum(wei), 0) AS w FROM {es.t('wallet_flows')} WHERE kind IN ('withdrawal', 'payout')").fetchone()["w"]) / rh_withdraw.WEI
+            held = float(conn.execute(f"SELECT COALESCE(sum(basis_{es.u}), 0) AS s FROM {es.t('base_lots')} WHERE status = 'open'").fetchone()["s"])
     return {"start": start, "realized": float(m["wealth"]) - float(m["positions_value"] or 0) + float(m["exposure"] or 0) + held + out - start}
 
 
@@ -83,12 +110,15 @@ def summary(chain: str) -> dict:
         if out["address"] and chain == "sol":
             from ..chain.rpc import HttpSolanaRpc
             out["native"] = HttpSolanaRpc().get_balance(out["address"]) / config.LAMPORTS_PER_SOL
-        elif out["address"]:
+        elif out["address"] and chain == "rh":
             from ..rh.rpc import RhRpc
             out["native"] = RhRpc().get_balance(out["address"]) / rh_withdraw.WEI
+        elif out["address"]:
+            from ..evm.rpc import EvmChainRpc
+            out["native"] = EvmChainRpc(evm.spec_for(chain)).get_balance(out["address"]) / evm_withdraw.WEI
     except Exception as e:                                              # noqa: BLE001 — the page shows it, the rest still renders
         out["error"] = f"{type(e).__name__}: {scrub(str(e))[:200]}"
-    px, at = prices.sol_usd() if chain == "sol" else prices.eth_usd()
+    px, at = prices.sol_usd() if chain == "sol" else (_hype_usd() if chain == "ely" else prices.eth_usd())
     usd = (lambda v: v * px if px and v is not None else None)
     out.update(price_usd=px or None, price_at=datetime.fromtimestamp(at, timezone.utc) if at else None, native_usd=usd(out["native"]),
                positions_usd=usd(out["positions"]), total_usd=usd(None if out["native"] is None else out["native"] + out["positions"]))
@@ -96,7 +126,11 @@ def summary(chain: str) -> dict:
 
 
 def destinations(chain: str) -> list[str]:
-    return sol_withdraw.destinations() if chain == "sol" else rh_withdraw.destinations()
+    if chain == "sol":
+        return sol_withdraw.destinations()
+    if chain == "rh":
+        return rh_withdraw.destinations()
+    return evm_withdraw.destinations(evm.spec_for(chain))
 
 
 def withdraw_blockers(chain: str) -> list[str]:
@@ -108,11 +142,16 @@ def withdraw_blockers(chain: str) -> list[str]:
         from ..chain.keys import key_available
         if not key_available():
             out.append("no bot key in this process (BOT_PRIVATE_KEY)")
-    else:
+    elif chain == "rh":
         try:
             rh_guard.pinned_key()
         except rh_guard.SigningRefused as e:
             out.append(f"no usable RH key: {e}")
+    else:
+        try:
+            evm_guard.pinned_key(evm.spec_for(chain))
+        except evm_guard.SigningRefused as e:
+            out.append(f"no usable {chain.upper()} key: {e}")
     if not destinations(chain):
         out.append(f"list your own wallet in {SETTINGS[chain]} (.env), then restart the console")
     return out
@@ -124,12 +163,19 @@ def limits(chain: str, to: str) -> dict:
         from ..chain.keys import bot_pubkey
         from ..chain.rpc import HttpSolanaRpc
         return sol_withdraw.limits(HttpSolanaRpc(), bot_pubkey(), to)
-    return rh_withdraw.limits(rh_withdraw.wallet(to), to.lower())
+    if chain == "rh":
+        return rh_withdraw.limits(rh_withdraw.wallet(to), to.lower())
+    es = evm.spec_for(chain)
+    return evm_withdraw.limits(es, evm_withdraw.wallet(es, to), to.lower())
 
 
 def plan(chain: str, lim: dict, amount: float | None) -> tuple[int, str | None]:
     """(base units to send, why not or None) for ``amount`` of the coin, or everything withdrawable when None."""
-    return (sol_withdraw if chain == "sol" else rh_withdraw).plan(lim, amount)
+    if chain == "sol":
+        return sol_withdraw.plan(lim, amount)
+    if chain == "rh":
+        return rh_withdraw.plan(lim, amount)
+    return evm_withdraw.plan(evm.spec_for(chain), lim, amount)
 
 
 def withdraw(chain: str, amount: float | None, to: str) -> dict:
@@ -140,7 +186,7 @@ def withdraw(chain: str, amount: float | None, to: str) -> dict:
         r = sol_withdraw.withdraw(amount, to)
         return {"status": {"failed_on_chain": "failed"}.get(r["status"], r["status"]), "tx": r["signature"],
                 "amount": r["lamports"] / config.LAMPORTS_PER_SOL, "to": to}
-    r = rh_withdraw.withdraw(amount, to)
+    r = rh_withdraw.withdraw(amount, to) if chain == "rh" else evm_withdraw.withdraw(evm.spec_for(chain), amount, to)
     return {"status": {"mined_ok": "confirmed", "reverted": "failed"}.get(r["status"], r["status"]), "tx": r["hash"],
             "amount": r["wei"] / rh_withdraw.WEI, "to": r["to"]}
 
@@ -155,6 +201,7 @@ def history(chain: str, addr: str | None, limit: int = 20) -> list[dict]:
                                 "detail->>'signature' AS tx FROM wallet_events WHERE kind = 'withdrawal' AND pubkey = %s ORDER BY id DESC LIMIT %s",
                                 (addr, limit)).fetchall()
         else:
-            rows = conn.execute("SELECT created_at AS \"when\", value_wei / 1e18 AS amount, to_addr AS \"to\", status, hash AS tx FROM rh_txs "
+            txs_tbl = evm.spec_for(chain).t("txs")
+            rows = conn.execute(f"SELECT created_at AS \"when\", value_wei / 1e18 AS amount, to_addr AS \"to\", status, hash AS tx FROM {txs_tbl} "
                                 "WHERE kind = 'transfer' AND from_addr = %s ORDER BY id DESC LIMIT %s", (addr.lower(), limit)).fetchall()
     return [dict(r) for r in rows]

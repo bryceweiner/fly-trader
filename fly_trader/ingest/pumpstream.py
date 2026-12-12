@@ -366,16 +366,19 @@ class Aggregator:
                     continue
                 wc = minute_wallet_cols(r.wallets, self.insiders.get(mint, frozenset()), self.skill)
                 rows.append((mint, ts, r.pool_id, r.open, r.high, r.low, r.close, r.buy, r.sell, r.nb, r.ns, len(r.traders), r.resq, r.fee_rate,
-                             wc["n_buyers"], wc["wash_sol"], wc["wash_buy_sol"], wc["top_sell_sol"], wc["insider_sell_sol"], wc["skill_buy"]))
+                             wc["n_buyers"], wc["wash_sol"], wc["wash_buy_sol"], wc["top_sell_sol"], wc["insider_sell_sol"], wc["skill_buy"],
+                             wc["buy_sq_sol"], wc["sell_sq_sol"], wc["whale_buy_sol"], wc["whale_sell_sol"], wc["skill_sell"]))
         if rows:
             with transaction() as conn:
                 conn.cursor().executemany("INSERT INTO pump_minutes (mint, ts, pool_id, open, high, low, close, buy_sol, sell_sol, n_buys, n_sells, n_traders, resq_sol, fee_rate, "
-                                          "n_buyers, wash_sol, wash_buy_sol, top_sell_sol, insider_sell_sol, skill_buy) "
-                                          "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (mint, ts) DO UPDATE SET close = EXCLUDED.close, high = greatest(pump_minutes.high, EXCLUDED.high), "
+                                          "n_buyers, wash_sol, wash_buy_sol, top_sell_sol, insider_sell_sol, skill_buy, "
+                                          "buy_sq_sol, sell_sq_sol, whale_buy_sol, whale_sell_sol, skill_sell) "
+                                          "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (mint, ts) DO UPDATE SET close = EXCLUDED.close, high = greatest(pump_minutes.high, EXCLUDED.high), "
                                           "low = least(pump_minutes.low, EXCLUDED.low), buy_sol = pump_minutes.buy_sol + EXCLUDED.buy_sol, sell_sol = pump_minutes.sell_sol + EXCLUDED.sell_sol, "
                                           "n_buys = pump_minutes.n_buys + EXCLUDED.n_buys, n_sells = pump_minutes.n_sells + EXCLUDED.n_sells, n_traders = greatest(pump_minutes.n_traders, EXCLUDED.n_traders), "
                                           "resq_sol = EXCLUDED.resq_sol, fee_rate = COALESCE(EXCLUDED.fee_rate, pump_minutes.fee_rate), n_buyers = EXCLUDED.n_buyers, wash_sol = EXCLUDED.wash_sol, "
-                                          "wash_buy_sol = EXCLUDED.wash_buy_sol, top_sell_sol = EXCLUDED.top_sell_sol, insider_sell_sol = EXCLUDED.insider_sell_sol, skill_buy = EXCLUDED.skill_buy", rows)
+                                          "wash_buy_sol = EXCLUDED.wash_buy_sol, top_sell_sol = EXCLUDED.top_sell_sol, insider_sell_sol = EXCLUDED.insider_sell_sol, skill_buy = EXCLUDED.skill_buy, "
+                                          "buy_sq_sol = EXCLUDED.buy_sq_sol, sell_sq_sol = EXCLUDED.sell_sq_sol, whale_buy_sol = EXCLUDED.whale_buy_sol, whale_sell_sol = EXCLUDED.whale_sell_sol, skill_sell = EXCLUDED.skill_sell", rows)
         for m in done:
             self.minutes.pop(m, None)
         self.stats["flushed_minutes"] += len(done); self.stats["flushed_rows"] += len(rows)

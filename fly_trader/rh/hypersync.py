@@ -25,14 +25,10 @@ _PACE_LOCK = threading.Lock()
 _LAST = [0.0]
 
 
-def _pace() -> None:
-    """At most ``RH_HYPERSYNC_RPM`` queries a minute across threads (the free tier is fair-use; Starter 100 rpm)."""
-    gap = 60.0 / max(1.0, float(config.RH_HYPERSYNC_RPM))
-    with _PACE_LOCK:
-        wait = _LAST[0] + gap - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        _LAST[0] = time.monotonic()
+def _pace(live: bool = False) -> None:
+    """Shared Envio HyperSync pacer across all EVM chains (fly_trader/evm/hypersync.py)."""
+    from ..evm.hypersync import pace
+    pace(live=live)
 
 
 class HyperSyncError(RuntimeError):
@@ -66,7 +62,7 @@ class HyperSync:
     def _post(self, body: dict, live: bool = False, tries: int = TRIES) -> dict:
         err = None
         for i in range(tries):
-            _pace()
+            _pace(live=live)
             t0 = time.monotonic(); status = None; err = None; retry_after = None
             try:
                 # a live read answers in well under a second; one stuck on a dropped connection (seen 20-62 s, 2026-10-07)

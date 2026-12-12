@@ -13,7 +13,7 @@ import { RadialGauge } from '../components/Charts'
 import { ActionButton, Modal, useFeedback } from '../components/feedback'
 import { PageHead } from '../components/ChainPicker'
 
-type Chain = 'sol' | 'rh'
+type Chain = 'sol' | 'rh' | 'ely'
 type Summary = {
   chain: Chain; unit: string; address: string | null; native: number | null; error: string | null; n_open: number; positions: number
   marked_at: string | null; price_usd: number | null; price_at: string | null; native_usd: number | null; positions_usd: number | null; total_usd: number | null
@@ -32,8 +32,8 @@ type Plan = {
 type ResultStatus = 'confirmed' | 'pending' | 'expired' | 'failed' | 'refused' | 'error'
 type Result = { status: ResultStatus; error?: string | null; tx?: string | null; tx_url?: string | null; amount?: number | null; to?: string | null; to_short?: string; unit?: string }
 type Circuit = {
-  id: number; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; drawdown_kill?: boolean
-  tripped: boolean; fail_count: number; entries_paused: boolean; halted: { book: string; reason: string | null }[]
+  id: number; chain?: string; network?: string; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; drawdown_kill?: boolean
+  tripped: boolean; fail_count: number; entries_paused: boolean; open_live?: number; can_liquidate?: boolean; halted: { book: string; reason: string | null }[]
   drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean
 }
 type SettingRow = { setting: string; value: string; meaning: string }
@@ -50,7 +50,7 @@ type LiveBook = {
   n_open: number | null; note?: string | null; series: [string, number][]
 }
 
-const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 2: 'kalshi' }
+const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 4: 'ely', 2: 'kalshi' }
 
 function fmtPct(frac: number): string {
   const s = (frac * 100).toFixed(1)
@@ -71,10 +71,15 @@ export default function Safety() {
   const settings = useTopic<Settings>('safety.settings')
   const live = useTopic<{ books: LiveBook[] }>('safety.live_books')
   const [open, setOpen] = useState<{ chain: WalletChain; id: string } | null>(null)
+  const [stopTarget, setStopTarget] = useState<Circuit | null>(null)
   return (
     <>
       <PageHead title="Safety & wallet" icon="bx-shield-quarter" chain={false} />
       <SafetyKpis wallets={wal.data} circuits={rails.data?.circuits} />
+      <Loaded state={rails} height={110}>
+        {(d) => <NetworkControls circuits={d.circuits} observer={d.observer} onStop={(c) => setStopTarget(c)} />}
+      </Loaded>
+      {stopTarget && <EmergencyStopDialog c={stopTarget} onClose={() => setStopTarget(null)} />}
       <SectionTitle>Wallets</SectionTitle>
       <Loaded state={wal} height={240}>
         {(d) => (
@@ -93,7 +98,7 @@ export default function Safety() {
           <section key={c.id} className="mt-4">
             <SectionTitle>{c.section}</SectionTitle>
             <div className="row g-4">
-              <div className="col-12 col-xl-8"><RailsCard c={c} observer={d.observer} /></div>
+              <div className="col-12 col-xl-8"><RailsCard c={c} observer={d.observer} onStop={() => setStopTarget(c)} /></div>
               <div className="col-12 col-xl-4"><DrawdownCard b={live.data?.books.find((b) => b.id === c.id)} c={c} observer={d.observer} loading={!live.data} /></div>
               <div className={c.id === 2 ? 'col-12 col-xl-7' : 'col-12'}><SettingsCard state={settings} k={SETTINGS_KEY[c.id]} /></div>
               {c.id === 2 && <div className="col-12 col-xl-5"><KalshiAccount /></div>}
@@ -417,10 +422,125 @@ function StateTile({ label, value, delta, icon, color, text, control }: {
 
 const OBSERVER_HELP = 'This console only observes (fly-trader ui --observe): change the rails from the console that hosts the workers.'
 
-function RailsCard({ c, observer }: { c: Circuit; observer: boolean }) {
-  const settle = c.id === 2 ? 'open positions still run to settlement' : 'open positions still exit on schedule'
+function NetworkControls({ circuits, observer, onStop }: { circuits: Circuit[]; observer: boolean; onStop: (c: Circuit) => void }) {
   return (
-    <Card title={c.title} icon="shield" className="h-100">
+    <Card title="Network trading controls" icon="bx-power-off" sub="emergency stop or re-enable trading per network immediately">
+      <div className="row g-3">
+        {circuits.map((c) => {
+          const name = c.network || c.section
+          const stopped = c.entries_paused
+          const autoBlocked = c.kill_switch || c.tripped
+          const openLive = c.open_live ?? 0
+          const statusColor = stopped || autoBlocked ? 'red' : 'green'
+          const statusText = stopped ? 'Stopped' : c.kill_switch ? 'Kill switch' : c.tripped ? 'Circuit tripped' : 'Active'
+          return (
+            <div key={c.id} className="col-12 col-md-6 col-xl-3">
+              <div className="p-3 h-100 d-flex flex-column justify-content-between gap-2"
+                style={{ borderRadius: 10, background: 'rgb(255 255 255 / 5%)', border: `1px solid ${stopped || autoBlocked ? 'rgba(255,77,109,0.45)' : 'rgba(255,255,255,0.12)'}` }}>
+                <div>
+                  <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+                    <span className="fw-semibold" style={{ fontSize: 14 }}>{name}</span>
+                    <Pill color={statusColor}>{statusText}</Pill>
+                  </div>
+                  <div className="small" style={{ color: 'var(--fly-muted)' }}>
+                    {openLive > 0 ? `${openLive} open live` : '0 open live'}
+                    {stopped ? ' · paused by operator' : autoBlocked ? ' · halted by rail' : ' · entries allowed'}
+                  </div>
+                </div>
+                <div className="mt-1">
+                  {stopped ? (
+                    <ActionButton label="Start trading" icon="play" name="safety.network_trading" body={{ circuit: c.id, active: true }}
+                      variant="primary" disabled={observer} help={observer ? OBSERVER_HELP : `Re-enable new entries on ${name}.`}
+                      confirm={{
+                        title: `Start trading on ${name}?`, confirmLabel: 'Start trading',
+                        body: (
+                          <>
+                            <p className="mb-1">New {c.scope} entries will be allowed again on the next minute.</p>
+                            {autoBlocked && <p className="mb-0 text-warning">Note: this network's {c.kill_switch ? 'kill switch' : 'circuit breaker'} is still tripped and must be cleared below before live orders go out.</p>}
+                          </>
+                        ),
+                      }} />
+                  ) : (
+                    <Tip text={observer ? OBSERVER_HELP : `Emergency stop new entries on ${name} immediately.`}>
+                      <button type="button" className="btn btn-sm btn-danger w-100" disabled={observer} onClick={() => onStop(c)}>
+                        <Icon name="stop" />Emergency stop
+                      </button>
+                    </Tip>
+                  )}
+                </div>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </Card>
+  )
+}
+
+function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }) {
+  const fb = useFeedback()
+  const [liquidate, setLiquidate] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const name = c.network || c.section
+  const openLive = c.open_live ?? 0
+  const canLiq = Boolean(c.can_liquidate) && openLive > 0
+  const settle = c.id === 2 ? 'open positions will still run to settlement' : 'open positions will still exit on schedule'
+
+  const submit = async () => {
+    setBusy(true)
+    try {
+      const r = await action('safety.network_trading', { circuit: c.id, active: false, liquidate: canLiq && liquidate })
+      fb.toast(r.message || `${name} stopped`, 'success')
+      onClose()
+    } catch (e) {
+      fb.toast((e as Error).message, 'error', 10000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal title={`Emergency stop ${name}?`} icon="stop" onClose={busy ? () => {} : onClose} foot={(
+      <>
+        <button type="button" className="btn btn-light" disabled={busy} onClick={onClose}>Cancel</button>
+        <button type="button" className="btn btn-danger" disabled={busy} onClick={submit}>
+          {busy ? <span className="spinner-border spinner-border-sm me-1" /> : <Icon name="stop" />}
+          {canLiq && liquidate ? `Stop & sell ${openLive} open` : `Stop ${name}`}
+        </button>
+      </>
+    )}>
+      <p>
+        Immediately pauses all new live and paper entries on <b>{name}</b>. Unless you choose immediate liquidation below, {settle}.
+      </p>
+      {canLiq && (
+        <div className="p-3" style={{ borderRadius: 8, background: 'rgba(255, 77, 109, 0.12)', border: '1px solid rgba(255, 77, 109, 0.35)' }}>
+          <label className="d-flex align-items-start gap-2 mb-0" style={{ cursor: 'pointer' }}>
+            <input type="checkbox" className="form-check-input mt-1" checked={liquidate} disabled={busy} onChange={(e) => setLiquidate(e.target.checked)} />
+            <span>
+              <b>Also sell all {openLive} open live position{openLive === 1 ? '' : 's'} right now</b>
+              <span className="d-block small" style={{ opacity: 0.85 }}>Sends immediate market exits through the live mirror (may take up to 90 s per position).</span>
+            </span>
+          </label>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onStop: () => void }) {
+  const settle = c.id === 2 ? 'open positions still run to settlement' : 'open positions still exit on schedule'
+  const name = c.network || c.section
+  const headerAction = c.entries_paused ? (
+    <ActionButton label="Start" icon="play" name="safety.network_trading" body={{ circuit: c.id, active: true }} variant="primary" disabled={observer}
+      help={observer ? OBSERVER_HELP : `Re-enable trading on ${name}.`}
+      confirm={{ title: `Start trading on ${name}?`, confirmLabel: 'Start trading', body: <p className="mb-0">New {c.scope} entries will be allowed again on the next minute.</p> }} />
+  ) : (
+    <Tip text={observer ? OBSERVER_HELP : `Emergency stop trading on ${name}.`}>
+      <button type="button" className="btn btn-sm btn-danger" disabled={observer} onClick={onStop}><Icon name="stop" />Stop</button>
+    </Tip>
+  )
+  return (
+    <Card title={c.title} icon="shield" actions={headerAction} className="h-100">
       <div className="row g-3">
         <div className="col-12 col-md-4">
           <StateTile label="Kill switch" value={c.kill_switch ? 'Tripped' : c.drawdown_ignored ? 'Ignored' : 'Armed'}

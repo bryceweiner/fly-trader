@@ -8,7 +8,7 @@ from ..hub import topic
 from ..state import kalshi_enabled, labels
 
 N_EVENTS, N_CIRCUIT, N_FILLS = 50, 30, 30
-CIRCUIT = {1: "Solana", 2: "Kalshi", 3: "Robinhood Chain"}
+CIRCUIT = {1: "Solana", 2: "Kalshi", 3: "Robinhood Chain", 4: "Elysium"}
 
 
 def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
@@ -47,6 +47,8 @@ def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
         return "error", f"Unknown live fill ({d.get('side') or '?'} {d.get('mint') or '?'}): live trading paused until checked"
     if kind == "rh_reconcile":
         return "warning", "Robinhood Chain books reconciled against the chain"
+    if kind == "ely_reconcile":
+        return "warning", "Elysium books reconciled against the chain"
     return "info", f"{c}: {kind.replace('_', ' ')}"
 
 

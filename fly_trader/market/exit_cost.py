@@ -47,16 +47,29 @@ PONS_LABEL = "Pons v4"          # a graduated Pons launch on Robinhood Chain (fl
 # sold back the same way, so one more pool's fee (RH_HOP_FEE) and a multi-hop route's gas (RH_TX_FEE_MULTIHOP_ETH) per side.
 # Features and labels never use it: their cost model stays the one Pons swap.
 PONS_MULTIHOP_LABEL = "Pons v4 via base"
+MONTRA_LABEL = "Montra v4"      # a graduated Montra launch or plain v4 pool on Elysium (fly_trader/markets.ELY): amounts in HYPE
+MONTRA_MULTIHOP_LABEL = "Montra v4 via base"
 
 
 def is_pons(program_label: str | None) -> bool:
     return program_label in (PONS_LABEL, PONS_MULTIHOP_LABEL)
 
 
+def is_montra(program_label: str | None) -> bool:
+    return program_label in (MONTRA_LABEL, MONTRA_MULTIHOP_LABEL)
+
+
+def is_evm_v4(program_label: str | None) -> bool:
+    return is_pons(program_label) or is_montra(program_label)
+
+
 def cost_label(program_label: str | None, quote_class: str | None) -> str | None:
-    """The label a swap of a coin quoted in ``quote_class`` (rh_meta.quote_class; None: unknown or Solana) is priced
-    under: a Pons coin quoted in another asset than ETH swaps through its base."""
-    return PONS_MULTIHOP_LABEL if is_pons(program_label) and quote_class not in (None, "eth") else program_label
+    """The label a swap of a coin quoted in ``quote_class`` is priced under: non-native quotes swap through their base."""
+    if is_pons(program_label) and quote_class not in (None, "eth"):
+        return PONS_MULTIHOP_LABEL
+    if is_montra(program_label) and quote_class not in (None, "hype"):
+        return MONTRA_MULTIHOP_LABEL
+    return program_label
 
 
 def impact_fraction(value_sol: float, res_quote_sol: float | None, program_label: str | None = None) -> float:
@@ -69,13 +82,26 @@ def impact_fraction(value_sol: float, res_quote_sol: float | None, program_label
     return value_sol / (value_sol + res_quote_sol)
 
 
-def fee_fraction(value_sol: float, mcap_sol: float | None, pool_fee: float | None = None, program_label: str | None = None) -> float:
-    """Fees of one swap of ``value_sol`` as a fraction of it: pool fee + Jupiter's platform fee + the network fee.
-    A Pons pool (Robinhood Chain, amounts in ETH): the hook's fee + tax (``pool_fee``, measured per minute; else
-    ``RH_HOOK_FEE``) + the gas of one swap (``RH_TX_FEE_ETH``); KyberSwap charges nothing (rh/kyber.check_build). Under
-    ``PONS_MULTIHOP_LABEL`` also the base pool's fee (``RH_HOP_FEE``), and a multi-hop route's gas instead."""
+def _ely_hop_fee(quote_class: str | None) -> float:
+    if quote_class in (None, "hype"):
+        return 0.0
+    if quote_class == "stable":
+        return float(config.ELY_HOP_FEE_STABLE)
+    if quote_class == "montra":
+        return float(config.ELY_HOP_FEE_MONTRA)
+    return float(config.ELY_HOP_FEE)
+
+
+def fee_fraction(value_sol: float, mcap_sol: float | None, pool_fee: float | None = None, program_label: str | None = None,
+                 *, market=None, quote_class: str | None = None) -> float:
+    """Fees of one swap of ``value_sol`` as a fraction of it: pool/hook fee + aggregator/hop fee + network gas."""
     if value_sol <= 0:
         return 0.0
+    if is_montra(program_label) or (market is not None and market.chain == "ely"):
+        hf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee > 0 else config.ELY_HOOK_FEE
+        if program_label == MONTRA_MULTIHOP_LABEL or (quote_class not in (None, "hype")):
+            return hf + _ely_hop_fee(quote_class) + config.ELY_TX_FEE_MULTIHOP_HYPE / value_sol
+        return hf + config.ELY_TX_FEE_HYPE / value_sol
     if is_pons(program_label):
         hf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee > 0 else config.RH_HOOK_FEE
         if program_label == PONS_MULTIHOP_LABEL:
@@ -86,11 +112,12 @@ def fee_fraction(value_sol: float, mcap_sol: float | None, pool_fee: float | Non
 
 
 def exit_cost_fraction(value_sol: float, res_quote_sol: float | None, mcap_sol: float | None, program_label: str | None = None,
-                       pool_fee: float | None = None) -> float:
+                       pool_fee: float | None = None, *, market=None, quote_class: str | None = None) -> float:
     """Everything a swap of ``value_sol`` loses, as a fraction of it: fees plus price impact."""
     if value_sol <= 0:
         return 0.0
-    return min(1.0, fee_fraction(value_sol, mcap_sol, pool_fee, program_label) + impact_fraction(value_sol, res_quote_sol, program_label))
+    return min(1.0, fee_fraction(value_sol, mcap_sol, pool_fee, program_label, market=market, quote_class=quote_class)
+               + impact_fraction(value_sol, res_quote_sol, program_label))
 
 
 def label_size(res_quote_sol, market=None) -> float:
@@ -102,32 +129,31 @@ def label_size(res_quote_sol, market=None) -> float:
     return ls if r is None else float(min(ls, config.MAX_POOL_SHARE * r))
 
 
-def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=None, multihop=False):
-    """``exit_cost_0p1`` (priced for a fixed 0.1 SOL in market/features.py) repriced for the size the book actually
-    trades, as a fraction of one side.
-
-    Impact is ``value/(value+reserves)``, so the stored feature understates a real exit. The fee part (pool, platform,
-    network) is recovered from the stored value and only impact recomputed, so a feature part never has to be rebuilt.
-    ``size_sol`` defaults to ``LABEL_SIZE_SOL`` and is capped by ``MAX_POOL_SHARE`` of the pool (``label_size``), which
-    is also the largest buy agent/sizing.py makes. ``market`` (fly_trader/markets.RH): the stored value was priced at
-    0.1 SOL's worth of ETH (0.1·K) with one swap's gas ``RH_TX_FEE_ETH``, and the label size is ``RH_LABEL_SIZE_ETH``.
-    ``multihop`` (bool or bool array, RH only): adds the base-hop fee ``RH_HOP_FEE`` and multi-hop gas delta
-    ``(RH_TX_FEE_MULTIHOP_ETH - RH_TX_FEE_ETH) / sz`` so training labels match the paper/live route cost.
-    Unknown liquidity costs 1.0: a position that cannot be exited. Takes scalars or arrays."""
+def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=None, multihop=False, hop_fee=None):
+    """``exit_cost_0p1`` (priced for a fixed 0.1 SOL-equiv in market/features.py) repriced for the size the book actually
+    trades, as a fraction of one side. Supports Solana (``market=None``), Robinhood Chain (``markets.RH``), and Elysium
+    (``markets.ELY``, with per-quote-class ``hop_fee``)."""
     ec = np.clip(np.asarray(ec_0p1, dtype=float), 0.0, 1.0)
     r = np.asarray(res_quote_sol, dtype=float)
     ok = np.isfinite(r) & (r > 0)
-    rh = market is not None and market.chain == "rh"
-    want = size_sol if size_sol is not None else (market.label_size() if rh else config.LABEL_SIZE_SOL)
+    chain = market.chain if market is not None else "sol"
+    evm = chain != "sol"
+    want = size_sol if size_sol is not None else (market.label_size() if evm else config.LABEL_SIZE_SOL)
     sz = np.maximum(np.minimum(want, config.MAX_POOL_SHARE * np.where(ok, r, 0.0)), 1e-9)
-    tx = config.RH_TX_FEE_ETH if rh else TX_FEE_LAMPORTS / config.LAMPORTS_PER_SOL
-    ref = 0.1 * market.k() if rh else 0.1                                     # the size the stored feature was priced at
-    fees01 = np.clip(ec - np.where(ok, ref / (ref + r), 1.0), 0.0, 1.0)      # the stored value minus its own impact term
-    fees = np.clip(fees01 - tx / ref + tx / sz, 0.0, 1.0)                    # the network fee is per trade, not per unit
-    if rh:
+    if chain == "ely":
+        tx, tx_mh, def_hop = config.ELY_TX_FEE_HYPE, config.ELY_TX_FEE_MULTIHOP_HYPE, config.ELY_HOP_FEE
+    elif chain == "rh":
+        tx, tx_mh, def_hop = config.RH_TX_FEE_ETH, config.RH_TX_FEE_MULTIHOP_ETH, config.RH_HOP_FEE
+    else:
+        tx, tx_mh, def_hop = TX_FEE_LAMPORTS / config.LAMPORTS_PER_SOL, 0.0, 0.0
+    ref = 0.1 * market.k() if evm else 0.1
+    fees01 = np.clip(ec - np.where(ok, ref / (ref + r), 1.0), 0.0, 1.0)
+    fees = np.clip(fees01 - tx / ref + tx / sz, 0.0, 1.0)
+    if evm:
         mh = np.asarray(multihop, dtype=bool)
         if mh.any():
-            extra = config.RH_HOP_FEE + (config.RH_TX_FEE_MULTIHOP_ETH - config.RH_TX_FEE_ETH) / sz
+            hf = np.asarray(hop_fee, dtype=float) if hop_fee is not None else def_hop
+            extra = hf + (tx_mh - tx) / sz
             fees = np.clip(fees + np.where(mh, extra, 0.0), 0.0, 1.0)
     out = np.where(ok, np.clip(fees + np.where(ok, sz / (sz + r), 1.0), 0.0, 1.0), 1.0)
     return float(out) if np.ndim(ec_0p1) == 0 else out

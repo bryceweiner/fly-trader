@@ -33,11 +33,11 @@ from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
 
-PRESERVED_BOOKS = ("live", "paper_selector", "paper_fly", "live_rh", "paper_rh_selector", "paper_rh_fly", "paper_rising", "paper_kalshi_taker", "paper_kalshi_maker", "live_kalshi_taker", "live_kalshi_maker")
-RACE_RUN_KINDS = ("selector", "fly", "kalshi_fly", "selector_rh", "fly_rh", "rising")
+PRESERVED_BOOKS = ("live", "paper_selector", "paper_fly", "live_rh", "paper_rh_selector", "paper_rh_fly", "live_ely", "paper_ely_selector", "paper_ely_fly", "paper_rising", "paper_kalshi_taker", "paper_kalshi_maker", "live_kalshi_taker", "live_kalshi_maker")
+RACE_RUN_KINDS = ("selector", "fly", "kalshi_fly", "selector_rh", "fly_rh", "selector_ely", "fly_ely", "rising")
 MODEL_KINDS = ("selector", "fly_selector", "fly_plastic", "kalshi_selector", "kalshi_fly_selector", "kalshi_fly_plastic")
 FLY_BOOK, FLY_RUN_KIND = "paper_fly", "fly"
-FLY_BOOKS, FLY_RUN_KINDS = ("paper_fly", "paper_rh_fly"), ("fly", "fly_rh")     # one brain: both chains' fly books reset together
+FLY_BOOKS, FLY_RUN_KINDS = ("paper_fly", "paper_rh_fly", "paper_ely_fly"), ("fly", "fly_rh", "fly_ely")
 FLY_TABLES = ["fly_scored", "fly_calibrations", "fly_updates", "fly_rollbacks"]
 BOOK_TABLES = ["positions", "orders", "fills"]
 TRAINING_EVENTS = {"selector": "(source = 'selector' AND (message LIKE 'walk-forward%' OR message LIKE 'selector saved%'))",   # per regimen: a fly
@@ -56,9 +56,9 @@ _KEPT_DECISIONS = (f"SELECT decision_id FROM orders WHERE book IN {_BOOKS} AND d
                    f"UNION SELECT entry_decision_id FROM positions WHERE book IN {_BOOKS} AND entry_decision_id IS NOT NULL "
                    f"UNION SELECT exit_decision_id FROM positions WHERE book IN {_BOOKS} AND exit_decision_id IS NOT NULL "
                    f"UNION SELECT id FROM decisions WHERE run_id IN ({_RACE_RUNS})")
-_LIVE_DECISIONS = ("SELECT decision_id FROM orders WHERE book IN ('live', 'live_rh') AND decision_id IS NOT NULL "
-                   "UNION SELECT entry_decision_id FROM positions WHERE book IN ('live', 'live_rh') AND entry_decision_id IS NOT NULL "
-                   "UNION SELECT exit_decision_id FROM positions WHERE book IN ('live', 'live_rh') AND exit_decision_id IS NOT NULL")
+_LIVE_DECISIONS = ("SELECT decision_id FROM orders WHERE book IN ('live', 'live_rh', 'live_ely') AND decision_id IS NOT NULL "
+                   "UNION SELECT entry_decision_id FROM positions WHERE book IN ('live', 'live_rh', 'live_ely') AND entry_decision_id IS NOT NULL "
+                   "UNION SELECT exit_decision_id FROM positions WHERE book IN ('live', 'live_rh', 'live_ely') AND exit_decision_id IS NOT NULL")
 
 
 def _archive(conn, table: str, where: str, out_dir: Path) -> int:
@@ -84,7 +84,7 @@ def _wipe(conn, plan: list[tuple[str, str]], out_dir: Path | None) -> dict[str, 
     return counts
 
 
-PAPER_RACE_BOOKS = {"sol": ("paper_selector", "paper_fly"), "rh": ("paper_rh_selector", "paper_rh_fly")}
+PAPER_RACE_BOOKS = {"sol": ("paper_selector", "paper_fly"), "rh": ("paper_rh_selector", "paper_rh_fly"), "ely": ("paper_ely_selector", "paper_ely_fly")}
 
 
 def reset_paper_books(chains=("sol", "rh"), reason: str = "live funds arrived", archive: bool = True) -> dict:
@@ -206,11 +206,17 @@ def reset_fly(reason: str = "operator", archive: bool = True) -> dict:
     return {"archived_to": str(out_dir) if archive else None, "rows": counts}
 
 
-def reset_training_stats(regimen: str, reason: str = "training start", archive: bool = True) -> dict:
+def reset_training_stats(regimen: str, reason: str = "training start", archive: bool = True, chain: str | None = None) -> dict:
     """Clear the previous runs' statistics of this training ``regimen`` (selector walk-forward, fly comparisons; the console's training status) so a new run's numbers are never shown next to an old run's.
+    When ``chain`` is given, only that chain's events are cleared so per-chain training runs never wipe another chain's stats.
     Other regimens' results and all trained models (brain_snapshots) are kept."""
     where = TRAINING_EVENTS[regimen]
-    out_dir = config.PG_ARCHIVE_DIR / f"training_{regimen}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    if chain is not None:
+        from .. import markets
+        c = markets.for_chain(chain).chain
+        where = f"({where}) AND " + ("COALESCE(detail->>'chain', 'sol') = 'sol'" if c == "sol" else f"detail->>'chain' = '{c}'")
+    suffix = f"{regimen}_{chain}" if chain else regimen
+    out_dir = config.PG_ARCHIVE_DIR / f"training_{suffix}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     with transaction() as conn:
         n = 0
         if archive:

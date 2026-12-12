@@ -61,13 +61,18 @@ def test_archive_and_live_wallet_columns_match(world):
     assert set(arch) == set(live) and len(arch) == 2
     for ts in arch:
         a, l = arch[ts], live[ts]
-        for c in ("n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol", "n_traders", "buy_sol", "sell_sol"):
+        for c in ("n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol", "n_traders", "buy_sol", "sell_sol",
+                  "buy_sq_sol", "sell_sq_sol", "whale_buy_sol", "whale_sell_sol"):
             assert float(a[c]) == pytest.approx(float(l[c])), (ts, c)
         assert [pytest.approx(v) for v in a["skill_buy"]] == [float(v) for v in l["skill_buy"]], ts
+        assert [pytest.approx(v) for v in a["skill_sell"]] == [float(v) for v in l["skill_sell"]], ts
     m0 = arch[T0]
     assert m0["n_buyers"] == 3 and m0["wash_sol"] == pytest.approx(1.4) and m0["wash_buy_sol"] == pytest.approx(1.0)
     assert m0["top_sell_sol"] == pytest.approx(3.0) and m0["insider_sell_sol"] == pytest.approx(3.0)
+    assert m0["buy_sq_sol"] == pytest.approx(1.0**2 + 2.0**2 + 0.7**2) and m0["sell_sq_sol"] == pytest.approx(0.4**2 + 3.0**2 + 0.5**2)
+    assert m0["whale_buy_sol"] == pytest.approx(2.0) and m0["whale_sell_sol"] == pytest.approx(3.0)
     assert m0["skill_buy"][9] == pytest.approx(1.0) and m0["skill_buy"][3] == pytest.approx(2.0) and m0["skill_buy"][10] == pytest.approx(0.7)
+    assert m0["skill_sell"][9] == pytest.approx(0.4) and m0["skill_sell"][10] == pytest.approx(3.5)
 
 
 def test_flow_window_derivations():

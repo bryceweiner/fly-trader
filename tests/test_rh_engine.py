@@ -156,9 +156,9 @@ def test_handover_is_per_chain(db_conn):
         conn.execute("DELETE FROM ui_settings WHERE key = 'handover_rh'")
 
 
-def test_admission_per_chain_and_the_rh_fly_shares_the_solana_brain(db_conn, monkeypatch):
+def test_admission_per_chain_gives_each_chain_its_own_fly(db_conn, monkeypatch):
     from types import SimpleNamespace
-    monkeypatch.setattr(config, "RH_ENABLED", True)
+    monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "ELY_ENABLED", False)
     calls = []
     def try_start(live, chain="sol", brain=None):
         calls.append((chain, brain.name if brain else None))
@@ -170,7 +170,7 @@ def test_admission_per_chain_and_the_rh_fly_shares_the_solana_brain(db_conn, mon
         conn.execute("DELETE FROM ui_settings WHERE key = 'handover_rh'")
         handover.record(conn, {"why": "test"}, "rh")
     new = me.admit_books(me.MinuteEngine(), live=False)
-    assert calls == [("sol", None), ("rh", "fly")]
+    assert calls == [("sol", None), ("rh", None)]                                                  # permanent rule: independent FlyNet per chain
     names = [b.name for b in new]
     assert "fly" in names and "fly_rh" in names and "selector_rh" in names and "selector" in names   # the fly leads RH: its selector still races
     with transaction() as conn:

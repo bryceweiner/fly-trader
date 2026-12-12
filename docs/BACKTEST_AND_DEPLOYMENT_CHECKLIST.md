@@ -48,27 +48,30 @@ Before triggering any full corpus rebuild (`build-mature` / `rh-build-corpus`):
 
 ---
 
-## 3. Memecoin Offline Backtest (Solana + Robinhood Chain)
+## 3. Memecoin Offline Backtest (Independent Per Chain: Solana, Robinhood Chain, and Any Future Chain)
 
-Run on an isolated real historical slice (e.g. 90–120 days of `data/corpus/features_mature` + `data/corpus/rh/features_mature`):
+Run **separately per chain** (`decisions.build(..., chain=c)`) on isolated real historical slices (`data/corpus/features_mature` for `sol`, `data/corpus/rh/features_mature` for `rh`, and each future chain's corpus). **Never pool chains into one selector or `FlyNet` (§5.0 of `ML_AGENT_GUARDRAILS.md`).**
 
 1. **Data & unit sanity:**
-   - Confirm RH unit-bearing columns (`logvol_15m`, `log_liquidity_sol`, `dev_sol`, `vol_divergence`) are on SOL-equivalent scale while Solana rows are unchanged.
+   - Confirm each chain's `DecisionSet` contains **only** rows from that chain (`set(ds.chains()) == {c}`).
+   - Confirm RH unit-bearing columns (`logvol_15m`, `log_liquidity_sol`, `dev_sol`, `vol_divergence`) are on SOL-equivalent scale while Solana rows are unchanged (`tests/test_solana_identity.py`).
    - Confirm RH non-ETH-quoted rows (`qc_stable` / `qc_btc` / `qc_stock`) carry higher exit costs than ETH-quoted rows of equal pool depth.
-2. **Selector stack (`strategies.fit_stack` + `blind` holdout):**
-   - Confirm Step 3 book selection runs inside `sel` only (never touches `ev`).
-   - Record separate per-chain holdout results (`score_holdout_by_chain`) for `sol` and `rh`: trade count `n`, clipped mean, clipped total, win rate, PF, random baseline, and `deployable` flag.
-   - Verify `versus_deployed` performs a blind-vs-blind comparison where possible.
-3. **Autonomous `FlyNet` bootstrap (`FLY_SCORE="own"`, `FLY_TEACHER_GATE=False`):**
-   - Train with real FAFB783 connectome (`K_STEPS = 6`, degree-normalized `s_km`).
+2. **Per-chain selector stack (`strategies.fit_stack` + `blind` holdout):**
+   - Confirm Step 3 book selection runs inside `sel` only (never touches `ev`), and Step 4b (`clean_gate`) runs only on chains where `markets.for_chain(c).has("clean_gate")`.
+   - Record each chain's own holdout results (`score_holdout_by_chain`) independently: trade count `n`, clipped mean, clipped total, win rate, PF, random baseline, and `deployable` flag.
+   - Verify `versus_deployed` performs a blind-vs-blind comparison against that chain's incumbent where possible.
+   - Verify cross-chain refusal: `selector.is_current(sol_meta, chain="rh")` and `selector.chain_verdict(sol_meta, "rh", pinned=True)` return `False`.
+3. **Per-chain autonomous `FlyNet` bootstrap (`FLY_SCORE="own"`, `FLY_TEACHER_GATE=False`):**
+   - Confirm `fly_selector.deployed_teacher(..., chain=c)` loads strictly chain `c`'s own deployed selector.
+   - Train with real FAFB783 connectome (`K_STEPS = 6`, degree-normalized `s_km`) on chain `c`'s rows only.
    - Verify chronological purged validation MSE decreases cleanly across epochs.
    - Verify `diagnose` and `gate_check` pass across **all strategies** (`min(mbon_share) >= 0.10`, `max(mbon_saturated) <= 0.20`, `0.6 <= slope <= 1.4` on every head).
    - Verify `fly.plastic_init` is populated and finite.
-   - Run `oos_report(ds, blind, fly, holdout_days)` and compare **autonomous fly vs blind selector vs random** per chain.
-4. **Plasticity replay (`fly_replay.run(..., save_verdict=False)`):**
-   - Verify `alpha = 0` (frozen) is included in candidate selection.
-   - Record frozen vs plastic evaluation mean, random baseline, `edge_p`, `plastic_beats_frozen`, and per-chain verdicts (`chains["sol"]`, `chains["rh"]`).
-   - Confirm `gate()` blocks any plastic config that fails to beat frozen.
+   - Run `oos_report(ds, blind, fly, holdout_days)` and compare **autonomous fly vs blind selector vs random** on chain `c`.
+4. **Per-chain plasticity replay (`fly_replay.run(..., chain=c, save_verdict=False)`):**
+   - Verify `alpha = 0` (frozen) is included in candidate selection and verdicts persist to `markets.for_chain(c).replay_key`.
+   - Record frozen vs plastic evaluation mean, random baseline, `edge_p`, `plastic_beats_frozen`, and chain `c`'s verdict.
+   - Confirm `gate()` blocks any plastic config that fails to beat frozen, falling back cleanly to `alpha = 0` when frozen passes.
 
 ---
 
@@ -92,8 +95,12 @@ Run on an isolated real historical slice of `data/kalshi/features`:
 
 ---
 
-## 5. Pre-Commit & Release Sign-Off
+## 5. Pre-Commit, Cutover & Release Sign-Off
 
-1. `git status` shows only intended tracked changes (no untracked scratch files, no stray checkpoints).
+1. **Zero second-order cutover regressions (mandatory before any restart or version bump):**
+   - Audit `ui_settings` (`pinned_selector_snapshot*`, `fly_replay*`, `handover*`, `autostart`) and `circuit_state` (`entries_paused`, `kill_switch`) so stale pins or flags do not block newly qualified models or alter live risk unintentionally.
+   - Verify funded live wallets and any open live positions remain visible and actionable (`Sell Now`, live wealth marks, `live_first` timed exits) throughout model/version transitions even while a chain's fly is `not trading`.
+   - Never start long-lived live daemons (`fly-trader ui`, streams, runners) inheriting ephemeral sandbox proxy/SSL env vars; verify live stream + RPC health immediately after restart.
+2. `git status` shows only intended tracked changes (no untracked scratch files, no stray checkpoints).
 2. All commits are signed via SecretAgent (`git log --show-signature`).
 3. Verify `CLAUDE.md` ("Live money first") and `docs/ML_AGENT_GUARDRAILS.md` remain accurate after any architectural change.

@@ -4,12 +4,13 @@ import { createContext, useCallback, useContext, useMemo, type ReactNode } from 
 import { useSearchParams } from 'react-router'
 import { useStored, useTopic } from './lib/hooks'
 
-export type Market = { chain: 'sol' | 'rh'; name: string; unit: string; selector_book: string; fly_book: string; live_book: string; books: string[]; capital: number }
+export type Market = { chain: 'sol' | 'rh' | 'ely'; name: string; unit: string; selector_book: string; fly_book: string; live_book: string; books: string[]; capital: number }
 export type Meta = {
   pid: number
   hosts_workers: boolean
   kalshi: boolean
   rh: boolean
+  ely?: boolean
   markets: Market[]
   kalshi_books: Record<string, string>
   version: string
@@ -17,10 +18,10 @@ export type Meta = {
 }
 
 /** What this console runs: its code (read when it started) and each chain's selector and fly (the `meta` topic). */
-export type ModelVersion = { id: number; sha: string | null; file: string | null }
+export type ModelVersion = { id: number; sha: string | null; file: string | null; version?: string | null }
 export type Versions = {
   code: { label: string; commit: string | null; release: number | null; changed: boolean; source: string; detail: string }
-  models: { chain: 'sol' | 'rh'; selector: ModelVersion | null; fly: ModelVersion | null }[]
+  models: { chain: 'sol' | 'rh' | 'ely'; selector: ModelVersion | null; fly: ModelVersion | null }[]
 }
 
 /** What the inspector opens: a memecoin token on a chain, or a Kalshi market ticker. */

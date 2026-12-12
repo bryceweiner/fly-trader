@@ -24,7 +24,7 @@ def assert_signing_allowed() -> None:
     if cluster != "mainnet-beta":
         raise SigningRefused(f"refusing to sign on cluster {cluster!r}: only mainnet-beta is allowed")
     if not config.LIVE_ENABLED:
-        raise SigningRefused("refusing to sign: LIVE_ENABLED is not set (default-deny)")
+        raise SigningRefused("refusing to sign: LIVE_ENABLED=0 (disabled by operator)")
     missing = config.live_prerequisites_missing()
     if missing:
         raise SigningRefused("refusing to sign: live prerequisites missing: " + ", ".join(missing))

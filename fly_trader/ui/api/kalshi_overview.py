@@ -76,7 +76,7 @@ def summary(params: dict) -> dict:
                      "n_open": int(w.get("n_open") or 0), "drawdown": _f(w.get("drawdown")), "pnl": float(c.get("pnl") or 0) / 100.0, "settled": int(c.get("n") or 0),
                      "wins": int(c.get("wins") or 0), "spark": spark})
     fly = k["fly"]; live = None
-    if k["live_money"] or config.KALSHI_LIVE_ENABLED:
+    if k["live_money"] or (config.KALSHI_LIVE_ENABLED and not k["prerequisites_missing"]):
         lv = fly.get("live") or {}; g = lv.get("gap") or {}
         live = {"stage": lv.get("stage"), "wealth": _f(lv.get("wealth")), "cash": _f(lv.get("cash")), "wealth_taker": _f(lv.get("wealth_taker")),
                 "wealth_maker": _f(lv.get("wealth_maker")), "error": lv.get("error"),

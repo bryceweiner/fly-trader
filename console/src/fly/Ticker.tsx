@@ -9,13 +9,13 @@ import { useNow, useStored, useTopic } from '../lib/hooks'
 import { ago, hm } from '../lib/format'
 
 export type TickerItem = {
-  id: string; ts: string; chain: 'sol' | 'rh' | 'kalshi'; book: string | null; kind: string; action: string; side: string | null
+  id: string; ts: string; chain: 'sol' | 'rh' | 'ely' | 'kalshi'; book: string | null; kind: string; action: string; side: string | null
   mint: string | null; ticker: string | null; token: string; size: number | null; unit: string; price: number | null; live: boolean
   strategy: string | null; detail: string; text: string; signature?: string | null
 }
 type TickerData = { items: TickerItem[]; kalshi: boolean; chains: string[] }
 
-const CHAIN_NAME: Record<string, string> = { sol: 'Solana', rh: 'RH', kalshi: 'Kalshi' }
+const CHAIN_NAME: Record<string, string> = { sol: 'Solana', rh: 'RH', ely: 'Elysium', kalshi: 'Kalshi' }
 const MAX_TOASTS = 4
 
 export function targetOf(it: { chain: string; mint?: string | null; ticker?: string | null }): InspectTarget | null {

@@ -179,7 +179,7 @@ def _cmd_train_selector(args):
     from .logging_setup import setup
     from .train import selector
     setup("train")
-    selector.main(days=args.days)
+    selector.main(days=args.days, chain=getattr(args, "chain", None))
 
 
 def _use_device(args) -> None:
@@ -194,21 +194,22 @@ def _cmd_train_fly_selector(args):
     from .logging_setup import setup
     from .train import fly_selector
     setup("train"); _use_device(args)
-    fly_selector.main(days=args.days, epochs=args.epochs)
+    fly_selector.main(days=args.days, epochs=args.epochs, chain=getattr(args, "chain", None))
 
 
 def _cmd_fly_replay(args):
     from .logging_setup import setup
     from .train import fly_replay
     setup("train"); _use_device(args)
-    out = fly_replay.main(days=args.days, start_day=args.start_day if args.start_day is not None else fly_replay.DEFAULT_START,
-                          only_chains=tuple(args.chains.split(",")) if args.chains else None)
-    print(json.dumps({k: out.get(k) for k in ("S", "passed", "reason", "alpha", "half_life_days", "evaluation", "random", "frozen", "plastic_beats_frozen")}, indent=1, default=str))
+    out = fly_replay.main(days=args.days, start_day=args.start_day,
+                          only_chains=tuple(args.chains.split(",")) if args.chains else None,
+                          chain=getattr(args, "chain", None))
+    print(json.dumps({k: out.get(k) for k in ("chain", "S", "passed", "reason", "alpha", "half_life_days", "evaluation", "random", "frozen", "plastic_beats_frozen", "chains")}, indent=1, default=str))
 
 
 def _cmd_selector_eval(args):
-    import runpy
-    runpy.run_module("fly_trader.train.selector_eval", run_name="__main__")
+    from .train import selector_eval
+    selector_eval.main(chain=getattr(args, "chain", "sol") or "sol")
 
 
 def _cmd_build_mature(args):
@@ -337,6 +338,63 @@ def _cmd_rh_smoke(args):
     print(json.dumps(smoke.run(args.size, args.cap), indent=1, default=str))
 
 
+def _cmd_ely_stream(args):
+    from . import ely
+    ely.run_stream()
+
+
+def _cmd_ely_status(args):
+    from . import ely
+    print(json.dumps(ely.stream_status(), indent=1, default=str))
+
+
+def _cmd_ely_build_corpus(args):
+    from .logging_setup import setup
+    from . import ely
+    setup("ely_corpus")
+    print(f"ely corpus: {ely.build_corpus_locked(max_days=args.days)}")
+
+
+def _cmd_ely_v4_backfill(args):
+    from . import ely
+    out = ely.v4_backfill(keys=not args.no_keys, history=not args.no_history)
+    print(f"ely v4 backfill: {out.get('keys', 0)} pool keys imported; history of {out.get('pools', 0)} live pools in {out.get('steps', 0)} steps; "
+          f"{out.get('outcomes', 0)} first-hour outcomes")
+
+
+def _cmd_ely_v4_facts(args):
+    from .logging_setup import setup
+    from . import ely
+    setup("ely_v4_facts")
+    print(f"ely v4 facts: {ely.v4_facts_locked(limit=args.limit)}")
+
+
+def _cmd_ely_wallet(args):
+    from . import config, ely
+    from .evm import rpc, smoke
+    if args.action == "new":
+        print(f"Elysium bot wallet {smoke.new_key(ely.ELY_SPEC)} written to .env (ELY_BOT_PRIVATE_KEY, ELY_BOT_ADDRESS). Fund it with HYPE on Elysium.")
+    else:
+        addr = (config.ELY_BOT_ADDRESS or "").lower()
+        print(json.dumps({"address": addr or None, "hype": rpc.EvmChainRpc(ely.ELY_SPEC).get_balance(addr) / 1e18 if addr else None,
+                          "live_prerequisites_missing": config.ely_live_prerequisites_missing()}, indent=1))
+
+
+def _cmd_ely_swap_smoke(args):
+    if not args.yes:
+        raise SystemExit("ely-swap-smoke sends real Elysium transactions: pass --yes")
+    from . import ely
+    from .evm import smoke
+    print(json.dumps(smoke.run(ely.ELY_SPEC, args.size, args.cap), indent=1, default=str))
+
+
+def _cmd_ely_withdraw(args):
+    if not args.yes:
+        raise SystemExit("ely-withdraw sends real HYPE on Elysium: pass --yes")
+    from . import ely
+    print(json.dumps(ely.withdraw_hype(args.amount, args.to), indent=1, default=str))
+
+
 def _cmd_kalshi_status(args):
     from .kalshi import client
     print(json.dumps(client.status(), indent=1, default=str))
@@ -376,10 +434,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm = sub.add_parser("build-mature", help="one corpus build round (the console's replay worker runs it as a child process)")
     p_bm.add_argument("--meta", action="store_true", help="rebuild corpus_meta first (the replay worker's round)")
     p_bm.set_defaults(fn=_cmd_build_mature)
+    from . import markets
+    chain_choices = list(markets.MARKETS)
     p_mp = sub.add_parser("matched-pair", help="train a selector and a fly on exactly the same pinned corpus into a scratch folder and score both on the "
                                                "holdout (no registry rows; run apart from the console, under nice)")
     p_mp.add_argument("out", help="the scratch folder (a rerun resumes it)")
     p_mp.add_argument("--last-day", required=True, help="the corpus's last day, pinned (YYYY-MM-DD)")
+    p_mp.add_argument("--chain", choices=chain_choices, default="sol", help="chain to train on (default: sol; chains are never pooled)")
     p_mp.add_argument("--epochs", type=int, default=None, help="each fly's epoch cap (default fly_selector.EPOCHS; early stopping decides below it)")
     p_mp.add_argument("--match-days", type=int, default=None, help="match the fly's lines on its last N training days only (default: all of them)")
     p_mp.add_argument("--replay", action="store_true", help="also replay the blind fly's learning over the holdout days")
@@ -397,20 +458,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--limit", type=int, default=20)
     p_vf.set_defaults(fn=_cmd_rh_v4_facts)
     sub.add_parser("refetch-archive", help="download older archive hours again to keep every venue's SOL legs (run apart from the console, under nice)").set_defaults(fn=_cmd_refetch_archive)
-    sub.add_parser("selector-eval").set_defaults(fn=_cmd_selector_eval)
+    se_ = sub.add_parser("selector-eval"); se_.add_argument("--chain", choices=chain_choices, default="sol"); se_.set_defaults(fn=_cmd_selector_eval)
     ts_ = sub.add_parser("train-selector"); ts_.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)")
+    ts_.add_argument("--chain", choices=chain_choices, default=None, help="train only this chain on its own curve (default: every enabled chain independently)")
     ts_.set_defaults(fn=_cmd_train_selector)
     tf_ = sub.add_parser("train-fly-selector"); tf_.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)")
+    tf_.add_argument("--chain", choices=chain_choices, default=None, help="bootstrap only this chain's fly (default: every enabled chain independently)")
     tf_.add_argument("--epochs", type=int, default=None, help="cap on full passes over the distillation rows (default: until the fit stops improving)")
     tf_.add_argument("--device", default=None, help="auto | cpu | cuda | cuda:N | rocm | rocm:N | mps (default: DEVICE from .env, auto)")
     tf_.set_defaults(fn=_cmd_train_fly_selector)
     fr = sub.add_parser("fly-replay", help="bootstrap the fly once, let it learn over the corpus, judge it (the gate before it trades)")
     fr.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)")
+    fr.add_argument("--chain", choices=chain_choices, default=None, help="replay only this chain on its own curve (default: every enabled chain independently)")
     fr.add_argument("--device", default=None, help="auto | cpu | cuda | cuda:N | rocm | rocm:N | mps (default: DEVICE from .env, auto)")
     fr.add_argument("--start-day", type=int, default=None,
-                    help="day index of the bootstrap (the selector teaches on the days before it); default: train/fly_replay.DEFAULT_START, "
-                         "the earliest day that leaves the teacher's walk-forward enough days in each half")
-    fr.add_argument("--chains", default=None, help="store the verdict of these chains only (comma list, e.g. rh); the others keep theirs")
+                    help="day index of the bootstrap (the selector teaches on the days before it); default: adaptive per chain length")
+    fr.add_argument("--chains", default=None, help="comma list of chains to replay independently (e.g. rh)")
     fr.set_defaults(fn=_cmd_fly_replay)
     bc = sub.add_parser("backtest-corpus"); bc.add_argument("--max-tokens", type=int, default=None); bc.add_argument("--days", type=int, default=None)
     bc.add_argument("--fees", default="0.003,0.0055"); bc.add_argument("--only", default=None); bc.add_argument("--universe", default="graduation", choices=["graduation", "mature"]); bc.set_defaults(fn=_cmd_backtest_corpus)
@@ -434,7 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     ar = sub.add_parser("apply-release", help="install a verified release's models (the bootstrap calls this)")
     ar.add_argument("dir"); ar.add_argument("--bootstrap", action="store_true"); ar.set_defaults(fn=_cmd_apply_release)
     ps = sub.add_parser("pin-selector", help="pin the selector one chain trades (or both): ID, none (that chain follows its newest deployable selector) or clear (drop that chain's own pin); no argument shows them")
-    ps.add_argument("what", nargs="?", default=None); ps.add_argument("--chain", choices=["sol", "rh"], default=None, help="one chain (default: the pin both share)")
+    ps.add_argument("what", nargs="?", default=None); ps.add_argument("--chain", choices=chain_choices, default=None, help="one chain (default: the pin all share)")
     ps.set_defaults(fn=_cmd_pin_selector)
     sub.add_parser("health", help="exit 0 when the database answers and workers run (container HEALTHCHECK)").set_defaults(fn=_cmd_health)
     sub.add_parser("ready-for-restart", help="exit 0 when no order is in flight").set_defaults(fn=_cmd_ready)
@@ -454,6 +517,24 @@ def build_parser() -> argparse.ArgumentParser:
     rs = sub.add_parser("rh-smoke", help="three tiny real RH round trips (Kyber, v4 fallback, non-ETH quote) booked and reconciled to the wei")
     rs.add_argument("--size", type=float, default=0.002); rs.add_argument("--cap", type=float, default=0.01); rs.add_argument("--yes", action="store_true")
     rs.set_defaults(fn=_cmd_rh_smoke)
+    # ---- Elysium L2 / Montra (fly_trader/ely) ----
+    sub.add_parser("ely-stream", help="the Elysium index from Montra's deployment to the head, then live (the ely_stream worker)").set_defaults(fn=_cmd_ely_stream)
+    sub.add_parser("ely-status", help="Elysium index cursors, row counts and stream status").set_defaults(fn=_cmd_ely_status)
+    p_ec = sub.add_parser("ely-build-corpus", help="build the due Elysium corpus days (the stream starts it as a child process)")
+    p_ec.add_argument("--days", type=int, default=31); p_ec.set_defaults(fn=_cmd_ely_build_corpus)
+    p_ev4 = sub.add_parser("ely-v4-backfill", help="import Elysium plain v4 pool keys and backfill live v4 pool history")
+    p_ev4.add_argument("--no-keys", action="store_true"); p_ev4.add_argument("--no-history", action="store_true")
+    p_ev4.set_defaults(fn=_cmd_ely_v4_backfill)
+    p_evf = sub.add_parser("ely-v4-facts", help="find the launch facts of Elysium plain v4 coins near the universe's age")
+    p_evf.add_argument("--limit", type=int, default=20); p_evf.set_defaults(fn=_cmd_ely_v4_facts)
+    ew = sub.add_parser("ely-wallet", help="new: create the Elysium bot key in .env (refuses to replace one); show: its address, HYPE and live prerequisites")
+    ew.add_argument("action", choices=["new", "show"]); ew.set_defaults(fn=_cmd_ely_wallet)
+    es = sub.add_parser("ely-swap-smoke", help="tiny real Elysium round trips booked and reconciled to the wei")
+    es.add_argument("--size", type=float, default=0.02); es.add_argument("--cap", type=float, default=0.1); es.add_argument("--yes", action="store_true")
+    es.set_defaults(fn=_cmd_ely_swap_smoke)
+    ewd = sub.add_parser("ely-withdraw", help="withdraw HYPE from the Elysium bot wallet to an allowlisted address (ELY_FUNDING_ADDRESSES)")
+    ewd.add_argument("--amount", type=float, default=None); ewd.add_argument("--to", required=True); ewd.add_argument("--yes", action="store_true")
+    ewd.set_defaults(fn=_cmd_ely_withdraw)
     sub.add_parser("kalshi-status", help="exchange status, subaccount balance, resting orders, positions, settlements").set_defaults(fn=_cmd_kalshi_status)
     sub.add_parser("kalshi-history", help="the Kalshi corpus worker: dataset seed, settled markets, candles, trades").set_defaults(fn=_cmd_kalshi_history)
     sub.add_parser("kalshi-build", help="build the Kalshi feature parts from the corpus").set_defaults(fn=_cmd_kalshi_build)
@@ -481,10 +562,12 @@ def _cmd_pin_selector(args) -> None:
     the console's engines run is switched within 10 minutes, mid-minute (agent/minute_engine MODEL_CHECK_S), no restart."""
     import json as _json
     import time as _time
+    from . import markets
     from .agent.selector_session import chain_deployable, chain_pin, deployed, pin_key
     from .db.connection import transaction
     from .train import selector as sel
     key = pin_key(args.chain)
+    all_chains = list(markets.MARKETS)
     with transaction() as conn:
         if args.what is not None:
             w = args.what.strip().lower()
@@ -498,16 +581,16 @@ def _cmd_pin_selector(args) -> None:
                     m = sel.load_snapshot(sid)
                     if m is None:
                         raise SystemExit(f"no selector snapshot #{sid} with its file on this machine")
-                    for c in ([args.chain] if args.chain else ["sol", "rh"]):
+                    for c in ([args.chain] if args.chain else all_chains):
                         ok, why = chain_deployable(m, c, pinned=True)
                         if not ok:
                             print(f"warning: #{sid} may not trade {c} ({why}); that chain's book will refuse it")
                 val = {"id": sid, "why": "operator (fly-trader pin-selector)", "pinned_at": _time.strftime("%Y-%m-%d %H:%M")}
                 conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                              (key, _json.dumps(val)))
-        for c in ("sol", "rh"):
+        for c in all_chains:
             r = deployed(conn, c); pin = chain_pin(conn, c)
-            print(f"{c}: trades #{r['id'] if r else '—'}" + (f" (pinned)" if pin is not None else " (its newest deployable selector)"))
+            print(f"{c}: trades #{r['id'] if r else '—'}" + (" (pinned)" if pin is not None else " (its newest deployable selector)"))
 
 
 def _cmd_apply_release(args) -> None:

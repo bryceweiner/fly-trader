@@ -50,6 +50,8 @@ from .scaling import RobustScaler
 
 log = logging.getLogger(__name__)
 HOLDS_MIN = (10, 20, 30, 45, 60, 90, 120, 180, 240)
+TB_HOLDS = (120, 240)            # Phase 3: path-aware Triple-Barrier (+50%/-30%) holds for ev_tb
+BAG_SEEDS = 3                    # Phase 1: 3-seed GBDT bagging (cuts single-seed tail variance; plain list for skops safety)
 
 
 @dataclass
@@ -69,6 +71,7 @@ class StackSpec:
     hold_s: object                   # (ds, H) -> seconds: a scalar, or one per row
     oos: object                      # (ds, rows, y, col_idx, H, stop, label) -> out-of-sample score per row (NaN elsewhere)
     random_hold: object = None       # (ds) -> hold_s for the random baseline (None: ds.horizon_s)
+    train_label: object = None       # optional (ds, name, H) -> training target (None: same as label; used by Phase 3 ev_tb)
 EV_HOLD = 120
 WIN_MIN, PF_MIN, SIGN_ALPHA = 0.65, 1.3, 0.05
 # The bars a setting must clear, as a key: results fitted under another objective (train/wallet_skill.py's saved candidates)
@@ -90,6 +93,11 @@ PREDICT_CHUNK = 2_000_000       # rows scored at once out of sample: the block's
 # scored on them exactly once, for the record — never to decide anything, or they would stop being a holdout. At the
 # book's observed rate (~48 trades a day) that is ~1,000 trades, an order of magnitude above MIN_LINE_TRADES.
 HOLDOUT_DAYS = 21
+# Rolling walk-forward (e.g. Solana SOL_TRAIN_DAYS=120): load enough history before SEL so every walk-forward block
+# (SEL, EV, HO) and the final deployed refit train on the exact same trailing W-day window instead of starving SEL on a
+# 21-day warmup. Chains with train_days=None (RH, ELY) keep the expanding walk-forward with WARMUP_DAYS=21 unchanged.
+ROLLING_WF_EVAL_DAYS = 98     # 14 weeks (7w SEL + 7w EV) scored on top of the full rolling warmup
+ROLLING_MIN_TEST_DAYS = 56    # minimum SEL+EV span before gracefully capping warmup on shorter corpora
 RECENT_BOOK_DAYS = 28        # memecoins: the book (which passed strategies, which rule) is chosen on the walk-forward's last four weeks
 CACHE_DIR = config.CORPUS_DIR / "stack_cache"
 # Correctness (2026-10-24, the ideal-asset study): inside the EV line's picks the EV margin carries no information (rank
@@ -133,13 +141,15 @@ class Score:
     sign_ok: bool = False
     gate: str = "memecoin"           # "significance": the bars are a positive mean and the weekly sign test (see OBJECTIVE)
     min_n: int | None = None         # the trade minimum (None: selector.MIN_LINE_TRADES); an evaluation half's is EVAL_MIN_TRADES (_on_eval)
+    pf_min: float | None = None      # optional per-chain PF bar override (None: global PF_MIN)
 
     @property
     def base_ok(self) -> bool:
         need = _min_trades() if self.min_n is None else self.min_n
         if self.gate == "significance":
             return self.n >= need and self.mean is not None and self.mean > 0 and self.sign_ok
-        return self.n >= need and self.pf is not None and self.pf >= PF_MIN
+        pf_bar = PF_MIN if self.pf_min is None else self.pf_min
+        return self.n >= need and self.pf is not None and self.pf >= pf_bar
 
     @property
     def admissible(self) -> bool:
@@ -148,8 +158,11 @@ class Score:
         return self.base_ok and self.win is not None and self.win >= WIN_MIN
 
     def dict(self) -> dict:
-        return {"n": self.n, "win": self.win, "pf": self.pf, "total": self.total, "mean": self.mean, "weeks": self.weeks, "weeks_pos": self.weeks_pos,
-                "sign_ok": self.sign_ok, "admissible": self.admissible, "base_ok": self.base_ok, "gate": self.gate}
+        d = {"n": self.n, "win": self.win, "pf": self.pf, "total": self.total, "mean": self.mean, "weeks": self.weeks, "weeks_pos": self.weeks_pos,
+             "sign_ok": self.sign_ok, "admissible": self.admissible, "base_ok": self.base_ok, "gate": self.gate}
+        if self.pf_min is not None:
+            d["pf_min"] = self.pf_min
+        return d
 
 
 # The evaluation half confirms what the selection half found, on about half its days: it needs the race's own minimum of
@@ -164,16 +177,22 @@ def _on_eval(s: "Score") -> "Score":
     return s if s.gate == "significance" else replace(s, min_n=EVAL_MIN_TRADES)
 
 
-def bars(gate: str) -> str:
+def _pf_min(ds: DecisionSet | None = None) -> float | None:
+    v = getattr(ds, "pf_min", None) if ds is not None else None
+    return float(v) if v is not None and float(v) > 0 else None
+
+
+def bars(gate: str, pf_min: float | None = None) -> str:
     """The bars a setting must clear, in words."""
-    return f"a positive mean with a weekly sign test p ≤ {SIGN_ALPHA:g}" if gate == "significance" else f"≥{WIN_MIN:.0%} winners and PF ≥{PF_MIN:g}"
+    pf_bar = PF_MIN if pf_min is None else pf_min
+    return f"a positive mean with a weekly sign test p ≤ {SIGN_ALPHA:g}" if gate == "significance" else f"≥{WIN_MIN:.0%} winners and PF ≥{pf_bar:g}"
 
 
 def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> Score:
-    r = np.asarray(returns[tr], dtype=np.float64); gate = getattr(ds, "gate", "memecoin")
+    r = np.asarray(returns[tr], dtype=np.float64); gate = getattr(ds, "gate", "memecoin"); pf_bar = _pf_min(ds)
     ok = np.isfinite(r); r = r[ok]; tr = np.asarray(tr)[ok]
     if len(r) == 0:
-        return Score(gate=gate)
+        return Score(gate=gate, pf_min=pf_bar)
     # Clip trade returns consistently with beats_random_removal and _kelly_growth so a single extreme outlier
     # (+226,678 % moonshot) cannot hijack strategy selection, line selection, PF, or incumbent comparisons.
     r = np.clip(r, -1.0, RANDOM_REMOVAL_CAP)
@@ -184,7 +203,7 @@ def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> 
     weeks = int(has.sum()); pos = int(((tot > 0) & has).sum())
     p = float(binom.sf(pos - 1, weeks, 0.5)) if weeks else 1.0          # P(X ≥ pos) under no edge
     return Score(n=len(r), win=float((r > 0).mean()), pf=float(g / l) if l > 0 else float("inf"), total=float(r.sum()), mean=float(r.mean()),
-                 weeks=weeks, weeks_pos=pos, sign_ok=p <= SIGN_ALPHA, gate=gate)
+                 weeks=weeks, weeks_pos=pos, sign_ok=p <= SIGN_ALPHA, gate=gate, pf_min=pf_bar)
 
 
 def score_pick(ds: DecisionSet, pick: np.ndarray, hold_s, returns: np.ndarray, day0) -> Score:
@@ -226,13 +245,36 @@ def beats_random_removal(ds: DecisionSet, pick_before: np.ndarray, pick_after: n
 # ---------------------------------------------------------------- walk-forward primitives
 def _cache_path(ds: DecisionSet, cols: list[str], tag: str) -> "Path":
     from .mature import AGG_VERSION
-    from .selector import DATA_VERSION, UNIVERSE_VERSION
-    k = repr((str(ds.days[0]), str(ds.days[-1]), int(len(ds.y)), float(ds.horizon_s), list(cols), tag,          # the corpus build version keys
-              AGG_VERSION, DATA_VERSION.get("features"), DATA_VERSION.get("costs"), OBJECTIVE)                    # the cache, not the model's validity
-             + ((("universe", UNIVERSE_VERSION),) if getattr(ds, "gate", "memecoin") == "memecoin" else ())    # the memecoin universe (selector.in_universe)
-             + (("label-known-purge",) if getattr(ds, "label_ts", None) is not None else ())
-             + ((("data", getattr(ds, "data_version")),) if getattr(ds, "data_version", None) is not None else ())     # e.g. the Kalshi feature version
-             + ((("train_max_rows", int(getattr(ds, "train_max_rows"))),) if getattr(ds, "train_max_rows", None) else ()))
+    from .selector import data_version, universe_version
+    ch = tuple(sorted(set(ds.chains().tolist()))) if len(ds.y) else ()
+    single = ch[0] if len(ch) == 1 else None
+    dv = data_version(single or "sol")
+    extra: tuple = ()
+    if getattr(ds, "gate", "memecoin") == "memecoin":
+        extra += (("universe", universe_version(single or "sol")),)
+        if ch and ch != ("sol",):
+            extra += (("chains", ch),)
+            if "rh" in ch:
+                from ..rh.corpus import RH_AGG_VERSION
+                rd = data_version("rh")
+                extra += (("rh_agg", RH_AGG_VERSION), ("rh_costs", rd.get("rh_costs")), ("rh_skill", rd.get("rh_skill")), ("rh_sel", rd.get("selector")))
+            if "ely" in ch:
+                from ..evm.corpus import EVM_AGG_VERSION
+                ed = data_version("ely")
+                extra += (("ely_agg", EVM_AGG_VERSION), ("ely_costs", ed.get("ely_costs")), ("ely_skill", ed.get("ely_skill")), ("ely_sel", ed.get("selector")))
+    if getattr(ds, "label_ts", None) is not None:
+        extra += (("label-known-purge",),)
+    if getattr(ds, "data_version", None) is not None:
+        extra += (("data", getattr(ds, "data_version")),)
+    if getattr(ds, "train_max_rows", None):
+        extra += (("train_max_rows", int(getattr(ds, "train_max_rows"))),)
+    tw = _train_window(ds)
+    if tw is not None:
+        extra += (("train_window", tw), ("wf_warmup", _wf_warmup(ds)))
+    # Non-Solana single-chain caches must NOT depend on Solana's AGG_VERSION so rebuilding Solana never wipes RH/ELY caches.
+    agg_key = AGG_VERSION if (single in (None, "sol")) else None
+    k = repr((str(ds.days[0]), str(ds.days[-1]), int(len(ds.y)), float(ds.horizon_s), list(cols), tag,
+              agg_key, dv.get("features"), dv.get("costs"), OBJECTIVE) + extra)
     return CACHE_DIR / f"{hashlib.sha256(k.encode()).hexdigest()[:20]}.npy"
 
 
@@ -282,15 +324,56 @@ def cap_rows(ds: DecisionSet, idx: np.ndarray, seed: int) -> np.ndarray:
     return np.sort(np.random.default_rng(seed).choice(idx, int(cap), replace=False))
 
 
-def wf_blocks(days: list) -> list[list]:
+def _train_window(ds: DecisionSet) -> int | None:
+    """Rolling training window in days when set on ``ds`` (None: expanding window from ds.days[0])."""
+    w = getattr(ds, "train_window_days", None)
+    return int(w) if w and int(w) > 0 else None
+
+
+def _wf_warmup(ds: DecisionSet, fit_days: list | None = None) -> int:
+    """Warmup days before the first walk-forward test block: standard WARMUP_DAYS for expanding fits, or up to
+    ``ds.train_window_days`` for rolling fits so SEL evaluates the same trailing window as EV, HO, and deployment."""
+    from .selector import WARMUP_DAYS
+    if fit_days is None and getattr(ds, "_wf_warmup_days", None) is not None:
+        return int(ds._wf_warmup_days)
+    w = _train_window(ds)
+    if w is None:
+        return WARMUP_DAYS
+    fd = fit_days if fit_days is not None else (ds.days[:-HOLDOUT_DAYS] if len(ds.days) > HOLDOUT_DAYS + 4 else ds.days)
+    return min(w, max(WARMUP_DAYS, len(fd) - ROLLING_MIN_TEST_DAYS))
+
+
+def wf_blocks(days: list, warmup_days: int | None = None) -> list[list]:
     from .selector import BLOCK_DAYS, WARMUP_DAYS
-    return [days[k:k + BLOCK_DAYS] for k in range(WARMUP_DAYS, len(days), BLOCK_DAYS)]
+    w = WARMUP_DAYS if warmup_days is None else int(warmup_days)
+    return [days[k:k + BLOCK_DAYS] for k in range(w, len(days), BLOCK_DAYS)]
+
+
+def predict_gbm(gbm, X: np.ndarray) -> np.ndarray:
+    """Predict with a single regressor or a bagged list of regressors (backward-compatible with single-model .skops)."""
+    if isinstance(gbm, list):
+        return np.mean([m.predict(X) for m in gbm], axis=0)
+    return gbm.predict(X)
+
+
+def _fit_bag(Xs: np.ndarray, y: np.ndarray, seed: int, n_bags: int | None = None):
+    """Fit ``n_bags`` diverse HGB regressors sequentially on the already-scaled ``Xs`` (avoids OpenMP oversubscription)."""
+    k = BAG_SEEDS if n_bags is None else int(n_bags)
+    params = _gbm_params()
+    if k <= 1:
+        m = HistGradientBoostingRegressor(**params, random_state=seed); m.fit(Xs, y)
+        return m
+    out = []
+    for i in range(k):
+        m = HistGradientBoostingRegressor(**params, random_state=seed * k + i); m.fit(Xs, y)
+        out.append(m)
+    return out
 
 
 def fit_regressor(X: np.ndarray, y: np.ndarray, seed: int):
     scaler = RobustScaler.fit(X, seed=seed)
-    m = HistGradientBoostingRegressor(**_gbm_params(), random_state=seed); m.fit(scaler.transform(X), np.clip(y, -1.0, 1.0))
-    return m, scaler
+    Xs = scaler.transform(X)
+    return _fit_bag(Xs, np.clip(y, -1.0, 1.0), seed), scaler
 
 
 def fit_classifier(X: np.ndarray, y: np.ndarray, seed: int):
@@ -300,13 +383,16 @@ def fit_classifier(X: np.ndarray, y: np.ndarray, seed: int):
 
 
 def wf_regress(ds: DecisionSet, rows: np.ndarray, y: np.ndarray, cols: np.ndarray, stop: threading.Event | None = None, label: str = "") -> np.ndarray:
-    """Out-of-sample predictions of y on ``rows`` (NaN elsewhere): each 7-day block by a model fit on rows at least a day earlier."""
-    out = np.full(len(ds.y), np.nan, np.float32); fin = rows & np.isfinite(y); blocks = wf_blocks(ds.days)
+    """Out-of-sample predictions of y on ``rows`` (NaN elsewhere): each 7-day block by a model fit on rows at least a day earlier
+    (trailing ``ds.train_window_days`` when rolling, or all earlier rows when expanding)."""
+    out = np.full(len(ds.y), np.nan, np.float32); fin = rows & np.isfinite(y)
+    tw = _train_window(ds); blocks = wf_blocks(ds.days, _wf_warmup(ds))
     for k, blk in enumerate(blocks):
         if stop is not None and stop.is_set():
             break
         od = day_ords(ds); b0 = min(blk).toordinal()
-        tr = cap_rows(ds, np.flatnonzero(fin & (od < b0 - 1) & known_before(ds, _day_start(min(blk)))), 1000 + k); te = np.flatnonzero(rows & np.isin(od, [d.toordinal() for d in blk]))
+        win_ok = (od < b0 - 1) if tw is None else ((od >= b0 - tw - 1) & (od < b0 - 1))
+        tr = cap_rows(ds, np.flatnonzero(fin & win_ok & known_before(ds, _day_start(min(blk)))), 1000 + k); te = np.flatnonzero(rows & np.isin(od, [d.toordinal() for d in blk]))
         if len(tr) < 10 * _gbm_params()["min_samples_leaf"] or len(te) == 0:
             continue
         Xtr = ds.X[np.ix_(tr, cols)]                                  # this block's own copy: scaled in place, freed before the next
@@ -324,13 +410,15 @@ def wf_classify(ds: DecisionSet, rows: np.ndarray, feats, y: np.ndarray, n_class
                 train_mask: np.ndarray | None = None) -> np.ndarray:
     """Out-of-sample class probabilities [N, n_classes] on ``rows`` (NaN elsewhere); ``feats(idx)`` builds the inputs.
     ``train_mask``: optional stricter mask for training rows (e.g. filled maker orders) while still scoring all ``rows``."""
-    out = np.full((len(ds.y), n_classes), np.nan, np.float32); blocks = wf_blocks(ds.days)
+    out = np.full((len(ds.y), n_classes), np.nan, np.float32)
+    tw = _train_window(ds); blocks = wf_blocks(ds.days, _wf_warmup(ds))
     fit_rows = rows if train_mask is None else (rows & train_mask)
     for k, blk in enumerate(blocks):
         if stop is not None and stop.is_set():
             break
         od = day_ords(ds); b0 = min(blk).toordinal()
-        tr = cap_rows(ds, np.flatnonzero(fit_rows & (od < b0 - 1) & known_before(ds, _day_start(min(blk)))), 1000 + k); te = np.flatnonzero(rows & np.isin(od, [d.toordinal() for d in blk]))
+        win_ok = (od < b0 - 1) if tw is None else ((od >= b0 - tw - 1) & (od < b0 - 1))
+        tr = cap_rows(ds, np.flatnonzero(fit_rows & win_ok & known_before(ds, _day_start(min(blk)))), 1000 + k); te = np.flatnonzero(rows & np.isin(od, [d.toordinal() for d in blk]))
         if len(tr) < 10 * _gbm_params()["min_samples_leaf"] or len(te) == 0 or len(np.unique(y[tr])) < 2:
             continue
         Xtr = np.asarray(feats(tr), dtype=np.float32)                 # as above: one block-sized array at a time
@@ -370,14 +458,13 @@ class Trigger:
 class Strategy:
     """One memecoin entry strategy, defined here and nowhere else: ``candidates`` is its definitional candidate set ((X,
     cols, high) -> mask, no fitted parameter), ``triggers`` the variables the walk-forward fits a threshold on, ``highs`` the
-    high windows and ``holds`` the holds (minutes) it is fitted over. Adding a strategy is one entry in ``REGISTRY`` and a
-    retrain. A deployed model's strategy that is not in the registry never trades (``fires``), and ``config.STRATEGIES_OFF``
-    switches a strategy off without a retrain (``decide_all``)."""
+    high windows, ``holds`` the holds (minutes) it is fitted over, and ``target`` its training target ('raw' or 'tb')."""
     name: str
     candidates: Callable
     triggers: tuple = ()
     highs: tuple = (None,)
     holds: tuple = HOLDS_MIN
+    target: str = "raw"
 
     @property
     def vars(self) -> tuple:
@@ -390,15 +477,43 @@ class Strategy:
         return t.value(X, cols) if t is not None and t.value is not None else _col(cols, X, var)
 
 
+def _shock_reversal_mask(X: np.ndarray, cols: list[str], high) -> np.ndarray:
+    if "flow_resq_1h" not in cols or "insider_sell_share_1m" not in cols:
+        return np.zeros(len(X), bool)
+    return (_col(cols, X, "flow_resq_1h") < 0) & (_col(cols, X, "insider_sell_share_1m") == 0)
+
+
+def _whale_capitulation_mask(X: np.ndarray, cols: list[str], high) -> np.ndarray:
+    if "ret_1m" not in cols or "top_sell_share_1m" not in cols or "insider_sell_share_1m" not in cols:
+        return np.zeros(len(X), bool)
+    return ((_col(cols, X, "ret_1m") <= -0.005)
+            & (_col(cols, X, "top_sell_share_1m") >= 0.75)
+            & (_col(cols, X, "insider_sell_share_1m") == 0))
+
+
+def _safe_col(cols: list[str], X: np.ndarray, name: str, sign: float = 1.0) -> np.ndarray:
+    return sign * _col(cols, X, name) if name in cols else np.zeros(len(X), dtype=np.float32)
+
+
 REGISTRY = {s.name: s for s in (
     # every tradable minute (the hold is fitted; EV_HOLD is only the default label horizon)
     Strategy("ev", lambda X, cols, high: np.ones(len(X), bool)),
     # a falling minute without insider selling; thresholds on the drop size, the top seller's share and returning buyers
     Strategy("capitulation", lambda X, cols, high: (_col(cols, X, "ret_1m") < 0) & (_col(cols, X, "insider_sell_share_1m") == 0),
              (Trigger("neg_ret_1m", lambda X, cols: -_col(cols, X, "ret_1m")), Trigger("top_sell_share_1m"), Trigger("buyers_ret"))),
+    # concentrated single-whale flush without insider selling; fits the regressor strictly on whale-flush rows (no post-hoc trigger grid)
+    Strategy("whale_capitulation", _whale_capitulation_mask, holds=(180, 240)),
     # organic buying pressure at a new high (the 1 h or 3 h one); thresholds on organic imbalance, buyer growth and organic volume
     Strategy("breakout", lambda X, cols, high: (_col(cols, X, "org_imb_5m") > 0) & (_col(cols, X, "buyers_slope") > 0) & (_col(cols, X, high or "dd_1h") >= 0),
              (Trigger("org_imb_5m"), Trigger("buyers_slope"), Trigger("log_org_vol_15m", unit_log=True)), highs=("dd_1h", "dd_3h")),
+    # Phase 2: oversold AMM flow shock without insider selling, screened by concentrated selling (sell_hhi_15m) & informed-minus-uninformed flow
+    Strategy("shock_reversal", _shock_reversal_mask,
+             (Trigger("neg_flow_resq_1h", lambda X, cols: _safe_col(cols, X, "flow_resq_1h", -1.0)),
+              Trigger("sell_hhi_15m", lambda X, cols: _safe_col(cols, X, "sell_hhi_15m")),
+              Trigger("smart_minus_dumb_15m", lambda X, cols: _safe_col(cols, X, "smart_minus_dumb_15m"))),
+             holds=(120, 180, 240)),
+    # Phase 3: path-aware Triple-Barrier (+50%/-30%) trained EV predictor evaluated apples-to-apples on realized net returns
+    Strategy("ev_tb", lambda X, cols, high: np.ones(len(X), bool), holds=TB_HOLDS, target="tb"),
 )}
 # The registry as the stack machinery reads a spec (StackSpec.strategies, base_mask, trigger_value): derived, never edited.
 STRATEGIES = {s.name: {"holds": s.holds, "vars": s.vars, "highs": s.highs} for s in REGISTRY.values()}
@@ -430,8 +545,8 @@ def fires(name: str, rule: dict, X: np.ndarray, cols: list[str], spec: "StackSpe
     return sp.base_mask(name, X, cols, rule.get("high")) & trigger_mask(name, rule.get("thr") or {}, X, cols, sp)
 
 
-# The memecoin chains a bare name in config.STRATEGIES_OFF switches a strategy off on (rows_on_chains: chain_rh).
-OFF_CHAINS = ("sol", "rh")
+# The memecoin chains a bare name in config.STRATEGIES_OFF switches a strategy off on.
+OFF_CHAINS = ("sol", "rh", "ely")
 
 
 @functools.lru_cache(maxsize=8)
@@ -451,12 +566,13 @@ def strategies_off(setting: str) -> frozenset:
     return frozenset(out)
 
 
-def off_rows(name: str, X: np.ndarray, cols: list[str], off: str | None = None, spec: "StackSpec | None" = None) -> np.ndarray:
+def off_rows(name: str, X: np.ndarray, cols: list[str], off: str | None = None, spec: "StackSpec | None" = None,
+             chain: str | None = None) -> np.ndarray:
     """Which rows ``name`` is switched off on by ``off`` (a ``config.STRATEGIES_OFF`` value; None: the setting itself).
     Memecoin strategies only: another trading type's stack (Kalshi) is never switched off by it."""
     setting = config.STRATEGIES_OFF if off is None else off
     chains = [c for c, s in strategies_off(setting) if s == name] if setting and (spec is None or spec.name == "memecoin") else []
-    return rows_on_chains(X, cols, chains) if chains else np.zeros(len(np.atleast_2d(X)), bool)
+    return rows_on_chains(X, cols, chains, chain=chain) if chains else np.zeros(len(np.atleast_2d(X)), bool)
 
 
 def trigger_mask(name: str, thr: dict, X: np.ndarray, cols: list[str], spec: "StackSpec | None" = None) -> np.ndarray:
@@ -491,6 +607,7 @@ class StrategyFit:
     clean_p: np.ndarray = field(repr=False, default=None)         # OOS P(clean) on all its candidates (fit_correctness)
     clean_on: np.ndarray = field(repr=False, default=None)        # the rows correctness sizes and gates (markets.RULES 'clean_gate')
     clean: dict | None = None                                      # kept correctness: {"p0", "cut", "table", "chains", "ret", "dd"}
+    groups: list = field(default_factory=list)                     # input feature groups selected for this strategy alone
 
     @property
     def hold(self):
@@ -525,10 +642,11 @@ def fit_strategy(ds: DecisionSet, name: str, cols: list[str], uni: np.ndarray, s
     for high in st["highs"]:
         loose |= uni & sp.base_mask(name, X, c, high)
     for H in (holds or st["holds"]):
-        y = sp.label(ds, H)
-        if y is None:
+        y_ev = sp.label(ds, H)
+        y_tr = sp.train_label(ds, name, H) if getattr(sp, "train_label", None) else y_ev
+        if y_ev is None or y_tr is None:
             continue
-        oos[H] = _cached(ds, cols, f"{sp.name}|{name}|hold{H}{cache_tag}", stop, lambda H=H, y=y: sp.oos(ds, loose, y, ci, H, stop, f"{name} {H}"))
+        oos[H] = _cached(ds, cols, f"{sp.name}|{name}|hold{H}{cache_tag}", stop, lambda H=H, y_tr=y_tr: sp.oos(ds, loose, y_tr, ci, H, stop, f"{name} {H}"))
     if not oos:
         return None
     ret = lambda H: sp.label(ds, H)
@@ -594,9 +712,14 @@ def clean_label(ds: DecisionSet, H: int, spec: "StackSpec | None" = None) -> np.
     return out
 
 
-def rows_on_chains(X: np.ndarray, cols: list[str], chains) -> np.ndarray:
-    """Which rows of ``X`` belong to ``chains`` ("sol", "rh"): from the ``chain_rh`` input; a set without it is Solana's."""
+def rows_on_chains(X: np.ndarray, cols: list[str], chains, chain: str | np.ndarray | None = None) -> np.ndarray:
+    """Which rows of ``X`` belong to ``chains`` ("sol", "rh", "ely"). When ``chain`` is given explicitly (scalar or
+    per-row array), uses it directly; otherwise falls back to ``chain_rh``."""
     X = np.atleast_2d(X)
+    if chain is not None:
+        if isinstance(chain, str):
+            return np.full(len(X), chain in chains, dtype=bool)
+        return np.isin(np.asarray(chain), list(chains))
     if "chain_rh" not in cols:
         return np.full(len(X), "sol" in chains)
     rh = X[:, cols.index("chain_rh")] > 0.5
@@ -610,7 +733,7 @@ def fit_correctness(ds: DecisionSet, f: StrategyFit, uni: np.ndarray, stop=None)
     sp = f.spec or memecoin_spec(); X, c = ds.X, ds.cols; ci = np.asarray([c.index(x) for x in f.cols])
     y = clean_label(ds, f.hold_min, sp)
     clean_chains = markets.chains_with("clean_gate")
-    on_chain = rows_on_chains(X, c, clean_chains) if sp.name == "memecoin" and clean_chains else np.ones(len(ds.y), bool)
+    on_chain = np.isin(ds.chains(), clean_chains) if sp.name == "memecoin" and clean_chains else np.ones(len(ds.y), bool)
     rows = uni & on_chain & sp.base_mask(f.name, X, c, f.high) & trigger_mask(f.name, f.thr, X, c, sp) & np.isfinite(y)
     thr = sorted((k, None if v is None or not np.isfinite(v) else round(float(v), 10)) for k, v in f.thr.items())
     tag = f"{sp.name}|{f.name}|clean{CLEAN_RET:g}/{CLEAN_DD:g}|chains{'+'.join(clean_chains)}|hold{f.hold_min}|high{f.high}|thr{thr}"
@@ -683,6 +806,78 @@ def system_pick(ds: DecisionSet, fits: list[StrategyFit], rows: np.ndarray, uni:
     return pick, np.where(np.isnan(hold), 0.0, hold), ret, who
 
 
+def _book_growth(ds: DecisionSet, fits: list[StrategyFit], pk: np.ndarray, hd: np.ndarray, rt: np.ndarray, who: np.ndarray,
+                 tables: dict | None, *, kelly_frac: float, max_pos_frac: float, dd_floor: float = 0.05) -> tuple[float, float, float]:
+    """Simulate a capital-constrained, Kelly-sized bankroll over the book's non-overlapping trades on ``pk``.
+
+    Returns ``(calmar, log_growth, max_dd)`` where ``log_growth = log(end_wealth)`` under concurrent cash lockup for
+    each trade's ``hold_s``, ``max_dd`` is the peak-to-trough wealth drawdown, and ``calmar = log_growth / max(max_dd, dd_floor)``.
+    Ranks books by real risk-adjusted compounding rather than flat-stake trade-count sum (``n * mean``).
+    """
+    import heapq
+    tr = taken_idx(ds.ts, ds.mint, hd, np.flatnonzero(pk))
+    if len(tr) == 0:
+        return 0.0, 0.0, 0.0
+    ts = ds.ts
+    order = np.argsort(ts[tr], kind="mergesort")
+    cash = 1.0
+    open_cost = 0.0
+    peak = 1.0
+    max_dd = 0.0
+    heap: list[tuple[float, float, float]] = []          # (exit_ts, cost, proceeds)
+    for pos in order:
+        i = int(tr[pos])
+        rv = float(rt[i])
+        if not np.isfinite(rv):
+            continue
+        t_now = float(ts[i])
+        while heap and heap[0][0] <= t_now:
+            _, c_done, p_done = heapq.heappop(heap)
+            cash += p_done
+            open_cost = max(0.0, open_cost - c_done)
+            w = cash + open_cost
+            if w > peak:
+                peak = w
+            elif peak > 0:
+                dd = 1.0 - w / peak
+                if dd > max_dd:
+                    max_dd = dd
+        bankroll = cash + open_cost
+        if bankroll <= 0 or cash <= 0:
+            continue
+        ff = fits[int(who[i])]
+        tbl = (tables or {}).get(ff.name)
+        if tbl:
+            if ff.clean is not None and ff.clean_p is not None and ff.clean_on is not None and ff.clean_on[i] and np.isfinite(ff.clean_p[i]):
+                kv = float(((sizing.band_for(ff.clean["table"], float(ff.clean_p[i] - ff.clean["p0"])) or {}).get("kelly")) or 0.0)
+            else:
+                kv = float(((sizing.band_for(tbl, float(ff.oos[i] - ff.line)) or {}).get("kelly")) or 0.0)
+            frac = min(kelly_frac * max(0.0, kv), max_pos_frac)
+        else:
+            frac = max_pos_frac
+        stake = min(frac * bankroll, cash)
+        if stake <= 1e-9 * bankroll:
+            continue
+        r_clip = float(np.clip(rv, -1.0, RANDOM_REMOVAL_CAP))
+        cash -= stake
+        open_cost += stake
+        heapq.heappush(heap, (t_now + float(hd[i]), stake, stake * (1.0 + r_clip)))
+    while heap:
+        _, c_done, p_done = heapq.heappop(heap)
+        cash += p_done
+        open_cost = max(0.0, open_cost - c_done)
+        w = cash + open_cost
+        if w > peak:
+            peak = w
+        elif peak > 0:
+            dd = 1.0 - w / peak
+            if dd > max_dd:
+                max_dd = dd
+    end_w = max(cash, 1e-9)
+    log_g = float(np.log(end_w))
+    return float(log_g / max(max_dd, dd_floor)), log_g, float(max_dd)
+
+
 def fit_veto(ds: DecisionSet, pick: np.ndarray, hold: np.ndarray, ret: np.ndarray, sel: np.ndarray, day0, cols: list[str], stop=None):
     """Multiclass GBM of the loss tail on the book's candidate trades (nested walk-forward): P(return ≤ d) for dump levels d
     at the selection half's loss-tail quantiles; the level and the cut-off are chosen jointly by the objective."""
@@ -743,7 +938,7 @@ def _comp(name, passed, reason, sel=None, ev=None, params=None, trials=0, best=N
 def _dropped(best: Score, with_it: Score, where: str = "the selection half") -> str:
     """Why the book left a strategy out: the chosen book, which lacks it, beat every book that had it on ``where``."""
     if best.admissible and not with_it.admissible:
-        return f"dropped from the book: without it the book meets {bars(best.gate)} on {where}, with it never"
+        return f"dropped from the book: without it the book meets {bars(best.gate, best.pf_min)} on {where}, with it never"
     if best.base_ok and not with_it.base_ok:
         return f"dropped from the book: every book with it missed the bars on {where}"
     return f"dropped from the book: the book made {best.total:.1f} on {where} without it, {with_it.total:.1f} at best with it"
@@ -755,27 +950,53 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
     days before some later date -- the fly's bootstrap teacher (train/fly_selector.py) -- passes 0: its out-of-sample
     proof is the replay that follows, and withholding again would only cost it its most recent three weeks."""
     from .selector import deploy_decision
-    sp = spec or memecoin_spec()
-    uni = sp.in_universe(ds.X, ds.cols)
+    if spec is None:
+        ch_set = set(ds.chains().tolist()) if len(ds.y) else set()
+        single = next(iter(ch_set)) if len(ch_set) == 1 else None
+        min_h = markets.for_chain(single).min_hold_min() if single in markets.MARKETS else 0
+        avail = set(ds.fwd_h) | ({int(round(ds.horizon_s / 60))} if ds.horizon_s else set())
+        sp = memecoin_spec(min_hold_min=min_h if (min_h > 0 and any(h >= min_h for h in avail)) else 0)
+    else:
+        sp = spec
+    uni = _ds_in_universe(sp, ds)
     n_hold = HOLDOUT_DAYS if holdout_days_n is None else int(holdout_days_n)
     holdout_days = list(ds.days[-n_hold:]) if n_hold and len(ds.days) > n_hold + 4 else []
     fit_days = [d for d in ds.days if d not in set(holdout_days)]
-    tdays = sorted({d for blk in wf_blocks(fit_days) for d in blk})
-    if len(tdays) < 4:
-        raise RuntimeError("too few walk-forward days for the strategy stack")
-    half = tdays[len(tdays) // 2]; day0 = tdays[0]
-    od = day_ords(ds); tested = np.isin(od, [d.toordinal() for d in tdays]); sel = tested & (od < half.toordinal()); ev = tested & (od >= half.toordinal())
-    log.info("fitting on %d days (%s..%s); holdout of %d days (%s..%s) is never fitted on", len(tdays), tdays[0], tdays[-1],
-             len(holdout_days), holdout_days[0] if holdout_days else "-", holdout_days[-1] if holdout_days else "-")
-    comps = []
-    # 1. input groups, judged on the ev strategy: all groups at once; if that is rejected, each group on its own, accumulating
-    best = fit_strategy(ds, "ev", sp.legacy_cols, uni, sel, day0, stop, holds=(sp.ev_hold,), spec=sp)
-    groups, cols = [], list(sp.legacy_cols)
-    trial_sets = ([list(sp.groups)] if sp.groups else []) + [[g] for g in sp.groups]
+    tw = _train_window(ds)
+    warmup = _wf_warmup(ds, fit_days)
+    prev_warmup = getattr(ds, "_wf_warmup_days", None)
+    if tw is not None:
+        ds._wf_warmup_days = warmup
+    try:
+        return _fit_stack_inner(ds, sp, uni, holdout_days, fit_days, tw, warmup, stop)
+    finally:
+        if prev_warmup is None:
+            if hasattr(ds, "_wf_warmup_days"):
+                delattr(ds, "_wf_warmup_days")
+        else:
+            ds._wf_warmup_days = prev_warmup
+
+
+def _select_inputs(ds: DecisionSet, sp: StackSpec, name: str, uni: np.ndarray, sel: np.ndarray, ev: np.ndarray,
+                   tested: np.ndarray, day0, stop: threading.Event | None, comps: list) -> tuple[list[str], list[str]]:
+    """Per-strategy greedy feature-group selection: tries all groups at once, then each group individually accumulating
+    on ``name``'s own candidates at a single hold, keeping a group only when it improves ``name`` on both selection and
+    evaluation halves. Returns ``(groups, cols)`` for ``name`` alone."""
+    cols = list(sp.legacy_cols)
+    if not sp.groups:
+        return [], cols
+    st = sp.strategies[name]
+    holds = st["holds"]
+    gh = sp.ev_hold if sp.ev_hold in holds else max(holds)
+    prefix = "inputs" if name == "ev" else f"inputs ({name})"
 
     def _score_of(f):
         return Score(**{k: v for k, v in f.selection.items() if k in Score.__dataclass_fields__}) if f is not None and f.selection else None
 
+    best = fit_strategy(ds, name, cols, uni, sel, day0, stop, holds=(gh,), spec=sp)
+    groups: list[str] = []
+    trial_sets = [list(sp.groups)] + [[g] for g in sp.groups]
+    sample = np.flatnonzero(tested)[:200_000]
     for gs in trial_sets:
         if stop is not None and stop.is_set():
             break
@@ -785,45 +1006,73 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
         if not add:
             continue
         gi = [ds.cols.index(x) for x in (x for g in add for x in sp.groups[g]) if x in ds.cols]
-        sample = np.flatnonzero(tested)[:200_000]
         if gi and len(sample) and not (np.ptp(ds.X[np.ix_(sample, gi)], axis=0) > 0).any():
-            comps.append(_comp(f"inputs: {'+'.join(add)}", False, "these inputs are empty in this corpus (every value identical), so there is nothing to learn from",
-                               params={"groups": add})); continue
+            comps.append(_comp(f"{prefix}: {'+'.join(add)}", False, "these inputs are empty in this corpus (every value identical), so there is nothing to learn from",
+                               params={"strategy": name, "groups": add}))
+            continue
         cand_cols = cols + [x for g in add for x in sp.groups[g]]
-        f = fit_strategy(ds, "ev", cand_cols, uni, sel, day0, stop, holds=(sp.ev_hold,), spec=sp)
+        f = fit_strategy(ds, name, cand_cols, uni, sel, day0, stop, holds=(gh,), spec=sp)
         if f is None:
             continue
         sel_s = _score_of(f) or Score()
         if better(sel_s, _score_of(best)):
             evs = _on_eval(score_pick(ds, f.pick(ds, ev, uni), sp.hold_s(ds, f.hold_min), sp.label(ds, f.hold_min), day0))
             ok = passes(evs, fallback=not sel_s.admissible)
-            comps.append(_comp(f"inputs: {'+'.join(add)}", ok, "improves the ev strategy on the selection half" + ("" if ok else ", fails on the evaluation half"),
-                               f.selection, evs.dict(), {"groups": add}, f.trials, best=f.best_seen))
+            comps.append(_comp(f"{prefix}: {'+'.join(add)}", ok, f"improves the {name} strategy on the selection half" + ("" if ok else ", fails on the evaluation half"),
+                               f.selection, evs.dict(), {"strategy": name, "groups": add}, f.trials, best=f.best_seen))
             if ok:
                 groups, cols, best = groups + add, cand_cols, f
         else:
-            comps.append(_comp(f"inputs: {'+'.join(add)}", False, "does not improve the ev strategy on the selection half", f.selection, None, {"groups": add}, f.trials,
-                               best=f.best_seen))
-    # 2. strategies
+            comps.append(_comp(f"{prefix}: {'+'.join(add)}", False, f"does not improve the {name} strategy on the selection half",
+                               f.selection, None, {"strategy": name, "groups": add}, f.trials, best=f.best_seen))
+    return groups, cols
+
+
+def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_days: list, fit_days: list,
+                     tw: int | None, warmup: int, stop: threading.Event | None) -> Stack:
+    from .selector import deploy_decision
+    tdays = sorted({d for blk in wf_blocks(fit_days, warmup) for d in blk})
+    if len(tdays) < 4:
+        raise RuntimeError("too few walk-forward days for the strategy stack")
+    half = tdays[len(tdays) // 2]; day0 = tdays[0]
+    od = day_ords(ds); tested = np.isin(od, [d.toordinal() for d in tdays]); sel = tested & (od < half.toordinal()); ev = tested & (od >= half.toordinal())
+    pf_note = f", PF≥{_pf_min(ds):g}" if _pf_min(ds) is not None else ""
+    win_note = (f", rolling {tw}d window / {warmup}d warmup" if tw is not None else "") + pf_note
+    log.info("fitting on %d days (%s..%s%s); holdout of %d days (%s..%s) is never fitted on", len(tdays), tdays[0], tdays[-1], win_note,
+             len(holdout_days), holdout_days[0] if holdout_days else "-", holdout_days[-1] if holdout_days else "-")
+    comps = []
+    # 1 & 2. Per-strategy feature-group selection followed by each strategy's full hold grid.
+    # Each strategy chooses its own input groups on its own candidates (so e.g. capitulation can adopt 'flow' while
+    # whale_capitulation keeps 'rug' alone without being dragged down by ev's feature choice).
     fits = []
+    seen_groups: set[str] = set()
     for name in sp.strategies:
-        log.info("fitting strategy %s over holds %s", name, sp.strategies[name]["holds"])
-        f = fit_strategy(ds, name, cols, uni, sel, day0, stop, spec=sp)         # the full hold grid: the group step above fitted one hold only
+        if stop is not None and stop.is_set():
+            break
+        s_groups, s_cols = _select_inputs(ds, sp, name, uni, sel, ev, tested, day0, stop, comps)
+        seen_groups.update(s_groups)
+        log.info("fitting strategy %s over holds %s (groups=%s, %d cols)", name, sp.strategies[name]["holds"], s_groups or ["base"], len(s_cols))
+        f = fit_strategy(ds, name, s_cols, uni, sel, day0, stop, spec=sp)       # the full hold grid: the group step above fitted one hold only
         if f is None or not f.selection:
-            comps.append(_comp(f"strategy: {name}", False, (f.reason if f else "no candidates") or "no admissible setting", trials=f.trials if f else 0,
-                               best=f.best_seen if f else None)); continue
+            comps.append(_comp(f"strategy: {name}", False, (f.reason if f else "no candidates") or "no admissible setting",
+                               params={"groups": s_groups}, trials=f.trials if f else 0, best=f.best_seen if f else None))
+            continue
+        f.groups = list(s_groups)
         y_r = sp.label(ds, f.hold_min)
         evs = _on_eval(score_pick(ds, f.pick(ds, ev, uni), sp.hold_s(ds, f.hold_min), y_r, day0))
         sel_adm = f.selection.get("admissible")
         f.evaluation = evs.dict(); f.passed = passes(evs, fallback=not sel_adm)
-        f.reason = (f"meets {bars(evs.gate)} on both halves" if sel_adm and evs.admissible else
-                    "profit fallback: below 65 % winners, PF ≥1.3 on both halves" if f.passed else "fails on the evaluation half")
-        comps.append(_comp(f"strategy: {name}", f.passed, f.reason, f.selection, f.evaluation, {"hold_min": f.hold_min, "line": f.line, "thr": f.thr, "high": f.high}, f.trials,
-                           best=f.best_seen))
+        pf_bar = PF_MIN if evs.pf_min is None else evs.pf_min
+        f.reason = (f"meets {bars(evs.gate, evs.pf_min)} on both halves" if sel_adm and evs.admissible else
+                    f"profit fallback: below {WIN_MIN:.0%} winners, PF ≥{pf_bar:g} on both halves" if f.passed else "fails on the evaluation half")
+        comps.append(_comp(f"strategy: {name}", f.passed, f.reason, f.selection, f.evaluation,
+                           {"hold_min": f.hold_min, "line": f.line, "thr": f.thr, "high": f.high, "groups": list(f.groups)}, f.trials, best=f.best_seen))
         if f.passed:
             fits.append(f)
     if not fits:
-        return Stack(groups, cols, [], "score", None, comps, {}, {}, False, False, "no strategy passed its walk-forward test")
+        fallback_groups = [g for g in sp.groups if g in seen_groups]
+        fallback_cols = list(sp.legacy_cols) + [x for g in fallback_groups for x in sp.groups[g]]
+        return Stack(fallback_groups, fallback_cols, [], "score", None, comps, {}, {}, False, False, "no strategy passed its walk-forward test")
     # sizing tables from each strategy's out-of-sample trades (selection half: used to choose the combination rule)
     tables = {}
     for f in fits:
@@ -838,33 +1087,66 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
     # mid-September ev + capitulation made as much or more, and on the 21 held-out days 54.9 against 32.2.
     if sp.name == "memecoin":
         # Choose the book on the recent tail of the SELECTION half only — never inside the evaluation half (ev), which
-        # must remain completely untouched to judge stack.deployable honestly.
+        # must remain completely untouched to judge stack.deployable honestly. Every candidate book must also clear
+        # ``base_ok`` on the FULL selection half (matching the deploy gate in step 5) so combination can never pick a
+        # subset that passes the 28-day tail while failing full-selection PF.
         sel_days = [d for d in tdays if d < half]
         b0 = sel_days[-1] - timedelta(days=RECENT_BOOK_DAYS - 1) if sel_days else tdays[0]
         book_rows, book_where = sel & (od >= b0.toordinal()), f"the selection half's last {RECENT_BOOK_DAYS} days ({b0}..{sel_days[-1]})"
+        ch_set = set(ds.chains().tolist()) if len(ds.y) else set()
+        single_ch = next(iter(ch_set)) if len(ch_set) == 1 else None
+        mk = markets.for_chain(single_ch) if single_ch in markets.MARKETS else None
+        k_frac = mk.kelly_fraction() if mk is not None else config.KELLY_FRACTION
+        pos_cap = mk.max_position_fraction() if mk is not None else config.MAX_POSITION_FRACTION
     else:
         book_rows, book_where = sel, "the selection half"
-    best_c = None; combine = "score"; keep = list(fits); with_it = {}; seen = None; n_books = 0
+        k_frac, pos_cap = config.KELLY_FRACTION, config.MAX_POSITION_FRACTION
+    best_c = None; best_key = None; best_growth = (0.0, 0.0, 0.0); best_full = None
+    combine = "score"; keep = list(fits); with_it = {}; with_it_key = {}; seen = None; n_books = 0
+    same_window = (book_rows is sel)
     for k in range(len(fits), 0, -1):                              # larger books first: on a tie the book keeps more strategies
         for sub in itertools.combinations(fits, k):
             for rule in (("kelly", "score") if k > 1 else ("kelly",)):    # alone, a strategy trades the same rows under either rule
                 n_books += 1
-                s = score_pick(ds, *system_pick(ds, list(sub), book_rows, uni, rule, tables)[:3], day0)
+                pk_r, hd_r, rt_r, who_r = system_pick(ds, list(sub), book_rows, uni, rule, tables)
+                s = score_pick(ds, pk_r, hd_r, rt_r, day0)
+                if same_window:
+                    s_full = s
+                else:
+                    pk_f, hd_f, rt_f, _ = system_pick(ds, list(sub), sel, uni, rule, tables)
+                    s_full = score_pick(ds, pk_f, hd_f, rt_f, day0)
                 if s.n > 0 and (seen is None or s.total > seen.total):
                     seen = s
+                if sp.name == "memecoin":
+                    calmar, log_g, max_dd = _book_growth(ds, list(sub), pk_r, hd_r, rt_r, who_r, tables, kelly_frac=k_frac, max_pos_frac=pos_cap)
+                    # Require full selection half deployability (s_full.base_ok), prefer books clearing both full & recent bars,
+                    # and rank by capital-constrained Kelly Calmar (log_growth / max(max_dd, 5%)) so high-edge books aren't
+                    # bulldozed by thin-margin churners.
+                    elig = bool(s_full.base_ok)
+                    cand_key = (bool(s.admissible and s_full.admissible), bool(elig and s.base_ok), elig, calmar, log_g)
+                else:
+                    calmar, log_g, max_dd = s.total, s.total, 0.0
+                    elig = bool(s.base_ok)
+                    cand_key = (bool(s.admissible), elig, elig, s.total, s.total)
                 for f in sub:                                      # the best book each strategy was part of, for the record
-                    w = with_it.get(f.name)
-                    if w is None or (s.admissible, s.base_ok, s.total) > (w.admissible, w.base_ok, w.total):
-                        with_it[f.name] = s
-                if better(s, best_c):
-                    best_c = s; combine = rule; keep = list(sub)
+                    if f.name not in with_it_key or cand_key > with_it_key[f.name]:
+                        with_it[f.name] = s; with_it_key[f.name] = cand_key
+                if elig and (best_key is None or cand_key > best_key):
+                    best_c = s; best_key = cand_key; best_growth = (calmar, log_g, max_dd); best_full = s_full
+                    combine = rule; keep = list(sub)
     if best_c is None:
         comps.append(_comp("combination", False, f"no book of the passed strategies cleared the bars on {book_where}; all kept under '{combine}'",
                            params={"rule": combine, "strategies": [f.name for f in fits]}, trials=n_books, best=seen.dict() if seen else None))
     else:
         kept = [f.name for f in keep]
-        comps.append(_comp("combination", True, f"{' + '.join(kept)} under '{combine}' made the most on {book_where}", best_c.dict(), None,
-                           {"rule": combine, "strategies": kept}, n_books, best=seen.dict() if seen else None))
+        comb_params = {"rule": combine, "strategies": kept}
+        if sp.name == "memecoin":
+            comb_params.update({"calmar": round(best_growth[0], 3), "log_growth": round(best_growth[1], 4), "max_dd": round(best_growth[2], 4),
+                                "full_sel_pf": round(best_full.pf, 4) if best_full and best_full.pf is not None else None})
+        comps.append(_comp("combination", True,
+                           (f"{' + '.join(kept)} under '{combine}' achieved the best risk-adjusted Kelly growth on {book_where}"
+                            if sp.name == "memecoin" else f"{' + '.join(kept)} under '{combine}' made the most on {book_where}"),
+                           best_c.dict(), None, comb_params, n_books, best=seen.dict() if seen else None))
         for f in fits:
             if f.name not in kept:
                 comps.append(_comp(f"combination: {f.name}", False, _dropped(best_c, with_it[f.name], book_where), with_it[f.name].dict(),
@@ -903,7 +1185,7 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
     # Forcing the lowest band to Kelly 0, the first design, cut 787 selection-half trades that had made +6.06 % each.
     if sp.name == "memecoin":
         clean_chains = markets.chains_with("clean_gate"); on = np.isin(ds.chains(), clean_chains)
-        for f in fits:
+        for f in (fits if on.any() else ()):
             if stop is not None and stop.is_set():
                 break
             p = fit_correctness(ds, f, uni, stop)
@@ -952,9 +1234,17 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
         if len(fits) > 1 and any(f.clean is not None for f in fits):
             best_r = None
             for rule in ("kelly", "score"):
-                sr = score_pick(ds, *system_pick(ds, fits, book_rows, uni, rule, tables)[:3], day0)
-                if better(sr, best_r):
-                    best_r, combine = sr, rule
+                pk_r, hd_r, rt_r, who_r = system_pick(ds, fits, book_rows, uni, rule, tables)
+                sr = score_pick(ds, pk_r, hd_r, rt_r, day0)
+                sf = score_pick(ds, *system_pick(ds, fits, sel, uni, rule, tables)[:3], day0)
+                calmar, log_g, _ = _book_growth(ds, fits, pk_r, hd_r, rt_r, who_r, tables, kelly_frac=k_frac, max_pos_frac=pos_cap)
+                rk = (bool(sr.admissible and sf.admissible), bool(sf.base_ok and sr.base_ok), bool(sf.base_ok), calmar, log_g)
+                if sf.base_ok and (best_r is None or rk > best_r):
+                    best_r, combine = rk, rule
+    # Union of feature groups & columns across the surviving strategies (used by dump veto and live fail_closed)
+    groups = [g for g in sp.groups if any(g in f.groups for f in fits)]
+    cols_set = {c for f in fits for c in f.cols}
+    cols = [c for c in ds.cols if c in cols_set] or list(sp.legacy_cols)
     # 5. veto
     veto = None
     pk, hd, rt, who = system_pick(ds, fits, tested, uni, combine, tables)
@@ -987,7 +1277,7 @@ def fit_stack(ds: DecisionSet, stop: threading.Event | None = None, holdout_days
     strict = s_sel.admissible and s_ev.admissible
     fb = (not strict) and s_sel.base_ok and s_ev.base_ok
     deployable = dep and (strict or fb)
-    reason = (why + (f"; meets {bars(s_ev.gate)} on both halves" if strict else "; profit fallback (below 65 % winners)" if fb else f"; fails the stack's bars ({bars(s_ev.gate)})"))
+    reason = (why + (f"; meets {bars(s_ev.gate, s_ev.pf_min)} on both halves" if strict else f"; profit fallback (below {WIN_MIN:.0%} winners)" if fb else f"; fails the stack's bars ({bars(s_ev.gate, s_ev.pf_min)})"))
     return Stack(groups, cols, fits, combine, veto, comps, s_sel.dict(), {**s_ev.dict(), "random_mean": rnd.get("mean")}, deployable, fb and deployable, reason, tables,
                  holdout_days=holdout_days)
 
@@ -1018,12 +1308,12 @@ def score_holdout(ds: DecisionSet, models: dict, days: list, spec: "StackSpec | 
     sp = spec or memecoin_spec()
     if not days or not (models.get("strategies") or {}):
         return {}
-    eligible = np.isin(day_ords(ds), [d.toordinal() for d in days]) & sp.in_universe(ds.X, ds.cols)
+    eligible = np.isin(day_ords(ds), [d.toordinal() for d in days]) & _ds_in_universe(sp, ds)
     rows = np.flatnonzero(eligible)
     out = {"days": [str(days[0]), str(days[-1])], "rows": int(len(rows))}
     if not len(rows):
         return out
-    d = decide(models, ds.X[rows], ds.cols, ds.ts[rows], spec=sp, off="")          # the model as fitted, whatever STRATEGIES_OFF says
+    d = decide(models, ds.X[rows], ds.cols, ds.ts[rows], spec=sp, off="", chain=ds.chains()[rows])          # the model as fitted, whatever STRATEGIES_OFF says
     take = d["allow"]
     if not take.any():
         return {**out, "n": 0}
@@ -1043,16 +1333,23 @@ def score_holdout(ds: DecisionSet, models: dict, days: list, spec: "StackSpec | 
 
 # ---------------------------------------------------------------- deployment: final models and live decisions
 def fit_keep(ds: DecisionSet, exclude_days: list | None = None) -> np.ndarray:
-    """The rows ``final_models`` may fit on: every row, or with ``exclude_days`` none of those days' rows and only rows
-    whose label was known before the first of them (``known_before``, plus a max-hold purge when ``ds.label_ts`` is not
-    set so memecoin forward holds up to 4 h never spill into the first holdout day)."""
+    """The rows ``final_models`` may fit on: every row (or the trailing ``ds.train_window_days`` when rolling), and with
+    ``exclude_days`` none of those days' rows and only rows whose label was known before the first of them
+    (``known_before``, plus a max-hold purge when ``ds.label_ts`` is not set so memecoin forward holds up to 4 h never
+    spill into the first holdout day)."""
     if not exclude_days:
-        return np.ones(len(ds.y), bool)
-    cut = _day_start(min(exclude_days))
-    keep = ~np.isin(day_ords(ds), [d.toordinal() for d in exclude_days]) & known_before(ds, cut)
-    if getattr(ds, "label_ts", None) is None:
-        max_h = float(max(ds.fwd_h) * 60.0) if ds.fwd_h else float(ds.horizon_s)
-        keep &= (ds.ts + max_h + 60.0) <= cut
+        keep = np.ones(len(ds.y), bool)
+        end_ord = ds.days[-1].toordinal() if len(ds.y) else 0
+    else:
+        cut = _day_start(min(exclude_days))
+        keep = ~np.isin(day_ords(ds), [d.toordinal() for d in exclude_days]) & known_before(ds, cut)
+        if getattr(ds, "label_ts", None) is None:
+            max_h = float(max(ds.fwd_h) * 60.0) if ds.fwd_h else float(ds.horizon_s)
+            keep &= (ds.ts + max_h + 60.0) <= cut
+        end_ord = min(exclude_days).toordinal() - 1
+    tw = _train_window(ds)
+    if tw is not None and len(ds.y):
+        keep &= day_ords(ds) >= (end_ord - tw + 1)
     return keep
 
 
@@ -1062,15 +1359,16 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
     ``exclude_days``: leave those days out of every fit, so the result can be scored on days it has never seen. Deployment
     refits on everything; only the holdout measurement excludes, or it would be scoring itself in sample."""
     sp = spec or memecoin_spec()
-    uni = sp.in_universe(ds.X, ds.cols); out = {"strategies": {}, "veto": None, "combine": stack.combine, "spec": sp.name}
+    uni = _ds_in_universe(sp, ds); out = {"strategies": {}, "veto": None, "combine": stack.combine, "spec": sp.name}
     keep = fit_keep(ds, exclude_days)
     for f in stack.fits:
         ci = np.asarray([ds.cols.index(x) for x in f.cols]); y = sp.label(ds, f.hold_min)
+        y_tr = sp.train_label(ds, f.name, f.hold_min) if getattr(sp, "train_label", None) else y
         loose = np.zeros(len(ds.y), bool)
         for high in sp.strategies[f.name]["highs"]:
             loose |= uni & sp.base_mask(f.name, ds.X, ds.cols, high)
-        rows = np.flatnonzero(loose & np.isfinite(y) & keep)
-        gbm, scaler = sp.fit_final(ds, rows, ci, f.hold_min) if getattr(sp, "fit_final", None) else fit_regressor(ds.X[np.ix_(rows, ci)], y[rows], seed=99)
+        rows = np.flatnonzero(loose & np.isfinite(y_tr) & keep)
+        gbm, scaler = sp.fit_final(ds, rows, ci, f.hold_min) if getattr(sp, "fit_final", None) else fit_regressor(ds.X[np.ix_(rows, ci)], y_tr[rows], seed=99)
         meta = None
         if f.meta_cut is not None:
             mr = np.flatnonzero(uni & sp.base_mask(f.name, ds.X, ds.cols, f.high) & trigger_mask(f.name, f.thr, ds.X, ds.cols, sp) & np.isfinite(f.oos) & (f.oos >= 0) & np.isfinite(y) & keep)
@@ -1079,11 +1377,11 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
         clean = None
         if f.clean is not None:                                       # correctness: P(clean) refit on the clean-gate chains' candidates only
             yc = clean_label(ds, f.hold_min, sp)
-            on_c = rows_on_chains(ds.X, ds.cols, f.clean["chains"]) if f.clean.get("chains") else np.ones(len(ds.y), bool)
+            on_c = np.isin(ds.chains(), f.clean["chains"]) if f.clean.get("chains") else np.ones(len(ds.y), bool)
             cr = np.flatnonzero(uni & on_c & sp.base_mask(f.name, ds.X, ds.cols, f.high) & trigger_mask(f.name, f.thr, ds.X, ds.cols, sp) & np.isfinite(yc) & keep)
             cc, cs = fit_classifier(ds.X[np.ix_(cr, ci)], yc[cr].astype(np.int8), seed=99)
             clean = {"model": cc, "scaler": cs, **{k: f.clean[k] for k in ("p0", "cut", "table", "chains", "ret", "dd")}}
-        out["strategies"][f.name] = {"gbm": gbm, "scaler": scaler, "cols": list(f.cols), "line": f.line, "hold_min": f.hold_min, "thr": dict(f.thr), "high": f.high,
+        out["strategies"][f.name] = {"gbm": gbm, "scaler": scaler, "cols": list(f.cols), "groups": list(f.groups), "line": f.line, "hold_min": f.hold_min, "thr": dict(f.thr), "high": f.high,
                                      "meta": meta, "hours": list(f.hours), "regimes": list(f.regimes), "sizing": stack.tables.get(f.name) or [],
                                      "clean": clean, "selection": f.selection, "evaluation": f.evaluation}
     if stack.veto is not None:
@@ -1095,7 +1393,8 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
     return out
 
 
-def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, off: str | None = None) -> dict:
+def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, off: str | None = None,
+               chain: str | None = None) -> dict:
     """Every accepted strategy's own view of each row: ``trig`` (its fitted trigger fires), ``score`` (its predicted net
     return over its hold, −inf off the trigger), ``allow`` (at/above its line and not blocked by its win filter, its
     gates or the dump veto), ``why`` (the blocking filter), ``off`` (switched off there), plus its line, hold and sizing
@@ -1113,8 +1412,8 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
         sc = np.full(n, -np.inf); why = np.full(n, "", dtype=object); ci = None
         if trig.any():                                   # (its inputs are read only where it fires: an unknown strategy's may be gone)
             ti = np.flatnonzero(trig); ci = np.asarray([cols.index(x) for x in m["cols"]])
-            sc[ti] = sp.score_final(m, X[np.ix_(ti, ci)], X[ti], cols, m["hold_min"]) if getattr(sp, "score_final", None) else m["gbm"].predict(m["scaler"].transform(X[np.ix_(ti, ci)]))
-        off_ = off_rows(name, X, cols, off, sp) & trig
+            sc[ti] = sp.score_final(m, X[np.ix_(ti, ci)], X[ti], cols, m["hold_min"]) if getattr(sp, "score_final", None) else predict_gbm(m["gbm"], m["scaler"].transform(X[np.ix_(ti, ci)]))
+        off_ = off_rows(name, X, cols, off, sp, chain=chain) & trig
         why[off_ & (sc >= m["line"])] = f"{name} off by setting"
         ok = trig & (sc >= m["line"]) & ~off_
         if m.get("meta") is not None and ok.any():
@@ -1127,7 +1426,7 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
             idx = np.flatnonzero(ok); cls = list(cl["model"].classes_)
             pr = cl["model"].predict_proba(cl["scaler"].transform(X[np.ix_(idx, ci)]))
             pc[idx] = pr[:, cls.index(1)] if 1 in cls else 0.0
-            on = rows_on_chains(X, cols, cl["chains"])
+            on = rows_on_chains(X, cols, cl["chains"], chain=chain)
             low = ok & on & (pc < cl["cut"]) & (why == "")
             why[low] = [f"correctness {v * 100:.0f} % below {cl['cut'] * 100:.0f} % (no band with an edge below it)" for v in pc[low]]
         gated = ok & np.isin(hour, m.get("hours", [])) & (why == "")
@@ -1155,7 +1454,8 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
     return out
 
 
-def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, per: dict | None = None, off: str | None = None) -> dict:
+def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSpec | None" = None, per: dict | None = None, off: str | None = None,
+           chain: str | None = None) -> dict:
     """The selector's decision for each row of one minute (``t_start`` = the minute's start): which strategy trades it,
     its predicted net return, hold, line and sizing table, and whether a filter blocks it (with the reason). ``per``: this
     minute's ``decide_all`` when the caller has it already (one pass over the stack); ``off``: as ``decide_all``.
@@ -1166,7 +1466,9 @@ def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSp
     that would trade a row takes it, whatever their keys; only a row no strategy still on would trade goes to it, blocked
     with its reason ("<name> off by setting"), so the record says why the row was not bought."""
     sp = spec or memecoin_spec()
-    X = np.atleast_2d(X); n = len(X); per = decide_all(models, X, cols, t_start, sp, off=off) if per is None else per
+    X = np.atleast_2d(X); n = len(X)
+    if per is None:
+        per = decide_all(models, X, cols, t_start, sp, off=off, **({"chain": chain} if chain is not None else {}))
     best_key = np.full(n, -np.inf); strat = np.full(n, None, dtype=object); score = np.full(n, -1.0); hold = np.zeros(n)
     thr = np.full(n, np.inf); tables = [[] for _ in range(n)]; allow = np.zeros(n, bool); reason = np.full(n, "no strategy fires", dtype=object)
     pclean = np.full(n, np.nan); size_margin = np.full(n, np.nan); best_on = np.zeros(n, bool)
@@ -1203,11 +1505,36 @@ def _memecoin_in_universe(X, cols):
     return in_universe(X, cols)
 
 
-def memecoin_spec() -> StackSpec:
-    """The memecoin spec, read from this module's globals at call time (tests monkeypatch STRATEGIES, GROUPS, LEGACY_COLS)."""
-    return StackSpec(name="memecoin", strategies=STRATEGIES, base_mask=base_mask, trigger_value=trigger_value, groups=GROUPS, legacy_cols=list(LEGACY_COLS),
-                     ev_hold=EV_HOLD, in_universe=_memecoin_in_universe, label=_memecoin_label, hold_s=lambda ds, H: H * 60.0,
-                     oos=lambda ds, rows, y, ci, H, stop, label: wf_regress(ds, rows, y, ci, stop, label=label + " min"))
+def _ds_in_universe(sp: StackSpec, ds: DecisionSet) -> np.ndarray:
+    """Universe mask for ``ds``, passing chain + causal pool fee to ``selector.in_universe`` for memecoins."""
+    if sp.name == "memecoin" and sp.in_universe is _memecoin_in_universe:
+        from .selector import in_universe
+        return in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+    return sp.in_universe(ds.X, ds.cols)
+
+
+def _memecoin_train_label(ds: DecisionSet, name: str, H):
+    st = REGISTRY.get(name)
+    if st is not None and st.target == "tb":
+        return ds.tb_h.get(H)
+    return _memecoin_label(ds, H)
+
+
+def memecoin_spec(chain: str | None = None, *, min_hold_min: int | None = None) -> StackSpec:
+    """The memecoin spec, read from this module's globals at call time (tests monkeypatch STRATEGIES, GROUPS, LEGACY_COLS).
+    When ``min_hold_min`` (or ``markets.for_chain(chain).min_hold_min()``) is > 0, each strategy's hold grid is pruned
+    to holds >= that floor (e.g. Solana 120d rolling window searches >= 180m holds to avoid short-hold selection overfitting)."""
+    mh = int(min_hold_min) if min_hold_min is not None else (markets.for_chain(chain).min_hold_min() if chain in markets.MARKETS else 0)
+    if mh > 0:
+        strats = {k: {**v, "holds": tuple(h for h in v["holds"] if h >= mh) or (max(v["holds"]),)} for k, v in STRATEGIES.items()}
+        ev_holds = strats.get("ev", {}).get("holds") or (EV_HOLD,)
+        ev_h = EV_HOLD if EV_HOLD >= mh else min(ev_holds)
+    else:
+        strats, ev_h = STRATEGIES, EV_HOLD
+    return StackSpec(name="memecoin", strategies=strats, base_mask=base_mask, trigger_value=trigger_value, groups=GROUPS, legacy_cols=list(LEGACY_COLS),
+                     ev_hold=ev_h, in_universe=_memecoin_in_universe, label=_memecoin_label, hold_s=lambda ds, H: H * 60.0,
+                     oos=lambda ds, rows, y, ci, H, stop, label: wf_regress(ds, rows, y, ci, stop, label=label + " min"),
+                     train_label=_memecoin_train_label)
 
 
 MEMECOIN = memecoin_spec()

@@ -183,10 +183,14 @@ class ExitChoice:
 
     def __init__(self, market=None):
         sol = market is not None and market.chain == "sol"
-        self.chain = "sol" if sol else "rh"
-        self.label = "Solana" if sol else "RH"
-        self.book = SOL_EXIT_BOOK if sol else EXIT_BOOK
-        self.minutes_table = "pump_minutes" if sol else "rh_minutes"
+        self.chain = "sol" if sol else (market.chain if market is not None else "rh")
+        self.label = "Solana" if sol else (market.name if market is not None else "RH")
+        self.book = SOL_EXIT_BOOK if sol else (market.selector_book if market is not None else EXIT_BOOK)
+        if sol:
+            self.minutes_table = "pump_minutes"
+        else:
+            from .. import evm
+            self.minutes_table = evm.spec_for(self.chain).t("minutes")
         self.window_days = SOL_EXIT_WINDOW_D if sol else EXIT_WINDOW_D
         self.min_trades = SOL_EXIT_MIN_TRADES if sol else EXIT_MIN_TRADES
         self.levels = SOL_EXIT_LEVELS if sol else EXIT_LEVELS

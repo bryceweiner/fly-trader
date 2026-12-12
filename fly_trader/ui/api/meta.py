@@ -61,13 +61,25 @@ def code_version() -> dict:
 CODE = code_version()
 
 
-def _model(snapshot_id) -> dict | None:
+def _model(snapshot_id, kind: str | None = None) -> dict | None:
     if not snapshot_id:
         return None
-    r = q("SELECT id, path, sha256 FROM brain_snapshots WHERE id = %s", (int(snapshot_id),))
+    r = q("SELECT id, path, sha256, note FROM brain_snapshots WHERE id = %s", (int(snapshot_id),))
     if not r:
         return {"id": int(snapshot_id), "sha": None, "file": None}
-    return {"id": int(r[0]["id"]), "sha": (r[0]["sha256"] or "")[:8] or None, "file": Path(r[0]["path"]).name if r[0]["path"] else None}
+    out = {"id": int(r[0]["id"]), "sha": (r[0]["sha256"] or "")[:8] or None, "file": Path(r[0]["path"]).name if r[0]["path"] else None}
+    note = r[0].get("note")
+    if isinstance(note, str) and note.startswith("{"):
+        try:
+            note = json.loads(note)
+        except Exception:
+            note = None
+    if isinstance(note, dict):
+        data = note.get("data") if isinstance(note.get("data"), dict) else {}
+        ver = data.get("fly") if kind == "fly" else data.get("selector")
+        if ver:
+            out["version"] = str(ver)
+    return out
 
 
 def model_versions() -> list[dict]:
@@ -77,16 +89,15 @@ def model_versions() -> list[dict]:
     paper-only install, 2026-11-04), while the fly's gate keeps following the deployed selector."""
     out = []
     for m in markets.enabled():
-        if m.chain not in ("sol", "rh"):
+        if m.chain not in markets.MARKETS:
             continue
-        sfx = "" if m.chain == "sol" else f"_{m.chain}"
-        sel, _ = setting(f"selector_status{sfx}"); fly, _ = setting(f"fly_status{sfx}")
-        out.append({"chain": m.chain, "selector": _model(fly.get("gate") or sel.get("snapshot")), "fly": _model(fly.get("bootstrap"))})
+        sel, _ = setting(m.selector_status_key); fly, _ = setting(m.fly_status_key)
+        out.append({"chain": m.chain, "selector": _model(fly.get("gate") or sel.get("snapshot"), "selector"), "fly": _model(fly.get("bootstrap"), "fly")})
     return out
 
 
 @topic("meta", every=30)
 def meta(params: dict) -> dict:
     return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": kalshi_enabled(), "rh": bool(config.RH_ENABLED),
-            "markets": [market_info(m) for m in markets.enabled()], "kalshi_books": KALSHI_BOOKS,
-            "version": _version(), "versions": {"code": CODE, "models": model_versions()}}
+            "ely": bool(config.ELY_ENABLED), "markets": [market_info(m) for m in markets.enabled()],
+            "kalshi_books": KALSHI_BOOKS, "version": _version(), "versions": {"code": CODE, "models": model_versions()}}

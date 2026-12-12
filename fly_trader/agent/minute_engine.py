@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-from .. import config, markets
+from .. import config, evm, markets
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..market.exit_cost import PUMP_SUPPLY
@@ -82,12 +82,13 @@ class MintState:
     __slots__ = ("st", "meta", "hist", "decimals", "pool", "program_label", "graduated_at", "meta_row", "prev_close", "broken", "flow", "fee", "first_seen",
                  "hi", "hi_before")
 
-    def __init__(self, mint: str, decimals: int, pool: str | None, program_label: str | None, graduated_at: float | None, meta_row: dict | None):
+    def __init__(self, mint: str, decimals: int, pool: str | None, program_label: str | None, graduated_at: float | None, meta_row: dict | None,
+                 unit_scale: float = 1.0):
         self.st = TokenState(mint); self.meta = TokenMeta(mint=mint, program_label=program_label or "Pump.fun Amm", graduated_at=graduated_at)
         self.hist: deque = deque(maxlen=200)       # (t_end, n_trades, n_traders) for the trailing hour
         self.decimals, self.pool, self.program_label, self.graduated_at, self.meta_row = decimals, pool, program_label, graduated_at, meta_row
         self.prev_close: float | None = None; self.broken = False
-        self.flow = FlowWindow()                    # wallet flow inputs (train/flow.py, as mature.build_day)
+        self.flow = FlowWindow(unit_scale=unit_scale)   # wallet flow, AMM & smart-money inputs (train/flow.py, as mature.build_day)
         self.fee: float | None = None               # the last pool fee a minute of this mint reported (Minute.fee)
         self.first_seen: float | None = None        # end of the first minute this engine fed (warm-up included)
         self.hi: float | None = None                # the highest close this engine fed (``MinuteEngine._high``)
@@ -132,10 +133,12 @@ class Minute:
         f = self.fees.get(mint)
         return f if f is not None else self.engine._last_fee(self.conn, mint)
 
+    def quote_class(self, mint: str) -> str | None:
+        return (self.engine._meta(self.conn, mint) or {}).get("quote_class") if self.engine.rh else None
+
     def cost_label(self, mint: str, label: str | None) -> str | None:
-        """The label a swap of ``mint`` is priced under (market/exit_cost.cost_label): an RH coin quoted in USDG or a stock
-        token swaps through its base."""
-        return cost_label(label, (self.engine._meta(self.conn, mint) or {}).get("quote_class")) if self.engine.rh else label
+        """The label a swap of ``mint`` is priced under (market/exit_cost.cost_label): a non-native quote swaps through its base."""
+        return cost_label(label, self.quote_class(mint)) if self.engine.rh else label
 
     def high(self, mint: str) -> float | None:
         """The mint's highest close since its graduation, this minute's included (``MinuteEngine._high``)."""
@@ -147,10 +150,12 @@ class MinuteEngine:
     amounts in ETH). The engines of both markets share one list of books; each minute goes only to its market's books."""
 
     def __init__(self, books: list | None = None, live: bool = False, market=None):
-        self.spec = market or markets.SOL; self.rh = self.spec.chain != "sol"
-        # how old a minute may be and still be traded: Solana's feed flushes within seconds; the RH stream's minutes land
-        # ~2–3 min late (confirmations, the index pass, the price marks), so on RH "the current minute" never arrives
-        self.trade_lag_s = float(config.RH_TRADE_LAG_S) if self.rh else 0.0
+        self.spec = market or markets.SOL
+        self.rh = self.spec.chain != "sol"
+        self.evm = evm.spec_for(self.spec.chain) if self.rh else None
+        # how old a minute may be and still be traded: Solana's feed flushes within seconds; EVM streams land
+        # ~2-3 min late (confirmations, the index pass, the price marks)
+        self.trade_lag_s = float(self.evm.trade_lag_s()) if self.evm else 0.0
         self.books = list(books or []); self.live = live
         self.states: dict[str, MintState] = {}
         self.meta_cache: dict[str, dict] = {}; self.last_sweep = time.time(); self.last_minute: float | None = None
@@ -176,8 +181,8 @@ class MinuteEngine:
         graduation and the archive rebuild later replaces stream values, so the cache is refreshed."""
         hit = self.meta_cache.get(mint)
         if hit is None or time.time() - hit["at"] > META_TTL_S:
-            if self.rh:                                  # Robinhood Chain: rh_meta, the same columns (rh/meta.py), plus the quote class
-                r = conn.execute("SELECT graduated_at, supply, quote_class, source, " + ", ".join(META_COLS) + " FROM rh_meta WHERE mint = %s", (mint,)).fetchone()
+            if self.evm is not None:
+                r = conn.execute(f"SELECT graduated_at, supply, quote_class, source, {', '.join(META_COLS)} FROM {self.evm.t('meta')} WHERE mint = %s", (mint,)).fetchone()
             else:
                 r = conn.execute("SELECT graduated_at, supply, " + sol_select(META_COLS) + " FROM corpus_meta WHERE mint = %s", (mint,)).fetchone()
             hit = self.meta_cache[mint] = {"row": dict(r) if r else None, "at": time.time()}
@@ -187,7 +192,7 @@ class MinuteEngine:
         s = self.states.get(mint)
         if s is None:
             if self.rh:                                  # every Pons launch has 18 decimals
-                s = MintState(mint, 18, pool, program_label, None, None); s.meta.ec_size = 0.1 * self.spec.k()
+                s = MintState(mint, 18, pool, program_label, None, None, unit_scale=1.0 / self.spec.k()); s.meta.ec_size = 0.1 * self.spec.k()
             else:
                 t = conn.execute("SELECT decimals FROM tokens WHERE mint = %s", (mint,)).fetchone()
                 s = MintState(mint, int((t or {}).get("decimals") or 6), pool, program_label, None, None)
@@ -204,21 +209,22 @@ class MinuteEngine:
         s = self.states.get(mint)
         if s is not None and s.st.last_res_quote_sol:
             return s.st.last_res_quote_sol
-        if self.rh:
-            r = conn.execute("SELECT resq_eth AS q FROM rh_minutes WHERE mint = %s AND resq_eth IS NOT NULL ORDER BY ts DESC LIMIT 1", (mint,)).fetchone()
+        if self.evm is not None:
+            u = self.evm.u
+            r = conn.execute(f"SELECT resq_{u} AS q FROM {self.evm.t('minutes')} WHERE mint = %s AND resq_{u} IS NOT NULL ORDER BY ts DESC LIMIT 1", (mint,)).fetchone()
         else:
             r = conn.execute("SELECT resq_sol AS q FROM pump_minutes WHERE mint = %s AND resq_sol IS NOT NULL ORDER BY ts DESC LIMIT 1", (mint,)).fetchone()
         return float(r["q"]) if r else None
 
     def _last_fee(self, conn, mint: str) -> float | None:
-        """The last pool fee reported for ``mint``: this engine's own minutes, else the newest stream row with one (RH: else
-        the pool's measured hook fee, rh/index.py). None: none known (the cost model's fallback applies)."""
+        """The last pool fee reported for ``mint``: this engine's own minutes, else the newest stream row with one (EVM: else
+        the pool's measured hook fee). None: none known (the cost model's fallback applies)."""
         s = self.states.get(mint)
         if s is not None and s.fee is not None:
             return s.fee
-        if self.rh:
-            r = conn.execute("SELECT COALESCE((SELECT fee_rate FROM rh_minutes WHERE mint = %s AND fee_rate IS NOT NULL ORDER BY ts DESC LIMIT 1), "
-                             "(SELECT hook_fee FROM rh_pools WHERE token = %s AND hook_fee IS NOT NULL LIMIT 1)) AS f", (mint, mint)).fetchone()
+        if self.evm is not None:
+            r = conn.execute(f"SELECT COALESCE((SELECT fee_rate FROM {self.evm.t('minutes')} WHERE mint = %s AND fee_rate IS NOT NULL ORDER BY ts DESC LIMIT 1), "
+                             f"(SELECT hook_fee FROM {self.evm.t('pools')} WHERE token = %s AND hook_fee IS NOT NULL LIMIT 1)) AS f", (mint, mint)).fetchone()
         else:
             r = conn.execute("SELECT fee_rate AS f FROM pump_minutes WHERE mint = %s AND fee_rate IS NOT NULL ORDER BY ts DESC LIMIT 1", (mint,)).fetchone()
         f = float(r["f"]) if r and r["f"] is not None else None
@@ -239,7 +245,8 @@ class MinuteEngine:
         if s is None or s.first_seen is None:
             return None
         if s.hi_before is None:
-            r = conn.execute(f"SELECT max(close) AS hi FROM {'rh_minutes' if self.rh else 'pump_minutes'} WHERE mint = %s AND ts < %s",
+            tbl = self.evm.t("minutes") if self.evm is not None else "pump_minutes"
+            r = conn.execute(f"SELECT max(close) AS hi FROM {tbl} WHERE mint = %s AND ts < %s",
                              (mint, datetime.fromtimestamp(s.first_seen - 60.0, timezone.utc))).fetchone()
             s.hi_before = float(r["hi"]) if r and r["hi"] is not None else 0.0
         return max(s.hi or 0.0, s.hi_before) or None
@@ -247,23 +254,29 @@ class MinuteEngine:
     # ---- one minute ----
     def _aggregate(self, conn, m0: datetime, m1: datetime) -> dict[str, dict]:
         """PumpAPI minutes: every pump.fun token's SOL-quoted PumpSwap pool with the most legs that minute (no DLMM), the
-        same fields as the archive. Robinhood Chain: the
-        rh_minutes of graduated Pons pools in ETH (rh/minutes.py), under the same keys."""
-        if self.rh:
-            rows = conn.execute("SELECT mint, pool_id, open, high, low, close, buy_eth, sell_eth, n_buys, n_sells, n_traders, resq_eth, fee_rate, "
-                                "n_buyers, wash_eth, wash_buy_eth, top_sell_eth, insider_sell_eth, skill_buy FROM rh_minutes WHERE ts = %s", (m0,)).fetchall()
-            return {r["mint"]: {"open": r["open"], "high": r["high"], "low": r["low"], "close": r["close"], "buy": r["buy_eth"] or 0.0, "sell": r["sell_eth"] or 0.0,
-                                "nb": r["n_buys"] or 0, "ns": r["n_sells"] or 0, "n_traders": int(r["n_traders"] or 0), "resq": r["resq_eth"],
+        same fields as the archive. EVM chains: ``{prefix}_minutes`` of graduated pools in the chain's native unit."""
+        if self.evm is not None:
+            u = self.evm.u
+            rows = conn.execute(f"SELECT mint, pool_id, open, high, low, close, buy_{u}, sell_{u}, n_buys, n_sells, n_traders, resq_{u}, fee_rate, "
+                                f"n_buyers, wash_{u}, wash_buy_{u}, top_sell_{u}, insider_sell_{u}, skill_buy, "
+                                f"buy_sq_{u}, sell_sq_{u}, whale_buy_{u}, whale_sell_{u}, skill_sell FROM {self.evm.t('minutes')} WHERE ts = %s", (m0,)).fetchall()
+            return {r["mint"]: {"open": r["open"], "high": r["high"], "low": r["low"], "close": r["close"], "buy": r[f"buy_{u}"] or 0.0, "sell": r[f"sell_{u}"] or 0.0,
+                                "nb": r["n_buys"] or 0, "ns": r["n_sells"] or 0, "n_traders": int(r["n_traders"] or 0), "resq": r[f"resq_{u}"],
                                 "pool": r["pool_id"], "program_label": self.spec.program_label, "fee_rate": r["fee_rate"],
-                                "n_buyers": r["n_buyers"], "wash_sol": r["wash_eth"], "wash_buy_sol": r["wash_buy_eth"], "top_sell_sol": r["top_sell_eth"],
-                                "insider_sell_sol": r["insider_sell_eth"], "skill_buy": r["skill_buy"]} for r in rows if r["close"]}
+                                "n_buyers": r["n_buyers"], "wash_sol": r[f"wash_{u}"], "wash_buy_sol": r[f"wash_buy_{u}"], "top_sell_sol": r[f"top_sell_{u}"],
+                                "insider_sell_sol": r[f"insider_sell_{u}"], "skill_buy": r["skill_buy"],
+                                "buy_sq_sol": r[f"buy_sq_{u}"], "sell_sq_sol": r[f"sell_sq_{u}"], "whale_buy_sol": r[f"whale_buy_{u}"],
+                                "whale_sell_sol": r[f"whale_sell_{u}"], "skill_sell": r["skill_sell"]} for r in rows if r["close"]}
         rows = conn.execute("SELECT mint, pool_id, open, high, low, close, buy_sol, sell_sol, n_buys, n_sells, n_traders, resq_sol, fee_rate, "
-                            "n_buyers, wash_sol, wash_buy_sol, top_sell_sol, insider_sell_sol, skill_buy FROM pump_minutes WHERE ts = %s", (m0,)).fetchall()
+                            "n_buyers, wash_sol, wash_buy_sol, top_sell_sol, insider_sell_sol, skill_buy, "
+                            "buy_sq_sol, sell_sq_sol, whale_buy_sol, whale_sell_sol, skill_sell FROM pump_minutes WHERE ts = %s", (m0,)).fetchall()
         return {r["mint"]: {"open": r["open"], "high": r["high"], "low": r["low"], "close": r["close"], "buy": r["buy_sol"] or 0.0, "sell": r["sell_sol"] or 0.0,
                             "nb": r["n_buys"] or 0, "ns": r["n_sells"] or 0, "n_traders": int(r["n_traders"] or 0), "resq": r["resq_sol"],
                             "pool": r["pool_id"], "program_label": "Pump.fun Amm", "fee_rate": r["fee_rate"],
                             "n_buyers": r["n_buyers"], "wash_sol": r["wash_sol"], "wash_buy_sol": r["wash_buy_sol"], "top_sell_sol": r["top_sell_sol"],
-                            "insider_sell_sol": r["insider_sell_sol"], "skill_buy": r["skill_buy"]} for r in rows if r["close"]}
+                            "insider_sell_sol": r["insider_sell_sol"], "skill_buy": r["skill_buy"],
+                            "buy_sq_sol": r["buy_sq_sol"], "sell_sq_sol": r["sell_sq_sol"], "whale_buy_sol": r["whale_buy_sol"],
+                            "whale_sell_sol": r["whale_sell_sol"], "skill_sell": r["skill_sell"]} for r in rows if r["close"]}
 
     def _features(self, conn, mint: str, a: dict, t_end: float) -> tuple[np.ndarray, dict]:
         """The full feature vector (``X_COLS``) of a mint for the minute ending ``t_end``, and what trading needs."""
@@ -284,7 +297,10 @@ class MinuteEngine:
         if a["sell"] > 0 or a["buy"] <= 0:
             st.append(t_end - 1e-3, price, a["sell"], False, None, resq)
         s.hist.append((t_end, float(a["nb"] + a["ns"]), float(a["n_traders"])))
-        s.flow.append(t_end, a["buy"], a["sell"], a.get("n_buyers"), a.get("wash_sol"), a.get("wash_buy_sol"), a.get("top_sell_sol"), a.get("insider_sell_sol"), a.get("skill_buy"))
+        s.flow.append(t_end, a["buy"], a["sell"], a.get("n_buyers"), a.get("wash_sol"), a.get("wash_buy_sol"), a.get("top_sell_sol"), a.get("insider_sell_sol"), a.get("skill_buy"),
+                      price=price, resq=resq or 0.0, n_buys=a["nb"], n_sells=a["ns"],
+                      buy_sq_sol=a.get("buy_sq_sol"), sell_sq_sol=a.get("sell_sq_sol"),
+                      whale_buy_sol=a.get("whale_buy_sol"), whale_sell_sol=a.get("whale_sell_sol"), skill_sell=a.get("skill_sell"))
         f, _mask = st.features(t_end, s.meta)
         if not self.rh:
             self.breadth.add(t_end - 60.0, resq, f[FIDX["ret_1h"]])
@@ -302,36 +318,40 @@ class MinuteEngine:
                  "meta_known": 1.0 if meta.get("ttg_min") is not None else 0.0, **s.flow.features(t_end), "mkt_vol_1h": self.market.value(t_end)}
         by_name = {**{n: float(f[i]) for i, n in enumerate(FEATURES)}, **extra,
                    **{c: float(meta.get(c)) if meta.get(c) is not None else 0.0 for c in META_COLS}}
-        if self.rh:                                      # the chain inputs (train/decisions.CHAIN_COLS)
+        if self.evm is not None:                          # the chain inputs (train/decisions.CHAIN_COLS; X_COLS stays fixed)
             qc = meta.get("quote_class")
-            by_name.update(chain_rh=1.0, qc_stable=float(qc == "stable"), qc_btc=float(qc == "btc"), qc_stock=float(qc == "stock"))
+            by_name.update(chain_rh=1.0 if self.spec.chain == "rh" else 0.0,
+                           qc_stable=float(qc == "stable"), qc_btc=float(qc == "btc"), qc_stock=float(qc == "stock"))
         x = np.nan_to_num(np.asarray([by_name.get(c, 0.0) for c in X_COLS], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-        if self.rh:
-            x = normalize_chain_units(x, X_COLS)
-        mh = bool(self.rh and meta.get("quote_class") not in (None, "eth"))
+        if self.evm is not None:
+            x = normalize_chain_units(x, X_COLS, chain=self.spec.chain, k=self.spec.k())
+        qc = meta.get("quote_class")
+        mh = bool(self.evm is not None and qc not in (None, self.evm.native_class))
+        hf = self.evm.hop_fee(qc) if self.evm is not None else None
         info = {"price": price, "open": float(a["open"]) if a.get("open") else price, "resq": resq, "logvol_15m": f[FIDX["logvol_15m"]],
                 # "ec" is the training label's own cost model (market/exit_cost.cost_at_size), at the size the book trades
-                "ec": float(cost_at_size(f[FIDX["exit_cost_0p1"]], resq, market=self.spec if self.rh else None, multihop=mh)),
+                "ec": float(cost_at_size(f[FIDX["exit_cost_0p1"]], resq, market=self.spec if self.evm else None, multihop=mh, hop_fee=hf)),
                 "age_h": (t_end - s.graduated_at) / 3600 if s.graduated_at else None,
-                "mcap": price * s.meta.supply, "fee_rate": a.get("fee_rate"), "decimals": s.decimals, "pool": s.pool, "program_label": s.program_label, "broken": s.broken,
+                "mcap": price * s.meta.supply, "fee_rate": a.get("fee_rate"), "eff_fee": s.meta.pool_fee,
+                "decimals": s.decimals, "pool": s.pool, "program_label": s.program_label, "broken": s.broken,
                 "skill_missing": a.get("skill_buy") is None, "curve_known": bool(meta.get("curve_known")), "chain": self.spec.chain,
-                "quote_class": meta.get("quote_class"), "source": meta.get("source"), "seen_h": (t_end - s.first_seen) / 3600.0,
+                "quote_class": qc, "source": meta.get("source"), "seen_h": (t_end - s.first_seen) / 3600.0,
                 "creator_heavy": creator_heavy(meta.get("dev_share")),          # its buys are capped (agent/sizing.size_position)
                 "grad_hhi": meta.get("grad_hhi"),                               # a clean launch (agent/rising_clean.py): None, not known
                 "creator_held": meta.get("dev_hold_share")}                     # the creator's share at graduation (``eligible``)
         return x, info
 
     def _refresh_refused(self, conn, now: float) -> None:
-        """RH: the plain v4 coins the contract check refused (rh_v4_tokens), at most every ``regime.REFRESH_S``: a coin refused
+        """EVM: the plain v4 coins the contract check refused ({prefix}_v4_tokens), at most every ``regime.REFRESH_S``: a coin refused
         after it went live (a re-check found a power the first one missed) is never bought again; its minutes still price it."""
-        if not self.spec.has("plain_v4") or now - self.refused_at < regime.REFRESH_S:
+        if not self.spec.has("plain_v4") or self.evm is None or now - self.refused_at < regime.REFRESH_S:
             return
         self.refused_at = now
         try:
             with conn.transaction():
-                self.refused = {r["token"].lower() for r in conn.execute("SELECT token FROM rh_v4_tokens WHERE status = 'refused'").fetchall()}
+                self.refused = {r["token"].lower() for r in conn.execute(f"SELECT token FROM {self.evm.t('v4_tokens')} WHERE status = 'refused'").fetchall()}
         except Exception:
-            log.exception("rh: refused v4 coins: read failed; the last list stands")
+            log.exception("%s: refused v4 coins: read failed; the last list stands", self.spec.chain)
 
     def eligible(self, info: dict) -> bool:
         held = info.get("creator_held")                  # the chain's rule read only for a coin it would refuse (markets.RULES)
@@ -340,6 +360,11 @@ class MinuteEngine:
         if self.rh:                                      # the same gates in the chain's unit (x K), as training (train/decisions)
             if info.get("source") == "v4" and (info.get("seen_h") or 0.0) < V4_WARM_H:
                 return False                             # its feature windows are not full yet (V4_WARM_H)
+            ev = getattr(self, "evm", None)
+            max_fee = ev.max_fee_rate() if ev is not None else 0.0
+            fee = info.get("fee_rate") if info.get("fee_rate") is not None else info.get("eff_fee")
+            if max_fee > 0 and fee is not None and float(fee) > max_fee + 1e-6:
+                return False
             return not info["broken"] and info["resq"] is not None and info["resq"] >= self.spec.min_resq() and info["logvol_15m"] >= math.log1p(self.spec.min_vol_15m())
         if self.quiet is not None and self.quiet.blocks(info):
             return False
@@ -366,7 +391,13 @@ class MinuteEngine:
         for mint, a in agg.items():
             x, info = self._features(conn, mint, a, m1_epoch)
             bars[mint] = (m1_epoch - 60.0, info["open"], info["price"], info["ec"])
-            if in_universe(x[None], X_COLS)[0] and self.eligible(info) and mint not in self.refused:   # the models' universe (train/selector.in_universe)
+            if self.spec.chain == "ely":
+                fee_v = info.get("fee_rate") if info.get("fee_rate") is not None else info.get("eff_fee")
+                fee_arr = np.array([np.nan if fee_v is None else float(fee_v)], dtype=np.float32)
+                in_uni = in_universe(x[None], X_COLS, chain="ely", fee_rate=fee_arr)[0]
+            else:
+                in_uni = in_universe(x[None], X_COLS)[0]
+            if in_uni and self.eligible(info) and mint not in self.refused:   # the models' universe (train/selector.in_universe)
                 xs.append(x); infos.append(info); mints.append(mint)
         return (np.stack(xs) if xs else np.zeros((0, len(X_COLS)), np.float32)), infos, mints, bars
 
@@ -415,7 +446,7 @@ class MinuteEngine:
                 log.info("%s: %d live take-profit sale(s) sent", self.spec.chain, n)
         except Exception as e:
             log.exception("%s: live take-profits failed", self.spec.chain)
-            record_event("error", "fly_live" if self.spec.chain == "sol" else "rh_live", f"live take-profits failed: {type(e).__name__}: {str(e)[:160]}",
+            record_event("error", "fly_live" if self.spec.chain == "sol" else f"{self.spec.chain}_live", f"live take-profits failed: {type(e).__name__}: {str(e)[:160]}",
                          {"chain": self.spec.chain})
 
     def live_phase(self, m1_epoch: float, trade: bool = True) -> tuple[Minute, dict]:
@@ -430,7 +461,7 @@ class MinuteEngine:
             live_first.prefetch(self.spec.chain, self.live, m1_epoch)      # the wallet's balance, read beside the features and scores
         with transaction() as conn:
             agg = self._aggregate(conn, m0, m1)
-            if trade and live_books:
+            if trade and (live_books or live_first.mirror_of(self.spec.chain) is not None):
                 self._take_profits(agg, m1_epoch, live_books)            # the wallet's sales on these closes first: they need nothing else
             X, infos, mints, bars = self._minute_rows(conn, agg, m1_epoch)
             ctx = Minute(conn=conn, m0=m0, m1=m1, m1_epoch=m1_epoch, agg=agg, X=X, infos=infos, mints=mints, bars=bars,
@@ -473,8 +504,14 @@ class MinuteEngine:
             if self.exits is not None:                   # the next buys' take-profit, chosen after every order of this one
                 self.exits.maybe_refresh(conn, ctx.m1_epoch); out["take_profit"] = self.exits.status()
             self._refresh_refused(conn, ctx.m1_epoch)
-        for b in [b for b in self.my_books() if b.done]:
+            # Re-sync live ownership after paper_phase so any seat change (_handover_check or operator handover edit)
+            # takes effect atomically before the next minute's live_phase.
+            sync_live_owners(self.books, conn=conn)
+        removed = [b for b in self.my_books() if b.done]
+        for b in removed:
             b.finish(); self.books.remove(b)
+        if removed:
+            sync_live_owners(self.books)
         return out
 
     def run_minute(self, m1_epoch: float, trade: bool = True) -> dict:
@@ -501,23 +538,80 @@ def _status(key: str, value: dict) -> None:
         log.debug("status write failed", exc_info=True)
 
 
+def _is_fly_book(b) -> bool:
+    ch = getattr(b, "chain", "sol")
+    return getattr(b, "name", "") in ("fly", f"fly_{ch}")
+
+
+def sync_live_owners(books: list, *, conn=None, seat_by_chain: dict[str, bool] | None = None) -> None:
+    """Enforce strict per-chain single live-book ownership across ``books``, following the seat (``agent/handover.py``).
+
+    On each chain:
+    - The selector holds the live seat by default (when ``LIVE_WITHOUT_HANDOVER`` is on and no handover holds the seat):
+      the chain's primary ``SelectorBook`` (``_can_live=True``) owns ``LIVE = True`` so live orders go out fast in
+      ``live_phase`` while any admitted ``FlyBook`` runs in ``paper_phase`` racing to earn its seat.
+    - Once a chain's ``FlyBook`` earns the seat via handover (``handover.state(conn, chain) is not None``), ``FlyBook``
+      owns ``LIVE = True`` and ``SelectorBook`` drops to ``LIVE = False`` (still trading paper for the 24h seat review).
+    - If a ``FlyBook`` is running without a primary ``SelectorBook`` on its chain and ``LIVE_WITHOUT_HANDOVER`` is on,
+      ``FlyBook`` retains ``LIVE = True`` as fallback.
+    - When ``LIVE_WITHOUT_HANDOVER`` is False and no handover holds the seat, neither book trades live (both race in paper).
+    """
+    from . import handover
+    chains = sorted({getattr(b, "chain", "sol") for b in books})
+    if seat_by_chain is not None:
+        seats = {c: bool(seat_by_chain.get(c)) for c in chains}
+    elif conn is not None:
+        seats = {c: handover.state(conn, c) is not None for c in chains}
+    elif chains:
+        try:
+            with transaction() as c_:
+                seats = {c: handover.state(c_, c) is not None for c in chains}
+        except Exception:
+            log.debug("sync_live_owners: handover lookup failed; falling back to book has_seat", exc_info=True)
+            seats = {c: any(bool(getattr(b, "has_seat", False)) for b in books if _is_fly_book(b) and getattr(b, "chain", "sol") == c) for c in chains}
+    else:
+        seats = {}
+    fly_chains = {getattr(b, "chain", "sol") for b in books if _is_fly_book(b)}
+    sel_chains = {getattr(b, "chain", "sol") for b in books if getattr(b, "_can_live", False)}
+    for b in books:
+        ch = getattr(b, "chain", "sol")
+        has_seat = bool(seats.get(ch))
+        if hasattr(b, "_can_live"):
+            b.LIVE = bool(b._can_live and config.LIVE_WITHOUT_HANDOVER and not (has_seat and ch in fly_chains))
+        elif _is_fly_book(b):
+            b.LIVE = bool(has_seat or (config.LIVE_WITHOUT_HANDOVER and ch not in sel_chains))
+
+
 def admit_books(engine: MinuteEngine, live: bool) -> list:
-    """Books that qualify now and are not running yet (the fly first: another chain's fly shares the Solana fly's brain)."""
-    from . import fly_session, rising_clean
+    """Books that qualify now and are not running yet. Permanent multi-chain rule (2026-12-08): every enabled chain
+    admits its own independent FlyBook and SelectorBook trained strictly on that chain's own curve."""
+    from . import fly_session, handover, rising_clean
     from .selector_session import NoModel, SelectorBook
     new = []
-    for m in markets.enabled():                         # Solana first: another chain's fly shares the Solana fly's brain
+    for m in markets.enabled():
         fly_name = "fly" if m.chain == "sol" else f"fly_{m.chain}"; sel_name = "selector" if m.chain == "sol" else f"selector_{m.chain}"
         if not engine.has_book(fly_name) and not any(b.name == fly_name for b in new):
-            brain = next((b for b in engine.books + new if b.name == "fly"), None) if m.chain != "sol" else None
-            fb, why = fly_session.try_start(live, chain=m.chain, brain=brain)
+            fb, why = fly_session.try_start(live, chain=m.chain)
             if fb is not None:
                 new.append(fb)
             else:
                 _status(m.fly_status_key, {"stage": "not trading", "detail": why, "chain": m.chain})
+                # If no fly qualifies to trade on this chain (replaced definitions, failed replay, no deployable
+                # bootstrap), clear any stale handover so the selector holds the live seat (agent/handover.py).
+                if not str(why or "").startswith("fly book failed to start"):
+                    try:
+                        with transaction() as conn:
+                            stale = handover.state(conn, m.chain)
+                            if stale is not None:
+                                handover.clear(conn, m.chain)
+                                record_event("warning", "handover",
+                                             f"cleared stale handover on {m.name}: no fly qualified to trade ({why}); selector holds the seat",
+                                             {"chain": m.chain, "cleared_seat": stale, "reason": why})
+                    except Exception:
+                        log.debug("stale handover check failed on %s", m.chain, exc_info=True)
         if not engine.has_book(sel_name):               # whoever leads: the seat review races both books (agent/handover.py)
             try:
-                new.append(SelectorBook(m.chain))
+                new.append(SelectorBook(m.chain, live=True) if live else SelectorBook(m.chain))
             except NoModel as e:
                 _status(m.selector_status_key, {"stage": "waiting for a model", "detail": str(e), "chain": m.chain})
     if not engine.has_book(rising_clean.KIND):
@@ -528,6 +622,10 @@ def admit_books(engine: MinuteEngine, live: bool) -> list:
                 new.append(rising_clean.RisingBook())
         except Exception:
             log.exception("the rising + clean book did not start")
+    sync_live_owners(list(engine.books) + new)
+    for b in new:
+        if hasattr(b, "write_startup_status"):
+            b.write_startup_status()
     return new
 
 

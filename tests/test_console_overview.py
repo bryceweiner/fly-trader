@@ -110,6 +110,9 @@ def test_narrative_says_what_the_streamlit_page_said(monkeypatch):
     live = overview.narrative(_state(live_money=True)).split("\n\n")                   # live money without the handover (LIVE_WITHOUT_HANDOVER)
     assert "The selector picks what the bot wallet trades, live, with model **#154**" in live[0] and "paper trading" not in live[0]
     assert live[-1].startswith("**The plastic fly** trades the bot wallet live: it buys what the selector buys") and live[-1].endswith("races the selector for the seat.")
+    sel_live = overview.narrative(_state(live_money=True, selector_live=True)).split("\n\n")   # selector in live seat while fly races on paper
+    assert "The selector picks what the bot wallet trades, live, with model **#154**" in sel_live[0]
+    assert sel_live[-1].startswith("**The plastic fly** races the selector on its own paper book to earn the live seat:")
     rh = overview.narrative(_state(market=markets.RH, fly={}, trading_why="The trading engine is stopped.")).split("\n\n")
     assert "graduated Pons pool on Robinhood Chain (prices in ETH" in rh[0] and f"a pool of at least {markets.RH.min_resq():.3g} ETH" in rh[0]
     assert rh[-1] == "**The trading engine is stopped.** Start the trading engine on the Processes page to trade."
@@ -503,3 +506,44 @@ def test_full_geometry_maps_each_fly_into_the_whole_brain(tmp_path, monkeypatch)
     mt = (out / "geometry_full.bin").stat().st_mtime_ns
     assert geometry.build_full_geometry(out, npz, tsv) == m and (out / "geometry_full.bin").stat().st_mtime_ns == mt
     assert geometry.build_geometry(out, npz, tsv)["n"] == 6 and (out / "geometry.bin").exists()
+
+
+def test_funded_live_wallet_stays_visible_when_fly_not_trading(console, monkeypatch):
+    """A funded live wallet (and its open live positions / Sell Now) stays visible on Overview & Trades even when
+    the chain's fly is temporarily 'not trading' (e.g. waiting on a per-chain replay)."""
+    from fly_trader.chain import cluster_guard
+    from fly_trader.ui import state as ui_state
+    monkeypatch.setattr(config, "LIVE_WITHOUT_HANDOVER", True)
+    monkeypatch.setattr(cluster_guard, "signing_allowed", lambda: True)
+    with quiet():
+        console.sup.alive_set.add("runner")
+        marks = [(-83001, "live", "2100-01-01 00:00+00", 4.5, 0.2, 1, 0.1)]
+        pos = [{"book": "live", "mint": MINT_A, "status": "open", "cost_sol": 0.2}]
+        with seeded(marks, pos), setting("fly_status", {"stage": "not trading", "detail": "waiting on replay"}):
+            st = ui_state.system_state(markets.SOL)
+            assert st["live_money"] is False
+            assert st["live_wallet"] is True
+            assert st["live_open"] >= 1
+            assert st["money_book"] == "live"
+            summary = _ok(console.topic("overview.summary", chain="sol"))
+            book = _ok(console.topic("overview.book", chain="sol"))
+            widgets = {w["key"]: w for w in ui_state.memecoin_widgets()}
+            assert summary["live"] is True and summary["book"] == "live" and summary["label"] == "Live wealth"
+            assert book["live"] is True and book["book"] == "live" and any(p["mint"] == MINT_A for p in book["positions"])
+            assert widgets["money"]["value"] == "Live · exits only"
+        with seeded(marks, []), setting("fly_status", {"stage": "not trading", "detail": "waiting on replay"}):
+            widgets = {w["key"]: w for w in ui_state.memecoin_widgets()}
+            assert widgets["money"]["value"] in ("Live · paused", "Live · exits only")
+        with seeded(marks, []), setting("fly_status", {"stage": "not trading", "detail": "waiting on replay"}), \
+                setting("selector_status", {"stage": "warming up", "live_trading": True, "snapshot": 1730}):
+            st = ui_state.system_state(markets.SOL)
+            assert st["selector_warming"] is True and st["trading"] == "starting" and st["money_book"] == "live"
+            widgets = {w["key"]: w for w in ui_state.memecoin_widgets()}
+            assert widgets["money"]["value"] == "Live · warming up"
+        with seeded(marks, []), setting("fly_status", {"stage": "not trading", "detail": "waiting on replay"}), \
+                setting("selector_status", {"stage": "trading", "live_trading": True, "snapshot": 1730}):
+            st = ui_state.system_state(markets.SOL)
+            assert st["live_money"] is True and st["selector_live"] is True and st["money_book"] == "live"
+            widgets = {w["key"]: w for w in ui_state.memecoin_widgets()}
+            assert widgets["money"]["value"] == "Live"
+            assert widgets["seat"]["value"] == "Selector holds it"

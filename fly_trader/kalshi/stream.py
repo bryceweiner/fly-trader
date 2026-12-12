@@ -382,7 +382,7 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
     ctx = ssl.create_default_context(cafile=certifi.where()); backoff = 1.0
     if auth_headers() is None:
         raise RuntimeError("the Kalshi websocket needs KALSHI_API_KEY_ID and a readable KALSHI_PRIVATE_KEY_PATH")
-    private = config.KALSHI_SUBACCOUNT > 0 or config.KALSHI_LIVE_ENABLED
+    private = config.KALSHI_SUBACCOUNT > 0 and config.KALSHI_LIVE_ENABLED
     last_status = last_flush = last_quotes = last_life = 0.0; last_cat = time.time() - CATALOGUE_S + 30; last_msg = 0.0; rate_n = 0; rate_t = time.time()
     bg: dict[str, asyncio.Task | None] = {"catalogue": None, "fetch": None, "archive": None}; last_archive = time.time() - ARCHIVE_S + 120
     while not (stop is not None and stop.is_set()):

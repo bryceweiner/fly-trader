@@ -17,12 +17,13 @@ from pathlib import Path
 
 import numpy as np
 
+from .. import config
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..execution import ledger
 from ..execution.broker_paper import PaperBroker
 from ..train.decisions import X_COLS
-from . import paper_trading
+from . import handover, live_first, paper_trading
 
 log = logging.getLogger(__name__)
 BOOK, KIND = "paper_selector", "selector"
@@ -105,16 +106,26 @@ def fail_closed(groups: set, infos: list, d: dict) -> dict:
 
 
 class SelectorBook:
-    def __init__(self, chain: str = "sol", names: tuple[str, str, str] | None = None):
-        """``names``: (name, book, status key) of a book that trades the selector on its own ledger (agent/rising_clean.py)."""
+    def __init__(self, chain: str = "sol", names: tuple[str, str, str] | None = None, *, live: bool = False):
+        """``names``: (name, book, status key) of a book that trades the selector on its own ledger (agent/rising_clean.py).
+        ``live``: when True (primary selector book only, never ``names`` overrides like RisingBook), this book holds the
+        live seat by default under ``LIVE_WITHOUT_HANDOVER`` until a ``FlyBook`` earns handover on ``chain`` (managed
+        via ``LIVE`` by ``minute_engine.sync_live_owners``)."""
         from .. import markets
         self.chain = chain; self.market = markets.for_chain(chain)
         self.name, self.BOOK, self.status_key = names or ("selector" if chain == "sol" else f"selector_{chain}", self.market.selector_book, self.market.selector_status_key)
         self.KIND = self.name
+        self._can_live = bool(live and names is None)
+        self.LIVE = False
+        self._phase: dict | None = None
+        self._rising_live = False
         from ..train import model_io
         with transaction() as conn:
             pin = chain_pin(conn, chain)
             r = deployed(conn, chain)                    # this chain's own selector: its pin, else its newest deployable one
+            if self._can_live and self.market.has("rising_clean"):
+                from . import rising_clean
+                self._rising_live = rising_clean.wallet_doubles(conn)
         self.model = model_io.load_selector(r["path"]) if r and Path(r["path"]).exists() else None
         if self.model is None:
             raise NoModel("no model has qualified to trade yet (trained on the current data, with a backtest that made money after costs and beat random picks)")
@@ -174,15 +185,62 @@ class SelectorBook:
         token graduated inside the archive whose curve facts are not known yet while rug inputs are used."""
         if not (getattr(self.model, "stack", None) or {}).get("strategies") or not len(ctx.mints):
             return None
-        d = self.model.decide(ctx.X, X_COLS, ctx.t_start)
+        d = (self.model.decide(ctx.X, X_COLS, ctx.t_start, chain=self.chain)
+             if self.chain not in ("sol", "rh") else self.model.decide(ctx.X, X_COLS, ctx.t_start))
         return fail_closed(set((getattr(self.model, "metrics", None) or {}).get("groups") or []), ctx.infos, d)
 
     def _marks(self, ctx) -> list | None:
         """Per row, what the book adds to its picks (agent/paper_trading.Rows.marks)."""
         return None
 
-    def on_minute(self, ctx) -> dict:
-        conn = ctx.conn
+    def _trades_live(self, conn) -> bool:
+        """Mirror this minute on the wallet while this SelectorBook is the chain's live owner, LIVE_WITHOUT_HANDOVER is
+        enabled, and no handover has transferred the seat to the fly."""
+        return bool(self.LIVE and self._can_live and config.LIVE_WITHOUT_HANDOVER and handover.state(conn, self.chain) is None)
+
+    def _double(self, ctx, entries: list) -> str | None:
+        try:
+            from . import rising_clean
+            with ctx.conn.transaction():
+                if rising_clean.wallet_doubles(ctx.conn):
+                    rising_clean.for_wallet(ctx, entries, self.broker)
+        except Exception as e:
+            log.exception("%s: rising + clean stakes of minute %s failed; plain stakes", self.name, ctx.m1.isoformat())
+            return f"{type(e).__name__}: {str(e)[:160]}"
+        return None
+
+    def _go_live(self, ctx, beat_id: int, entries: list, rebuy: dict) -> dict:
+        """The wallet's orders of this minute, in their own savepoint: an RPC timeout must not roll back the paper plan."""
+        try:
+            with ctx.conn.transaction():
+                why = live_first.signing_refused(self.chain)
+                if why:
+                    return {"stage": f"live gated: {why}"}
+                mirror = live_first.mirror(self.chain, self.horizon_s)
+                if self.chain != "sol":
+                    return mirror.minute(ctx, run_id=self.run_id, beat_id=beat_id, entries=entries, rebuy=rebuy)
+                return mirror.minute(ctx, run_id=self.run_id, beat_id=beat_id, entries=entries, rebuy=rebuy,
+                                     line=self.model.threshold, table=getattr(self.model, "sizing", None))
+        except Exception as e:
+            log.exception("%s: live minute %s failed; the paper minute stands", self.name, ctx.m1.isoformat())
+            record_event("error", "fly_live" if self.chain == "sol" else f"{self.chain}_live",
+                         f"selector live minute failed: {type(e).__name__}: {str(e)[:160]}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
+            return {"stage": f"live minute failed: {type(e).__name__}"}
+
+    def _live_after(self, ctx, beat_id: int) -> dict:
+        mirror = live_first.mirror_of(self.chain)
+        if mirror is None:
+            return {}
+        try:
+            with ctx.conn.transaction():
+                return mirror.after(ctx.conn, ctx, run_id=self.run_id, beat_id=beat_id)
+        except Exception as e:
+            log.exception("%s: live bookkeeping of minute %s failed", self.name, ctx.m1.isoformat())
+            record_event("error", "fly_live" if self.chain == "sol" else f"{self.chain}_live",
+                         f"selector live bookkeeping failed: {type(e).__name__}: {str(e)[:160]}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
+            return {"bookkeeping": f"failed: {type(e).__name__}"}
+
+    def _score_summary(self, ctx) -> tuple[dict | None, np.ndarray, object, dict]:
         d = self._decide(ctx)
         if d is not None:
             scores = np.where(np.isfinite(d["score"]), d["score"], -1.0); thr = d["threshold"]
@@ -193,20 +251,80 @@ class SelectorBook:
                    "score_p99": float(np.percentile(scores, 99)) if len(scores) else None, "score_max": float(scores.max()) if len(scores) else None,
                    "threshold": self.model.threshold, "snapshot": self.snapshot_id,
                    "strategies": sorted(((getattr(self.model, "stack", None) or {}).get("strategies") or {"ev": None}).keys())}
+        return d, scores, thr, summary
+
+    def on_minute(self, ctx) -> dict:
+        conn = ctx.conn
+        d, scores, thr, summary = self._score_summary(ctx)
+        if self.LIVE:
+            # Live-first split (CLAUDE.md): plan and send live wallet orders in live_phase before any paper booking.
+            self._phase = None
+            plan = live = None
+            if ctx.trade and ctx.fresh:
+                self.beat_no += 1
+                plan = paper_trading.plan_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND,
+                                                 mints=ctx.mints, infos=ctx.infos, scores=scores, threshold=thr, table=getattr(self.model, "sizing", None),
+                                                 horizon_s=self.horizon_s, rows=paper_trading.Rows.of(d, marks=self._marks(ctx)))
+                if self._trades_live(conn):
+                    failed = self._double(ctx, plan["entries"]) if self._rising_live and plan["entries"] else None
+                    live = self._go_live(ctx, plan["beat_id"], plan["entries"], plan["rebuy"])
+                    if failed:
+                        record_event("error", "fly_live", f"rising + clean stakes failed: {failed}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
+            self._phase = {"m1": ctx.m1, "summary": summary, "plan": plan, "live": live}
+            return {**summary, "live": live}
         if not ctx.trade:
             return summary
         if not ctx.fresh:
-            status = {**summary, "stage": "stream stale: holding (no entries or exits)", "updated_at": datetime.now(timezone.utc).isoformat()}
+            status = {**summary, "stage": "stream stale: holding (no entries or exits)", "live_trading": False, "updated_at": datetime.now(timezone.utc).isoformat()}
             self._write_status(conn, status)
             return status
         self.beat_no += 1
         st = paper_trading.trade_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND, mints=ctx.mints, infos=ctx.infos,
                                         scores=scores, threshold=thr, table=getattr(self.model, "sizing", None), horizon_s=self.horizon_s,
                                         rows=paper_trading.Rows.of(d, marks=self._marks(ctx)))
-        status = {**summary, **st, "stage": "trading",
+        status = {**summary, **st, "stage": "trading", "live_trading": False,
                   "latency_s": (datetime.now(timezone.utc) - ctx.m1).total_seconds(), "updated_at": datetime.now(timezone.utc).isoformat()}
         self._write_status(conn, status)
         return status
+
+    def after_minute(self, ctx) -> dict:
+        """Paper booking and live bookkeeping after every chain's live orders have gone out (when ``self.LIVE``)."""
+        conn = ctx.conn
+        ph = self._phase if self._phase is not None and self._phase["m1"] == ctx.m1 else {"summary": {"minute": ctx.m1.isoformat(), "snapshot": self.snapshot_id}, "plan": None, "live": None}
+        self._phase = None
+        summary = ph["summary"]
+        if not ctx.trade:
+            return summary
+        if not ctx.fresh:
+            status = {**summary, "stage": "stream stale: holding (no entries or exits)", "live_trading": False, "updated_at": datetime.now(timezone.utc).isoformat()}
+            self._write_status(conn, status)
+            return status
+        st = paper_trading.book_minute(ctx, ph["plan"]) if ph["plan"] is not None else {}
+        live_out = ph["live"]
+        live_ok = bool(live_out is not None and not str(live_out.get("stage", "")).startswith("live gated"))
+        if live_out is not None and st.get("beat_id") is not None:
+            live_out = {**live_out, **self._live_after(ctx, st["beat_id"])}
+        if self.market.has("rising_clean"):
+            from . import rising_clean
+            self._rising_live = rising_clean.wallet_doubles(conn)
+        else:
+            self._rising_live = False
+        status = {**summary, **{k: v for k, v in st.items() if k != "entries"}, "stage": "trading", "live_trading": live_ok,
+                  **({"live": live_out} if live_out is not None else {}),
+                  "latency_s": (datetime.now(timezone.utc) - ctx.m1).total_seconds(), "updated_at": datetime.now(timezone.utc).isoformat()}
+        self._write_status(conn, status)
+        return status
+
+    def write_startup_status(self) -> None:
+        """Write an initial 'warming up' status immediately on admission so restarts never leave the console showing
+        'Live · exits only' during the ~2-minute 24h warm-up window."""
+        status = {"stage": "warming up", "snapshot": self.snapshot_id, "threshold": self.model.threshold,
+                  "live_trading": bool(self.LIVE), "updated_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            with transaction() as conn:
+                self._write_status(conn, status)
+        except Exception:
+            log.debug("startup status write failed", exc_info=True)
 
     def _write_status(self, conn, status: dict) -> None:
         conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",

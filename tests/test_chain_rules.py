@@ -6,30 +6,33 @@ import pytest
 
 from fly_trader import config, markets
 
-CHAINS = ("sol", "rh")
-TABLE = {                    # rule: (Solana, Robinhood Chain), at the code's defaults
-    "take_profit":          (True,  True),       # TAKE_PROFIT_CHAINS
-    "take_profit_choice":   (True,  True),
-    "repick_add":           (True,  True),       # REPICK_ADD_CHAINS
-    "crash_exit":           (True,  False),
-    "crash_rebuy_cooldown": (True,  False),
-    "creator_held_filter":  (True,  False),
-    "quiet_bar":            (True,  False),
-    "clean_gate":           (True,  False),
-    "rising_clean":         (True,  False),
-    "chain_verdict":        (True,  True),
-    "plain_v4":             (False, True),
-    "v4_wallet":            (False, False),      # RH_V4_WALLET
+CHAINS = ("sol", "rh", "ely")
+TABLE = {                    # rule: (Solana, Robinhood Chain, Elysium), at the code's defaults
+    "take_profit":          (True,  True,  True),       # TAKE_PROFIT_CHAINS
+    "take_profit_choice":   (True,  True,  True),
+    "repick_add":           (True,  True,  True),       # REPICK_ADD_CHAINS
+    "crash_exit":           (True,  False, False),
+    "crash_rebuy_cooldown": (True,  False, False),
+    "creator_held_filter":  (True,  False, False),
+    "quiet_bar":            (True,  False, False),
+    "clean_gate":           (True,  False, False),
+    "rising_clean":         (True,  False, False),
+    "chain_verdict":        (True,  True,  True),
+    "own_selector":         (True,  True,  True),
+    "plain_v4":             (False, True,  True),
+    "v4_wallet":            (False, False, False),      # RH_V4_WALLET / ELY_V4_WALLET
 }
-KELLY = (0.25, 0.25)         # KELLY_FRACTION, RH_KELLY_FRACTION (tests/conftest.py pins both to the code's default)
-MAX_POS = (0.05, 0.10)       # SOL_MAX_POSITION_FRACTION (5% Solana), RH_MAX_POSITION_FRACTION -> MAX_POSITION_FRACTION (10% RH)
+KELLY = (0.25, 0.25, 0.25)   # KELLY_FRACTION, RH_KELLY_FRACTION, ELY_KELLY_FRACTION
+MAX_POS = (0.05, 0.10, 0.10) # SOL 5%, RH 10%, ELY 10%
 
 
 @pytest.fixture
 def code_defaults(monkeypatch):
     """The code's defaults of the settings that decide a cell, whatever the operator's .env says."""
-    monkeypatch.setattr(config, "TAKE_PROFIT_CHAINS", ["sol", "rh"]); monkeypatch.setattr(config, "REPICK_ADD_CHAINS", ["sol", "rh"])
+    monkeypatch.setattr(config, "TAKE_PROFIT_CHAINS", ["sol", "rh", "ely"])
+    monkeypatch.setattr(config, "REPICK_ADD_CHAINS", ["sol", "rh", "ely"])
     monkeypatch.setattr(config, "RH_V4_WALLET", False)
+    monkeypatch.setattr(config, "ELY_V4_WALLET", False)
 
 
 def test_the_rule_by_chain_table(code_defaults, capsys):
@@ -37,9 +40,10 @@ def test_the_rule_by_chain_table(code_defaults, capsys):
     kelly = tuple(markets.MARKETS[c].kelly_fraction() for c in CHAINS)
     max_pos = tuple(markets.MARKETS[c].max_position_fraction() for c in CHAINS)
     with capsys.disabled():
-        print("\n" + "\n".join([f"{'rule':22} {'sol':>6} {'rh':>6}"] + [f"{r:22} {str(s):>6} {str(h):>6}" for r, (s, h) in got.items()]
-                               + [f"{'kelly_fraction':22} {kelly[0]:>6g} {kelly[1]:>6g}",
-                                  f"{'max_position_fraction':22} {max_pos[0]:>6g} {max_pos[1]:>6g}"]))
+        print("\n" + "\n".join([f"{'rule':22} {'sol':>6} {'rh':>6} {'ely':>6}"]
+                               + [f"{r:22} {str(s):>6} {str(h):>6} {str(e):>6}" for r, (s, h, e) in got.items()]
+                               + [f"{'kelly_fraction':22} {kelly[0]:>6g} {kelly[1]:>6g} {kelly[2]:>6g}",
+                                  f"{'max_position_fraction':22} {max_pos[0]:>6g} {max_pos[1]:>6g} {max_pos[2]:>6g}"]))
     assert got == TABLE and kelly == KELLY and max_pos == MAX_POS
     assert {r: markets.chains_with(r) for r in TABLE} == {r: tuple(c for c, on in zip(CHAINS, v) if on) for r, v in TABLE.items()}
 

@@ -193,7 +193,8 @@ def plan_exits(ctx, broker, opens: list, horizon_s: float) -> list:
         why, sell_px = hit
         px = sell_px or float(p.get("last_mark_price") or p["entry_price"])
         kw = dict(price=sell_px, res_quote_sol=ctx.resqs.get(p["mint"]) or ctx.last_resq(p["mint"]), mcap_sol=ctx.mcap(p["mint"], px),
-                  program_label=ctx.cost_label(p["mint"], p.get("program_label")), pool_fee=ctx.fee(p["mint"]))
+                  program_label=ctx.cost_label(p["mint"], p.get("program_label")), pool_fee=ctx.fee(p["mint"]),
+                  quote_class=ctx.quote_class(p["mint"]) if hasattr(ctx, "quote_class") else None)
         exits.append((p, held, kw, broker.quote_sell(position=p, **kw), why))
     return exits
 
@@ -335,7 +336,8 @@ class _Minute:
         """A paper buy of ``size`` of the pick's token at this minute's price: ``PaperBroker.quote_buy`` / ``buy``'s arguments."""
         i = pk.info
         return dict(size_sol=size, price=i["price"], res_quote_sol=i["resq"], mcap_sol=i["mcap"], decimals=i["decimals"],
-                    program_label=self.ctx.cost_label(pk.mint, i["program_label"]), pool_fee=self.ctx.fee(pk.mint))
+                    program_label=self.ctx.cost_label(pk.mint, i["program_label"]), pool_fee=self.ctx.fee(pk.mint),
+                    quote_class=self.ctx.quote_class(pk.mint) if hasattr(self.ctx, "quote_class") else i.get("quote_class"))
 
     def cool(self) -> None:
         """The cooldowns (``cooling``), read once, at the minute's first pick, with this minute's own take-profits and crash
@@ -511,7 +513,8 @@ def book_minute(ctx, plan: dict) -> dict:
         gross = int(p["qty"]) / 10 ** int(p.get("decimals") or 6) * px
         rq = ctx.resqs.get(p["mint"]) or ctx.last_resq(p["mint"])
         gross_v += gross; exposure += float(p["cost_sol"])
-        exit_cost += gross * exit_cost_fraction(gross, rq, ctx.mcap(p["mint"], px), ctx.cost_label(p["mint"], p.get("program_label")), ctx.fee(p["mint"]))
+        qc = ctx.quote_class(p["mint"]) if hasattr(ctx, "quote_class") else None
+        exit_cost += gross * exit_cost_fraction(gross, rq, ctx.mcap(p["mint"], px), ctx.cost_label(p["mint"], p.get("program_label")), ctx.fee(p["mint"]), quote_class=qc)
     cash = ledger.paper_cash(conn, book); positions_net = gross_v - exit_cost; wealth = cash + positions_net
     rebase = rails.book_rebase_at(conn, book)
     peak_row = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)", (book, rebase, rebase)).fetchone()

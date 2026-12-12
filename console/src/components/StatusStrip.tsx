@@ -23,6 +23,7 @@ function Tile({ w }: { w: StatusWidget }) {
 export function rowFor(path: string, chain: string): string | 'all' {
   if (path.startsWith('/kalshi')) return 'kalshi'
   if (path.startsWith('/rh')) return 'rh'
+  if (path.startsWith('/ely')) return 'ely'
   if (path === '/' || path.startsWith('/trades')) return chain
   if (path.startsWith('/model') || path.startsWith('/data')) return 'sol'
   return 'all'

@@ -21,7 +21,7 @@ KEY = "KEYID-SECRET-7f3a9c21-test"
 def _fresh(monkeypatch):
     """Each test starts with Kalshi dormant, RH off, empty caches and no withdrawal remembered."""
     from fly_trader.ui.api import safety
-    monkeypatch.setattr(config, "KALSHI_API_KEY_ID", ""); monkeypatch.setattr(config, "RH_ENABLED", False)
+    monkeypatch.setattr(config, "KALSHI_API_KEY_ID", ""); monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
     safety.wallet_summary.cache_clear(); safety.withdraw_limits.cache_clear()
     safety._WD_USED.clear(); safety._WD_INFLIGHT.clear()
     yield
@@ -198,6 +198,7 @@ def test_an_observer_refuses_every_worker_control_withdrawal_and_reset(console, 
     monkeypatch.setattr(runtime, "sup", lambda: obs)
     for name, body in (("processes.start", {"name": "replay"}), ("processes.stop", {"name": "replay"}), ("processes.stop_external", {"name": "replay"}),
                        ("processes.autostart", {"name": "replay", "on": True}), ("safety.reset_training", {}), ("safety.entries", {"circuit": 1, "paused": True}),
+                       ("safety.network_trading", {"circuit": 1, "active": False}),
                        ("safety.kill_clear", {"circuit": 1}), ("safety.circuit_reset", {"circuit": 1}), ("safety.clear_halt", {"circuit": 1, "book": "paper_selector"}),
                        ("safety.unhalt_drawdown", {"circuit": 1}), ("safety.drawdown_policy", {"circuit": 1, "limit": 0.4})):
         r = console.act(name, body)
@@ -273,6 +274,37 @@ def test_circuit_reset_and_entries_pause_toggle(console, circuits):
     assert r.status_code == 409 and "already paused" in r.json()["error"]
     assert console.act("safety.entries", {"circuit": 1, "paused": False}).status_code == 200 and not circuits.get(1)["entries_paused"]
     assert console.act("safety.entries", {"circuit": 1}).status_code == 400
+
+
+def test_network_trading_emergency_stop_start_and_optional_liquidation(console, circuits, monkeypatch):
+    from fly_trader.agent import live_first
+    monkeypatch.setattr(config, "RH_ENABLED", True)
+    # Emergency stop on RH leaves Solana completely untouched
+    r_stop = console.act("safety.network_trading", {"circuit": 3, "active": False})
+    assert r_stop.status_code == 200 and circuits.get(3)["entries_paused"] is True and circuits.get(1)["entries_paused"] is False
+    # Duplicate stop without liquidate is refused (409)
+    assert console.act("safety.network_trading", {"circuit": 3, "active": False}).status_code == 409
+    # Re-enable RH while kill_switch is tripped resumes entries_paused but warns kill switch stays armed
+    circuits.set(3, kill_switch=True, kill_reason="manual test")
+    r_start = console.act("safety.network_trading", {"circuit": 3, "active": True})
+    assert r_start.status_code == 200 and circuits.get(3)["entries_paused"] is False
+    assert r_start.json()["still_blocked"] == ["kill switch"] and circuits.get(3)["kill_switch"] is True
+    # Emergency stop with liquidate=True sells open live positions on that network only
+    sold = []
+    monkeypatch.setattr(live_first, "sell_now", lambda chain, pid: sold.append((chain, pid)) or {"booked": True, "realized": 0.01, "cost": 0.02, "error": None})
+    with transaction() as conn:
+        pid = conn.execute("INSERT INTO positions (book, mint, qty, cost_sol, status, opened_at) VALUES ('live_rh', '0xdead', 1, 0.02, 'open', now()) RETURNING id").fetchone()["id"]
+    try:
+        rails_rows = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
+        assert rails_rows[3]["open_live"] >= 1 and rails_rows[3]["network"] == "Robinhood Chain" and rails_rows[3]["can_liquidate"] is True
+        r_liq = console.act("safety.network_trading", {"circuit": 3, "active": False, "liquidate": True})
+        assert r_liq.status_code == 200 and circuits.get(3)["entries_paused"] is True
+        assert ("rh", pid) in sold and r_liq.json()["liquidated"] >= 1
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM positions WHERE id = %s", (pid,))
+            conn.execute("DELETE FROM events WHERE source = 'safety' AND message LIKE '%Robinhood Chain%'")
+    assert console.act("safety.network_trading", {"circuit": 3, "active": "no"}).status_code == 400
 
 
 def test_circuits_and_halts_follow_what_the_install_trades(console, circuits, monkeypatch):

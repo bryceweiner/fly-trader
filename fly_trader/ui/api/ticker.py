@@ -11,7 +11,7 @@ from ..hub import topic
 from ..state import KALSHI_BOOKS, kalshi_enabled, labels
 
 N = 60
-FLY_KINDS = ["fly_enter", "fly_add", "fly_exit", "fly_rh_enter", "fly_rh_add", "fly_rh_exit", "blocked"]
+FLY_KINDS = ["fly_enter", "fly_add", "fly_exit", "fly_rh_enter", "fly_rh_add", "fly_rh_exit", "fly_ely_enter", "fly_ely_add", "fly_ely_exit", "blocked"]
 KALSHI_KINDS = ["kalshi_taker_enter", "kalshi_maker_post", "kalshi_maker_fill", "kalshi_settle", "kalshi_exit"]
 KALSHI_ACTION = {"kalshi_taker_enter": "bought", "kalshi_maker_post": "posted", "kalshi_maker_fill": "filled", "kalshi_maker_cancel": "cancelled",
                  "kalshi_settle": "settled", "kalshi_exit": "sold"}
@@ -86,18 +86,27 @@ def memecoin_items(fly_books: list[str], live_books: list[str]) -> list[dict]:
     return out
 
 
-def rh_live_items(live_book: str) -> list[dict]:
-    """The Robinhood Chain live book's swaps (rh_txs through their intents): its trades leave no ``fills`` rows."""
-    rows = q("""SELECT t.id, COALESCE(t.applied_at, t.created_at) AS ts, t.status, t.hash, i.kind, i.token, i.book FROM rh_txs t JOIN rh_intents i ON i.id = t.intent_id
-                WHERE t.kind = 'swap' AND i.book = %s ORDER BY t.id DESC LIMIT %s""", (live_book, N))
+def evm_live_items(market: markets.MarketSpec) -> list[dict]:
+    """One EVM chain's live swaps ({prefix}_txs through {prefix}_intents): their trades leave no ``fills`` rows."""
+    from ... import evm
+    es = evm.spec_for(market.chain)
+    rows = q(f"""SELECT t.id, COALESCE(t.applied_at, t.created_at) AS ts, t.status, t.hash, i.kind, i.token, i.book
+                 FROM {es.t('txs')} t JOIN {es.t('intents')} i ON i.id = t.intent_id
+                 WHERE t.kind = 'swap' AND i.book = %s ORDER BY t.id DESC LIMIT %s""", (market.live_book, N))
     names = labels([r["token"] for r in rows]); out = []
+    id_pfx = "r" if market.chain == "rh" else market.chain[0]
     for r in rows:
         side = "buy" if r["kind"] == "buy" else "sell"
         detail = f"{r['kind']} swap {r['status'].replace('_', ' ')}"
-        out.append({"id": f"r:{r['id']}", "ts": r["ts"], "chain": "rh", "book": r["book"], "kind": "rh_swap", "action": "fill", "side": side, "mint": r["token"],
-                    "ticker": None, "token": names.get(r["token"], (r["token"] or "")[:6]), "size": None, "unit": "ETH", "price": None, "live": True,
-                    "strategy": None, "detail": detail, "signature": r["hash"], "text": f"LIVE on Robinhood Chain: {names.get(r['token'], r['token'])} {detail}"})
+        out.append({"id": f"{id_pfx}:{r['id']}", "ts": r["ts"], "chain": market.chain, "book": r["book"], "kind": f"{market.chain}_swap", "action": "fill", "side": side, "mint": r["token"],
+                    "ticker": None, "token": names.get(r["token"], (r["token"] or "")[:6]), "size": None, "unit": market.unit, "price": None, "live": True,
+                    "strategy": None, "detail": detail, "signature": r["hash"], "text": f"LIVE on {market.name}: {names.get(r['token'], r['token'])} {detail}"})
     return out
+
+
+def rh_live_items(live_book: str) -> list[dict]:
+    """The Robinhood Chain live book's swaps (rh_txs through their intents): its trades leave no ``fills`` rows."""
+    return evm_live_items(markets.RH)
 
 
 def kalshi_items() -> list[dict]:
@@ -127,8 +136,9 @@ def recent(params: dict) -> dict:
     """The newest ``N`` fly events, newest first; ids are stable ("d:<decision>", "f:<fill>", "r:<rh tx>", "k:<kalshi trade>")."""
     ms = markets.enabled()
     items = memecoin_items([m.fly_book for m in ms], [m.live_book for m in ms])
-    if any(m.chain == "rh" for m in ms):
-        items += rh_live_items(markets.RH.live_book)
+    for m in ms:
+        if m.chain != "sol":
+            items += evm_live_items(m)
     if kalshi_enabled():
         items += kalshi_items()
     items.sort(key=lambda r: (_ms(r["ts"]), r["id"]), reverse=True)

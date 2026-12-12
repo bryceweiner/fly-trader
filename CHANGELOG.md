@@ -24,6 +24,112 @@ ships signed releases built from this development line.
 - **Nothing to do on a Docker install:** its updater installs this release within the hour and applies the new models automatically.
 - **New models shipped:** selector `#1507` (deployed for both Solana and Robinhood Chain), autonomous `K=6` connectome fly `#1530` (`flynet-4-auton`), and the `2026-12-06.parquet` wallet-skill table.
 
+### Multi-chain & per-chain models
+
+- **Independent per-chain model architecture, versioning, and rolling training windows.** Every enabled chain (`sol`,
+  `rh`, `ely`, and any future market in `markets.MARKETS`) now trains, versions, replays, and serves its own selector,
+  `FlyNet` bootstrap, and replay verdict strictly on its own rows and curve — never pooled across chains.
+  - **Per-chain version registries:** `selector.SELECTOR_VERSIONS`, `selector.UNIVERSE_VERSIONS`, and
+    `fly_selector.FLY_VERSIONS` isolate version bumps per chain so retiring or tuning one chain never invalidates another
+    chain's snapshots, replay verdicts, or walk-forward caches (`strategies._cache_path` no longer folds Solana's
+    `AGG_VERSION` into RH or Elysium cache keys). `tools/publish_release.py` records per-chain `selector_versions` and
+    `fly_versions` in `release.json`.
+  - **Per-chain rolling walk-forward lookback, hold floor, and PF bar:** `SOL_TRAIN_DAYS` (default `120` days),
+    `RH_TRAIN_DAYS` (`0` = full history), and `ELY_TRAIN_DAYS` (`0`) wired through `MarketSpec.train_days()` into
+    `selector`, `fly_selector`, and `fly_replay`. For chains with a rolling window, `selector._train_chain` loads
+    `train_win + ROLLING_WF_EVAL_DAYS (98) + HOLDOUT_DAYS (21)` days and sets `ds.train_window_days` so `wf_regress`,
+    `wf_classify`, `fit_stack`, and `fit_keep` evaluate `SEL`, `EV`, blind holdout, and final deployment on the exact
+    same trailing `W`-day rolling window (eliminating 21-day warmup starvation on `SEL` without polluting recent blocks
+    with stale early history; separate rolling cache keys preserve expanding caches on RH/ELY/Kalshi). Added per-chain
+    hold floors (`SOL_MIN_HOLD_MIN=180`, `MarketSpec.min_hold_min()`) and per-chain PF bars (`SOL_PF_MIN=1.20`,
+    `MarketSpec.pf_min()`, leaving RH and ELY at strict `1.30`), exposed alongside `train_days` in `ui/api/model.py`.
+  - **Per-strategy feature-group decoupling, `whale_capitulation`, & risk-adjusted Kelly combination:** Registered
+    `whale_capitulation` (`ret_1m <= -0.005`, `top_sell_share_1m >= 0.75`, `insider_sell_share_1m == 0`, holds
+    `(180, 240)`) in `strategies.REGISTRY`. Decoupled feature selection in `strategies.fit_stack` so every strategy
+    independently runs greedy input-group selection on its own candidates and carries its own `cols` and `groups`
+    through `final_models`, live `decide_all`, `selector.py` metrics, and `pipeline._strategy_signature` (while
+    `stack.cols` / `stack.groups` carry the union across surviving strategies for `dump veto` and `fail_closed`).
+    Updated memecoin strategy `combination` in `strategies.fit_stack` to require full selection-half deployability
+    (`s_full.base_ok`, preventing books that clear only the 28-day tail from failing the final deploy gate) and rank
+    subsets by capital-constrained Kelly Calmar (`_book_growth`: compounded bankroll `log_growth / max(max_dd, 5%)`
+    under each chain's `kelly_fraction`, `max_position_fraction`, and concurrent cash lockup) instead of flat-stake
+    trade-count sum (`n * mean`). Validated Solana rolling-120d selector `#1792` (`capitulation` 240m, `base + rug + flow`,
+    `P(clean)` Kelly sizing: `SEL` PF `1.68` / `EV` PF `1.52` `+6.07%` / 21d blind holdout `90` trades, PF `1.38`,
+    `+4.40%` vs `-3.96%` random).
+  - **`ev_tb` parity in fly bootstrap and replay:** `fly_replay.run` and `fly_selector.main` now pass `tb_holds=TB_HOLDS`
+    to `decisions.build`, matching `selector.py` and `matched_pair.py`.
+- **Subprocess-isolated 14-day slow loop (`train/pipeline.py`).** `TRAIN_INTERVAL_DAYS` (default `14`) replaces the
+  7-day cadence and keeps refreshing per-chain selectors even after handover so the 14-day seat review always races the
+  plastic fly against a current rolling selector. Each chain runs `train-selector` (and `train-fly-selector` when
+  triggered) in an isolated low-priority background subprocess (`TRAIN_SUBPROCESS_NICE=10`, logged to
+  `logs/train_slow_<chain>.log`) so live trading never pauses or contends on the GIL, with an external-training overlap
+  guard (`_external_training_pids`) that defers cleanly via `NotReady` if a CLI training run is already active. FlyNet
+  re-bootstrapping is strictly event-driven: only when missing, operator/governance requested, the deployed selector's
+  per-strategy/hold/feature/veto signature changed, or the selector won back the seat in review.
+
+### Trading & safety
+
+- **Live trading ON by default with the selector in the live seat; plastic fly earns its seat via handover.**
+  - **Live-by-default whenever a wallet is configured & funded (`config.py`, `runner.py`, `safety.py`, `kalshi/stream.py`):**
+    `LIVE_ENABLED`, `RH_LIVE_ENABLED`, `ELY_LIVE_ENABLED`, `KALSHI_LIVE_ENABLED`, and `LIVE_WITHOUT_HANDOVER` now all
+    default to `True` (with sane `CAPITAL_SOL=5.0`, `MAX_POSITION_SOL=0.1` defaults matching RH/ELY/Kalshi): if a
+    chain's wallet is configured and funded, it trades live automatically unless and until the operator turns it off
+    (via the Safety page `Stop` button or setting `<CHAIN>_LIVE_ENABLED=0`). Unconfigured or unfunded wallets stay in
+    paper cleanly without error noise. `runner._main` now enables live whenever any enabled chain has live enabled (so
+    turning off Solana never disables RH/Elysium), `safety.py` decouples RH/ELY live status from Solana's `LIVE_ENABLED`,
+    and `kalshi/stream.py` gates private WS channels on `KALSHI_SUBACCOUNT > 0 and KALSHI_LIVE_ENABLED`.
+  - **Seat-driven live ownership (`minute_engine.py`, `fly_session.py`, `selector_session.py`):**
+    `minute_engine.sync_live_owners` binds `LIVE` strictly to the actual seat holder (`agent/handover.py`) per chain
+    and re-syncs atomically after every `paper_phase`: the chain's primary `SelectorBook` runs in `live_phase` by
+    default (zero 139k-neuron connectome delay ahead of live orders and zero duplicate `paper_selector` beats/decisions),
+    while any admitted `FlyBook` runs in `paper_phase` (booking `paper_fly`, learning, calibrating, and running 24h
+    `_handover_check` against `paper_selector`) until it wins the 14-day handover race. Once a fly earns handover,
+    `FlyBook` atomically takes `live_phase` and `SelectorBook` drops to `paper_phase`; if the selector wins the seat
+    back in review or if no fly qualifies on current definitions (`admit_books` automatically clears stale handovers),
+    live ownership returns immediately to `SelectorBook`. `RisingBook` remains paper-only.
+  - **Principled selector-in-seat releases (`tools/make_seed.py`, `ops/release.py`):** `make_seed.py` and
+    `apply_release` now require and strictly verify every enabled chain's deployable selector (`model_io.check_file`,
+    `selector.is_deployable`, `selector.chain_verdict`), while shipping and strictly verifying per-chain `fly_selector`
+    + passed `fly_replay` verdicts whenever a chain has a passing pair (never blocking a selector-in-seat release on an
+    unqualified fly, and never shipping an unverified fly). For chains shipping selector-in-seat without a fly,
+    `apply_release` clears any stale `replay_key` and stale `handover` from retired definitions so upgraded servers
+    hand the live seat cleanly to the new selector.
+  - **Dashboard & pipeline alignment (`ui/state.py`, `ui/api/{overview,safety,processes}.py`, `train/pipeline.py`, `tools/restart_console.sh`):**
+    Overview widgets now show `Seat: Selector holds it` (`default · fly must earn it`) and `Money: Live · selector #<id>`
+    whenever the selector holds the seat (switching to `Fly holds it` / `fly #<id>` after handover), Overview narrative
+    and Safety/Processes copy accurately describe selector-in-seat-by-default, `pipeline._seat_review` now reads
+    `handover.last_review` cleanly (fixing a latent `handover.review_key` `AttributeError`), and added
+    `tools/restart_console.sh` (auto-detects the running console PID, drains gracefully via `SIGTERM`, forces native
+    `arm64` on Apple Silicon, and blocks proxied shells).
+- **Live `SelectorBook` execution (`minute_engine.live_phase`, `live_mirror`).** `SelectorBook` uses the same live-first
+  split (`plan_minute` → `live_first.mirror().minute()` before paper booking), `live_phase` fires `_take_profits`
+  whenever a chain's live mirror exists, and `live_mirror._retry_over` checks both `mirror_book` and `selector_book`.
+- **Per-network emergency Start / Stop controls on the Safety page (`safety.network_trading`).** Added a top-level
+  **Network trading controls** strip above Wallets (plus matching header `Stop` / `Start` actions on each circuit card)
+  allowing immediate emergency stops per network (Solana, Robinhood Chain, Elysium, Kalshi) with an opt-in checkbox to
+  immediately market-exit open live positions via `live_first.sell_now`. Re-enabling entries never silently overrides an
+  automated kill switch or tripped circuit breaker.
+- **Funded live wallets stay visible during model/replay transitions.** `ui/state.py` separates `live_money` (actively
+  placing new live entries) from `live_wallet` (funded live wallet or open live positions), keeping Overview, Trades, and
+  `Sell Now` on the real wallet book with clear `Live · warming up`, `Live · exits only`, or `Live · paused` states
+  instead of falling back to paper books. `SelectorBook.write_startup_status()` eliminates stale/exits-only flashes
+  during the ~2-minute post-restart warm-up.
+
+### Console
+
+- **Per-chain model version visibility.** Top-bar `VersionStrip` always labels per chain (`SOL` / `RH` / `ELY`) with SHA
+  and definition version tag (`per-chain-1`, `flynet-5-per-chain`, etc.). The **Model & training** page now shows a
+  per-chain definition bar (selector, fly, plasticity, universe, rolling window), wires the chain picker into every panel
+  (`Model at work`, `Slow-loop retraining`, `Day-by-day backtest`, `The plastic fly` + commands, and `Replay`), and adds
+  **chain** and **version** columns to **Saved models**.
+
+### Elysium L2
+
+- **Shared EVM stack (`fly_trader/evm/`) and Elysium L2 (`fly_trader/ely/`) support.** Extracted reusable EVM indexing,
+  HyperSync, v4 pool/facts discovery, KyberSwap execution, accounting, wallet, and corpus machinery (`fly_trader/evm/`),
+  and wired Elysium L2 (Montra launchpad + Uniswap v4, HYPE native coin, circuit `4`, `ely_stream` worker, CLI commands,
+  console page, and per-chain selector/fly/replay support behind `ELY_ENABLED`).
+
 ### Fly
 
 - **End-to-end autonomous connectome fly (`K=6` hops, `flynet-4-auton`).** Replaced the runtime selector-gate veto with an autonomous `FlyNet` (`K=6` sparse connectome message-passing hops + mushroom-body KC→MBON plasticity layer) trained directly from selector `#1507` targets with hard negatives, per-chain regime conditioning, and a true two-stage decision/ranking architecture.

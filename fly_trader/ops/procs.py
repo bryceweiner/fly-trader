@@ -25,6 +25,7 @@ WORKERS: dict[str, list[str]] = {
     "pumpstream": ["pumpstream"],
     "kalshi_stream": ["kalshi-stream"],
     "rh_stream": ["rh-backfill"],
+    "ely_stream": ["ely-stream"],
     "kalshi_runner": ["kalshi-run"],
     "kalshi_history": ["kalshi-history"],
     "kalshi_train": ["kalshi-train"],

@@ -112,16 +112,43 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
             continue
         shutil.copy2(f, SKILL_DIR / f.name)
     # 2. rows (imported only now: the definitions version reads the skill config just placed)
-    from ..train import fly_selector
-    fly_meta = next((s["note"] for s in seed["snapshots"] if s["kind"] == "fly_selector"), None)
-    meta = json.loads(fly_meta) if isinstance(fly_meta, str) else (fly_meta or {})
-    ok, why = fly_selector.deployable(meta)
-    if not ok:
-        raise ReleaseError(f"the release's fly is not deployable on this code: {why}")
-    v = seed["verdict"]
-    if not v.get("passed") or not fly_selector.selector.defs_match(v.get("data"), fly_selector.verdict_version()):
-        raise ReleaseError("the release's replay verdict did not pass on this code's definitions")
+    from ..agent import handover
+    from ..train import fly_selector, selector
+    sel_snaps = [s for s in seed["snapshots"] if s["kind"] == "selector"]
+    if not sel_snaps:
+        raise ReleaseError("the release contains no selector snapshot")
+    sel_sha_by_chain: dict[str, str] = {}
+    for s in sel_snaps:
+        meta = json.loads(s["note"]) if isinstance(s["note"], str) else (s["note"] or {})
+        c = meta.get("chain") or (meta.get("data") or {}).get("chain") or "sol"
+        if not selector.is_deployable(meta, chain=c):
+            raise ReleaseError(f"the release's {c} selector is not deployable on this code")
+        ok_ch, why_ch = selector.chain_verdict(meta, c)
+        if not ok_ch:
+            raise ReleaseError(f"the release's {c} selector failed chain holdout verdict: {why_ch}")
+        sel_sha_by_chain[c] = s["sha256"]
+    fly_snaps = [s for s in seed["snapshots"] if s["kind"] == "fly_selector"]
+    fly_sha_by_chain: dict[str, str] = {}
+    for s in fly_snaps:
+        meta = json.loads(s["note"]) if isinstance(s["note"], str) else (s["note"] or {})
+        c = meta.get("chain") or (meta.get("data") or {}).get("chain") or "sol"
+        ok, why = fly_selector.deployable(meta, chain=c)
+        if not ok:
+            raise ReleaseError(f"the release's {c} fly is not deployable on this code: {why}")
+        fly_sha_by_chain[c] = s["sha256"]
+    verdicts_by_chain: dict[str, dict] = {}
+    if seed.get("verdicts_by_chain"):
+        verdicts_by_chain.update(seed["verdicts_by_chain"])
+    elif seed.get("verdict"):
+        verdicts_by_chain["sol"] = seed["verdict"]
+    for c in fly_sha_by_chain:
+        if c not in verdicts_by_chain:
+            raise ReleaseError(f"the release ships a {c} fly without a replay verdict")
+    for c, v in verdicts_by_chain.items():
+        if not v.get("passed") or not selector.defs_match(v.get("data"), fly_selector.verdict_version(c)):
+            raise ReleaseError(f"the release's {c} replay verdict did not pass on this code's definitions")
     ids: dict[str, int] = {}
+    cleared_handovers: list[str] = []
     with transaction() as conn:
         for snap in seed["snapshots"]:
             r = conn.execute("SELECT id FROM brain_snapshots WHERE kind = %s AND sha256 = %s ORDER BY id DESC LIMIT 1",
@@ -140,7 +167,16 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
             fixed = remap_teacher(note, new_ids)
             if fixed is not None:
                 conn.execute("UPDATE brain_snapshots SET note = %s WHERE id = %s", (json.dumps(fixed, default=str), ids[snap["sha256"]]))
-        _set(conn, "fly_replay", v)
+        for c, v in verdicts_by_chain.items():
+            _set(conn, markets.for_chain(c).replay_key, v)
+        # For chains shipping selector-in-seat without a passing fly, drop stale replay verdicts and clear any stale
+        # handover from a retired fly so the newly shipped selector holds the live seat cleanly.
+        for c in sel_sha_by_chain:
+            if c not in verdicts_by_chain:
+                conn.execute("DELETE FROM ui_settings WHERE key = %s", (markets.for_chain(c).replay_key,))
+            if c not in fly_sha_by_chain and handover.state(conn, c) is not None:
+                handover.clear(conn, c)
+                cleared_handovers.append(c)
         apply_pins(conn, seed, ids)
         if bootstrap and seed.get("autostart"):
             conn.execute("INSERT INTO ui_settings (key, value) VALUES ('autostart', %s) ON CONFLICT (key) DO NOTHING", (json.dumps(seed["autostart"]),))
@@ -151,10 +187,13 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
                           a.get("graduation_threshold_raw"), a.get("ref_pool"), a.get("ref_kind"), a.get("ref_quote"), a.get("ref_fee_bps"),
                           None if a.get("trading_hours") is None else json.dumps(a["trading_hours"]), a.get("note"),
                           None if a.get("ref_path") is None else json.dumps(a["ref_path"])))
+        sel_ids = {c: ids[sha] for c, sha in sel_sha_by_chain.items() if sha in ids}
+        flies_ids = {c: ids[sha] for c, sha in fly_sha_by_chain.items() if sha in ids}
         _set(conn, "release", {"seq": seed.get("seq"), "git_commit": seed.get("git_commit"), "applied_at": int(time.time()),
-                               "fly": ids.get(next((s["sha256"] for s in seed["snapshots"] if s["kind"] == "fly_selector"), ""))})
+                               "selector": sel_ids.get("sol") or next(iter(sel_ids.values()), None), "selectors": sel_ids,
+                               "fly": flies_ids.get("sol") or next(iter(flies_ids.values()), None), "flies": flies_ids})
         _set(conn, "release_applied_at", int(time.time()))
-    record_event("info", "release", f"release {seed.get('seq')} applied", {"ids": ids})
+    record_event("info", "release", f"release {seed.get('seq')} applied", {"ids": ids, "cleared_handovers": cleared_handovers})
     return {"seq": seed.get("seq"), "snapshots": ids}
 
 

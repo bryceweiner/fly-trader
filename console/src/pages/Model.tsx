@@ -23,13 +23,20 @@ type Component = {
 type Strategy = { strategy: string; hold_min: number | null; line: number; trigger: string; n_eval: number | null; win_eval: number | null; pf_eval: number | null }
 type Stack = { fallback: boolean; components: Component[]; strategies: Strategy[] }
 type Half = { name: string; n: number | null; mean: number; random_mean: number | null; win: number | null; pf: number | null; weeks: number | null; weeks_pos: number | null; days: string[] | null }
+type ChainVersions = {
+  chain: string; selector: string; features: string; costs: string; universe: string; fly: string; plastic: string; train_days: number | null
+}
 type AtWork = {
-  id: number; current: boolean; ts?: string; since?: string; first_day?: string | null; trained_through?: string | null; threshold?: number
+  id: number; current: boolean; version?: string | null; ts?: string; since?: string; first_day?: string | null; trained_through?: string | null; threshold?: number
   horizon_min?: number | null; min_age_h?: number | null; wf?: Wf; random_mean?: number | null; backtest_line?: string; sizing?: Sizing; stack?: Stack | null; halves?: Half[]
 }
-type LoadedData = { model: AtWork | null; latest: { id: number; ts: string; deployable: boolean; deploy_reason: string | null } | null; chain: string; chain_name: string }
+type LoadedData = {
+  model: AtWork | null; latest: { id: number; ts: string; deployable: boolean; version?: string | null; deploy_reason: string | null } | null
+  chain: string; chain_name: string; versions?: ChainVersions
+}
 type Retraining = {
   handover: boolean; interval_days: number; alive: boolean; running: boolean; stage: string | null; status: string; last_run_at: string | null; next_run: string
+  child_pid?: number | null; active_chain?: string | null
   latest: { id: number; deployable: boolean; backtest_line: string } | null; progress: { value: number; text: string } | null
   waiting: string | null; failed: string | null
 }
@@ -52,10 +59,11 @@ type FlyData = {
   detail: string | null
   updates: { hour: string; n: number | null; mean_abs_delta: number | null; drift: number | null; ic: number | null }[]
   rollbacks: { ts: string; reason: string | null; from_snapshot: number | null; to_snapshot: number | null }[]
-  bootstrap: { id: number; ts: string; ok: boolean; text: string } | null
+  bootstrap: { id: number; ts: string; ok: boolean; version?: string | null; text: string } | null
+  chain?: string; chain_name?: string; versions?: ChainVersions
 }
 type Saved = {
-  id: number; model: string; type: string; saved: string; data: string; trades: number | null; mean: number | null; random: number | null; pf: number | null
+  id: number; model: string; type: string; chain?: string; version?: string | null; saved: string; data: string; trades: number | null; mean: number | null; random: number | null; pf: number | null
   deployed: boolean | null; in_use: boolean
 }
 
@@ -80,7 +88,7 @@ function MiniTable<R>({ rows, cols }: { rows: R[]; cols: { label: string; help?:
 export default function Model() {
   const { chain } = useApp()
   const loaded = useTopic<LoadedData>('model.loaded', { chain })
-  const results = useTopic<Results>('model.results')
+  const results = useTopic<Results>('model.results', { chain })
   return (
     <>
       <PageHead title="Model & training" icon="bx-analyse" />
@@ -96,20 +104,36 @@ export default function Model() {
   )
 }
 
+function ChainVersionBar({ versions, chainName }: { versions?: ChainVersions; chainName: string }) {
+  if (!versions) return null
+  const win = versions.train_days ? `${versions.train_days}d rolling` : 'full history'
+  return (
+    <div className="d-flex flex-wrap align-items-center gap-2 mb-3" style={{ fontSize: 12, color: 'var(--fly-muted)' }}>
+      <span>{chainName} definitions:</span>
+      <Pill color="violet">selector {versions.selector}</Pill>
+      <Pill color="magenta">fly {versions.fly}</Pill>
+      <Pill color="gray">plastic {versions.plastic}</Pill>
+      <Pill color="gray">universe {versions.universe}</Pill>
+      <Pill color="gray">window {win}</Pill>
+    </div>
+  )
+}
+
 // ---------------------------------------------------------------- Model at work
 function ModelAtWork({ s, days }: { s: TopicState<LoadedData>; days?: Results }) {
   const now = useNow(10000)
   return (
     <Loaded state={s} height={130}>
-      {({ model: m, latest, chain_name }) => {
+      {({ model: m, latest, chain_name, versions }) => {
         const next = m && latest && latest.id > m.id && (latest.deployable
-          ? <Callout kind="info" icon="upgrade">Model #{latest.id} qualified on {chain_name} and replaces #{m.id} there within 10 minutes, without a restart.</Callout>
+          ? <Callout kind="info" icon="upgrade">Model #{latest.id}{latest.version ? ` (${latest.version})` : ''} qualified on {chain_name} and replaces #{m.id} there within 10 minutes, without a restart.</Callout>
           : <Caption>Model #{latest.id} ({ago(latest.ts, now)}) was not put to work: {latest.deploy_reason || 'it did not qualify'}.</Caption>)
         if (!m || !m.current) {
           return (
             <Card title={`Model at work on ${chain_name}`} icon="psychology">
-              {m ? <Callout kind="warning">Model #{m.id} is in use but was trained on outdated data (before the data fixes of 2026-09-14). Its backtest is not valid and is hidden.</Callout>
-                : !latest ? <Callout kind="info">No model has been trained on the current data yet, so nothing is trading. The automatic retraining below runs as soon as the data is ready.</Callout>
+              <ChainVersionBar versions={versions} chainName={chain_name} />
+              {m ? <Callout kind="warning">Model #{m.id}{m.version ? ` (${m.version})` : ''} is in use but does not match {chain_name}'s current definition ({versions?.selector ?? 'current'}). Its backtest is not valid and is hidden.</Callout>
+                : !latest ? <Callout kind="info">No model has been trained on {chain_name}'s current definitions yet, so nothing is trading. The automatic retraining below runs as soon as the data is ready.</Callout>
                   : <Callout kind="info" icon="block">No model is at work. The latest, #{latest.id}, was not put to work: {latest.deploy_reason || 'it did not qualify'}.</Callout>}
               {next}
             </Card>
@@ -121,9 +145,10 @@ function ModelAtWork({ s, days }: { s: TopicState<LoadedData>; days?: Results })
         const daySpark = (days?.rows ?? []).map((r) => r.model).filter((v): v is number => v !== null)
         return (
           <>
+            <ChainVersionBar versions={versions} chainName={chain_name} />
             <WidgetGrid min={190}>
-              <Widget label="Model at work" value={`#${m.id}`} icon="psychology" color="violet" delta={`at work since ${ago(m.since, now)}`} tone="off"
-                help={`Gradient-boosted selector · trained on ${m.first_day ?? '—'} → ${m.trained_through ?? '—'} · saved ${ago(m.ts, now)} · at work since ${ago(m.since, now)}`} />
+              <Widget label="Model at work" value={`#${m.id}`} icon="psychology" color="violet" delta={`${m.version ? `${m.version} · ` : ''}at work since ${ago(m.since, now)}`} tone="off"
+                help={`Gradient-boosted selector (${m.version ?? '—'}) · trained on ${m.first_day ?? '—'} → ${m.trained_through ?? '—'} · saved ${ago(m.ts, now)} · at work since ${ago(m.since, now)}`} />
               <Widget label="Buys when predicted return ≥" value={pct(m.threshold ?? 0, 1)} icon="target"
                 help={`Each minute the model predicts every eligible token's net return over the hold after fees and price impact. It buys tokens at least ${dash(m.min_age_h)} h past graduation (or older than the archive) whose prediction clears this line.`} />
               <Widget label="Holds for" value={`${dash(m.horizon_min)} min`} icon="time" help="Each position is sold this long after the buy." />
@@ -277,19 +302,20 @@ function statusColor(r: Retraining): WidgetColor {
 }
 
 function Retrain() {
-  const s = useTopic<Retraining>('model.retraining')
+  const { chain } = useApp()
+  const s = useTopic<Retraining>('model.retraining', { chain })
   const now = useNow(5000)
   const d = s.data
   const startNote = d && !d.alive ? ' The Trainer is not running, so this also starts it.' : ''
   return (
-    <Card title={d?.handover ? 'Retraining' : 'Automatic retraining'} icon="autorenew"
-      sub={d ? (d.handover ? 'on request only: the fly holds the seat' : `every ${d.interval_days} days`) : undefined}
+    <Card title="Slow-loop retraining" icon="autorenew"
+      sub={d ? `every ${d.interval_days} days per chain · isolated background process${d.child_pid ? ` (pid ${d.child_pid})` : ''}` : undefined}
       actions={d && (
         <>
           <ActionButton label="Retrain now" icon="play" name="model.retrain" variant="primary" disabled={d.running}
-            help="Runs the whole pipeline now; the 7-day schedule restarts from this run."
+            help="Runs the per-chain slow loop now in a low-priority background process without interrupting live trading."
             confirm={{ title: 'Retrain now?', confirmLabel: 'Retrain now',
-              body: `The whole pipeline runs now: the selector retrains on every day of history and is backtested day by day against random picks; the ${d.interval_days}-day schedule restarts from this run.${startNote}` }} />
+              body: `Each chain's selector retrains independently in a background process (live trading keeps running); the ${d.interval_days}-day schedule restarts from this run.${startNote}` }} />
           {d.running && (
             <ActionButton label="Stop" icon="stop" name="model.train_stop" variant="danger" help="Stops the current run; the schedule resumes when the trainer is started again."
               confirm={{ title: 'Stop the training run?', body: 'The current run stops; the schedule resumes when the Trainer is started again.', confirmLabel: 'Stop', danger: true }} />
@@ -318,9 +344,9 @@ function Retrain() {
 }
 
 const STEPS = [
-  { icon: 'bx-analyse', text: 'The selector retrains on every day of history. Every day after the first 21 is backtested by a model that never saw it, against random picks, with real fees and price impact.' },
-  { icon: 'bx-up-arrow-circle', text: 'It goes to work only if that backtest made money and beat random picks; the trading engine switches to it without a restart.' },
-  { icon: 'bx-brain', text: "The fly is taught by the selector once — when none exists for the current definitions, or on request — and from then on learns from the market; weekly retraining stops when the fly takes the selector's seat." },
+  { icon: 'bx-analyse', text: 'Every 14 days (even after handover), each chain retrains its own selector in a low-priority background process so live trading never pauses.' },
+  { icon: 'bx-up-arrow-circle', text: 'A new selector replaces the incumbent only if its walk-forward and blind holdout beat random picks and clear versus-deployed; the engine switches without a restart.' },
+  { icon: 'bx-brain', text: 'Each chain’s plastic fly keeps its learned KC→MBON weights across routine refreshes, and re-bootstraps only when missing, requested, its strategy/features change, or the selector wins back the seat.' },
 ]
 
 function HowRetraining() {
@@ -379,19 +405,19 @@ function DayByDay({ s }: { s: TopicState<Results> }) {
 }
 
 // ---------------------------------------------------------------- The plastic fly
-function FlyActions({ d }: { d: FlyData }) {
+function FlyActions({ d, chain }: { d: FlyData; chain: string }) {
   return (
     <>
       {d.frozen ? (
-        <ActionButton label="Resume learning" icon="play" name="model.fly_command" body={{ cmd: 'resume' }} disabled={!d.running} variant="light"
+        <ActionButton label="Resume learning" icon="play" name="model.fly_command" body={{ cmd: 'resume', chain }} disabled={!d.running} variant="light"
           help="Pause: the fly keeps trading with what it has learned; its mushroom body stops changing."
           confirm={{ title: "Resume the fly's learning?", body: 'Its mushroom body learns from the realized returns again. Applied at the next minute.', confirmLabel: 'Resume learning' }} />
       ) : (
-        <ActionButton label="Pause learning" icon="pause" name="model.fly_command" body={{ cmd: 'pause' }} disabled={!d.running} variant="light"
+        <ActionButton label="Pause learning" icon="pause" name="model.fly_command" body={{ cmd: 'pause', chain }} disabled={!d.running} variant="light"
           help="Pause: the fly keeps trading with what it has learned; its mushroom body stops changing."
           confirm={{ title: "Pause the fly's learning?", body: 'The fly keeps trading with what it has learned; its mushroom body stops changing. Applied at the next minute.', confirmLabel: 'Pause learning' }} />
       )}
-      <ActionButton label="Roll back" icon="undo" name="model.fly_command" body={{ cmd: 'rollback' }} disabled={!d.running} variant="light"
+      <ActionButton label="Roll back" icon="undo" name="model.fly_command" body={{ cmd: 'rollback', chain }} disabled={!d.running} variant="light"
         help="Restore the newest good hourly snapshot at least a day old (or the bootstrap). Does not count toward the automatic re-bootstrap."
         confirm={{ title: 'Roll the fly back?', confirmLabel: 'Roll back', danger: true,
           body: 'The fly restores the newest good hourly snapshot at least a day old (or the bootstrap) and loses what it learned since. Does not count toward the automatic re-bootstrap. Applied at the next minute.' }} />
@@ -406,12 +432,16 @@ function FlyActions({ d }: { d: FlyData }) {
 }
 
 function PlasticFly() {
-  const s = useTopic<FlyData>('model.fly')
+  const { chain, market } = useApp()
+  const s = useTopic<FlyData>('model.fly', { chain })
   const now = useNow(10000)
   const d = s.data
+  const chainName = d?.chain_name ?? market?.name ?? chain.toUpperCase()
   return (
     <>
-      <Card title="The plastic fly" icon="neurology" sub="taught once by the selector, then learning from the market" actions={d && <FlyActions d={d} />}>
+      <Card title={`The plastic fly · ${chainName}`} icon="neurology"
+        sub={d?.versions ? `taught once by the ${chainName} selector · expects ${d.versions.fly} (${d.versions.plastic})` : 'taught once by the selector, then learning from the market'}
+        actions={d && <FlyActions d={d} chain={chain} />}>
         <Loaded state={s}>
           {(f) => (
             <>
@@ -424,7 +454,7 @@ function PlasticFly() {
               {f.bootstrap && (
                 <div className={`callout ${f.bootstrap.ok ? 'success' : 'warning'} mt-3 mb-0`}>
                   <i className={`bx ${f.bootstrap.ok ? 'bxs-check-circle' : 'bx-error'}`} aria-hidden="true" />
-                  <div>Bootstrap #{f.bootstrap.id} ({ago(f.bootstrap.ts, now)}): {f.bootstrap.text}</div>
+                  <div>Bootstrap #{f.bootstrap.id}{f.bootstrap.version ? ` (${f.bootstrap.version})` : ''} ({ago(f.bootstrap.ts, now)}): {f.bootstrap.text}</div>
                 </div>
               )}
             </>
@@ -560,12 +590,24 @@ function Replay({ f }: { f: FlyData }) {
 }
 
 // ---------------------------------------------------------------- Saved models, trainer log
+const CHAIN_PILL: Record<string, { label: string; color: 'violet' | 'green' | 'amber' | 'gray' }> = {
+  sol: { label: 'SOL', color: 'violet' },
+  rh: { label: 'RH', color: 'green' },
+  ely: { label: 'ELY', color: 'amber' },
+  shared: { label: 'shared', color: 'gray' },
+}
+
 function History() {
   const s = useTopic<{ rows: Saved[] }>('model.history')
   const log = useTopic<{ text: string }>('model.trainer_log')
   const cols: Col<Saved>[] = [
     { key: 'model', label: 'model', value: (r) => r.id, render: (r) => r.model },
+    { key: 'chain', label: 'chain', render: (r) => {
+      const p = CHAIN_PILL[r.chain ?? ''] ?? { label: (r.chain ?? '—').toUpperCase(), color: 'gray' as const }
+      return <Pill color={p.color}>{p.label}</Pill>
+    } },
     { key: 'type', label: 'type', render: (r) => <Pill color={r.type === 'selector' ? 'violet' : 'magenta'}>{r.type}</Pill> },
+    { key: 'version', label: 'version', render: (r) => (r.version ? <code style={{ fontSize: 12 }}>{r.version}</code> : '—') },
     { key: 'saved', label: 'saved', render: (r) => dt(r.saved) },
     { key: 'data', label: 'data', render: (r) => <Pill color={r.data === 'current' ? 'green' : 'gray'}>{r.data}</Pill> },
     { key: 'trades', label: 'trades', num: true, render: (r) => int(r.trades) },
@@ -577,12 +619,12 @@ function History() {
   ]
   return (
     <>
-      <Card title="Saved models" icon="folder" sub="the last 30 selectors and fly bootstraps">
+      <Card title="Saved models" icon="folder" sub="the last 30 selectors and fly bootstraps across all chains">
         <Loaded state={s}>
           {(d) => d.rows.length ? (
             <>
               <DataTable rows={d.rows} cols={cols} filename="saved-models" />
-              <Caption>Outdated models were trained before the data fixes of 2026-09-14; their numbers are not valid, are hidden, and they are never loaded.</Caption>
+              <Caption>Each chain versions its selector and FlyNet independently; models marked outdated belong to an earlier version for that chain and are never loaded.</Caption>
             </>
           ) : <Caption>No saved models.</Caption>}
         </Loaded>

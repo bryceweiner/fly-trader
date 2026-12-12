@@ -54,18 +54,19 @@ from ..market.exit_cost import PUMP_SUPPLY
 from ..market.features import FEATURE_VERSION, FIDX, TokenMeta, TokenState
 from .corpus_features import SCHEMA as FEAT_SCHEMA, PRE_COLS, _epoch_s, _row
 from .corpus_meta import UNIVERSE_POOLS, blocked_pool_ids, pumpfun_graduates
-from .flow import FLOW_COLS, MARKET_COLS, N_SKILL, SKILL_COLS, UNKNOWN, FlowWindow, MarketWindow
+from .flow import AMM_COLS, FLOW_COLS, MARKET_COLS, N_SKILL, SKILL_COLS, SM_COLS, UNKNOWN, WHALE_SOL, FlowWindow, MarketWindow
 
 log = logging.getLogger(__name__)
 MATURE_DIR = config.CORPUS_DIR / "mature"
 MATURE_FEAT_DIR = config.CORPUS_DIR / "features_mature"
 STALE_DIR = config.CORPUS_DIR / "_mature_stale"
-AGG_VERSION = 6          # 2: causal price band and per-minute dominant pool; 3: directly created (custom) PumpSwap pools excluded; 4: wallet flow columns (train/flow.py);
+AGG_VERSION = 7          # 2: causal price band and per-minute dominant pool; 3: directly created (custom) PumpSwap pools excluded; 4: wallet flow columns (train/flow.py);
                          # 5: pump.fun graduates whose mint lacks the "pump" suffix included (corpus_meta.pumpfun_graduates);
-                         # 6: PumpSwap-only UNIVERSE_POOLS (parity with live FEED_POOLS) and causal per-minute pool_fee carry-forward
+                         # 6: PumpSwap-only UNIVERSE_POOLS (parity with live FEED_POOLS) and causal per-minute pool_fee carry-forward;
+                         # 7: bidirectional smart-money selling (skill_sell), per-minute buy/sell HHI numerators, whale flow and AMM microstructure
 KNOWN_REBUILD_FRAC, KNOWN_REBUILD_MIN = 0.01, 25     # a part is rebuilt once corpus_meta dates this many more of its mints
 MASKED = ["logsigners_15m", "logsigners_1h", "hawkes", "log_since_last", "vpin_15m"]
-EXTRA = ["traders_15m", "traders_1h", "n_trades_1m"] + FLOW_COLS + SKILL_COLS + MARKET_COLS
+EXTRA = ["traders_15m", "traders_1h", "n_trades_1m"] + FLOW_COLS + SKILL_COLS + AMM_COLS + SM_COLS + MARKET_COLS
 SCHEMA = FEAT_SCHEMA
 for _c in EXTRA:
     SCHEMA = SCHEMA.append(pa.field(_c, pa.float32()))
@@ -272,14 +273,22 @@ def aggregate_table(files: list[str], skill, blocked: list[str] | None = None, i
     con.register("ins", pa.table({"mint": pa.array([m for m, _ in ins], pa.string()), "wallet": pa.array([w for _, w in ins], pa.string())}))
     con.register("skill", skill if skill is not None else pa.table({"wallet": pa.array([], pa.string()), "bucket": pa.array([], pa.int8())}))
     sk_expr = ("[" + ", ".join(f"sum(CASE WHEN coalesce(k.bucket, {UNKNOWN}) = {q} THEN w.b ELSE 0 END)" for q in range(N_SKILL)) + "]") if skill is not None else "NULL::DOUBLE[]"
+    sks_expr = ("[" + ", ".join(f"sum(CASE WHEN coalesce(k.bucket, {UNKNOWN}) = {q} THEN w.s ELSE 0 END)" for q in range(N_SKILL)) + "]") if skill is not None else "NULL::DOUBLE[]"
     con.execute(f"""CREATE TEMP TABLE wc AS SELECT w.mint, w.mb AS ts, count(*) FILTER (WHERE w.b > 0) AS n_buyers,
                       sum(CASE WHEN w.b > 0 AND w.s > 0 THEN w.b + w.s ELSE 0 END) AS wash_sol,
                       sum(CASE WHEN w.b > 0 AND w.s > 0 THEN w.b ELSE 0 END) AS wash_buy_sol, max(w.s) AS top_sell_sol,
-                      sum(CASE WHEN i.wallet IS NOT NULL THEN w.s ELSE 0 END) AS insider_sell_sol, {sk_expr} AS skill_buy
+                      sum(CASE WHEN i.wallet IS NOT NULL THEN w.s ELSE 0 END) AS insider_sell_sol,
+                      sum(w.b * w.b) AS buy_sq_sol, sum(w.s * w.s) AS sell_sq_sol,
+                      sum(CASE WHEN w.b >= {WHALE_SOL} THEN w.b ELSE 0 END) AS whale_buy_sol,
+                      sum(CASE WHEN w.s >= {WHALE_SOL} THEN w.s ELSE 0 END) AS whale_sell_sol,
+                      {sk_expr} AS skill_buy, {sks_expr} AS skill_sell
                     FROM w LEFT JOIN ins i ON i.mint = w.mint AND i.wallet = w.trader LEFT JOIN skill k ON k.wallet = w.trader
                     GROUP BY w.mint, w.mb""")
     tab = con.execute("""SELECT c.*, coalesce(wc.n_buyers, 0) AS n_buyers, coalesce(wc.wash_sol, 0) AS wash_sol, coalesce(wc.wash_buy_sol, 0) AS wash_buy_sol,
-                             coalesce(wc.top_sell_sol, 0) AS top_sell_sol, coalesce(wc.insider_sell_sol, 0) AS insider_sell_sol, wc.skill_buy
+                             coalesce(wc.top_sell_sol, 0) AS top_sell_sol, coalesce(wc.insider_sell_sol, 0) AS insider_sell_sol,
+                             coalesce(wc.buy_sq_sol, 0) AS buy_sq_sol, coalesce(wc.sell_sq_sol, 0) AS sell_sq_sol,
+                             coalesce(wc.whale_buy_sol, 0) AS whale_buy_sol, coalesce(wc.whale_sell_sol, 0) AS whale_sell_sol,
+                             wc.skill_buy, wc.skill_sell
                           FROM cand c LEFT JOIN wc USING (mint, ts) ORDER BY c.mint, c.ts""").fetch_arrow_table()
     con.close()
     return tab
@@ -327,7 +336,8 @@ def _supplies() -> dict:
 
 
 def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, supplies: dict | None = None, *, src_dir: Path | None = None,
-              out_dir: Path | None = None, program_label: str = "Pump.fun Amm", meta_extra: dict | None = None, extra_md: dict | None = None) -> int:
+              out_dir: Path | None = None, program_label: str = "Pump.fun Amm", meta_extra: dict | None = None, extra_md: dict | None = None,
+              unit_scale: float = 1.0) -> int:
     """Feature rows for every minute of day D, warmed up on the previous day's candles. ``grads``: mint → graduated_at
     (default: read from ``corpus_meta``); the part records how many of its mints had one (metadata ``fly_known``).
     The keyword arguments build another market's parts from its own aggregates (rh/corpus.py: Robinhood Chain, whose
@@ -360,8 +370,11 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
         o, h, l, c = x["open"].to_numpy(), x["high"].to_numpy(), x["low"].to_numpy(), x["close"].to_numpy()
         bs, ss, nb, ns, nt, rq = x["buy_sol"].to_numpy(), x["sell_sol"].to_numpy(), x["n_buys"].to_numpy(), x["n_sells"].to_numpy(), x["n_traders"].to_numpy(), x["resq_sol"].to_numpy()
         hist_ts, hist_n, hist_tr = [], [], []
-        fw = FlowWindow(); wcols = [x[c].to_numpy() if c in x else np.zeros(len(x)) for c in ("n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol")]
+        fw = FlowWindow(unit_scale=unit_scale)
+        wcols = [x[c].to_numpy() if c in x else np.zeros(len(x)) for c in ("n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol",
+                                                                           "buy_sq_sol", "sell_sq_sol", "whale_buy_sol", "whale_sell_sol")]
         skb = x["skill_buy"].to_numpy() if "skill_buy" in x else np.full(len(x), None, dtype=object)
+        sks = x["skill_sell"].to_numpy() if "skill_sell" in x else np.full(len(x), None, dtype=object)
         fees = x["fee_rate"].to_numpy(dtype=float) if "fee_rate" in x else None
         for i in range(len(ts_s)):
             t_end = float(ts_s[i]) + 60.0; price = float(c[i]); resq = float(rq[i]) if np.isfinite(rq[i]) and rq[i] > 0 else None
@@ -372,7 +385,11 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
             if ss[i] > 0 or bs[i] <= 0:
                 st.append(t_end - 1e-3, price, float(ss[i]), False, None, resq)
             hist_ts.append(t_end); hist_n.append(float(nb[i] + ns[i])); hist_tr.append(float(nt[i]))
-            fw.append(t_end, bs[i], ss[i], wcols[0][i], wcols[1][i], wcols[2][i], wcols[3][i], wcols[4][i], None if skb[i] is None else list(skb[i]))
+            fw.append(t_end, bs[i], ss[i], wcols[0][i], wcols[1][i], wcols[2][i], wcols[3][i], wcols[4][i],
+                      None if skb[i] is None else list(skb[i]),
+                      price=price, resq=resq or 0.0, n_buys=nb[i], n_sells=ns[i],
+                      buy_sq_sol=wcols[5][i], sell_sq_sol=wcols[6][i], whale_buy_sol=wcols[7][i], whale_sell_sol=wcols[8][i],
+                      skill_sell=None if sks[i] is None else list(sks[i]))
             if t_end <= day_start:
                 continue
             f, mask = st.features(t_end, tm)

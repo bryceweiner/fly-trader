@@ -190,3 +190,33 @@ def test_the_evaluation_half_confirms_on_the_races_minimum():
     assert not S._on_eval(S.Score(n=87, win=0.5, pf=1.24, total=1.0, mean=0.01)).base_ok     # the profit-factor bar still holds
     k = S.Score(n=87, mean=0.05, sign_ok=True, gate="significance")
     assert S._on_eval(k) is k
+
+
+def test_book_growth_ranks_clean_kelly_compounding_above_high_drawdown_churn():
+    """_book_growth simulates capital-constrained Kelly compounding and drawdown: a high-edge, low-drawdown book
+    outscores a thin-edge high-churn book with larger flat-stake sum and heavier drawdown."""
+    from datetime import date, timedelta
+    d0 = date(2026, 9, 1)
+
+    def _mk(rets, kelly, hold_s=14400.0):
+        n = len(rets)
+        ds = S.DecisionSet(
+            X=np.zeros((n, 1), np.float32), y=np.zeros(n, np.int8), fwd=np.asarray(rets, np.float32),
+            fwd_pess=np.asarray(rets, np.float32), day=np.array([d0 + timedelta(days=i // 10) for i in range(n)], dtype=object),
+            ts=np.arange(n, dtype=np.float64) * 3600.0, mint=np.array([f"M{i}" for i in range(n)], dtype=object),
+            cols=["a"], horizon_s=hold_s, fwd_h={},
+        )
+        fit = S.StrategyFit("s", int(hold_s // 60), 0.0, {}, None, ["a"], oos=np.full(n, 0.1, np.float32))
+        pk = np.ones(n, bool); hd = np.full(n, hold_s); rt = np.asarray(rets, np.float32); who = np.zeros(n, int)
+        tbl = {"s": [{"lo": 0.0, "n": n, "mean": float(np.mean(rets)), "win": 0.5, "kelly": kelly}]}
+        return S._book_growth(ds, [fit], pk, hd, rt, who, tbl, kelly_frac=0.25, max_pos_frac=0.05)
+
+    # Clean high-edge book: 80 trades, steady +8% winners / -4% losers (flat sum ~+2.4, low drawdown, high Kelly)
+    clean_r = [0.08, 0.08, -0.04, 0.08] * 20
+    # High-churn noisy book: 300 trades with a deep 25-trade losing streak (-20% each) before recovering (+3.3 flat sum)
+    churn_r = ([-0.20] * 25 + [0.075] * 125) * 2
+    cal_clean, g_clean, dd_clean = _mk(clean_r, kelly=0.50)
+    cal_churn, g_churn, dd_churn = _mk(churn_r, kelly=0.12)
+    assert sum(churn_r) > sum(clean_r)                          # flat-stake total favored the churner
+    assert dd_churn > dd_clean and cal_clean > cal_churn        # risk-adjusted Kelly Calmar favors the clean book
+    assert g_clean > 0 and g_churn > 0

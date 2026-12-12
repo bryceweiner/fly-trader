@@ -9,10 +9,21 @@ import { useApp } from '../context'
 import { ago, amount, dt, hm, int, num, pct, shortAddr, sig } from '../lib/format'
 import { useNow, useStored, useTopic, type TopicState } from '../lib/hooks'
 
-const OFF = 'Robinhood Chain is off (RH_ENABLED=0).'
+type EvmChain = 'rh' | 'ely'
+type ChainCfg = {
+  chain: EvmChain; title: string; short: string; unit: string; launchpad: string; feed: string
+  off: string; envLive: string; envAddr: string; book: string
+}
+const CHAIN_CFG: Record<EvmChain, ChainCfg> = {
+  rh: { chain: 'rh', title: 'Robinhood Chain', short: 'RH', unit: 'ETH', launchpad: 'Pons', feed: 'Robinhood Chain feed',
+        off: 'Robinhood Chain is off (RH_ENABLED=0).', envLive: 'RH_LIVE_ENABLED=1', envAddr: 'RH_BOT_ADDRESS', book: 'live_rh' },
+  ely: { chain: 'ely', title: 'Elysium', short: 'Elysium', unit: 'HYPE', launchpad: 'Montra', feed: 'Elysium feed',
+         off: 'Elysium is off (ELY_ENABLED=0).', envLive: 'ELY_LIVE_ENABLED=1', envAddr: 'ELY_BOT_ADDRESS', book: 'live_ely' },
+}
+const OFF = CHAIN_CFG.rh.off
 type Off = { enabled: false; message: string }
 const isOff = (d: { enabled: boolean }): d is Off => d.enabled === false
-const off = (d: Off) => <Callout kind="info">{d.message || OFF}</Callout>
+const off = (d: Off, fallback = OFF) => <Callout kind="info">{d.message || fallback}</Callout>
 
 type Status = { mode: string; behind_blocks: number; head: number | null; index_through: number | null; minutes_through: string | null; error: string | null }
 type IndexerData = Off | { enabled: true; updated_at?: string | null; status: Status | null }
@@ -46,13 +57,13 @@ function Slot<T extends { enabled: boolean }>({ s, label, icon, children }: { s:
   return <>{children(s.data as Exclude<T, Off>)}</>
 }
 
-function Kpis({ idx, wallet }: { idx: TopicState<IndexerData>; wallet: TopicState<WalletData> }) {
+function Kpis({ cfg, idx, wallet }: { cfg: ChainCfg; idx: TopicState<IndexerData>; wallet: TopicState<WalletData> }) {
   const now = useNow(5000)
   return (
     <WidgetGrid>
       <Slot s={idx} label="Indexer" icon="sensors">
         {(d) => {
-          if (!d.status) return <Widget label="Indexer" value="not run" color="dark" icon="sensors" delta="start the Robinhood Chain feed on Processes" tone="off" />
+          if (!d.status) return <Widget label="Indexer" value="not run" color="dark" icon="sensors" delta={`start the ${cfg.feed} on Processes`} tone="off" />
           const age = d.updated_at ? (now - new Date(d.updated_at).getTime()) / 1000 : null
           const c: WidgetColor = d.status.error ? 'danger' : age !== null && age > 180 ? 'warning' : d.status.mode === 'live' ? 'success' : 'info'
           return <Widget label="Indexer mode" value={d.status.mode} color={c} icon="sensors" delta={`updated ${ago(d.updated_at, now)}`} tone="off" />
@@ -69,20 +80,20 @@ function Kpis({ idx, wallet }: { idx: TopicState<IndexerData>; wallet: TopicStat
       <Slot s={wallet} label="Books match chain" icon="shield">
         {(d) => <Widget label="Books match chain" value={d.consistent ? 'yes' : 'NO'} icon="shield" color={!d.reconciled ? 'dark' : d.consistent ? 'success' : 'danger'}
           delta={d.reconciled ? `checked ${ago(d.marked_at, now)}` : 'not reconciled yet'} tone="off"
-          help="Token balances vs open positions and lots; native ETH vs every booked flow since the last check." />}
+          help={`Token balances vs open positions and lots; native ${cfg.unit} vs every booked flow since the last check.`} />}
       </Slot>
     </WidgetGrid>
   )
 }
 
-function Indexer({ idx }: { idx: TopicState<IndexerData> }) {
-  const a = useTopic<ActivityIdx>('rh.index_activity')
+function Indexer({ cfg, idx }: { cfg: ChainCfg; idx: TopicState<IndexerData> }) {
+  const a = useTopic<ActivityIdx>(`${cfg.chain}.index_activity`)
   return (
-    <Card title="Indexer" sub="Pons launches, graduations and Uniswap v4 swaps from the chain into 1-minute rows in ETH" icon="sensors">
-      {idx.data && !isOff(idx.data) && !idx.data.status && <Caption>The indexer has not run yet: start the Robinhood Chain feed on the Processes page.</Caption>}
+    <Card title="Indexer" sub={`${cfg.launchpad} launches, graduations and Uniswap v4 swaps from the chain into 1-minute rows in ${cfg.unit}`} icon="sensors">
+      {idx.data && !isOff(idx.data) && !idx.data.status && <Caption>The indexer has not run yet: start the {cfg.feed} on the Processes page.</Caption>}
       {idx.data && !isOff(idx.data) && idx.data.status?.error && <Callout kind="warning">Last error: {idx.data.status.error}</Callout>}
       <Loaded state={a} height={300}>
-        {(d) => isOff(d) ? off(d) : (
+        {(d) => isOff(d) ? off(d, cfg.off) : (
           <>
             <BarChart height={270} categories={d.hours.map((h) => hm(h.hour))}
               series={[{ name: 'Swaps', data: d.hours.map((h) => h.swaps) }, { name: 'Minutes written', data: d.hours.map((h) => h.minutes) }]} />
@@ -95,16 +106,16 @@ function Indexer({ idx }: { idx: TopicState<IndexerData> }) {
   )
 }
 
-function Verdict() {
-  const s = useTopic<VerdictData>('rh.verdict')
+function Verdict({ cfg }: { cfg: ChainCfg }) {
+  const s = useTopic<VerdictData>(`${cfg.chain}.verdict`)
   const now = useNow(5000)
   return (
-    <Card title="Verdict and seat" sub="one combined replay judges each chain on its own trades" icon="bx-badge-check">
+    <Card title="Verdict and seat" sub={`independent ${cfg.title} replay verdict and live seat`} icon="bx-badge-check">
       <Loaded state={s}>
-        {(d) => isOff(d) ? off(d) : (
+        {(d) => isOff(d) ? off(d, cfg.off) : (
           <>
             {!d.chains.length ? (
-              <Caption>No combined replay verdict yet: the RH books wait for one (the Robinhood corpus must be built and the models trained on both chains).</Caption>
+              <Caption>No replay verdict yet: the {cfg.short} books wait for one (the {cfg.title} corpus must be built and its selector + fly trained).</Caption>
             ) : (
               <>
                 <Metrics min={150}>
@@ -118,11 +129,11 @@ function Verdict() {
             )}
             {d.handover ? (
               <Callout kind="success" icon="bx-transfer-alt">
-                The RH fly holds the seat since {ago(d.handover.at, now)}.
-                {d.live_money ? ' It trades the ETH wallet.' : ' Live trading waits for RH_LIVE_ENABLED=1, the key, the pinned address and a funded wallet.'}
+                The {cfg.short} fly holds the seat since {ago(d.handover.at, now)}.
+                {d.live_money ? ` It trades the ${cfg.unit} wallet.` : ` Live trading waits for ${cfg.envLive}, the key, the pinned address and a funded wallet.`}
               </Callout>
             ) : (
-              <Callout kind="info" icon="bx-chair">The RH fly takes the seat when its realized P&amp;L over 14 days is at least the RH selector's, with at least 30 trades.</Callout>
+              <Callout kind="info" icon="bx-chair">The {cfg.short} fly takes the seat when its realized P&amp;L over 14 days is at least the {cfg.short} selector's, with at least 30 trades.</Callout>
             )}
           </>
         )}
@@ -131,21 +142,21 @@ function Verdict() {
   )
 }
 
-function Assets() {
-  const s = useTopic<AssetsData>('rh.assets')
+function Assets({ cfg }: { cfg: ChainCfg }) {
+  const s = useTopic<AssetsData>(`${cfg.chain}.assets`)
   const now = useNow(5000)
   const cols: Col<AssetRow>[] = [
     { key: 'asset', label: 'asset', render: (r) => <span title={r.address}><strong>{r.asset}</strong></span> },
     { key: 'class', label: 'class' },
-    { key: 'eth_per_unit', label: 'ETH per unit', num: true, render: (r) => sig(r.eth_per_unit, 6) },
+    { key: 'eth_per_unit', label: `${cfg.unit} per unit`, num: true, render: (r) => sig(r.eth_per_unit, 6) },
     { key: 'marked', label: 'marked', value: (r) => r.marked_at, render: (r) => (r.native ? 'native' : r.marked_at ? ago(r.marked_at, now) : 'never') },
     { key: 'entries', label: 'entries', render: (r) => <Pill color={r.entries === 'open' ? 'green' : 'orange'}>{r.entries}</Pill> },
   ]
   return (
-    <Card title="Quote assets" sub="a coin quoted in one of these is bought ETH → base → coin in one transaction and sold back to ETH at once" icon="bx-transfer-alt">
+    <Card title="Quote assets" sub={`a coin quoted in one of these is bought ${cfg.unit} → base → coin in one transaction and sold back to ${cfg.unit} at once`} icon="bx-transfer-alt">
       <Loaded state={s}>
         {(d) => {
-          if (isOff(d)) return off(d)
+          if (isOff(d)) return off(d, cfg.off)
           if (!d.rows.length) return <Caption>No approved quote assets indexed yet.</Caption>
           const open = d.rows.filter((r) => r.entries === 'open').length
           const classes = Object.entries(d.rows.reduce<Record<string, number>>((m, r) => ({ ...m, [r.class]: (m[r.class] ?? 0) + 1 }), {}))
@@ -153,7 +164,7 @@ function Assets() {
             <>
               <RowGroup items={[{ label: 'entries open', value: int(open) }, { label: 'blocked: mark stale', value: int(d.rows.length - open) },
                 ...classes.map(([k, v]) => ({ label: k, value: int(v) }))]} />
-              <div className="mt-3"><DataTable rows={d.rows} cols={cols} filename="rh-quote-assets" /></div>
+              <div className="mt-3"><DataTable rows={d.rows} cols={cols} filename={`${cfg.chain}-quote-assets`} /></div>
             </>
           )
         }}
@@ -162,34 +173,36 @@ function Assets() {
   )
 }
 
-const LOT_COLS: Col<LotRow>[] = [
-  { key: 'asset', label: 'asset', render: (r) => (r.symbol ? <span title={r.asset}>{r.symbol}</span> : <Addr v={r.asset} />) },
-  { key: 'qty_raw', label: 'qty_raw', num: true },
-  { key: 'basis_eth', label: 'basis_eth', num: true, render: (r) => num(r.basis_eth, 6) },
-  { key: 'source', label: 'source', render: (r) => <Pill color="violet">{r.source}</Pill> },
-  { key: 'position_id', label: 'position_id', num: true },
-  { key: 'opened_at', label: 'opened_at', render: (r) => dt(r.opened_at, true) },
-]
+function lotCols(unit: string): Col<LotRow>[] {
+  return [
+    { key: 'asset', label: 'asset', render: (r) => (r.symbol ? <span title={r.asset}>{r.symbol}</span> : <Addr v={r.asset} />) },
+    { key: 'qty_raw', label: 'qty_raw', num: true },
+    { key: 'basis_eth', label: `basis_${unit.toLowerCase()}`, num: true, render: (r) => num(r.basis_eth, 6) },
+    { key: 'source', label: 'source', render: (r) => <Pill color="violet">{r.source}</Pill> },
+    { key: 'position_id', label: 'position_id', num: true },
+    { key: 'opened_at', label: 'opened_at', render: (r) => dt(r.opened_at, true) },
+  ]
+}
 
-function Wallet({ s }: { s: TopicState<WalletData> }) {
+function Wallet({ cfg, s }: { cfg: ChainCfg; s: TopicState<WalletData> }) {
   const now = useNow(5000)
   return (
-    <Card title="ETH wallet" sub={s.data && !isOff(s.data) ? `book ${s.data.book}` : 'book live_rh'} icon="wallet">
+    <Card title={`${cfg.unit} wallet`} sub={s.data && !isOff(s.data) ? `book ${s.data.book}` : `book ${cfg.book}`} icon="wallet">
       <Loaded state={s}>
-        {(d) => isOff(d) ? off(d) : (
+        {(d) => isOff(d) ? off(d, cfg.off) : (
           <>
-            {d.address ? <Address value={d.address} /> : <code className="addr">RH_BOT_ADDRESS is not set</code>}
+            {d.address ? <Address value={d.address} /> : <code className="addr">{cfg.envAddr} is not set</code>}
             {d.address_url && <div className="caption"><a href={d.address_url} target="_blank" rel="noreferrer">On the explorer <Icon name="external" /></a></div>}
             <div className="mt-3">
               <Metrics min={150}>
-                <Metric compact label="Native ETH" value={amount(d.native_eth, 'ETH', 6)} icon="wallet"
+                <Metric compact label={`Native ${cfg.unit}`} value={amount(d.native_eth, cfg.unit, 6)} icon="wallet"
                   help={d.reconciled ? `at the last reconciliation, ${ago(d.marked_at, now)}` : 'not reconciled yet'} />
-                <Metric compact label="Live wealth" value={amount(d.wealth, 'ETH', 6)} icon="wealth" spark={d.spark.length > 1 ? d.spark : null} />
+                <Metric compact label="Live wealth" value={amount(d.wealth, cfg.unit, 6)} icon="wealth" spark={d.spark.length > 1 ? d.spark : null} />
                 <Metric compact label="Open positions" value={int(d.n_open)} icon="open" />
               </Metrics>
             </div>
-            <div className="mt-3 mb-2" style={{ color: '#fff' }}>Base lots (two-leg routes that stopped half way; sold back to ETH hourly)</div>
-            <DataTable rows={d.lots} cols={LOT_COLS} filename="rh-base-lots" search={false} empty="No open base lots." />
+            <div className="mt-3 mb-2" style={{ color: '#fff' }}>Base lots (two-leg routes that stopped half way; sold back to {cfg.unit} hourly)</div>
+            <DataTable rows={d.lots} cols={lotCols(cfg.unit)} filename={`${cfg.chain}-base-lots`} search={false} empty="No open base lots." />
           </>
         )}
       </Loaded>
@@ -197,11 +210,12 @@ function Wallet({ s }: { s: TopicState<WalletData> }) {
   )
 }
 
-function Activity() {
+function Activity({ cfg }: { cfg: ChainCfg }) {
   const { openInspector } = useApp()
-  const [stored, setView] = useStored<View>('rh_activity', 'Intents')
+  const [stored, setView] = useStored<View>(`${cfg.chain}_activity`, 'Intents')
   const view: View = VIEWS.includes(stored) ? stored : 'Intents'
-  const s = useTopic<ActivityData>('rh.activity', { view })
+  const s = useTopic<ActivityData>(`${cfg.chain}.activity`, { view })
+  const u = cfg.unit.toLowerCase()
   const txLink = (base: string, h: unknown): ReactNode =>
     h ? <a href={`${base}${String(h)}`} target="_blank" rel="noreferrer" className="mono" title={String(h)}>{shortAddr(String(h), 10, 6)}</a> : null
   const cols = (d: Exclude<ActivityData, Off>): Col<Record<string, unknown>>[] => {
@@ -211,7 +225,7 @@ function Activity() {
       { key: 'nonce', label: 'nonce', num: true },
       { key: 'status', label: 'status', render: (r) => pill(r.status) },
       { key: 'gas_used', label: 'gas_used', num: true, render: (r) => int(r.gas_used as number | null) },
-      { key: 'fee_eth', label: 'fee_eth', num: true, render: (r) => sig(r.fee_eth as number | null, 6) },
+      { key: 'fee_eth', label: `fee_${u}`, num: true, render: (r) => sig(r.fee_eth as number | null, 6) },
       { key: 'router', label: 'router', render: (r) => <Addr v={r.router} /> },
       { key: 'hash', label: 'hash', render: (r) => txLink(d.tx_url, r.hash) },
     ]
@@ -222,15 +236,15 @@ function Activity() {
       { key: 'asset_out', label: 'asset_out', render: (r) => <Addr v={r.asset_out} /> },
       { key: 'amount_in', label: 'amount_in', num: true },
       { key: 'amount_out', label: 'amount_out', num: true },
-      { key: 'eth_in', label: 'eth_in', num: true, render: (r) => num(r.eth_in as number | null, 6) },
-      { key: 'eth_out', label: 'eth_out', num: true, render: (r) => num(r.eth_out as number | null, 6) },
+      { key: 'eth_in', label: `${u}_in`, num: true, render: (r) => num(r.eth_in as number | null, 6) },
+      { key: 'eth_out', label: `${u}_out`, num: true, render: (r) => num(r.eth_out as number | null, 6) },
       { key: 'verified_by', label: 'verified_by', render: (r) => <Pill color={r.verified_by === 'model' ? 'orange' : 'green'}>{String(r.verified_by)}</Pill> },
     ]
     return [
       { key: 'created_at', label: 'created_at', render: (r) => dt(r.created_at as string, true) },
       { key: 'kind', label: 'kind' },
       { key: 'token', label: 'token', render: (r) => r.mint
-        ? <button type="button" className="link-btn" title={String(r.mint)} onClick={() => openInspector({ kind: 'token', chain: 'rh', mint: String(r.mint) })}>{String(r.token)}</button>
+        ? <button type="button" className="link-btn" title={String(r.mint)} onClick={() => openInspector({ kind: 'token', chain: cfg.chain, mint: String(r.mint) })}>{String(r.token)}</button>
         : null },
       { key: 'route', label: 'route' },
       { key: 'state', label: 'state', render: (r) => pill(r.state) },
@@ -242,38 +256,48 @@ function Activity() {
     <Card title="Live activity" icon="receipt"
       actions={<><span className="caption m-0">Show</span><Segmented options={VIEWS} value={view} onChange={setView} /></>}>
       <Loaded state={s}>
-        {(d) => isOff(d) ? off(d) : !d.rows.length ? <Caption>Nothing yet: the live RH book has not traded.</Caption>
-          : <DataTable rows={d.rows} cols={cols(d)} filename={`rh-${d.view.toLowerCase()}`} />}
+        {(d) => isOff(d) ? off(d, cfg.off) : !d.rows.length ? <Caption>Nothing yet: the live {cfg.short} book has not traded.</Caption>
+          : <DataTable rows={d.rows} cols={cols(d)} filename={`${cfg.chain}-${d.view.toLowerCase()}`} />}
       </Loaded>
     </Card>
   )
 }
 
-function Page() {
-  const idx = useTopic<IndexerData>('rh.indexer')
-  const wallet = useTopic<WalletData>('rh.wallet')
+function Page({ cfg }: { cfg: ChainCfg }) {
+  const idx = useTopic<IndexerData>(`${cfg.chain}.indexer`)
+  const wallet = useTopic<WalletData>(`${cfg.chain}.wallet`)
   return (
     <>
-      <Kpis idx={idx} wallet={wallet} />
+      <Kpis cfg={cfg} idx={idx} wallet={wallet} />
       <div className="row g-4">
-        <div className="col-12 col-xl-8"><Indexer idx={idx} /></div>
-        <div className="col-12 col-xl-4"><Verdict /></div>
+        <div className="col-12 col-xl-8"><Indexer cfg={cfg} idx={idx} /></div>
+        <div className="col-12 col-xl-4"><Verdict cfg={cfg} /></div>
       </div>
       <div className="row g-4">
-        <div className="col-12 col-xl-7"><Assets /></div>
-        <div className="col-12 col-xl-5"><Wallet s={wallet} /></div>
+        <div className="col-12 col-xl-7"><Assets cfg={cfg} /></div>
+        <div className="col-12 col-xl-5"><Wallet cfg={cfg} s={wallet} /></div>
       </div>
-      <Activity />
+      <Activity cfg={cfg} />
     </>
   )
 }
 
-export default function RH() {
+function EvmChainPage({ chain }: { chain: EvmChain }) {
   const { meta } = useApp()
+  const cfg = CHAIN_CFG[chain]
+  const enabled = chain === 'rh' ? Boolean(meta?.rh) : Boolean(meta?.ely)
   return (
     <>
-      <PageHead title="Robinhood Chain" icon="bx-link" chain={false} />
-      {!meta ? <div className="skeleton" style={{ height: 160 }} /> : !meta.rh ? <Callout kind="info">{OFF}</Callout> : <Page />}
+      <PageHead title={cfg.title} icon="bx-link" chain={false} />
+      {!meta ? <div className="skeleton" style={{ height: 160 }} /> : !enabled ? <Callout kind="info">{cfg.off}</Callout> : <Page cfg={cfg} />}
     </>
   )
+}
+
+export function Elysium() {
+  return <EvmChainPage chain="ely" />
+}
+
+export default function RH() {
+  return <EvmChainPage chain="rh" />
 }

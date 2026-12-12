@@ -17,7 +17,7 @@ const LEVEL_COLOR: Record<string, string> = { DEBUG: 'gray', INFO: 'blue', WARNI
 const SIZES = ['200', '500', '1000', '2000', '5000'] as const
 const BUCKETS = 24
 const TITLES: Record<string, string> = {
-  runner: 'Trading engine', pumpstream: 'Market feed', train: 'Trainer', replay: 'History archive', discover: 'Token stats', rh_stream: 'Robinhood Chain feed',
+  runner: 'Trading engine', pumpstream: 'Market feed', train: 'Trainer', replay: 'History archive', discover: 'Token stats', rh_stream: 'Robinhood Chain feed', ely_stream: 'Elysium feed',
   kalshi_runner: 'Kalshi trading engine', kalshi_stream: 'Kalshi market feed', kalshi_train: 'Kalshi trainer', kalshi_history: 'Kalshi history',
   console: 'Console', 'console-observer': 'Observer console',
 }

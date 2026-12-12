@@ -117,9 +117,12 @@ def test_rejudging_one_chain_keeps_the_others_verdict():
 
 
 def test_model_currency_does_not_depend_on_rh_enabled(monkeypatch):
-    """An install that switches RH off still accepts the combined models (it trades Solana with them alone)."""
+    """Switching RH_ENABLED never changes Solana's or RH's definitions, and Solana's definitions are decoupled from RH."""
     from fly_trader import config
     from fly_trader.train import selector
-    monkeypatch.setattr(config, "RH_ENABLED", True); on = selector._rh_version()
-    monkeypatch.setattr(config, "RH_ENABLED", False); off = selector._rh_version()
-    assert on == off and on["chains"] == "sol+rh-1"
+    monkeypatch.setattr(config, "RH_ENABLED", True)
+    sol_on, rh_on = selector.data_version("sol"), selector.data_version("rh")
+    monkeypatch.setattr(config, "RH_ENABLED", False)
+    sol_off, rh_off = selector.data_version("sol"), selector.data_version("rh")
+    assert sol_on == sol_off and rh_on == rh_off
+    assert sol_on["chain"] == "sol" and rh_on["chain"] == "rh" and "rh_costs" not in sol_on and "rh_costs" in rh_on

@@ -15,9 +15,9 @@ def _pct(v) -> str:
     return f"{v*100:+.2f}%" if v is not None else "-"
 
 
-def main(days: int | None = None, test_days: int = 21) -> None:
+def main(days: int | None = None, test_days: int = 21, chain: str = "sol") -> None:
     t0 = time.time()
-    ds = build(days=days)
+    ds = build(days=days, chain=chain)
     print(f"decision points {len(ds.y):,} over {len(ds.days)} days, universe mean {ds.fwd_pess.mean()*100:+.2f}% ({time.time()-t0:.0f}s)", flush=True)
     close_r, pess_r, picked = [], [], []; last = None
     for k, D in enumerate(ds.days[-test_days:]):
@@ -43,7 +43,8 @@ def main(days: int | None = None, test_days: int = 21) -> None:
     idx = np.flatnonzero(last.test)[:30000] if last is not None else np.array([], dtype=int)
     if len(idx):
         m = last.model
-        imp = permutation_importance(m.gbm, m.scaler.transform(ds.X[idx]), np.clip(ds.fwd_pess[idx], -1, 1), n_repeats=3, random_state=0)
+        est = m.gbm[0] if isinstance(m.gbm, list) else m.gbm
+        imp = permutation_importance(est, m.scaler.transform(ds.X[idx]), np.clip(ds.fwd_pess[idx], -1, 1), n_repeats=3, random_state=0)
         print(f"\npermutation importance (R² drop, last fold {last.day}):"); print(pd.Series(imp.importances_mean, index=ds.cols).sort_values(ascending=False).head(12).round(4).to_string())
     print(f"\n({time.time()-t0:.0f}s)")
 

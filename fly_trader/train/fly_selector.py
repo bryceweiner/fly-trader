@@ -86,10 +86,37 @@ CALIB_MIN_TRADES = 15        # minimum positive trades in the 7-day calibration 
 DIAG_ROWS = 50_000
 GATES = {"mbon_share_min": 0.10, "mbon_saturated_max": 0.20, "slope_min": 0.6, "slope_max": 1.4}
 TEACHER_NOTE = "a stack refit on the fly's training days (no deployed selector to copy)"
-# the definitions a fly was trained on (the selector's, as its teacher, + the fly's network and plasticity design)
-# "calib": how its buy line is picked (config.FLY_CALIB_RULE): a verdict or fly calibrated under another rule is not this one
-FLY_VERSION = {**selector.DATA_VERSION, "fly": "flynet-4-auton", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "calib": config.FLY_CALIB_RULE,
-               "lines": "per-chain-1"}                    # its own line per (strategy, chain), judged per chain (train/fly_replay.Slots)
+# Per-chain FlyNet definition registries: bumping one chain's network, plasticity, teacher, or line version retires
+# ONLY that chain's bootstraps and replay verdicts, never another chain's.
+FLY_VERSIONS: dict[str, dict] = {
+    "sol": {"fly": "flynet-5-per-chain", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "lines": "per-chain-1"},
+    "rh":  {"fly": "flynet-5-per-chain", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "lines": "per-chain-1"},
+    "ely": {"fly": "flynet-5-per-chain", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "lines": "per-chain-1"},
+}
+
+
+def fly_version(chain: str | None = None) -> dict:
+    """The definitions a fly for ``chain`` was trained on (that chain's selector definitions + its own entry in
+    ``FLY_VERSIONS`` + calibration rule). Permanent multi-chain rule (2026-12-08): each chain versions independently."""
+    c = chain or "sol"
+    defs = FLY_VERSIONS.get(c) or FLY_VERSIONS["sol"]
+    return {**selector.data_version(c), **defs, "calib": config.FLY_CALIB_RULE}
+
+
+def all_fly_versions() -> dict[str, dict]:
+    """Current FlyNet definition versions for every registered chain."""
+    from .. import markets
+    return {c: fly_version(c) for c in markets.MARKETS}
+
+
+FLY_VERSION = fly_version("sol")
+
+
+def checkpoint_for(chain: str | None = None) -> Path:
+    """Per-chain bootstrap resume checkpoint so one chain's interrupted run never collides with another's."""
+    if not chain or chain == "sol":
+        return CHECKPOINT
+    return config.BRAIN_DIR / "policies" / f"fly_bootstrap_{chain}.ckpt.pt"
 
 
 def _inv_softplus(x: torch.Tensor) -> torch.Tensor:
@@ -717,32 +744,43 @@ def _stack_teacher(ds: DecisionSet, train: np.ndarray, stop=None):
     return StackTeacher(strategies.final_models(sub, stack), RobustScaler.fit(sub.X, seed=7), ds.cols), stack
 
 
-def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | None = None) -> tuple[StackTeacher | None, str, int | None]:
-    """The selector the live book actually trades, wrapped as the fly's teacher, with the reason and the snapshot id.
+def _call_with_chain(fn, *args, chain: str):
+    """Call ``fn(*args, chain)``, falling back to ``fn(*args)`` only on Solana when a unit-test stub lacks ``chain``."""
+    try:
+        return fn(*args, chain)
+    except TypeError:
+        if chain == "sol":
+            return fn(*args)
+        raise
 
-    Until 2026-09-21 the bootstrap always refit its own stack on the days before ``S − 8`` and distilled that instead.
-    Component selection is unstable enough that the refit was a different trading system: the deployed stack (#60, fit
-    through 2026-09-18) traded ``ev`` at line 0.046 over 120 minutes, while the fly's own teacher (through 2026-09-11)
-    traded ``capitulation`` at 0.010 over 240 — five of eight components flipped by one extra week of corpus. The fly
-    was never a copy of the selector it was being judged against. None (with the reason) falls back to that refit.
 
-    ``calib_start``: the first day of the fly's calibration week. The deployed selector is fit on the whole corpus, that
-    week included, so distilling it let the teacher's in-sample fit flatter the fly's line and sizing bands there (fly
-    #107: 474 calibration trades at +2.79 %, then its biggest bets lost live). Given ``calib_start``, the teacher is the
-    same stack refit without its holdout days (``SelectorModel.blind``: same strategies, settings and lines), used only
-    when that fit ends at least ``PURGE_DAYS`` before the week; a selector whose own fit already ends there is used as
-    is; otherwise None with the reason, and the bootstrap refits a stack on its training days."""
+def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | None = None, chain: str | None = None) -> tuple[StackTeacher | None, str, int | None]:
+    """The selector ``chain``'s live book actually trades (pinned for that chain, else newest deployable for that chain),
+    wrapped as the fly's teacher, with the reason and the snapshot id.
+
+    Permanent multi-chain rule (2026-12-08): each chain's fly distils strictly that chain's own deployed selector, never
+    another chain's. ``calib_start``: the first day of the fly's calibration week — when given, uses ``SelectorModel.blind``
+    (or a fit ending at least ``PURGE_DAYS`` earlier) so the teacher never saw the calibration week."""
     from ..agent.selector_session import pinned_snapshot
-    sid = pinned_snapshot()
+    if chain is None:
+        u_ch = sorted(set(ds.chains().tolist())) if len(ds.y) else ["sol"]
+        c = u_ch[0] if len(u_ch) == 1 else "sol"
+    else:
+        c = chain
+    sid = _call_with_chain(pinned_snapshot, chain=c)
     if sid is None:
         with transaction() as conn:
-            r = selector.latest_current(conn)
+            r = _call_with_chain(selector.latest_current, conn, chain=c)
         sid = int(r["id"]) if r else None
     if sid is None:
         return None, TEACHER_NOTE, None
     m = selector.load_snapshot(sid)
     if m is None:
         return None, f"selector #{sid} could not be loaded; {TEACHER_NOTE}", None
+    m_meta = getattr(m, "metrics", None) or {}
+    m_chain = m_meta.get("chain") or (m_meta.get("data") or {}).get("chain")
+    if m_chain is not None and m_chain != c:
+        return None, f"selector #{sid} was trained for {m_chain}, not {c}; {TEACHER_NOTE}", None
     st = getattr(m, "stack", None) or {}
     if not st.get("strategies"):
         return None, f"selector #{sid} has no strategy stack; {TEACHER_NOTE}", None
@@ -759,7 +797,7 @@ def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | Non
             fit = blind.get("fit_through") or through or "an unknown day"
             return None, (f"selector #{sid} saw the calibration week from {calib_start} (its fit reaches {fit}"
                           f"{'' if blind else ', and it has no blind models'}); {TEACHER_NOTE}"), None
-    missing = sorted({c for v in st["strategies"].values() for c in v["cols"]} - set(ds.cols))
+    missing = sorted({col for v in st["strategies"].values() for col in v["cols"]} - set(ds.cols))
     if missing:
         return None, f"selector #{sid} wants columns the corpus lacks ({', '.join(missing[:4])}); {TEACHER_NOTE}", None
     names = ", ".join(f"{k} (line {v['line']:.4f}, {v['hold_min']} min)" for k, v in st["strategies"].items())
@@ -774,7 +812,8 @@ def row_chains(X: np.ndarray, cols: list[str]) -> np.ndarray:
     return np.where(X[:, cols.index("chain_rh")] > 0.5, "rh", "sol").astype(object)
 
 
-def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray | None = None, off: str | None = None) -> dict:
+def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray | None = None, off: str | None = None,
+               chain: str | None = None) -> dict:
     """The fly's own per-row decision: among the strategies whose trigger fires and whose value clears the fly's line
     for that row's chain, the one with the larger sizing-band Kelly fraction or margin (the teacher's combination rule).
     ``off``: the ``config.STRATEGIES_OFF`` value to apply (None: the setting; "" in training): a switched-off strategy
@@ -782,12 +821,18 @@ def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray
     from . import strategies
     V = fly.score_all(X) if values is None else values; trig = fly.triggers(X, cols); n = len(X)
     strat = np.full(n, None, dtype=object); score = np.full(n, -1.0); hold = np.zeros(n); thr = np.full(n, np.inf); tables = [[] for _ in range(n)]
-    key = np.full(n, -np.inf); ch = row_chains(X, cols)
+    key = np.full(n, -np.inf)
+    if chain is None:
+        ch = row_chains(X, cols)
+    elif isinstance(chain, str):
+        ch = np.full(n, chain, dtype=object)
+    else:
+        ch = np.asarray(chain, dtype=object)
     for j, name in enumerate(fly.strategies):
         v = V[:, j]
         line = np.array([fly.line_for(name, c) for c in ch]) if n else np.zeros(0)
         tabs = [fly.sizing_for(name, c) for c in ch]
-        ok = trig[:, j] & (v >= line) & ~strategies.off_rows(name, X, cols, off)
+        ok = trig[:, j] & (v >= line) & ~strategies.off_rows(name, X, cols, off, chain=ch)
         kv = (np.array([((sizing.band_for(t, m) or {}).get("kelly") or 0.0) for t, m in zip(tabs, v - line)]) + 1e-9 * v
               if fly.combine == "kelly" and any(tabs) else v - line)
         take = ok & (kv > key)
@@ -807,7 +852,7 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
     checkpoint file (``train_fly``)."""
     from .decisions import LEGACY_COLS
     train_end = S - timedelta(days=CALIB_DAYS + PURGE_DAYS)
-    train = ds.day < train_end; uni = selector.in_universe(ds.X, ds.cols)
+    train = ds.day < train_end; uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
     if not train.any():
         raise RuntimeError(f"no training days before {train_end}")
     stack_info = None
@@ -820,7 +865,9 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
                 return None, {"S": str(S), "gates_ok": False, "gate_failures": ["the teacher stack has no strategy on the training days"], "teacher_stack": stack_info}
         else:
             teacher = selector.fit(ds, train, seed=7)
-    fly, fit_info = train_fly(ds, train & uni, teacher, epochs=epochs, stop=stop, seed=seed, graph=graph, device=device, checkpoint=checkpoint)
+    tw = getattr(ds, "train_window_days", None)
+    fly_train = (train & (ds.day >= train_end - timedelta(days=int(tw)))) if (tw and int(tw) > 0) else train
+    fly, fit_info = train_fly(ds, fly_train & uni, teacher, epochs=epochs, stop=stop, seed=seed, graph=graph, device=device, checkpoint=checkpoint)
     if fly is None:
         return None, {"stopped": True, **fit_info}
     s_epoch = datetime(S.year, S.month, S.day, tzinfo=timezone.utc).timestamp()
@@ -840,7 +887,7 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
             fly.set_line(name, chain, cal.line, cal.sizing)
             per[name if chain == "sol" else f"{name}@{chain}"] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "hold_min": H,
                                                                 "rule": fly_calibrate.RULE, "teacher_trades": target, "chain": chain}
-    d = fly_decide(fly, ds.X[wi], ds.cols, V, off="") if len(wi) else {"strategy": np.array([], dtype=object), "hold_s": np.array([])}
+    d = fly_decide(fly, ds.X[wi], ds.cols, V, off="", chain=wch) if len(wi) else {"strategy": np.array([], dtype=object), "hold_s": np.array([])}
     picked = np.array([x is not None for x in d["strategy"]], bool)
     ret = np.array([ds.fwd_h.get(fly.rules[x]["hold_min"], ds.fwd_pess)[i] if x is not None else np.nan for i, x in zip(wi, d["strategy"])])
     known = picked & (ds.ts[wi] + d["hold_s"] + 60.0 <= s_epoch)
@@ -944,7 +991,7 @@ def bootstrap_matched(ds: DecisionSet, teacher: StackTeacher, fit: np.ndarray, e
     (``_match_lines``; ``match_days``: on the last N of those days only, since scoring every training candidate costs
     about one forward pass over them). It trades from the day after its last training day (``S``). Its evidence is set
     by the caller (``oos_report``: ``info['oos']``), which ``deployable`` reads; nothing here looks at a later day."""
-    uni = selector.in_universe(ds.X, ds.cols); train = np.asarray(fit, bool) & uni
+    uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None)); train = np.asarray(fit, bool) & uni
     if not train.any():
         raise RuntimeError("the teacher's fit rows hold no tradable minute")
     od = day_ords(ds)[train]; first, last = date.fromordinal(int(od.min())), date.fromordinal(int(od.max())); S = last + timedelta(days=1)
@@ -1015,15 +1062,16 @@ def oos_report(ds: DecisionSet, models: dict, fly: FlyModel | None, days: list) 
     if not days:
         return {}
     days = sorted(days)
-    pool_all = np.isin(day_ords(ds), [d.toordinal() for d in days]) & selector.in_universe(ds.X, ds.cols)
+    pool_all = np.isin(day_ords(ds), [d.toordinal() for d in days]) & selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
     rows = np.flatnonzero(pool_all); names = list((models.get("strategies") or {}))
     holds = {k: int(v["hold_min"]) for k, v in models["strategies"].items()}
     s_str = np.full(len(rows), None, dtype=object); s_ok = np.zeros(len(rows), bool); f_str = np.full(len(rows), None, dtype=object)
     tr_rows = {k: np.zeros(len(ds.y), bool) for k in names}; s_frac = np.zeros(len(ds.y))      # the selector's band Kelly per row, as it sizes it
+    ch = ds.chains()
     for i in range(0, len(rows), MATCH_CHUNK):
-        sl = rows[i:i + MATCH_CHUNK]; X = ds.X[sl]
-        per = strategies.decide_all(models, X, ds.cols, ds.ts[sl], off="")
-        d = strategies.decide(models, X, ds.cols, ds.ts[sl], per=per); s_str[i:i + MATCH_CHUNK] = d["strategy"]; s_ok[i:i + MATCH_CHUNK] = d["allow"]
+        sl = rows[i:i + MATCH_CHUNK]; X = ds.X[sl]; ch_sl = ch[sl]
+        per = strategies.decide_all(models, X, ds.cols, ds.ts[sl], off="", chain=ch_sl)
+        d = strategies.decide(models, X, ds.cols, ds.ts[sl], per=per, chain=ch_sl); s_str[i:i + MATCH_CHUNK] = d["strategy"]; s_ok[i:i + MATCH_CHUNK] = d["allow"]
         for j in np.flatnonzero(d["allow"]):
             mg = d["size_margin"][j] if np.isfinite(d["size_margin"][j]) else d["score"][j] - d["threshold"][j]
             s_frac[sl[j]] = (sizing.band_for(d["tables"][j] or [], mg) or {}).get("kelly") or 0.0
@@ -1031,12 +1079,12 @@ def oos_report(ds: DecisionSet, models: dict, fly: FlyModel | None, days: list) 
             for k in names:
                 tr_rows[k][sl] = per[k]["trig"]
             continue
-        f_str[i:i + MATCH_CHUNK] = fly_decide(fly, X, ds.cols, off="")["strategy"]
+        f_str[i:i + MATCH_CHUNK] = fly_decide(fly, X, ds.cols, off="", chain=ch_sl)["strategy"]
         tg = fly.triggers(X, ds.cols)
         for j, k in enumerate(fly.strategies):
             if k in tr_rows:
                 tr_rows[k][sl] = tg[:, j]
-    ch = ds.chains(); out = {"days": [str(days[0]), str(days[-1])], "rows": int(len(rows)), "strategies": holds,
+    out = {"days": [str(days[0]), str(days[-1])], "rows": int(len(rows)), "strategies": holds,
                              "note": ("the selector's book alone (no test fly): at bootstrap the live fly (teacher score, teacher gate) trades its picks" if fly is None else
                                       "fly = its own scores against its matched lines; at bootstrap the live fly (teacher score, teacher gate) trades the selector's picks"),
                              "chains": {}}
@@ -1050,10 +1098,11 @@ def oos_report(ds: DecisionSet, models: dict, fly: FlyModel | None, days: list) 
     return out
 
 
-def verdict_version() -> dict:
-    """What a replay verdict holds for: the bootstrap's definitions (``FLY_VERSION``) and how the fly scores a row
-    (config.FLY_SCORE; "own" is what FLY_VERSION alone meant until 2026-10-11, so its verdicts stay valid for it)."""
-    return FLY_VERSION if config.FLY_SCORE == "own" else {**FLY_VERSION, "score": config.FLY_SCORE}
+def verdict_version(chain: str | None = None) -> dict:
+    """What a replay verdict holds for: the bootstrap's definitions (``fly_version(chain)``) and how the fly scores a row
+    (config.FLY_SCORE; "own" is what fly_version alone meant until 2026-10-11, so its verdicts stay valid for it)."""
+    fv = fly_version(chain)
+    return fv if config.FLY_SCORE == "own" else {**fv, "score": config.FLY_SCORE}
 
 
 def teacher_scores(models: dict, X: np.ndarray, ts, names: list[str], cols: list[str], chunk: int = 200_000) -> np.ndarray:
@@ -1077,16 +1126,28 @@ def teacher_scores_of(per: dict, names: list[str], n: int) -> np.ndarray:
     return out
 
 
-def is_current(meta: dict | None, version: dict | None = None) -> bool:
-    """Trained on exactly the current definitions, the retired corpus build versions set aside (``selector.defs_match``)."""
-    return bool(meta) and selector.defs_match(meta.get("data"), version or FLY_VERSION)
+def is_current(meta: dict | None, version: dict | None = None, chain: str | None = None) -> bool:
+    """Trained on exactly the current definitions, the retired corpus build versions set aside (``selector.defs_match``).
+    When ``version`` is given (e.g. Kalshi), matches ``version`` verbatim; otherwise resolves ``fly_version(target)``
+    where ``target`` is ``chain`` when given, else the snapshot's own chain (defaulting to 'sol')."""
+    if not meta:
+        return False
+    if version is not None:
+        return selector.defs_match(meta.get("data"), version)
+    d = meta.get("data")
+    target = chain or meta.get("chain") or (d.get("chain") if isinstance(d, dict) else None) or "sol"
+    return selector.defs_match(d, fly_version(target))
 
 
 def save(fly: FlyModel, metrics: dict, run_id: str | None = None, kind: str = "fly_selector", subdir: str = "policies", version: dict | None = None,
-         prefix: str = "fly") -> tuple[Path, int]:
-    """``kind`` / ``subdir`` / ``version`` / ``prefix``: another trading type's fly keeps its own snapshots apart (kalshi/fly.py)."""
+         prefix: str = "fly", chain: str | None = None) -> tuple[Path, int]:
+    """``kind`` / ``subdir`` / ``version`` / ``prefix``: another trading type's fly keeps its own snapshots apart (kalshi/fly.py).
+    ``chain``: memecoin chain ('sol', 'rh', ...) stamped onto the snapshot and filename."""
     root = config.BRAIN_DIR / subdir; root.mkdir(parents=True, exist_ok=True)
-    path = root / f"{prefix}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.pt"
+    c = (chain or metrics.get("chain")) if kind == "fly_selector" else None
+    eff_prefix = f"{prefix}_{c}" if c and c != "sol" and prefix == "fly" else prefix
+    eff_ver = version if version is not None else fly_version(c)
+    path = root / f"{eff_prefix}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.pt"
     n = fly.net
     model_io.torch_save({"state_dict": n.state_dict(), "scaler": fly.scaler.state(), "cols": fly.cols, "threshold": fly.threshold, "sizing": fly.sizing,
                 "horizon_min": fly.horizon_min, "rules": fly.rules, "lines": fly.lines, "sizings": fly.sizings, "combine": fly.combine,
@@ -1094,9 +1155,12 @@ def save(fly: FlyModel, metrics: dict, run_id: str | None = None, kind: str = "f
                 "config": {"k_steps": n.k_steps, "leak": n.leak, "hidden": n.hidden, "obs_dim": n.obs_dim, "kc_active": n.kc_active, "scale": n.scale,
                            "n_strategies": n.n_strategies, "aff_rows": n.aff_rows.cpu().tolist() if kind != "fly_selector" else None}, "metrics": metrics}, path)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    note = {**metrics, "data": eff_ver}
+    if c is not None:
+        note.setdefault("chain", c)
     with transaction() as conn:
         row = conn.execute("INSERT INTO brain_snapshots (run_id, path, sha256, kind, note) VALUES (%s,%s,%s,%s,%s) RETURNING id",
-                           (run_id, str(path), sha, kind, json.dumps({**metrics, "data": version or FLY_VERSION}, default=str))).fetchone()
+                           (run_id, str(path), sha, kind, json.dumps(note, default=str))).fetchone()
     return path, int(row["id"])
 
 
@@ -1112,26 +1176,24 @@ def load(path: str | Path, graph=None, device=None, model_cls=None) -> FlyModel:
                                    chain_lines=d.get("chain_lines"), chain_sizings=d.get("chain_sizings"), plastic_init=d.get("plastic_init"))
 
 
-def latest_current(conn, kind: str = "fly_selector", version: dict | None = None) -> dict | None:
-    """The newest fly bootstrap trained on the current definitions (``FLY_VERSION``) whose file exists, or None."""
+def latest_current(conn, kind: str = "fly_selector", version: dict | None = None, chain: str | None = None) -> dict | None:
+    """The newest fly bootstrap trained on the current definitions (``fly_version(chain)``) whose file exists, or None."""
     for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC", (kind,)).fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
         except ValueError:
             continue
-        if is_current(meta, version) and Path(r["path"]).exists():
+        if is_current(meta, version, chain=chain) and Path(r["path"]).exists():
             return {**dict(r), "meta": meta}
     return None
 
 
-def deployable(meta: dict | None, version: dict | None = None) -> tuple[bool, str]:
+def deployable(meta: dict | None, version: dict | None = None, chain: str | None = None) -> tuple[bool, str]:
     """A bootstrap may race for the seat: current definitions, healthy network (``GATES``) and its own line made money on
     its calibration week over at least the race's own minimum of trades (``config.HANDOVER_MIN_TRADES``); a matched fly
-    (``bootstrap_matched``) instead on its out-of-sample report (``info['oos']['evidence']``), over the same minimum. The wallet
-    trades the selector's decisions until the fly wins its race (agent/fly_session.py), so a calibration week need not
-    prove more than the race will: a quiet week (2026-10-15..21) gave a new fly 88 trades, under the 100 asked before.
+    (``bootstrap_matched``) instead on its out-of-sample report (``info['oos']['evidence']``), over the same minimum.
     Another trading type (``version``: Kalshi) keeps ``selector.MIN_LINE_TRADES``."""
-    if not is_current(meta, version):
+    if not is_current(meta, version, chain=chain):
         return False, "trained on other definitions"
     if not meta.get("gates_ok"):
         return False, "; ".join(meta.get("gate_failures") or ["network gates failed"])
@@ -1143,7 +1205,8 @@ def deployable(meta: dict | None, version: dict | None = None) -> tuple[bool, st
             return False, f"its out-of-sample picks lost money ({(m or 0) * 100:+.2f}% per trade)"
         return True, f"its own picks made {m * 100:+.2f}% per trade over {n} out-of-sample trades"
     cal = meta.get("calibration") or {}
-    min_cal = min(CALIB_MIN_TRADES, config.HANDOVER_MIN_TRADES) if version in (None, FLY_VERSION) else selector.MIN_LINE_TRADES
+    is_memecoin = version is None or (isinstance(version, dict) and str(version.get("fly", "")).startswith("flynet-"))
+    min_cal = min(CALIB_MIN_TRADES, config.HANDOVER_MIN_TRADES) if is_memecoin else selector.MIN_LINE_TRADES
     if (cal.get("trades") or 0) < min_cal:
         return False, f"too few calibration trades ({cal.get('trades') or 0})"
     if not (isinstance(cal.get("mean"), (int, float)) and math.isfinite(cal["mean"]) and cal["mean"] > 0):      # NaN never passes
@@ -1151,35 +1214,61 @@ def deployable(meta: dict | None, version: dict | None = None) -> tuple[bool, st
     return True, f"its line made {cal['mean'] * 100:+.2f}% per trade over {cal['trades']} calibration trades"
 
 
-def latest_deployable(conn, kind: str = "fly_selector", version: dict | None = None) -> dict | None:
-    """The newest bootstrap that may trade (``deployable``), or None."""
+def latest_deployable(conn, kind: str = "fly_selector", version: dict | None = None, chain: str | None = None) -> dict | None:
+    """The newest bootstrap that may trade (``deployable``) for ``chain``, or None."""
     for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC", (kind,)).fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
         except ValueError:
             continue
-        if deployable(meta, version)[0] and Path(r["path"]).exists():
+        if deployable(meta, version, chain=chain)[0] and Path(r["path"]).exists():
             return {**dict(r), "meta": meta}
     return None
 
 
-def main(days: int | None = None, epochs: int | None = None, stop_event: threading.Event | None = None) -> dict:
-    """Bootstrap a fly to trade from tomorrow on: taught by the selector the live book trades, on every corpus day but
-    the last eight, calibrated on the last seven. ``epochs``: a cap; None leaves the count to the held-out slice."""
+def _bootstrap_chain(chain: str, days: int | None = None, epochs: int | None = None, stop_event: threading.Event | None = None) -> dict:
+    """Bootstrap an independent FlyNet strictly for ``chain`` on its own corpus and taught by its own selector."""
+    from .. import markets
     from ..ops.reset import reset_training_stats
-    reset_training_stats("fly_selector", reason="fly bootstrap")
+    from .strategies import HOLDS_MIN, TB_HOLDS
+    mk = markets.for_chain(chain)
+    eff_days = days if days is not None else mk.train_days()
+    reset_training_stats("fly_selector", reason=f"fly bootstrap ({mk.chain})", chain=mk.chain)
     prog.set_stop_event(stop_event); prog.clear()
-    prog.update("fly: building decision points", 0, 1, force=True)
-    from .strategies import HOLDS_MIN
-    ds = build(days=days, horizon_min=HOLD_MIN, holds=HOLDS_MIN); S = ds.days[-1] + timedelta(days=1)
-    teacher, note, taught_by = deployed_teacher(ds, ds.day < S - timedelta(days=CALIB_DAYS + PURGE_DAYS), calib_start=S - timedelta(days=CALIB_DAYS))
-    log.info("fly bootstrap teacher: %s", note)
-    fly, info = bootstrap(ds, S, epochs=EPOCHS if epochs is None else epochs, stop=stop_event, teacher=teacher, teacher_note=note, checkpoint=CHECKPOINT)
+    prog.update(f"fly ({mk.chain}): building decision points", 0, 1, force=True)
+    ds = build(days=eff_days, horizon_min=HOLD_MIN, holds=HOLDS_MIN, tb_holds=TB_HOLDS, chain=mk.chain); S = ds.days[-1] + timedelta(days=1)
+    teacher, note, taught_by = deployed_teacher(ds, ds.day < S - timedelta(days=CALIB_DAYS + PURGE_DAYS),
+                                                calib_start=S - timedelta(days=CALIB_DAYS), chain=mk.chain)
+    log.info("[%s] fly bootstrap teacher: %s", mk.chain, note)
+    ckpt = checkpoint_for(mk.chain)
+    fly, info = bootstrap(ds, S, epochs=EPOCHS if epochs is None else epochs, stop=stop_event, teacher=teacher, teacher_note=note, checkpoint=ckpt)
     if fly is None:
-        return {"stopped": True}                     # its checkpoint stays: the next run on the same data resumes it
-    info["teacher_snapshot"] = taught_by
-    record_event("info", "fly_selector", "fly bootstrap", {k: info.get(k) for k in ("S", "lines", "calibration", "diagnostics", "gates_ok", "gate_failures", "teacher")})
-    path, sid = save(fly, info)
-    CHECKPOINT.unlink(missing_ok=True)
-    prog.update("fly: done", 1, 1, force=True, snapshot_id=sid, line=info["line"], gates_ok=info["gates_ok"], diagnostics=info["diagnostics"])
-    return {**info, "snapshot_id": sid, "path": str(path)}
+        return {"chain": mk.chain, "stopped": True}     # its checkpoint stays: the next run on the same data resumes it
+    info["chain"] = mk.chain; info["teacher_snapshot"] = taught_by
+    record_event("info", "fly_selector", f"[{mk.chain}] fly bootstrap",
+                 {k: info.get(k) for k in ("chain", "S", "lines", "calibration", "diagnostics", "gates_ok", "gate_failures", "teacher")})
+    path, sid = save(fly, info, chain=mk.chain)
+    ckpt.unlink(missing_ok=True)
+    prog.update(f"fly ({mk.chain}): done", 1, 1, force=True, chain=mk.chain, snapshot_id=sid, line=info["line"], gates_ok=info["gates_ok"], diagnostics=info["diagnostics"])
+    return {**info, "chain": mk.chain, "snapshot_id": sid, "path": str(path)}
+
+
+def main(days: int | None = None, epochs: int | None = None, stop_event: threading.Event | None = None, chain: str | None = None) -> dict:
+    """Bootstrap a fly to trade from tomorrow on: taught by that chain's deployed selector on its own corpus.
+    When ``chain`` is given, bootstraps only that chain; when None, bootstraps every enabled chain independently."""
+    if chain is not None:
+        return _bootstrap_chain(chain, days=days, epochs=epochs, stop_event=stop_event)
+    from .. import markets
+    chains = [m.chain for m in markets.enabled()]
+    if len(chains) == 1:
+        return _bootstrap_chain(chains[0], days=days, epochs=epochs, stop_event=stop_event)
+    out: dict[str, dict] = {}
+    for c in chains:
+        if stop_event is not None and stop_event.is_set():
+            return {"stopped": True, "chains": out}
+        res = _bootstrap_chain(c, days=days, epochs=epochs, stop_event=stop_event)
+        out[c] = res
+        if res.get("stopped"):
+            return {"stopped": True, "chains": out}
+    lead = out.get("sol") or next(iter(out.values()))
+    return {**lead, "chains": out}

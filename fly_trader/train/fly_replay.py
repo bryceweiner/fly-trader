@@ -120,20 +120,55 @@ def _apply_plastic_init(bank: plastic.PlasticBank, pi: dict | None) -> tuple[boo
     return True, fill_info
 
 
-def run(days: int | None = None, start_day: int = START_DAY, configs: list | None = None, stop: threading.Event | None = None, device=None,
+def verdict_key(chain: str | None = None) -> str:
+    """The ui_settings key for ``chain``'s fly_replay verdict ('fly_replay' for Solana, 'fly_replay_<c>' for others)."""
+    from .. import markets
+    return markets.for_chain(chain).replay_key
+
+
+def _default_start_day(n_days: int) -> int:
+    """Choose the replay start day for a corpus of ``n_days`` days: ``DEFAULT_START`` (99) on long corpora (Solana),
+    adapting smoothly on younger chains (e.g. 125-day RH -> 75, leaving 50 replay days while preserving >= 3-week
+    walk-forward halves + warmup + calibration + purge)."""
+    if n_days > DEFAULT_START + 28:
+        return DEFAULT_START
+    min_lead = selector.WARMUP_DAYS + 2 * 21 + fly_selector.CALIB_DAYS + fly_selector.PURGE_DAYS
+    return min(DEFAULT_START, max(min_lead, int(n_days * 0.6)))
+
+
+def run(days: int | None = None, start_day: int | None = None, configs: list | None = None, stop: threading.Event | None = None, device=None,
         ds: DecisionSet | None = None, fly=None, boot: dict | None = None, graph=None, save_verdict: bool = True, dump_trades: bool | None = None,
-        only_chains: tuple | None = None) -> dict:
-    """The replay; ``ds``/``fly``/``boot`` may be given (tests, or a bootstrap already run). ``dump_trades`` (default: as
-    ``save_verdict``) writes the chosen book's trades to ``TRADES_DIR``; a study passes it without saving a verdict."""
-    from .strategies import HOLDS_MIN
+        only_chains: tuple | None = None, chain: str | None = None) -> dict:
+    """The replay; ``ds``/``fly``/``boot`` may be given (tests, or a bootstrap already run). ``chain``: restrict build
+    and stored verdict to one chain ('sol', 'rh', ...); all production runs pass ``chain`` explicitly so each chain is
+    bootstrapped and replayed strictly on its own curve. ``dump_trades`` (default: as ``save_verdict``) writes the chosen
+    book's trades to ``TRADES_DIR``; a study passes it without saving a verdict."""
+    from .strategies import HOLDS_MIN, TB_HOLDS
     configs = [(float(a), float(h)) for a, h in (configs or CONFIGS)]
     if configs[0][0] != 0.0:
         configs = [(0.0, math.inf)] + configs                                          # configuration 0 is always the frozen fly
     t0 = time.time()
     if ds is None:
-        prog.update("fly replay: building decision points", 0, 1, force=True)
-        ds = build(days=days, holds=HOLDS_MIN)
+        from .. import markets
+        from . import strategies
+        target_chain = chain or "sol"
+        mk = markets.for_chain(target_chain)
+        train_win = days if days is not None else mk.train_days()
+        load_days = (int(train_win) + strategies.ROLLING_WF_EVAL_DAYS + strategies.HOLDOUT_DAYS) if (train_win and int(train_win) > 0) else None
+        prog.update(f"fly replay ({target_chain}): building decision points", 0, 1, force=True)
+        ds = build(days=load_days, holds=HOLDS_MIN, tb_holds=TB_HOLDS, chain=target_chain)
+        if train_win and int(train_win) > 0:
+            ds.train_window_days = int(train_win)
+        if (pf_bar := mk.pf_min()) is not None:
+            ds.pf_min = pf_bar
     dl = ds.days
+    if start_day is None:
+        tw = getattr(ds, "train_window_days", None)
+        min_replay_start = (int(tw) + 56 + fly_selector.CALIB_DAYS + fly_selector.PURGE_DAYS) if (tw and int(tw) > 0) else 0
+        if min_replay_start and len(dl) > min_replay_start + 21:
+            start_day = min_replay_start
+        else:
+            start_day = _default_start_day(len(dl))
     ch_all = ds.chains()
     if (ch_all != "sol").any():          # the other chain's evaluation needs training days of its own before it (RH_REPLAY_TRAIN_DAYS)
         first_other = min(ds.day[ch_all != "sol"])
@@ -149,7 +184,7 @@ def run(days: int | None = None, start_day: int = START_DAY, configs: list | Non
     names = fly.strategies; NS = len(names); holds_min = [int(fly.rules[k]["hold_min"]) for k in names]
     lags = [h * 60.0 + LABEL_LAG_S for h in holds_min]
     S_epoch = datetime(S.year, S.month, S.day, tzinfo=timezone.utc).timestamp()
-    uni = selector.in_universe(ds.X, ds.cols)
+    uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
     hist_from = S_epoch - fly_calibrate.WINDOW_DAYS * DAY_S
     rows = np.flatnonzero(uni & (ds.ts >= hist_from))
     order = rows[np.argsort(ds.ts[rows], kind="stable")]
@@ -471,7 +506,10 @@ def _dump_trades(ds, order, ts_o, scores, line_log, size_log, choice, boot_lines
     tr = np.sort(taken_idx(ds.ts, ds.mint, np.where(hold > 0, hold, 60.0), rows))
     tr = tr[np.argsort(ds.ts[tr], kind="stable")]
     resq = np.expm1(ds.X[tr, ds.cols.index("log_liquidity_sol")].astype(np.float64)) / 2.0 if "log_liquidity_sol" in ds.cols else np.full(len(tr), np.nan)
-    resq = np.where(row_chain[tr] == "rh", resq * config.RH_ETH_PER_SOL, resq)     # restore native ETH reserve for RH bankroll replays
+    from .. import markets
+    for c in sorted(set(row_chain[tr].tolist())):
+        if c != "sol":
+            resq = np.where(row_chain[tr] == c, resq * markets.for_chain(c).k(), resq)     # restore native reserve for EVM bankroll replays
     tables: list = []; tix: dict = {}
     def tab_id(tab):
         k = json.dumps(tab, sort_keys=True, default=str)
@@ -586,10 +624,11 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         return ev, rnd
 
     # Selection-half choice across the full slice (kept invariant to evaluation-half labels for auditability).
+    v_chain = chains[0] if len(chains) == 1 else "sol"
     choice_sel, per_sel, any_elig_sel, _ = _select_for(None)
-    out = {"S": str(S), "selection_days": [str(sel_days[0]), str(sel_days[-1])] if sel_days else None, "evaluation_days": [str(ev_days[0]), str(ev_days[-1])] if ev_days else None,
+    out = {"chain": v_chain, "S": str(S), "selection_days": [str(sel_days[0]), str(sel_days[-1])] if sel_days else None, "evaluation_days": [str(ev_days[0]), str(ev_days[-1])] if ev_days else None,
            "strategies": names, "per_strategy": per_sel, "configs": per_sel[names[0]]["configs"],
-           "bootstrap": {k: boot.get(k) for k in ("lines", "calibration", "diagnostics", "gates_ok", "gate_failures")}, "data": fly_selector.verdict_version(),
+           "bootstrap": {k: boot.get(k) for k in ("lines", "calibration", "diagnostics", "gates_ok", "gate_failures")}, "data": fly_selector.verdict_version(v_chain),
            "secs": secs, "finished_at": datetime.now(timezone.utc).isoformat(), "learning": _learning_series(learn or {}), "fill_info": fill_info}
     ev0, rnd0 = judge([0] * NS)
     out["frozen"] = {**ev0["pooled"], "random": rnd0}
@@ -669,31 +708,33 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
     log.info("fly replay from %s: %s — %s | frozen %s", S, "PASSED" if out.get("passed") else "FAILED", out.get("reason"), out["frozen"])
     log.info("fly replay verdict: %s", {k: out.get(k) for k in ("passed", "reason", "evaluation", "frozen", "random", "fallback_to_frozen")})
     if save_verdict:
-        record_event("info" if out.get("passed") else "warning", "fly_replay", "fly replay " + ("passed" if out.get("passed") else "failed"),
-                     {k: out.get(k) for k in ("S", "passed", "reason", "evaluation", "random", "frozen", "plastic_beats_frozen", "fallback_to_frozen")} |
+        store_key = verdict_key(v_chain)
+        record_event("info" if out.get("passed") else "warning", "fly_replay", f"[{v_chain}] fly replay " + ("passed" if out.get("passed") else "failed"),
+                     {k: out.get(k) for k in ("chain", "S", "passed", "reason", "evaluation", "random", "frozen", "plastic_beats_frozen", "fallback_to_frozen")} |
                      {"chains": {c: {x: v[x] for x in ("passed", "alpha", "half_life_days", "is_plastic", "fallback_to_frozen")} for c, v in out["chains"].items()}})
         try:        # NaN is valid Python and invalid JSON: never let the store discard a finished replay
             with transaction() as conn:
                 stored = out
-                if only_chains:                    # judge only these chains: the others keep their stored verdicts
-                    stored = merge_chains(conn.execute("SELECT value FROM ui_settings WHERE key = %s", (KEY,)).fetchone(), out, only_chains)
+                if only_chains and len(chains) > 1:    # legacy multi-chain partial merge
+                    stored = merge_chains(conn.execute("SELECT value FROM ui_settings WHERE key = %s", (store_key,)).fetchone(), out, only_chains)
                 conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                             (KEY, json.dumps(prog._finite(stored), default=str)))
+                             (store_key, json.dumps(prog._finite(stored), default=str)))
         except Exception:
             log.exception("could not store the replay verdict; it is in the log above and the fly cannot be armed until it is stored")
-        try:        # the chosen configuration's learning, where the console already looks for it
-            c0 = eff_choice_by_chain[chains[0]][0] if eff_choice_by_chain.get(chains[0]) else 0
-            with transaction() as conn:
-                for rec in out["learning"]:
-                    d = date.fromisoformat(rec["day"]); pick = lambda k: (rec[k][c0] if len(rec.get(k) or []) > c0 else None)
-                    conn.execute("INSERT INTO fly_updates (hour, n, mean_delta, mean_abs_delta, step, capped, drift, ic, detail) "
-                                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (hour) DO NOTHING",
-                                 (datetime(d.year, d.month, d.day, tzinfo=timezone.utc), rec["n"], pick("mean_delta"), pick("mean_abs_delta"),
-                                  pick("step"), pick("capped"), pick("drift"), None,
-                                  json.dumps({"source": "replay", "config": c0, "per_config_drift": rec["drift"]}, default=str)))
-        except Exception:
-            log.exception("could not store the replay's learning statistics (the verdict is stored)")
-    prog.update("fly replay: done", 1, 1, force=True, passed=out.get("passed"), reason=out.get("reason"))
+        if v_chain == "sol":
+            try:        # the chosen configuration's learning, where the console already looks for it
+                c0 = eff_choice_by_chain[chains[0]][0] if eff_choice_by_chain.get(chains[0]) else 0
+                with transaction() as conn:
+                    for rec in out["learning"]:
+                        d = date.fromisoformat(rec["day"]); pick = lambda k: (rec[k][c0] if len(rec.get(k) or []) > c0 else None)
+                        conn.execute("INSERT INTO fly_updates (hour, n, mean_delta, mean_abs_delta, step, capped, drift, ic, detail) "
+                                     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (hour) DO NOTHING",
+                                     (datetime(d.year, d.month, d.day, tzinfo=timezone.utc), rec["n"], pick("mean_delta"), pick("mean_abs_delta"),
+                                      pick("step"), pick("capped"), pick("drift"), None,
+                                      json.dumps({"source": "replay", "config": c0, "per_config_drift": rec["drift"]}, default=str)))
+            except Exception:
+                log.exception("could not store the replay's learning statistics (the verdict is stored)")
+    prog.update(f"fly replay ({v_chain}): done", 1, 1, force=True, chain=v_chain, passed=out.get("passed"), reason=out.get("reason"))
     return out
 
 
@@ -729,22 +770,47 @@ def gate(p: dict, rb: dict, p_edge: float | None, frozen: dict | None = None, is
                   f"{p_edge:.1%} of day resamples at or below zero)")
 
 
-def verdict() -> dict | None:
-    """The stored replay verdict for the current fly definitions, or None."""
+def verdict(chain: str | None = None) -> dict | None:
+    """The stored replay verdict for ``chain`` on its current fly definitions, or None."""
+    c = chain or "sol"
+    key = verdict_key(c)
     with transaction() as conn:
-        r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (KEY,)).fetchone()
+        r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (key,)).fetchone()
     v = (r["value"] if isinstance(r["value"], dict) else json.loads(r["value"] or "{}")) if r else None
-    return v if v and selector.defs_match(v.get("data"), fly_selector.verdict_version()) else None
+    return v if v and selector.defs_match(v.get("data"), fly_selector.verdict_version(c)) else None
 
 
-def main(days: int | None = None, start_day: int = START_DAY, stop_event: threading.Event | None = None, only_chains: tuple | None = None) -> dict:
-    """The replay; when it passes and no fly may trade yet, the live fly is bootstrapped at once (taught on the whole corpus)."""
+def _run_chain(chain: str, days: int | None = None, start_day: int | None = None, stop_event: threading.Event | None = None) -> dict:
     prog.set_stop_event(stop_event); prog.clear()
-    out = run(days=days, start_day=start_day, stop=stop_event, only_chains=only_chains)
+    out = run(days=days, start_day=start_day, stop=stop_event, chain=chain)
     if out.get("passed") and not (stop_event is not None and stop_event.is_set()):
         with transaction() as conn:
-            have = fly_selector.latest_deployable(conn)
+            have = fly_selector.latest_deployable(conn, chain=chain)
         if have is None:
-            log.info("replay passed: bootstrapping the live fly")
-            out["live_bootstrap"] = {k: v for k, v in fly_selector.main(days=days, stop_event=stop_event).items() if k in ("snapshot_id", "lines", "gates_ok", "gate_failures", "calibration")}
+            log.info("[%s] replay passed: bootstrapping the live fly", chain)
+            out["live_bootstrap"] = {k: v for k, v in fly_selector.main(days=days, stop_event=stop_event, chain=chain).items()
+                                     if k in ("snapshot_id", "lines", "gates_ok", "gate_failures", "calibration")}
     return out
+
+
+def main(days: int | None = None, start_day: int | None = None, stop_event: threading.Event | None = None, only_chains: tuple | None = None,
+         chain: str | None = None) -> dict:
+    """The replay; when it passes and no fly may trade yet on that chain, that chain's live fly is bootstrapped at once.
+    When ``chain`` is given, runs only that chain; when None, runs each chain in ``only_chains`` (or every enabled chain)
+    independently on its own curve."""
+    if chain is not None:
+        return _run_chain(chain, days=days, start_day=start_day, stop_event=stop_event)
+    from .. import markets
+    targets = list(only_chains) if only_chains else [m.chain for m in markets.enabled()]
+    if len(targets) == 1:
+        return _run_chain(targets[0], days=days, start_day=start_day, stop_event=stop_event)
+    out: dict[str, dict] = {}
+    for c in targets:
+        if stop_event is not None and stop_event.is_set():
+            return {"stopped": True, "chains": out}
+        res = _run_chain(c, days=days, start_day=start_day, stop_event=stop_event)
+        out[c] = res
+        if res.get("stopped"):
+            return {"stopped": True, "chains": out}
+    lead = out.get("sol") or next(iter(out.values()))
+    return {**lead, "chains": out}

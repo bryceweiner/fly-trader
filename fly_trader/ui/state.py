@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from .. import config, markets
 from ..db.queries import q, q1
-from ..train.selector import DATA_VERSION, chain_ok, is_current, is_deployable
+from ..train.selector import chain_ok, data_version, is_current, is_deployable
 from . import runtime
 from .cache import ttl_cache
 
@@ -22,12 +22,13 @@ WORKER_INFO = {   # name → (title, icon, what it does, role)
     "replay": ("History archive", "history", "Downloads the hourly trade archive and builds the training feature set.", "train"),
     "discover": ("Token stats", "query_stats", "Records Jupiter stats (holders, organic score, top-holder share) every 10 minutes for every token the selector can trade: history for future model inputs.", "optional"),
     "rh_stream": ("Robinhood Chain feed", "sensors", "Indexes Pons launches, graduations and Uniswap v4 swaps from Robinhood Chain into 1-minute rows in ETH (backfill from Pons V2, then live). The engine's Robinhood books read these.", "trade"),
+    "ely_stream": ("Elysium feed", "sensors", "Indexes Montra launches, graduations and Uniswap v4 swaps from Elysium L2 into 1-minute rows in HYPE (backfill from Montra launch, then live). The engine's Elysium books read these.", "trade"),
     "kalshi_runner": ("Kalshi trading engine", "candlestick", "Scores every quoted Kalshi market once a minute with the visual fly, trades its taker and maker paper books (and the subaccount when live) and lets it learn from settlements.", "trade"),
     "kalshi_stream": ("Kalshi market feed", "sensors", "Streams every Kalshi quote, trade and market lifecycle event into 1-minute rows. The Kalshi engine reads these.", "trade"),
     "kalshi_train": ("Kalshi trainer", "model_training", "Fits the Kalshi strategy stack walk-forward by settlement day and bootstraps the visual fly when none exists.", "train"),
     "kalshi_history": ("Kalshi history", "history", "Seeds settled markets and trades from the open dataset, fills 1-minute candles from the API and builds the feature rows.", "train"),
 }
-WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins",
+WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins",
                "kalshi_runner": "prediction markets", "kalshi_stream": "prediction markets", "kalshi_train": "prediction markets",
                "kalshi_history": "prediction markets"}
 ROLE_LABEL = {"trade": "needed to trade", "train": "needed to train", "optional": "optional"}
@@ -42,7 +43,7 @@ def kalshi_enabled() -> bool:
 
 def worker_order() -> list[str]:
     from ..ops.supervisor import WORKERS
-    names = ("runner", "pumpstream", "rh_stream", "train", "replay", "discover", "kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
+    names = ("runner", "pumpstream", "rh_stream", "ely_stream", "train", "replay", "discover", "kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
     return [n for n in names if n in WORKERS and (kalshi_enabled() or n not in KALSHI_WORKERS)]
 
 
@@ -133,11 +134,11 @@ def snapshot(sid: int) -> dict | None:
 
 def latest_snapshot(kind: str = "selector", deployable: bool = False, chain: str | None = None) -> dict | None:
     """The newest snapshot of this kind trained on the current data definitions (older ones are never loaded);
-    with ``deployable`` only one whose backtest qualified it to trade, and with ``chain`` as well one that may go to work
-    on that chain (train/selector.chain_ok: each chain its own selector)."""
+    with ``chain`` restricted to snapshots trained for that chain, and with ``deployable`` only one whose backtest
+    qualified it to trade (train/selector.chain_ok: each chain its own selector)."""
     for r in q("SELECT id, ts, kind, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 50", (kind,)):
         s = _snap(r)
-        if (is_deployable if deployable else is_current)(s["meta"]) and (not deployable or chain is None or chain_ok(s["meta"], chain)[0]):
+        if (is_deployable if deployable else is_current)(s["meta"], chain=chain) and (not deployable or chain is None or chain_ok(s["meta"], chain)[0]):
             return s
     return None
 
@@ -158,17 +159,18 @@ def loaded_model(market: markets.MarketSpec | None = None) -> dict | None:
     return {**s, "run": jv(r["config"]) if r else {}, "since": r["started_at"] if r else None}
 
 
-def outdated_line(meta: dict) -> str:
+def outdated_line(meta: dict, chain: str | None = None) -> str:
     """Which definitions changed since this model was trained (its backtest is not comparable to a current model's)."""
     d = (meta or {}).get("data") or {}
-    diff = [f"{k} {d.get(k)} → {v}" for k, v in DATA_VERSION.items() if d.get(k) != v and (k != "cols" or "cols" in d)]
+    cur = data_version(chain or (meta or {}).get("chain") or (d.get("chain") if isinstance(d, dict) else None) or "sol")
+    diff = [f"{k} {d.get(k)} → {v}" for k, v in cur.items() if d.get(k) != v and (k != "cols" or "cols" in d)]
     return ("Trained on earlier definitions (" + "; ".join(diff) + "), so its backtest is not comparable to a current model's and it is loaded only when pinned."
             if diff else "Trained before the definitions were recorded, so its backtest is not comparable and it is loaded only when pinned.")
 
 
-def backtest_line(meta: dict) -> str:
-    if not is_current(meta):
-        return outdated_line(meta)
+def backtest_line(meta: dict, chain: str | None = None) -> str:
+    if not is_current(meta, chain=chain):
+        return outdated_line(meta, chain=chain)
     wf, rb = meta.get("walk_forward") or {}, meta.get("random_baseline") or {}
     if not wf:
         return "No backtest recorded."
@@ -246,11 +248,13 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
     m = market or markets.SOL; rh = m.chain != "sol"
     ws = runtime.sup().status(); now = datetime.now(timezone.utc)
     sel, sel_at = setting(m.selector_status_key); tr, tr_at = setting("training_status"); ps, _ = setting(m.stream_status_key)
-    fly, fly_at = setting(m.fly_status_key); ho, _ = setting(m.handover_key); rp, _ = setting("fly_replay")
+    fly, fly_at = setting(m.fly_status_key); ho, _ = setting(m.handover_key); rp, _ = setting(m.replay_key)
+    if not rp and m.replay_key != "fly_replay":
+        rp, _ = setting("fly_replay")
     circuit = q1("SELECT kill_switch, kill_reason, tripped, fail_count, entries_paused FROM circuit_state WHERE id = %s", (m.circuit_id,)) or {}
     ft = ps.get("flushed_through")
     feed_age = (now - datetime.fromisoformat(ft)).total_seconds() - 60 if ft else None     # since the newest complete minute closed
-    feed_worker = "rh_stream" if rh else "pumpstream"
+    feed_worker = f"{m.chain}_stream" if rh else "pumpstream"
     feed_ok = running(ws, feed_worker) and feed_age is not None and feed_age < STALE_FEED_S
     runner = ws["runner"]["alive"]
     stage = str(tr.get("stage") or "")
@@ -264,6 +268,8 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
         trading, why = "blocked", "Kill switch tripped" + (f" ({circuit['kill_reason']})" if circuit.get("kill_reason") else "") + ": no new entries."
     elif circuit.get("entries_paused"):
         trading, why = "paused", "New entries are paused by the operator; open positions still exit on time."
+    elif sel.get("stage") == "warming up" and fly.get("stage") != "trading":
+        trading, why = "starting", "Warming up on the last 24 hours of market minutes."
     elif str(sel.get("stage", "")).startswith("stream stale") or not feed_ok:
         trading, why = "holding", "The market feed is stale: no entries or exits until it recovers."
     elif not sel and not fly:
@@ -271,18 +277,31 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
     else:
         trading, why = "trading", "Trading every minute."
     if rh:
-        signing = not config.rh_live_prerequisites_missing()
+        from .. import evm
+        signing = not evm.spec_for(m.chain).live_prerequisites_missing()
     else:
         from ..chain.cluster_guard import signing_allowed
         signing = signing_allowed()
     seat = bool(ho) or config.LIVE_WITHOUT_HANDOVER           # the fly holds the seat, or live money trades whoever holds it
-    live_money = seat and runner and fly.get("stage") == "trading" and signing      # and may sign (agent/fly_live.py, rh/live.py)
-    # the book whose money the pages show: the wallet's while live money trades, else the paper book that holds the seat --
-    # the fly's after its handover (the selector book stops then: a paper-only install's pages froze at its 2026-11-04 handover)
-    money_book = m.live_book if live_money else (m.fly_book if ho else m.selector_book)
-    return {"market": m, "workers": ws, "runner": runner, "trading": trading, "trading_why": why, "live_money": live_money, "money_book": money_book,
+    selector_live = bool(config.LIVE_WITHOUT_HANDOVER and not ho and sel.get("stage") == "trading" and sel.get("live_trading"))
+    selector_warming = bool(config.LIVE_WITHOUT_HANDOVER and not ho and sel.get("stage") == "warming up" and sel.get("live_trading"))
+    live_money = bool(seat and runner and signing and (
+        (bool(ho) and fly.get("stage") == "trading") or selector_live or (not sel and fly.get("stage") == "trading")
+    ))     # actively placing live entries
+    # A funded live wallet stays visible on Overview & Trades even while neither book is placing new live entries
+    # (e.g. waiting for a model/replay or paused), so real wallet balances and open live positions (Sell Now)
+    # are never hidden behind a paper book.
+    live_open = int((q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (m.live_book,)) or {}).get("n") or 0) if (seat and runner and signing) else 0
+    live_wallet = bool(live_money or (seat and runner and signing and (
+        live_open > 0 or q1("SELECT 1 FROM wealth_marks WHERE book = %s LIMIT 1", (m.live_book,))
+    )))
+    # the book whose money the pages show: the wallet's while live money trades or the wallet is funded, else the paper
+    # book that holds the seat -- the fly's after its handover (the selector book stops then).
+    money_book = m.live_book if live_wallet else (m.fly_book if ho else m.selector_book)
+    return {"market": m, "workers": ws, "runner": runner, "trading": trading, "trading_why": why, "live_money": live_money, "selector_live": selector_live,
+            "selector_warming": selector_warming, "live_wallet": live_wallet, "live_open": live_open, "money_book": money_book,
             "fly": fly, "fly_at": fly_at, "handover": ho or None, "replay": rp or None,
-            "model": loaded_model(m) if runner else None, "latest": latest_snapshot("selector"), "deployable": latest_snapshot("selector", deployable=True, chain=m.chain),
+            "model": loaded_model(m) if runner else None, "latest": latest_snapshot("selector", chain=m.chain), "deployable": latest_snapshot("selector", deployable=True, chain=m.chain),
             "training": training, "train_status": tr, "train_at": tr_at,
             "train_external": training and not ws["train"]["alive"], "selector": sel, "selector_at": sel_at, "feed": ps, "feed_ok": feed_ok, "feed_age": feed_age,
             "circuit": circuit}
@@ -350,7 +369,22 @@ def _feed_sub(age) -> str:
 def memecoin_widgets() -> list[dict]:
     s = system_state(); out = []
     if s["live_money"]:
-        out.append(widget("money", "Money", "Live", "red", "payments", "real SOL from the bot wallet", "Trades spend real SOL from the bot wallet."))
+        via = (f"real SOL · fly #{s['fly']['bootstrap']}" if s["handover"] and s["fly"].get("bootstrap")
+               else f"real SOL · selector #{s['model']['id']}" if s.get("selector_live") and s.get("model")
+               else "real SOL from the bot wallet")
+        out.append(widget("money", "Money", "Live", "red", "payments", via, "Trades spend real SOL from the bot wallet."))
+    elif s.get("live_wallet"):
+        n_open = int(s.get("live_open") or 0)
+        if s.get("selector_warming"):
+            out.append(widget("money", "Money", "Live · warming up", "orange", "payments",
+                              f"selector #{s['model']['id']} warming up" if s.get("model") else "warming up on 24h history",
+                              "The selector is loading the last 24 hours of market minutes; live exits already run on time and live entries begin once warm-up finishes."))
+        elif n_open > 0:
+            out.append(widget("money", "Money", "Live · exits only", "orange", "payments", f"{n_open} open · no new live entries",
+                              "Open live positions are actively monitored and exit on time, but no new live entries are being placed right now."))
+        else:
+            out.append(widget("money", "Money", "Live · paused", "orange", "payments", "wallet funded · no new live entries",
+                              "The bot wallet is funded, but no new live entries are being placed right now."))
     else:
         out.append(widget("money", "Money", "Paper", "blue", "receipt", "no real SOL", "Trades are simulated at market prices with real fees; no wallet funds are used."))
     text, color = TRADING_STATE[s["trading"]]
@@ -381,6 +415,9 @@ def memecoin_widgets() -> list[dict]:
     if s["handover"]:
         out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", f"re-checked every {config.SEAT_REVIEW_HOURS:g} h",
                           "The fly made more than the selector over the race window. The selector keeps racing on paper and takes the seat back if it makes more."))
+    elif s.get("selector_live") or s.get("selector_warming"):
+        out.append(widget("seat", "Seat", "Selector holds it", "violet", "swap", "default · fly must earn it",
+                          f"The selector trades the live seat by default. A passing fly races on paper for {config.HANDOVER_DAYS} days and takes the seat only if it outperforms the selector."))
     tr = s["train_status"]
     out.append(widget("training", "Training", "Running" if s["training"] else "Idle", "blue" if s["training"] else "gray", "model_training",
                       str(tr.get("stage") or "") if s["training"] else "not training", None))
@@ -388,28 +425,61 @@ def memecoin_widgets() -> list[dict]:
     return out
 
 
-def rh_widgets() -> list[dict]:
-    """The Robinhood Chain row: money, trading, the RH fly, its seat and the indexer."""
-    s = system_state(markets.RH); fly = s["fly"]; ix = s["feed"]; out = []
+def _evm_widgets(market: markets.MarketSpec) -> list[dict]:
+    """One EVM chain row (Robinhood Chain or Elysium): money, trading, fly, seat and indexer."""
+    from .. import evm
+    es = evm.spec_for(market.chain)
+    tag = market.chain.upper()
+    s = system_state(market); fly = s["fly"]; ix = s["feed"]; out = []
     if s["live_money"]:
-        out.append(widget("money", "Money", "Live", "red", "payments", "real ETH from the RH bot wallet", "Trades spend real ETH from the Robinhood Chain bot wallet."))
+        via = (f"real {market.unit} · fly #{fly['bootstrap']}" if s["handover"] and fly.get("bootstrap")
+               else f"real {market.unit} · selector #{s['model']['id']}" if s.get("selector_live") and s.get("model")
+               else f"real {market.unit} from the {tag} bot wallet")
+        out.append(widget("money", "Money", "Live", "red", "payments", via,
+                          f"Trades spend real {market.unit} from the {market.name} bot wallet."))
+    elif s.get("live_wallet"):
+        n_open = int(s.get("live_open") or 0)
+        if s.get("selector_warming"):
+            out.append(widget("money", "Money", "Live · warming up", "orange", "payments",
+                              f"selector #{s['model']['id']} warming up" if s.get("model") else "warming up on 24h history",
+                              f"The {market.name} selector is loading the last 24 hours of market minutes; live exits already run on time and live entries begin once warm-up finishes."))
+        elif n_open > 0:
+            out.append(widget("money", "Money", "Live · exits only", "orange", "payments", f"{n_open} open · no new live {market.unit} entries",
+                              f"Open {market.name} live positions are actively monitored and exit on time, but no new live entries are being placed right now."))
+        else:
+            out.append(widget("money", "Money", "Live · paused", "orange", "payments", f"wallet funded · no new live {market.unit} entries",
+                              f"The {market.name} bot wallet is funded, but no new live entries are being placed right now."))
     else:
-        miss = config.rh_live_prerequisites_missing()
-        out.append(widget("money", "Money", "Paper", "blue", "receipt", "no real ETH",
-                          "Pons trades are simulated at market prices with the hook fee and impact" + (f"; live gated: {', '.join(miss)}." if miss else ".")))
+        miss = es.live_prerequisites_missing()
+        out.append(widget("money", "Money", "Paper", "blue", "receipt", f"no real {market.unit}",
+                          f"{market.program_label} trades are simulated at market prices with the hook fee and impact"
+                          + (f"; live gated: {', '.join(miss)}." if miss else ".")))
     text, color = TRADING_STATE[s["trading"]]
     out.append(widget("engine", "Trading engine", text, color, "candlestick", TRADING_SUB.get(s["trading"], "every minute" if s["trading"] == "trading" else None), s["trading_why"]))
     if fly.get("stage") and fly.get("stage") != "not trading":
-        out.append(widget("fly", "RH fly", "Trading", "violet", "neurology", "one brain with the Solana fly", "The fly on Robinhood Chain rows (one brain with the Solana fly)."))
+        out.append(widget("fly", f"{tag} fly", f"#{fly['bootstrap']}" if fly.get("bootstrap") else "Trading", "violet", "neurology",
+                          f"independent {market.name} fly", f"Independent FlyNet trained on {market.name} rows."))
     else:
-        out.append(widget("fly", "RH fly", "Not trading", "gray", "neurology", None, fly.get("detail") or s["trading_why"]))
+        out.append(widget("fly", f"{tag} fly", "Not trading", "gray", "neurology", None, fly.get("detail") or s["trading_why"]))
     if s["handover"]:
         out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", f"re-checked every {config.SEAT_REVIEW_HOURS:g} h"))
+    elif s.get("selector_live") or s.get("selector_warming"):
+        out.append(widget("seat", "Seat", "Selector holds it", "violet", "swap", "default · fly must earn it"))
     if ix.get("mode") == "backfill":
-        out.append(widget("feed", "RH indexer", "Backfilling", "blue", "history", f"{int(ix.get('behind_blocks') or 0):,} blocks behind"))
+        out.append(widget("feed", f"{tag} indexer", "Backfilling", "blue", "history", f"{int(ix.get('behind_blocks') or 0):,} blocks behind"))
     else:
-        out.append(widget("feed", "RH feed", "Live" if s["feed_ok"] else "Stale", "green" if s["feed_ok"] else "red", "sensors", _feed_sub(s["feed_age"]), _feed_help(s["feed_age"])))
+        out.append(widget("feed", f"{tag} feed", "Live" if s["feed_ok"] else "Stale", "green" if s["feed_ok"] else "red", "sensors", _feed_sub(s["feed_age"]), _feed_help(s["feed_age"])))
     return out
+
+
+def rh_widgets() -> list[dict]:
+    """The Robinhood Chain row: money, trading, the RH fly, its seat and the indexer."""
+    return _evm_widgets(markets.RH)
+
+
+def ely_widgets() -> list[dict]:
+    """The Elysium row: money, trading, the Elysium fly, its seat and the indexer."""
+    return _evm_widgets(markets.ELY)
 
 
 def kalshi_widgets() -> list[dict]:
@@ -446,7 +516,7 @@ def status_rows() -> list[dict]:
     """Every market's widgets; a market whose state cannot be read says why instead of taking the others down."""
     rows = []
     for key, label, fn, on in (("sol", "Solana", memecoin_widgets, True), ("rh", "Robinhood Chain", rh_widgets, config.RH_ENABLED),
-                               ("kalshi", "Kalshi", kalshi_widgets, kalshi_enabled())):
+                               ("ely", "Elysium", ely_widgets, config.ELY_ENABLED), ("kalshi", "Kalshi", kalshi_widgets, kalshi_enabled())):
         if not on:
             continue
         try:

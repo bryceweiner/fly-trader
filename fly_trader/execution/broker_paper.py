@@ -39,14 +39,14 @@ class PaperBroker:
 
     @staticmethod
     def quote_buy(*, size_sol: float, price: float | None, res_quote_sol: float | None, mcap_sol: float | None, decimals: int,
-                  program_label: str | None, pool_fee: float | None = None) -> PaperFill:
+                  program_label: str | None, pool_fee: float | None = None, quote_class: str | None = None) -> PaperFill:
         """What ``buy`` would fill, written nowhere (``position_id`` None): the book plans its entries with it before live
         money goes out, then books them (live money first, CLAUDE.md)."""
         if not price or price <= 0:
             return PaperFill(False, None, None, 0.0, 0.0, 0, 0.0, "no price")
         if res_quote_sol is None or res_quote_sol <= 0:
             return PaperFill(False, None, None, price, 0.0, 0, 0.0, "no liquidity estimate")
-        fee_frac = fee_fraction(size_sol, mcap_sol, pool_fee, program_label)
+        fee_frac = fee_fraction(size_sol, mcap_sol, pool_fee, program_label, quote_class=quote_class)
         impact = impact_fraction(size_sol, res_quote_sol, program_label)
         if impact > config.EXECUTABILITY_MAX_IMPACT:
             # a router would not fill this either; refuse like the live executability check
@@ -60,13 +60,14 @@ class PaperBroker:
 
     def buy(self, conn, *, decision_id: int | None, mint: str, pool: str | None, size_sol: float, price: float | None,
             res_quote_sol: float | None, mcap_sol: float | None, decimals: int, program_label: str | None, pool_fee: float | None = None,
-            ts: datetime | None = None, hold_s: float | None = None, strategy: str | None = None, add_hold_s: float | None = None) -> PaperFill:
+            quote_class: str | None = None, ts: datetime | None = None, hold_s: float | None = None, strategy: str | None = None,
+            add_hold_s: float | None = None) -> PaperFill:
         """Fill at ``price`` pushed up by the constant-product impact, paying the real fees (market/exit_cost.py): the pool
         fee the stream reports (``pool_fee``) or the schedule's rate for ``mcap_sol``, Jupiter's platform fee, the network fee.
         ``add_hold_s``: a re-pick's add into the open position of ``mint``, its new hold (execution/ledger.open_position)."""
         ts = ts or datetime.now(timezone.utc)
         q = self.quote_buy(size_sol=size_sol, price=price, res_quote_sol=res_quote_sol, mcap_sol=mcap_sol, decimals=decimals,
-                           program_label=program_label, pool_fee=pool_fee)
+                           program_label=program_label, pool_fee=pool_fee, quote_class=quote_class)
         if not q.ok:
             return q
         eff_price, qty_raw, fee_sol = q.price, q.token_delta, q.fee_sol
@@ -80,24 +81,24 @@ class PaperBroker:
 
     @staticmethod
     def quote_sell(*, position: dict, price: float | None, res_quote_sol: float | None, mcap_sol: float | None, program_label: str | None,
-                   pool_fee: float | None = None) -> float:
+                   pool_fee: float | None = None, quote_class: str | None = None) -> float:
         """What a full ``sell`` of ``position`` would bring, written nowhere: the book plans with it before live money goes out."""
         price = price or float(position.get("last_mark_price") or position.get("entry_price") or 0.0)
         gross = int(position["qty"]) / (10 ** int(position.get("decimals") or 6)) * price
-        return gross * (1.0 - exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee))
+        return gross * (1.0 - exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class))
 
     def sell(self, conn, *, position: dict, decision_id: int | None, price: float | None, res_quote_sol: float | None,
              mcap_sol: float | None, program_label: str | None, forced_kind: str | None, pool_fee: float | None = None,
-             ts: datetime | None = None, fraction: float = 1.0) -> PaperFill:
+             quote_class: str | None = None, ts: datetime | None = None, fraction: float = 1.0) -> PaperFill:
         ts = ts or datetime.now(timezone.utc)
         price = price or float(position.get("last_mark_price") or position.get("entry_price") or 0.0)
         fraction = float(min(1.0, max(0.0, fraction)))
         qty_raw = int(int(position["qty"]) * fraction) if fraction < 0.999 else int(position["qty"])
         decimals = int(position.get("decimals") or 6)
         gross = qty_raw / (10 ** decimals) * price
-        c = exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee)
+        c = exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class)
         proceeds = gross * (1.0 - c)
-        fee_sol = gross * fee_fraction(gross, mcap_sol, pool_fee, program_label)
+        fee_sol = gross * fee_fraction(gross, mcap_sol, pool_fee, program_label, quote_class=quote_class)
         if fraction < 0.999:   # partial: shrink the position, realise the sold part
             realized = ledger.realize_partial(conn, position_id=int(position["id"]), qty_raw=qty_raw,
                                               cost_part=float(position["cost_sol"]) * fraction, proceeds_sol=proceeds,

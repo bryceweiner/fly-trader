@@ -28,7 +28,7 @@ def test_this_tree_reports_its_git_commit(monkeypatch):
 
 
 def test_each_chain_reports_its_selector_and_fly_by_number_and_sha(db_conn, monkeypatch):
-    monkeypatch.setattr(config, "RH_ENABLED", True)
+    monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "ELY_ENABLED", False)
     keys = ("selector_status", "fly_status", "selector_status_rh", "fly_status_rh")
     with transaction() as conn:
         saved = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM ui_settings WHERE key = ANY(%s)", (list(keys),)).fetchall()}
@@ -52,7 +52,7 @@ def test_each_chain_reports_its_selector_and_fly_by_number_and_sha(db_conn, monk
 def test_the_selector_shown_is_the_flys_gate_once_the_selector_book_stopped(db_conn, monkeypatch):
     """A paper-only install handed over on 2026-11-04: its selector book's last report names the old selector while the fly's gate
     follows the pinned one."""
-    monkeypatch.setattr(config, "RH_ENABLED", False)
+    monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
     with transaction() as conn:
         saved = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM ui_settings WHERE key IN ('selector_status', 'fly_status')").fetchall()}
         old = conn.execute("INSERT INTO brain_snapshots (path, sha256, kind) VALUES ('/x/selector_20261026T112337Z.skops', 'ce5ece690558aa', 'selector') RETURNING id").fetchone()["id"]
@@ -103,3 +103,30 @@ def test_the_model_at_work_is_the_flys_gate_not_a_dead_sessions_run(db_conn):
                 conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s)", (k, json.dumps(v) if not isinstance(v, str) else v))
     assert m["id"] == new and m["run"]["horizon_min"] == 240 and m["run"]["threshold"] == 0.06
     assert by_book["id"] == new
+
+
+def test_model_versions_surfaces_per_chain_version_tag_from_snapshot_note(db_conn, monkeypatch):
+    monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "ELY_ENABLED", False)
+    keys = ("selector_status", "fly_status", "selector_status_rh", "fly_status_rh")
+    with transaction() as conn:
+        saved = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM ui_settings WHERE key = ANY(%s)", (list(keys),)).fetchall()}
+        sol_sel = conn.execute("INSERT INTO brain_snapshots (path, sha256, kind, note) VALUES ('/x/sol.skops', 'aaa11111bbbb', 'selector', %s) RETURNING id",
+                               (json.dumps({"chain": "sol", "data": {"selector": "per-chain-1"}}),)).fetchone()["id"]
+        rh_sel = conn.execute("INSERT INTO brain_snapshots (path, sha256, kind, note) VALUES ('/x/rh.skops', 'bbb22222cccc', 'selector', %s) RETURNING id",
+                              (json.dumps({"chain": "rh", "data": {"selector": "rh-v2"}}),)).fetchone()["id"]
+        rh_fly = conn.execute("INSERT INTO brain_snapshots (path, sha256, kind, note) VALUES ('/x/rh.pt', 'ccc33333dddd', 'fly_selector', %s) RETURNING id",
+                              (json.dumps({"chain": "rh", "data": {"fly": "flynet-5-per-chain"}}),)).fetchone()["id"]
+        for k, v in (("selector_status", {"snapshot": sol_sel}), ("fly_status", {}),
+                     ("selector_status_rh", {"snapshot": rh_sel}), ("fly_status_rh", {"bootstrap": rh_fly, "gate": rh_sel})):
+            conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (k, json.dumps(v)))
+    try:
+        got = {x["chain"]: x for x in meta.model_versions()}
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM brain_snapshots WHERE id = ANY(%s)", ([sol_sel, rh_sel, rh_fly],))
+            conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (list(keys),))
+            for k, v in saved.items():
+                conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s)", (k, json.dumps(v) if not isinstance(v, str) else v))
+    assert got["sol"]["selector"]["version"] == "per-chain-1"
+    assert got["rh"]["selector"]["version"] == "rh-v2"
+    assert got["rh"]["fly"]["version"] == "flynet-5-per-chain"

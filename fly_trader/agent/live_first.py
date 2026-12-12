@@ -104,7 +104,8 @@ def changed() -> None:
 def signing_refused(chain: str) -> str | None:
     """Why the chain's wallet may not sign now (None: it may)."""
     if chain != "sol":
-        missing = config.rh_live_prerequisites_missing()
+        from .. import evm
+        missing = evm.spec_for(chain).live_prerequisites_missing()
         return ", ".join(missing) if missing else None
     from ..chain.cluster_guard import signing_allowed
     return None if signing_allowed() else "signing is not allowed (LIVE_ENABLED=1 and the live prerequisites)"
@@ -128,6 +129,10 @@ def mirror(chain: str, horizon_s: float | None = None):
                 from .fly_live import LiveMirror
                 m = LiveMirror(horizon_s)
                 record_event("info", "fly_live", "the fly trades the bot wallet", {"chain": chain})
+            elif chain == "ely":
+                from .. import ely
+                m = ely.live_mirror(horizon_s)
+                record_event("info", "ely_live", "the Elysium fly trades the HYPE wallet", {"chain": chain})
             else:
                 from ..rh.live import RhLiveMirror
                 m = RhLiveMirror(horizon_s)
@@ -265,7 +270,7 @@ class LiveClock:
                 log.info("%s: %d live sale(s) sent at the minute boundary", chain, n)
         except Exception as e:
             log.exception("%s: live exits at the minute boundary failed", chain)
-            record_event("error", "fly_live" if chain == "sol" else "rh_live", f"live exits at the minute boundary failed: {type(e).__name__}: {str(e)[:160]}",
+            record_event("error", "fly_live" if chain == "sol" else f"{chain}_live", f"live exits at the minute boundary failed: {type(e).__name__}: {str(e)[:160]}",
                          {"chain": chain})
 
     def close(self, timeout: float = 10.0) -> None:

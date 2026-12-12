@@ -8,16 +8,19 @@ from fly_trader.train import mature, pipeline
 from fly_trader.train.selector import DATA_VERSION, deploy_decision, is_deployable
 
 
-def test_schedule_is_seven_days_or_on_request():
+def test_schedule_is_fourteen_days_even_after_handover_or_on_request():
     now = datetime(2026, 9, 14, 12, tzinfo=timezone.utc)
+    assert pipeline.INTERVAL_DAYS == 14
     assert pipeline.due({}, now)                                                                  # never ran
-    assert not pipeline.due({"last_run_at": (now - timedelta(days=6)).isoformat()}, now)
-    assert pipeline.due({"last_run_at": (now - timedelta(days=7)).isoformat()}, now)
+    assert not pipeline.due({"last_run_at": (now - timedelta(days=13)).isoformat()}, now)
+    assert pipeline.due({"last_run_at": (now - timedelta(days=14)).isoformat()}, now)
     assert pipeline.due({"last_run_at": now.isoformat(), "run_requested": True}, now)             # Retrain now
     assert not pipeline.due({"run_requested": True, "retry_after": (now + timedelta(minutes=5)).isoformat()}, now)
-    assert not pipeline.due({"last_run_at": (now - timedelta(days=30)).isoformat()}, now, handed_over=True)   # the fly holds the seat: no schedule
-    assert not pipeline.due({}, now, handed_over=True)
-    assert pipeline.due({"run_requested": True}, now, handed_over=True)                                     # Retrain now still works
+    # Slow loop keeps rolling the selector even after handover so the 14-day seat review races a fresh selector
+    assert not pipeline.due({"last_run_at": (now - timedelta(days=10)).isoformat()}, now, handed_over=True)
+    assert pipeline.due({"last_run_at": (now - timedelta(days=14)).isoformat()}, now, handed_over=True)
+    assert pipeline.due({}, now, handed_over=True)
+    assert pipeline.due({"run_requested": True}, now, handed_over=True)
 
 
 def test_run_waits_for_the_feature_build(monkeypatch):
@@ -26,30 +29,106 @@ def test_run_waits_for_the_feature_build(monkeypatch):
         pipeline.run()
 
 
-def _patched_run(monkeypatch, saved, current_fly):
+def _patched_run(monkeypatch, saved, current_fly, *, sel_meta=None, teacher_meta=None, review=None):
+    from fly_trader import config
+    monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
     calls = []
     monkeypatch.setattr(mature, "build_complete", lambda: (True, "ok"))
     monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
     monkeypatch.setattr(pipeline, "_save", lambda **kv: saved.update(kv) or dict(saved))
     monkeypatch.setattr(pipeline, "record_event", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline, "_current_fly", lambda: current_fly)
-    from fly_trader.train import fly_selector, selector
-    monkeypatch.setattr(selector, "main", lambda stop_event=None: calls.append("selector") or {"snapshot_id": 7, "deployable": False, "line": 0.005})
-    monkeypatch.setattr(fly_selector, "main", lambda stop_event=None: calls.append("fly") or {"snapshot_id": 8})   # never given the selector's line
+    monkeypatch.setattr(pipeline, "_current_fly", lambda chain=None: current_fly)
+    monkeypatch.setattr(pipeline, "_snapshot_meta", lambda sid: teacher_meta)
+    monkeypatch.setattr(pipeline, "_seat_review", lambda chain: review)
+    monkeypatch.setattr(pipeline, "_external_training_pids", lambda chain: [])
+    monkeypatch.setattr(pipeline, "_exec_selector", lambda c, stop_event=None, isolated=True: calls.append(("selector", c, isolated)) or {
+        "snapshot_id": 7, "deployable": True, "meta": sel_meta,
+    })
+    monkeypatch.setattr(pipeline, "_exec_fly", lambda c, stop_event=None, isolated=True: calls.append(("fly", c, isolated)) or {"snapshot_id": 8})
     return calls
 
 
-def test_run_trains_selector_and_bootstraps_a_fly_only_when_none_is_current(monkeypatch):
+def test_run_trains_selector_in_subprocess_and_bootstraps_fly_only_on_event_triggers(monkeypatch):
+    # 1. Missing fly -> runs selector + fly in isolated subprocess mode, schedules +14 days
     saved = {}; calls = _patched_run(monkeypatch, saved, current_fly=None)
     out = pipeline.run()
-    assert calls == ["selector", "fly"] and out["selector_snapshot"] == 7 and out["fly_snapshot"] == 8 and out["stage"] == "done"
-    assert datetime.fromisoformat(out["next_run_at"]) - datetime.fromisoformat(out["last_run_at"]) == timedelta(days=7)
-    saved = {"fly_snapshot": 5}; calls = _patched_run(monkeypatch, saved, current_fly={"id": 5})
+    assert calls == [("selector", "sol", True), ("fly", "sol", True)]
+    assert out["selector_snapshot"] == 7 and out["fly_snapshot"] == 8 and out["stage"] == "done"
+    assert datetime.fromisoformat(out["next_run_at"]) - datetime.fromisoformat(out["last_run_at"]) == timedelta(days=14)
+
+    # 2. Routine refresh with unchanged strategy/features -> keeps plastic fly intact
+    same_meta = {"strategies": {"ev_tb": {"hold_min": 240}}, "groups": ["smart_money"], "dump_veto": True}
+    saved = {"fly_snapshot": 5}
+    calls = _patched_run(monkeypatch, saved, current_fly={"id": 5, "ts": datetime(2026, 12, 1, tzinfo=timezone.utc), "meta": {"teacher_snapshot": 4}},
+                         sel_meta=same_meta, teacher_meta=same_meta)
     out = pipeline.run()
-    assert calls == ["selector"] and out["fly_snapshot"] == 5                                     # a weekly run never replaces the fly
-    saved = {"fly_snapshot": 5, "fly_requested": True}; calls = _patched_run(monkeypatch, saved, current_fly={"id": 5})
+    assert calls == [("selector", "sol", True)] and out["fly_snapshot"] == 5
+
+    # 3. Strategy/feature change -> triggers event-driven fly re-bootstrap
+    old_meta = {"strategies": {"ev": {"hold_min": 90}}, "groups": [], "dump_veto": False}
+    saved = {"fly_snapshot": 5}
+    calls = _patched_run(monkeypatch, saved, current_fly={"id": 5, "ts": datetime(2026, 12, 1, tzinfo=timezone.utc), "meta": {"teacher_snapshot": 4}},
+                         sel_meta=same_meta, teacher_meta=old_meta)
     out = pipeline.run()
-    assert calls == ["selector", "fly"] and out["fly_snapshot"] == 8 and not out["fly_requested"]  # re-bootstrap on request
+    assert calls == [("selector", "sol", True), ("fly", "sol", True)] and out["fly_rebootstrap_reasons"]["sol"] == "selector strategy/features changed"
+
+    # 4. Seat review flipped back to selector after fly bootstrap -> triggers fly re-bootstrap
+    saved = {"fly_snapshot": 5}
+    calls = _patched_run(monkeypatch, saved, current_fly={"id": 5, "ts": datetime(2026, 12, 1, tzinfo=timezone.utc), "meta": {"teacher_snapshot": 4}},
+                         sel_meta=same_meta, teacher_meta=same_meta,
+                         review={"changed": True, "lead": "selector", "at": datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp()})
+    out = pipeline.run()
+    assert calls == [("selector", "sol", True), ("fly", "sol", True)] and out["fly_rebootstrap_reasons"]["sol"] == "selector won seat review"
+
+    # 5. Explicit fly_requested -> triggers fly re-bootstrap and clears flag
+    saved = {"fly_snapshot": 5, "fly_requested": True}
+    calls = _patched_run(monkeypatch, saved, current_fly={"id": 5, "meta": {}})
+    out = pipeline.run()
+    assert calls == [("selector", "sol", True), ("fly", "sol", True)] and out["fly_snapshot"] == 8 and not out["fly_requested"]
+
+
+def test_spawn_child_runs_isolated_process_and_terminates_on_stop(tmp_path, monkeypatch):
+    import sys
+    import threading
+    from fly_trader import config
+    saved = {}
+    monkeypatch.setattr(config, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
+    monkeypatch.setattr(pipeline, "_save", lambda **kv: saved.update(kv) or dict(saved))
+
+    # Fast successful subprocess returns 0 and clears child_pid
+    rc = pipeline._spawn_child([sys.executable, "-c", "print('ok')"], None, chain="rh", step="selector")
+    assert rc == 0 and saved["child_pid"] is None and (tmp_path / "train_slow_rh.log").read_text().strip() == "ok"
+
+    # Setting stop_event terminates a long-running child cleanly
+    stop = threading.Event()
+    threading.Timer(0.2, stop.set).start()
+    rc2 = pipeline._spawn_child([sys.executable, "-c", "import time; time.sleep(30)"], stop, chain="rh", step="selector")
+    assert rc2 == -15 and saved["child_pid"] is None
+
+
+def test_pipeline_waits_when_external_training_is_active(monkeypatch):
+    import pytest
+    from fly_trader import markets
+    monkeypatch.setattr(mature, "build_complete", lambda: (True, "ok"))
+    monkeypatch.setattr(markets, "enabled", lambda: (markets.SOL, markets.RH))
+    monkeypatch.setattr(pipeline, "state", lambda: {})
+    monkeypatch.setattr(pipeline, "_external_training_pids", lambda c: [90972] if c == "sol" else [])
+    with pytest.raises(pipeline.NotReady, match="external training already running: sol \\(pid 90972\\)"):
+        pipeline.run(isolated=True)
+
+
+def test_seat_review_reads_handover_last_review(db_conn):
+    from fly_trader.agent import handover
+    from fly_trader.db.connection import transaction
+    with transaction() as conn:
+        handover.record_review(conn, {"at": 1_800_000_000.0, "lead": "selector", "changed": True}, "sol")
+    try:
+        rev = pipeline._seat_review("sol")
+        assert rev is not None and rev["lead"] == "selector" and rev["changed"] is True
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM ui_settings WHERE key = 'handover_review'")
 
 
 def test_only_a_profitable_selector_that_beats_random_is_deployable():

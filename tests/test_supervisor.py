@@ -92,10 +92,12 @@ def test_rh_stream_autostarts_with_an_autostart_row_from_before_robinhood_chain(
                     (json.dumps({"pumpstream": True, "runner": True, "train": False}),))
     db_conn.commit()
     try:
-        monkeypatch.setattr(config, "RH_ENABLED", True)
+        monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "ELY_ENABLED", False)
         assert set(S.Supervisor().autostart()) == {"pumpstream", "runner", "rh_stream"}
         started.clear(); monkeypatch.setattr(config, "RH_ENABLED", False)
         assert set(S.Supervisor().autostart()) == {"pumpstream", "runner"}
+        started.clear(); monkeypatch.setattr(config, "ELY_ENABLED", True)
+        assert set(S.Supervisor().autostart()) == {"pumpstream", "runner", "ely_stream"}
     finally:
         with db_conn.cursor() as cur:
             cur.execute("DELETE FROM ui_settings WHERE key = 'autostart'")

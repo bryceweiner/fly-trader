@@ -50,12 +50,18 @@ def _tokens(s: str, rh: bool) -> list[dict]:
                     "target": _token("sol", r["mint"])})
     if len(s) >= 32 and s not in seen and not s.lower().startswith("0x"):     # a full mint the metadata never saw (still scored, traded or held)
         out.insert(0, {"kind": "token", "label": labels([s]).get(s, s[:6] + "…"), "sub": f"Solana · {s[:4]}…{s[-4:]}", "target": _token("sol", s)})
-    if rh and s.lower().startswith("0x"):
+    if s.lower().startswith("0x"):
         lo = s.lower()
-        for r in q("SELECT token, NULLIF(symbol, '') AS sym, name, status FROM rh_tokens WHERE token LIKE %s ORDER BY graduated_at DESC NULLS LAST LIMIT %s",
-                   (f"{_like(lo)}%", CAP["token"])):
-            out.append({"kind": "token", "label": r["sym"] or f"{r['token'][:6]}…", "sub": f"Robinhood Chain · {r['token'][:6]}…{r['token'][-4:]} · {r['status']}",
-                        "target": _token("rh", r["token"])})
+        if rh:
+            for r in q("SELECT token, NULLIF(symbol, '') AS sym, name, status FROM rh_tokens WHERE token LIKE %s ORDER BY graduated_at DESC NULLS LAST LIMIT %s",
+                       (f"{_like(lo)}%", CAP["token"])):
+                out.append({"kind": "token", "label": r["sym"] or f"{r['token'][:6]}…", "sub": f"Robinhood Chain · {r['token'][:6]}…{r['token'][-4:]} · {r['status']}",
+                            "target": _token("rh", r["token"])})
+        if config.ELY_ENABLED:
+            for r in q("SELECT token, NULLIF(symbol, '') AS sym, name, status FROM ely_tokens WHERE token LIKE %s ORDER BY graduated_at DESC NULLS LAST LIMIT %s",
+                       (f"{_like(lo)}%", CAP["token"])):
+                out.append({"kind": "token", "label": r["sym"] or f"{r['token'][:6]}…", "sub": f"Elysium · {r['token'][:6]}…{r['token'][-4:]} · {r['status']}",
+                            "target": _token("ely", r["token"])})
     return out[:CAP["token"]]
 
 
@@ -109,6 +115,11 @@ def _txs(s: str) -> list[dict]:
                       WHERE t.hash LIKE %s ORDER BY t.id DESC LIMIT %s""", (f"{_like(lo)}%", CAP["tx"])):
             out.append({"kind": "tx", "label": f"{r['hash'][:10]}…", "sub": f"Robinhood Chain tx · {r['kind']} · {r['status']}" + (f" · {r['book']}" if r["book"] else ""),
                         "target": _token("rh", r["mint"]) if r["mint"] else _route("/rh")})
+        if config.ELY_ENABLED:
+            for r in q("""SELECT t.hash, t.kind, t.status, p.mint, p.book FROM ely_txs t LEFT JOIN positions p ON p.id = t.position_id
+                          WHERE t.hash LIKE %s ORDER BY t.id DESC LIMIT %s""", (f"{_like(lo)}%", CAP["tx"])):
+                out.append({"kind": "tx", "label": f"{r['hash'][:10]}…", "sub": f"Elysium tx · {r['kind']} · {r['status']}" + (f" · {r['book']}" if r["book"] else ""),
+                            "target": _token("ely", r["mint"]) if r["mint"] else _route("/ely")})
     return out[:CAP["tx"]]
 
 

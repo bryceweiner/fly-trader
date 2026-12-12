@@ -1,0 +1,135 @@
+"""Parameterized JSON-RPC + HyperSync log reader for any EVM chain spec."""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from .. import config
+from ..db.apilog import record_api_call
+from ..chain.evm import EvmRpc, EvmRpcError
+from .hypersync import LIVE_SPAN, HyperSync
+from .spec import EvmChainSpec
+
+RATE_LIMIT_TRIES = 6
+
+
+def _rate_limited(e: Exception) -> bool:
+    s = str(e)
+    return "429" in s or "Too Many" in s or "rate limit" in s.lower()
+
+
+class EvmChainRpc(EvmRpc):
+    """JSON-RPC for one EVM chain (reads, batches, sends, receipts, nonces, balances, logs)."""
+
+    def __init__(self, spec: EvmChainSpec, url: str | None = None, chain_id: int | None = None, service: str | None = None, timeout: float = 20.0):
+        self.spec = spec
+        super().__init__(url or spec.rpc_url_tx() or spec.rpc_url(),
+                         chain_id if chain_id is not None else spec.expected_chain_id(),
+                         service or f"{spec.chain}_rpc", timeout)
+        # Some public RPCs (e.g. rpc.elysium.kinetiq.xyz) reject bare httpx user-agent via Cloudflare.
+        self._client.headers.setdefault("User-Agent", "Mozilla/5.0")
+
+    def call(self, method: str, params: list | None = None) -> Any:
+        for i in range(RATE_LIMIT_TRIES):
+            try:
+                return super().call(method, params)
+            except EvmRpcError as e:
+                if method == "eth_sendRawTransaction" or not _rate_limited(e) or i == RATE_LIMIT_TRIES - 1:
+                    raise
+                time.sleep(2 ** i)
+
+    def batch(self, calls: list[tuple[str, list]]) -> list[Any]:
+        for i in range(RATE_LIMIT_TRIES):
+            try:
+                return self._batch(calls)
+            except EvmRpcError as e:
+                if not _rate_limited(e) or i == RATE_LIMIT_TRIES - 1:
+                    raise
+                time.sleep(2 ** i)
+        return []
+
+    def _batch(self, calls: list[tuple[str, list]]) -> list[Any]:
+        if not calls:
+            return []
+        if any(m == "eth_sendRawTransaction" for m, _ in calls):
+            from ..netguard import refuse_broadcast
+            refuse_broadcast(self.url, "a transaction")
+        with self._lock:
+            base = self._id + 1; self._id += len(calls)
+        body = [{"jsonrpc": "2.0", "id": base + i, "method": m, "params": p} for i, (m, p) in enumerate(calls)]
+        t0 = time.monotonic(); status, ok, err = None, False, None
+        try:
+            r = self._client.post(self.url, json=body)
+            status = r.status_code; r.raise_for_status()
+            got = {x.get("id"): x for x in (r.json() or [])}
+            out = []
+            for i, (m, _) in enumerate(calls):
+                x = got.get(base + i)
+                if x is None:
+                    out.append(EvmRpcError(m, {"message": "missing from batch response"}))
+                elif x.get("error"):
+                    out.append(EvmRpcError(m, x["error"]))
+                else:
+                    out.append(x.get("result"))
+            ok = True
+            return out
+        except Exception as e:
+            err = type(e).__name__
+            raise EvmRpcError("batch", {"message": err + (f" {status}" if status else "")}) from None
+        finally:
+            record_api_call(self.service, f"batch[{len(calls)}]", "POST", status, int((time.monotonic() - t0) * 1000), ok, err)
+
+    def send_raw(self, raw_hex: str) -> str: return self.call("eth_sendRawTransaction", [raw_hex])
+    def receipt(self, tx_hash: str) -> dict | None: return self.call("eth_getTransactionReceipt", [tx_hash])
+    def tx_by_hash(self, tx_hash: str) -> dict | None: return self.call("eth_getTransactionByHash", [tx_hash])
+    def tx_count(self, address: str, tag: str = "pending") -> int: return int(self.call("eth_getTransactionCount", [address, tag]), 16)
+    def get_balance(self, address: str, tag: str = "latest") -> int: return int(self.call("eth_getBalance", [address, tag]), 16)
+    def estimate_gas(self, tx: dict) -> int: return int(self.call("eth_estimateGas", [tx]), 16)
+
+    def base_fee(self) -> int:
+        b = self.block("latest")
+        return int(b.get("baseFeePerGas") or "0x0", 16)
+
+    def max_priority_fee(self) -> int:
+        try:
+            return int(self.call("eth_maxPriorityFeePerGas", []), 16)
+        except EvmRpcError:
+            return 0
+
+    def get_logs_multi(self, addresses: list[str] | None, from_block: int, to_block: int, topics: list | None = None) -> list[dict]:
+        flt: dict = {"fromBlock": hex(from_block), "toBlock": hex(to_block)}
+        if addresses:
+            flt["address"] = addresses if len(addresses) > 1 else addresses[0]
+        if topics:
+            flt["topics"] = topics
+        return self.call("eth_getLogs", [flt]) or []
+
+
+class HyperRpc(EvmChainRpc):
+    """An EvmChainRpc whose log reads come from Envio HyperSync up to its archive height, and RPC beyond."""
+
+    def __init__(self, spec: EvmChainSpec, hs: HyperSync, **kw):
+        super().__init__(spec, **kw)
+        self.hs = hs
+
+    def get_logs_multi(self, addresses, from_block: int, to_block: int, topics=None) -> list[dict]:
+        if self.spec.rpc_url_logs() and self.hs.height and from_block > self.hs.height - LIVE_SPAN:
+            return super().get_logs_multi(addresses, from_block, to_block, topics)
+        out, through = self.hs.get_logs(addresses, from_block, to_block, topics, upto=True)
+        if through >= to_block:
+            return out
+        return out + super().get_logs_multi(addresses, max(from_block, through + 1), to_block, topics)
+
+
+def logs_rpc(spec: EvmChainSpec, **kw) -> EvmChainRpc:
+    """The log-reading RPC for ``spec``: HyperSync when ENVIO_API_TOKEN is set, else RPC_URL_LOGS / RPC_URL."""
+    url = spec.rpc_url_logs() or spec.rpc_url()
+    tok = config.env_str("ENVIO_API_TOKEN")
+    if tok and spec.hypersync_url():
+        rpc: EvmChainRpc = HyperRpc(spec, HyperSync(tok, spec.hypersync_url(), service=f"{spec.chain}_hypersync"), url=url, **kw)
+    else:
+        rpc = EvmChainRpc(spec, url=url, **kw)
+    blk_url = spec.rpc_url_blocks()
+    if blk_url and blk_url != url:
+        rpc.blocks = EvmChainRpc(spec, url=blk_url, service=f"{spec.chain}_blocks")
+    return rpc

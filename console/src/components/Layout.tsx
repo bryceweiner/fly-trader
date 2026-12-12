@@ -20,6 +20,7 @@ export const NAV: NavGroup[] = [
     { to: '/model', label: 'Model & training', icon: 'psychology' },
     { to: '/data', label: 'Data pipelines', icon: 'database' },
     { to: '/rh', label: 'Robinhood Chain', icon: 'link' },
+    { to: '/ely', label: 'Elysium', icon: 'link' },
   ] },
   { label: 'Prediction markets', icon: 'bx-target-lock', when: (m) => m.kalshi, items: [
     { to: '/kalshi', label: 'Kalshi overview', icon: 'visibility' },
@@ -114,28 +115,36 @@ function OperatorBox() {
   )
 }
 
-const CHAIN = { sol: 'SOL', rh: 'RH' } as const
+const CHAIN = { sol: 'SOL', rh: 'RH', ely: 'ELY' } as const
 
 function modelTip(kind: string, m: ModelVersion | null): string {
-  return m ? `${kind} #${m.id}${m.file ? ` · ${m.file}` : ''}${m.sha ? ` · sha256 ${m.sha}…` : ''}` : `${kind}: not reported yet`
+  return m
+    ? `${kind} #${m.id}${m.version ? ` · ${m.version}` : ''}${m.file ? ` · ${m.file}` : ''}${m.sha ? ` · sha256 ${m.sha}…` : ''}`
+    : `${kind}: not reported yet`
 }
 
-/** Code, selector and fly along the top: the models by their file's sha256 (the same on every machine running the same model). */
+/** Code, selector and fly along the top: the models by their file's sha256 and per-chain definition version. */
 function VersionStrip() {
   const { meta } = useApp()
   const v = meta?.versions
   if (!v) return null
   const key = (m: ModelVersion | null) => m?.sha ?? (m ? `#${m.id}` : '—')
-  const same = v.models.every((x) => key(x.selector) === key(v.models[0]?.selector) && key(x.fly) === key(v.models[0]?.fly))
-  const groups = same && v.models.length ? [{ label: '', m: v.models[0] }] : v.models.map((m) => ({ label: CHAIN[m.chain], m }))
+  const multi = v.models.length > 1
+  const groups = v.models.map((m) => ({ label: multi ? CHAIN[m.chain] : '', m }))
   return (
     <div className="d-none d-lg-flex align-items-center gap-3 version-strip" style={{ fontSize: 12, color: 'var(--fly-muted)', whiteSpace: 'nowrap' }}>
       <span title={v.code.detail}>code <b className="font-monospace" style={{ color: v.code.changed ? 'var(--bs-warning)' : 'inherit' }}>{v.code.label}</b></span>
       {groups.map(({ label, m }) => (
-        <span key={label || 'all'} className="d-flex gap-2">
-          {label && <span>{label}</span>}
-          <span title={modelTip('selector', m.selector)}>selector <b className="font-monospace">{key(m.selector)}</b></span>
-          <span title={modelTip('fly', m.fly)}>fly <b className="font-monospace">{key(m.fly)}</b></span>
+        <span key={label || 'all'} className="d-flex align-items-center gap-2">
+          {label && <span className="fw-semibold" style={{ color: 'rgba(255,255,255,0.85)' }}>{label}</span>}
+          <span title={modelTip('selector', m.selector)}>
+            {multi ? 'sel' : 'selector'} <b className="font-monospace">{key(m.selector)}</b>
+            {m.selector?.version && <span className="font-monospace ms-1" style={{ opacity: 0.7, fontSize: 11 }}>{m.selector.version}</span>}
+          </span>
+          <span title={modelTip('fly', m.fly)}>
+            fly <b className="font-monospace">{key(m.fly)}</b>
+            {m.fly?.version && <span className="font-monospace ms-1" style={{ opacity: 0.7, fontSize: 11 }}>{m.fly.version}</span>}
+          </span>
         </span>
       ))}
     </div>

@@ -60,7 +60,7 @@ def gap(conn, *, book: str, mirror: str, add_kind: str, circuit: int, source: st
     been sized out or skipped, and the two are then no longer the same trade); with ``reconciled`` (Robinhood Chain) a
     position the reconciler found gone from the wallet while it was held (ANT 2026-11-03, 0x493f2e7b 11-05: the coin's
     contract took or wiped the tokens; the reconcile pause handles those, and two of them alone read as a 3.2-point gap)."""
-    taken = """AND NOT EXISTS (SELECT 1 FROM circuit_events e WHERE e.kind = 'rh_reconcile' AND e.ts >= l.opened_at
+    taken = """AND NOT EXISTS (SELECT 1 FROM circuit_events e WHERE e.kind IN ('rh_reconcile', 'ely_reconcile') AND e.ts >= l.opened_at
                                               AND e.ts <= COALESCE(l.closed_at, now()) AND e.detail::text ILIKE '%%' || lower(l.mint) || '%%')""" if reconciled else ""
     rows = conn.execute(f"""SELECT l.realized_sol / NULLIF(l.cost_sol, 0) AS rl, p.realized_sol / NULLIF(p.cost_sol, 0) AS rp
                             FROM positions l JOIN positions p ON p.entry_decision_id = l.entry_decision_id AND p.book = %s AND p.status = 'closed'
@@ -213,7 +213,8 @@ class LiveMirrorBase:
         """Why a failed entry is not tried again (None: it may be)."""
         if (ctx.m1 - f["ts"]).total_seconds() > config.ENTRY_RETRY_MIN * 60.0:
             return f"not filled within {config.ENTRY_RETRY_MIN:g} min of its decision"
-        if not conn.execute("SELECT 1 FROM positions WHERE book = %s AND entry_decision_id = %s AND status = 'open'", (self.mirror_book, did)).fetchone():
+        if not conn.execute("SELECT 1 FROM positions WHERE book = ANY(%s) AND entry_decision_id = %s AND status = 'open'",
+                            ([self.mirror_book, self.market.selector_book], did)).fetchone():
             return "its paper position is closed"
         return None
 

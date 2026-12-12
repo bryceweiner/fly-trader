@@ -1,0 +1,98 @@
+"""Native-currency withdrawals for any EVM chain spec (to operator-allowlisted ``*_FUNDING_ADDRESSES`` only)."""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from ..agent import rails
+from ..db.apilog import record_event
+from ..db.connection import transaction
+from ..chain.evm import is_address
+from . import guard
+from .rpc import EvmChainRpc
+from .spec import EvmChainSpec
+from .wallet import EvmWallet
+
+WEI = 10 ** 18
+RECEIPT_WAIT_S = 120.0
+
+
+class WithdrawRefused(RuntimeError):
+    pass
+
+
+def destinations(spec: EvmChainSpec) -> list[str]:
+    return [a.lower() for a in spec.funding_addresses() if is_address(a)]
+
+
+def wallet(spec: EvmChainSpec, to: str, rpc=None) -> EvmWallet:
+    rpc = rpc or EvmChainRpc(spec)
+    key, addr = guard.check_withdrawal(spec, rpc, to)
+    return EvmWallet(spec, rpc, key, addr)
+
+
+def limits(spec: EvmChainSpec, w: EvmWallet, to: str) -> dict:
+    balance = w.balance(); mx, tip = w.fees(); gas = w.estimate(to, b"", 0)
+    with transaction() as conn:
+        n_open = int(conn.execute(f"SELECT (SELECT count(*) FROM positions WHERE book = %s AND status = 'open') + "
+                                  f"(SELECT count(*) FROM {spec.t('base_lots')} WHERE status = 'open') AS n",
+                                  (spec.market.live_book,)).fetchone()["n"])
+    keep = int(spec.market.gas_reserve() * WEI) if n_open else 0
+    return {"balance": balance, "gas": gas, "max_fee": mx, "tip": tip, "fee": gas * mx, "keep": keep, "n_open": n_open,
+            "max": max(0, balance - gas * mx - keep)}
+
+
+def plan(spec: EvmChainSpec, lim: dict, amount: float | None) -> tuple[int, str | None]:
+    unit = spec.market.unit
+    wei = lim["max"] if amount is None else int(Decimal(str(amount)) * WEI)
+    if wei <= 0:
+        return 0, "nothing to withdraw" if amount is None else "enter an amount"
+    if wei > lim["max"]:
+        return wei, (f"at most {lim['max'] / WEI:.6f} {unit} can go out"
+                     + (f": {lim['keep'] / WEI:g} {unit} stays for the gas of {lim['n_open']} open live position(s)" if lim["keep"] else " after gas"))
+    return wei, None
+
+
+def book(conn, spec: EvmChainSpec, tx_id: int, ok: bool) -> None:
+    tx = conn.execute(f"UPDATE {spec.t('txs')} SET applied_at = now() WHERE id = %s AND applied_at IS NULL RETURNING value_wei, to_addr, hash, block",
+                      (tx_id,)).fetchone()
+    if tx is None or not ok:
+        return
+    conn.execute(f"INSERT INTO {spec.t('wallet_flows')} (block, direction, kind, wei, note) VALUES (%s, 'out', 'withdrawal', %s, %s)",
+                 (tx["block"], int(tx["value_wei"]), f"to {tx['to_addr']} ({tx['hash']})"))
+    rails.record_withdrawal(conn, {spec.u: int(tx["value_wei"]) / WEI, "to": tx["to_addr"], "hash": tx["hash"]}, spec.market.circuit_id)
+
+
+def settle_pending(spec: EvmChainSpec, w: EvmWallet) -> list[str]:
+    from .exec import settle_tx
+    q = f"SELECT * FROM {spec.t('txs')} WHERE from_addr = %s AND kind = 'transfer' AND applied_at IS NULL AND status IN ('signed', 'sent') ORDER BY nonce, id"
+    with transaction() as conn:
+        rows = [dict(r) for r in conn.execute(q, (w.address,)).fetchall()]
+    for tx in rows:
+        settle_tx(spec, w, tx)
+    with transaction() as conn:
+        return [r["hash"] for r in conn.execute(q, (w.address,)).fetchall()]
+
+
+def withdraw(spec: EvmChainSpec, amount: float | None, to: str, rpc=None, w: EvmWallet | None = None) -> dict:
+    to = to.lower()
+    if w is None:
+        w = wallet(spec, to, rpc)
+    else:
+        guard.check_withdrawal(spec, w.rpc, to)
+    with w.lock:
+        if left := settle_pending(spec, w):
+            raise WithdrawRefused(f"an earlier withdrawal ({left[0]}) has not landed yet: try again in a few minutes")
+        lim = limits(spec, w, to)
+        wei, why = plan(spec, lim, amount)
+        if why:
+            raise WithdrawRefused(why)
+        s = w.send(to=to, data=b"", value=wei, kind="transfer", gas=lim["gas"], fees=(lim["max_fee"], lim["tip"]))
+        rc = w.wait(s["hash"], RECEIPT_WAIT_S)
+        if rc is None:
+            return {"status": "pending", "hash": s["hash"], "wei": wei, "to": to, "block": None}
+        with transaction() as conn:
+            res = w.record_receipt(conn, s["id"], rc)
+    status = "mined_ok" if res["ok"] else "reverted"
+    record_event("info" if res["ok"] else "warning", f"{spec.chain}_wallet",
+                 f"withdrawal of {wei / WEI:.6f} {spec.market.unit} to {to}: {status}", {"hash": s["hash"]})
+    return {"status": status, "hash": s["hash"], "wei": wei, "to": to, "block": res["block"]}

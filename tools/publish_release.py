@@ -145,12 +145,24 @@ def main() -> None:
         files = stage(wt, st)
         code = hashlib.sha256("".join(f["path"] + f["sha256"] for f in files if f["class"] in ("code", "infra")).encode()).hexdigest()
         fly_version = None
+        fly_versions: dict[str, dict] = {}
+        selector_versions: dict[str, dict] = {}
         rs = st / "seed" / "release_seed.json"
         if rs.exists():
-            fly_version = next((json.loads(s["note"]).get("data") for s in json.loads(rs.read_text())["snapshots"]
-                                if s["kind"] == "fly_selector" and isinstance(s["note"], str)), None)
+            for s in json.loads(rs.read_text()).get("snapshots") or []:
+                note = json.loads(s["note"]) if isinstance(s.get("note"), str) else (s.get("note") or {})
+                data = note.get("data")
+                if not isinstance(data, dict):
+                    continue
+                ch = note.get("chain") or data.get("chain") or "sol"
+                if s.get("kind") == "fly_selector":
+                    fly_versions[ch] = data
+                elif s.get("kind") == "selector":
+                    selector_versions[ch] = data
+            fly_version = fly_versions.get("sol") or next(iter(fly_versions.values()), None)
         man = {"schema": 1, "seq": seq + 1, "prev_sha256": prev, "created_at": int(time.time()), "git_commit": commit,
-               "code_digest": code, "fly_version": fly_version, "files": files}
+               "code_digest": code, "fly_version": fly_version, "fly_versions": fly_versions,
+               "selector_versions": selector_versions, "files": files}
         (st / "release.json").write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
         print("signing release.json (approve the Touch ID / agent prompt)")
         sh("ssh-keygen", "-Y", "sign", "-f", str(a.key), "-n", "fly-trader-release", str(st / "release.json"))

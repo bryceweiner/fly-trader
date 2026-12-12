@@ -92,14 +92,16 @@ def prune_scored(conn, now: float) -> None:
     conn.execute("DELETE FROM fly_scored WHERE state <> 'pending' AND ts < %s AND (NOT COALESCE(teacher_allow, false) OR ts < %s)", (keep, picks))
 COMMAND_KEY = "fly_command"
 COMMAND_MAX_AGE_S = 600.0          # an operator command older than this (queued while the engine was down) is dropped
+_MPS_LOCK = threading.Lock()       # Apple Silicon MPS is not thread-safe across concurrent chain live phases
 
 
-def send_command(cmd: str) -> None:
-    """Queue an operator command for the running fly (applied at its next minute): 'pause', 'resume' or 'rollback'."""
+def send_command(cmd: str, chain: str = "sol") -> None:
+    """Queue an operator command for ``chain``'s running fly (applied at its next minute): 'pause', 'resume' or 'rollback'."""
     assert cmd in ("pause", "resume", "rollback"), cmd
+    key = markets.for_chain(chain).fly_command_key
     with transaction() as conn:
         conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                     (COMMAND_KEY, json.dumps({"cmd": cmd, "at": datetime.now(timezone.utc).isoformat()})))
+                     (key, json.dumps({"cmd": cmd, "at": datetime.now(timezone.utc).isoformat(), "chain": chain})))
 
 
 def resolve_label(bars: list, t: float, horizon_s: float) -> float | None:
@@ -138,23 +140,23 @@ def chain_passed(v: dict, chain: str) -> tuple[bool, str]:
 
 
 def try_start(live: bool = False, chain: str = "sol", brain: "FlyBook | None" = None) -> tuple["FlyBook | None", str]:
-    """A FlyBook for ``chain`` when the fly may trade there, else (None, why). ``brain``: the Solana book whose fly and
-    plastic memory another chain's book shares (one model learns from both chains)."""
+    """A FlyBook for ``chain`` when its own fly may trade there, else (None, why).
+    Permanent multi-chain rule (2026-12-08): each chain loads its own replay verdict and its own FlyNet bootstrap."""
     from ..train import fly_replay
-    v = fly_replay.verdict()
+    v = fly_replay.verdict(chain)
     if not v:
-        return None, "the fly's replay has not run on the current definitions (fly-trader fly-replay)"
+        return None, f"the {markets.for_chain(chain).name} fly's replay has not run on the current definitions (fly-trader fly-replay --chain {chain})"
     ok, why = chain_passed(v, chain)
     if not ok:
         return None, f"the fly's replay did not pass on {markets.for_chain(chain).name}: {why}"
     with transaction() as conn:
-        boot = fly_selector.latest_deployable(conn)
+        boot = fly_selector.latest_deployable(conn, chain=chain)
     if boot is None:
-        return None, "no deployable fly bootstrap (the training pipeline bootstraps one)"
+        return None, f"no deployable {markets.for_chain(chain).name} fly bootstrap (fly-trader train-fly-selector --chain {chain})"
     try:
         return FlyBook(boot, v, live=live, chain=chain, brain=brain), "ok"
     except Exception as e:
-        log.exception("fly book failed to start")
+        log.exception("fly book failed to start (%s)", chain)
         return None, f"fly book failed to start: {type(e).__name__}: {e}"
 
 
@@ -175,6 +177,7 @@ class FlyBook:
         self.chain = chain; self.market = markets.for_chain(chain); self.brain = brain
         self.name = "fly" if chain == "sol" else f"fly_{chain}"
         self.BOOK = self.market.fly_book; self.KIND = self.name; self.status_key = self.market.fly_status_key
+        self.command_key = self.market.fly_command_key
         self.state_path = fly_state_dir() / ("state.pt" if chain == "sol" else f"state_{chain}.pt")
         self._load_bootstrap(boot)
         self.run_id = str(uuid.uuid4()); self.beat_no = 0; self.broker = PaperBroker(self.BOOK)
@@ -237,12 +240,13 @@ class FlyBook:
             self._channel_rates()
         else:
             self.boot_id = int(boot["id"])
-            self.fly = fly_selector.load(boot["path"]); self.fly_lock = threading.Lock()
+            self.fly = fly_selector.load(boot["path"])
+            self.fly_lock = _MPS_LOCK if self.fly.net.dev.type == "mps" else threading.Lock()
             try:
                 self.connectome_name = current_connectome_path().name       # stamped on the activity files the console draws
             except Exception:
                 self.connectome_name = ""
-            self.capture_ok = True
+            self.capture_ok = (self.chain == "sol")
             self.teacher_models = self._teacher_models(boot)
             self.idx = np.asarray([X_COLS.index(c) for c in self.fly.cols], dtype=int)
             self.names = list(self.fly.strategies); self.holds = {k: float(self.fly.rules[k]["hold_min"]) * 60.0 for k in self.names}
@@ -531,9 +535,10 @@ class FlyBook:
         gate = self._follow_deployed()                   # a new deployed selector: the gate follows it, the fly stays
         from ..train import fly_replay
         with transaction() as conn:
-            boot = fly_selector.latest_deployable(conn)
-        v = fly_replay.verdict()
-        if boot is None or v is None or not v.get("passed") or int(boot["id"]) == self.boot_id:
+            boot = fly_selector.latest_deployable(conn, chain=self.chain)
+        v = fly_replay.verdict(self.chain)
+        ok = bool(v and chain_passed(v, self.chain)[0])
+        if boot is None or v is None or not ok or int(boot["id"]) == self.boot_id:
             return gate
         old = self.boot_id; self.verdict = v
         self._write_state()
@@ -572,20 +577,22 @@ class FlyBook:
                 scored = self._score(conn, ctx)
         timing = {"seen_s": ctx.lag_s, "scored_s": time.time() - ctx.m1_epoch}    # after the minute's end: the engine had its rows, the fly decided
         plan = live = None
+        is_live_owner = bool(getattr(self, "LIVE", True))
         if ctx.trade and ctx.fresh:
             if self.race_started_at is None:
                 self.race_started_at = ctx.m1_epoch
             self.beat_no += 1
             d = scored["decision"]; vetoed = d.get("vetoed")
             # Whoever holds the seat decides what the wallet buys.
-            # - Teacher-gated mode: before handover, lift the fly's learned veto for live entries so the wallet trades the selector.
-            # - Autonomous mode: paper_fly always trades the fly's own decision (for the handover race), while before handover
-            #   live orders stay on the seat holder (the deployed selector) rather than an unproven fly.
-            live_allow = d["allow"] | vetoed if vetoed is not None and vetoed.any() and not self.has_seat else None
+            # - When SelectorBook holds the live seat (is_live_owner == False), FlyBook runs in paper_phase only:
+            #   paper_fly trades the fly's own decision to race the selector and earn handover without touching the wallet.
+            # - When FlyBook is the live owner (after handover, or fallback without SelectorBook):
+            #   teacher-gated pre-handover lifts the learned veto for live; autonomous post-handover drives live directly.
+            live_allow = d["allow"] | vetoed if is_live_owner and vetoed is not None and vetoed.any() and not self.has_seat else None
             plan = paper_trading.plan_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND, mints=ctx.mints,
                                              infos=ctx.infos, scores=d["score"], threshold=d["threshold"], table=None, horizon_s=self.holds[self.names[0]],
                                              flat=config.FLY_SIZING == "flat", rows=paper_trading.Rows.of(d, live_allow=live_allow))
-            if self.trades_live(conn):
+            if is_live_owner and self.trades_live(conn):
                 live_entries, live_rebuy = plan["entries"], plan["rebuy"]
                 if not self.has_seat and not config.FLY_TEACHER_GATE and hasattr(self, "teacher_live"):
                     td_seat = self._teacher_decision(ctx) if self.teacher_live is not None and len(ctx.mints) else None
@@ -604,6 +611,8 @@ class FlyBook:
                 if failed:
                     record_event("error", "fly_live", f"rising + clean stakes failed: {failed}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
         self._phase = {"m1": ctx.m1, "picks": scored["picks"], "plan": plan, "live": live, "timing": timing}
+        if not is_live_owner:
+            return self.after_minute(ctx)
         return {"minute": ctx.m1.isoformat(), "picks": scored["picks"], "live": live}
 
     def after_minute(self, ctx) -> dict:
@@ -870,7 +879,8 @@ class FlyBook:
         n = len(ctx.mints)
         if not n:
             return self._score(ctx.conn, ctx)
-        per = strategies.decide_all(self.teacher_live, ctx.X, X_COLS, ctx.t_start)
+        ch = getattr(self, "chain", "sol")
+        per = strategies.decide_all(self.teacher_live, ctx.X, X_COLS, ctx.t_start, **({"chain": ch} if ch not in ("sol", "rh") else {}))
         td = self._teacher_decision(ctx, per)
         tv = fly_selector.teacher_scores_of(per, self.names, n) if config.FLY_SCORE == "teacher" else None
         V = np.full((n, len(self.names)), -np.inf); F = np.full((n, len(self.names)), np.nan)
@@ -1002,7 +1012,8 @@ class FlyBook:
             return {"decision": d, "picks": int(d["allow"].sum())}
         if gated:                # never the ungated fly: it bought what the selector rejected and lost (2026-10-08)
             return {"decision": no_teacher(n), "picks": 0}
-        d = fly_selector.fly_decide(self.fly, ctx.X, X_COLS, np.where(np.isfinite(V), V, -np.inf))
+        ch = getattr(self, "chain", "sol")
+        d = fly_selector.fly_decide(self.fly, ctx.X, X_COLS, np.where(np.isfinite(V), V, -np.inf), **({"chain": ch} if ch not in ("sol", "rh") else {}))
         return {"decision": d, "picks": int(sum(1 for x in d["strategy"] if x is not None))}
 
     def _teacher_scores(self, X: np.ndarray, t) -> np.ndarray | None:
@@ -1024,6 +1035,9 @@ class FlyBook:
         ``decide_all`` on them, when the caller has it."""
         from .selector_session import fail_closed
         kw = {} if per is None else {"per": per}
+        ch = getattr(self, "chain", "sol")
+        if ch not in ("sol", "rh"):
+            kw = {**kw, "chain": ch}
         return fail_closed(self.teacher_groups, ctx.infos, strategies.decide(self.teacher_live, ctx.X, X_COLS, ctx.t_start, **kw))
 
     def _gated(self, ctx, V: np.ndarray, F: np.ndarray, td: dict | None = None) -> dict:
@@ -1179,7 +1193,7 @@ class FlyBook:
         hour = datetime.fromtimestamp(math.floor(now / 3600) * 3600 - 3600, timezone.utc)
         checks = self._checks(conn, now); self.last_checks = checks; fills = self._fill_checks(conn, now)
         h = self.hour_stats; first = checks.get(self.names[0]) or {}
-        if self.brain is None:
+        if self.brain is None and self.chain == "sol":
             conn.execute("INSERT INTO fly_updates (hour, n, mean_delta, mean_abs_delta, step, capped, drift, ic, detail) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (hour) DO NOTHING",
                          (hour, h["n"], h["sum_delta"] / h["n"] if h["n"] else None, h["sum_abs"] / h["n"] if h["n"] else None, h["step"], h["capped"],
                           max((c["drift"] for c in checks.values()), default=0.0), first.get("ic"),
@@ -1193,7 +1207,8 @@ class FlyBook:
                 self._rollback(conn, now, c, sid, name=name)
         if self.brain is None:
             self._prune(conn, now)
-            activity.prune(activity_dir(), now - activity.KEEP_S)
+            if self.chain == "sol":
+                activity.prune(activity_dir(), now - activity.KEEP_S)
         self._handover_check(conn, now)
 
     def _snapshot(self, conn, now: float, good: bool, checks: dict) -> int:
@@ -1201,22 +1216,22 @@ class FlyBook:
         prefix = "snap" if self.chain == "sol" else f"snap_{self.chain}"
         path = d / f"{prefix}_{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M')}.pt"
         torch.save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing, "chain": self.chain}, path)
-        note = {"bootstrap_id": self.boot_id, "chain": self.chain, "data": fly_selector.FLY_VERSION, "score": config.FLY_SCORE, "good": good, "checks": checks,
+        note = {"bootstrap_id": self.boot_id, "chain": self.chain, "data": fly_selector.fly_version(self.chain), "score": config.FLY_SCORE, "good": good, "checks": checks,
                 "drift": max((c["drift"] for c in checks.values()), default=0.0), "ic24": {k: c.get("ic") for k, c in checks.items()}}
         return int(conn.execute("INSERT INTO brain_snapshots (run_id, path, kind, note) VALUES (%s,%s,'fly_plastic',%s) RETURNING id",
                                 (self.run_id, str(path), json.dumps(note, default=str))).fetchone()["id"])
 
     def _commands(self, conn, now: float) -> None:
-        """Operator commands from the console (``send_command``): pause / resume learning, roll back now. They act on the
-        memory, which another chain's book shares with the Solana book: only the Solana book takes them (one key: whichever
-        book's minute ran first used to take a command, and a resume reached only the book that did not need it)."""
+        """Operator commands from the console (``send_command``): pause / resume learning, roll back now. Each independent
+        chain fly reads its own ``command_key`` ('fly_command' for Solana, 'fly_command_<c>' for others)."""
         if self.brain is not None:
             return
-        r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (COMMAND_KEY,)).fetchone()
+        cmd_key = getattr(self, "command_key", COMMAND_KEY)
+        r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (cmd_key,)).fetchone()
         if not r or not r["value"]:
             return
         v = r["value"] if isinstance(r["value"], dict) else json.loads(r["value"])
-        conn.execute("DELETE FROM ui_settings WHERE key = %s", (COMMAND_KEY,))
+        conn.execute("DELETE FROM ui_settings WHERE key = %s", (cmd_key,))
         cmd = v.get("cmd")
         try:
             age = datetime.now(timezone.utc).timestamp() - datetime.fromisoformat(v["at"]).timestamp()
@@ -1263,10 +1278,16 @@ class FlyBook:
                          {"rollbacks": self.rollbacks, "frozen": self.frozen})
 
     def _prune(self, conn, now: float) -> None:
-        rows = conn.execute("SELECT id, path, ts FROM brain_snapshots WHERE kind = 'fly_plastic' AND ts < %s ORDER BY ts DESC",
+        rows = conn.execute("SELECT id, path, ts, note FROM brain_snapshots WHERE kind = 'fly_plastic' AND ts < %s ORDER BY ts DESC",
                             (datetime.fromtimestamp(now - SNAP_HOURLY_DAYS * 86400.0, timezone.utc),)).fetchall()
         kept_days: set = set(); drop = []
         for r in rows:
+            try:
+                rc = json.loads(r["note"] or "{}").get("chain", "sol")
+            except ValueError:
+                rc = "sol"
+            if rc != self.chain:
+                continue
             d = r["ts"].date()
             if d in kept_days:
                 drop.append(r)
@@ -1278,7 +1299,8 @@ class FlyBook:
                 Path(r["path"]).unlink(missing_ok=True)
             except OSError:
                 pass
-        prune_scored(conn, now)
+        if self.chain == "sol":
+            prune_scored(conn, now)
 
     def _handover_check(self, conn, now: float) -> None:
         """The seat review (Bryce, 2026-11-07: "If the fly underperforms the selector, the selector should take the lead. If
