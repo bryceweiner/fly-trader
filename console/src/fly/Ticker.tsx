@@ -52,7 +52,8 @@ function Row({ it, now }: { it: TickerItem; now: number }) {
         <h6 className="mb-0 d-flex align-items-center gap-2" style={{ fontSize: 14.5 }}>
           {t ? <button type="button" className="link-btn" style={{ fontWeight: 600, textDecoration: 'none' }} onClick={() => openInspector(t)} title="Open the fly decision inspector">{it.token}</button>
             : <strong>{it.token}</strong>}
-          {it.live && <span className="fbadge magenta" style={{ padding: '0.2rem 0.5rem', fontSize: 11 }}><Icon name="payments" />LIVE</span>}
+          {it.live ? <span className="fbadge magenta" style={{ padding: '0.2rem 0.5rem', fontSize: 11 }}><Icon name="payments" />LIVE</span>
+            : <span className="fbadge gray" style={{ padding: '0.2rem 0.5rem', fontSize: 11, color: 'rgb(255 255 255 / 72%)' }} title={it.book ?? 'paper'}>PAPER</span>}
         </h6>
         <p className="mb-0" style={{ fontSize: 12.5, color: 'rgb(255 255 255 / 62%)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={it.text}>
           <span style={{ color: '#fff' }}>{CHAIN_NAME[it.chain] ?? it.chain} · {verb}</span>{it.strategy ? ` · ${it.strategy}` : ''} — {it.detail}

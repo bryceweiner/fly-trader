@@ -415,12 +415,23 @@ class _Minute:
     def verdict(self, pk: _Pick, quote: bool) -> None:
         """``rebuy`` of a token the book keeps: its score and line, and where this minute would buy it again (``quote``:
         allowed, not blocked; the book's own cash aside) its sizing table and paper's fill price at this minute's price for
-        what the book paid (``ref_price``), else why not."""
+        what the book paid (``ref_price``), plus the pick's entry metadata for a live mirror's missed-entry catch-up, else
+        why not."""
         m, i = pk.mint, pk.info
         q = self.broker.quote_buy(**self._args(pk, self.paid[m])) if quote else None
-        self.rebuy[m] = {"score": pk.score, "threshold": pk.line, **pk.cx,
-                         **({"table": pk.table, "ref_price": self.paid[m] / (q.token_delta / 10 ** int(i["decimals"]))} if q is not None and q.ok
-                            else {"why": self.blocked or (q.reason if q is not None else _denied(self, pk))})}
+        if q is not None and q.ok:
+            p = self.open_by_mint.get(m) or {}
+            hk = float(self.rows.holds[pk.k]) if self.rows.holds is not None and self.rows.holds[pk.k] is not None else float("nan")
+            hold_k = hk if np.isfinite(hk) and hk > 0 else float(self.horizon_s)
+            tp_k = take_profit_x(self.ctx, self.market, m, i["price"])
+            self.rebuy[m] = {"score": pk.score, "threshold": pk.line, **pk.cx,
+                             "table": pk.table, "ref_price": self.paid[m] / (q.token_delta / 10 ** int(i["decimals"])),
+                             "info": i, "strategy": pk.strategy, "hold_s": hold_k,
+                             "take_profit_x": tp_k, "tp_base_x": take_profit_base(self.ctx, self.market, m, i["price"]),
+                             "paper_entry_id": p.get("entry_decision_id"), "paper_book": self.book}
+        else:
+            self.rebuy[m] = {"score": pk.score, "threshold": pk.line, **pk.cx,
+                             "why": self.blocked or (q.reason if q is not None else _denied(self, pk))}
 
     def enter(self, pk: _Pick, live_rail: str | None = None) -> None:
         """The pick's entry decision, quoted at its size: this book's buy, or with ``live_rail`` (the caller's denial that

@@ -247,3 +247,34 @@ def test_only_the_served_methods_can_be_called():
     assert c.call("pubkeys") == {"trading": str(ME)}
     with pytest.raises(PolicyError, match="unknown method"):
         c.call("_built")
+
+
+def test_local_signer_wraps_rpc_errors_as_signer_unavailable():
+    from fly_trader.signer.rpc import RpcError as SignerRpcError
+
+    class _FakeSigner:
+        def sign_swap(self, **_kw):
+            raise SignerRpcError("getMultipleAccounts: HTTP 403: Forbidden")
+
+        def close_atas(self, **_kw):
+            raise PolicyError("refused by policy", code="policy")
+
+    c = client.LocalSigner(_FakeSigner())
+    with pytest.raises(client.SignerUnavailable, match="RpcError: getMultipleAccounts: HTTP 403"):
+        c.call("sign_swap", tx="x")
+    with pytest.raises(PolicyError, match="refused by policy"):
+        c.call("close_atas", accounts=["x"])
+
+
+def test_signer_rpc_scrubs_api_key_on_http_error():
+    import httpx
+    from fly_trader.signer.rpc import Rpc, RpcError as SignerRpcError
+
+    rpc = Rpc("https://mainnet.helius-rpc.com/?api-key=super-secret-key-999")
+    rpc.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(403, text="Forbidden")))
+    with pytest.raises(SignerRpcError) as exc:
+        rpc.call("getMultipleAccounts", [])
+    msg = str(exc.value)
+    assert "403" in msg
+    assert "super-secret-key-999" not in msg
+    assert "api-key" not in msg

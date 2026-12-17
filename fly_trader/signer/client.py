@@ -21,7 +21,14 @@ class LocalSigner:
         if method not in SERVED:
             raise PolicyError(f"unknown method {method!r}")
         with self.lock:
-            return getattr(self.signer, method)(**params)
+            try:
+                return getattr(self.signer, method)(**params)
+            except PolicyError:
+                raise
+            except TypeError as e:
+                raise PolicyError(f"bad parameters: {e}") from e
+            except Exception as e:
+                raise SignerUnavailable(f"{type(e).__name__}: {e}") from e
 
 
 _client = None

@@ -71,6 +71,7 @@ def clean():
     def wipe():
         with transaction() as conn:
             conn.execute("DELETE FROM positions WHERE mint LIKE 'LIVE_%%'"); conn.execute("DELETE FROM decisions WHERE mint LIKE 'LIVE_%%'")
+            conn.execute("DELETE FROM fills WHERE mint LIKE 'LIVE_%%'")
             conn.execute("DELETE FROM wealth_marks WHERE book = 'live'")
             conn.execute("UPDATE circuit_state SET kill_switch = false, tripped = false, entries_paused = false, fail_count = 0 WHERE id = 1")
     wipe(); yield; wipe()
@@ -559,3 +560,144 @@ def test_emptied_token_accounts_are_closed_mid_minute_and_never_in_front_of_an_o
     assert (idle_before, not_mid, queued) == (None, None, None)
     assert calls == [{"skip": {"LIVE_HELD"}, "signer": "SIGNER", "waits": True, "ends_for_the_order": True}]
     assert w.emptied == set() and told == [1] and not w.busy.locked()
+
+
+def _rebuy_cu(mint, paper_did, pool="PCU", ref_price=2.2e-7, price=2.0e-7, score=0.04, threshold=0.01, hold_s=7200.0, strategy="capitulation"):
+    return {mint: {"score": score, "threshold": threshold, "table": TABLE, "ref_price": ref_price,
+                   "info": {"resq": 1000.0, "pool": pool, "decimals": 6, "price": price, "age_h": 2.0, "mcap": 5000.0, "program_label": "pumpswap"},
+                   "strategy": strategy, "hold_s": hold_s, "take_profit_x": 2.0, "tp_base_x": 2.0,
+                   "paper_entry_id": paper_did, "paper_book": "paper_fly"}}
+
+
+def test_missed_entry_catches_up_on_fresh_rebuy_from_paper_plan(db_conn, clean):
+    """End-to-end: when paper_fly holds a position live never filled, a later paper_trading.plan_minute that scores the
+    coin as a buy emits full rebuy metadata and LiveMirror enters with a fresh live-only decision (catchup_of), fresh
+    hold clock, and without polluting gap()."""
+    import numpy as np
+    from fly_trader.agent import paper_trading
+    from fly_trader.execution.broker_paper import PaperBroker
+
+    w = _Worker(); mirror = _mirror(w); m0 = datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc); m1 = m0 + timedelta(minutes=45)
+    run = str(uuid.uuid4())
+    with transaction() as conn:
+        paper_did = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CU1', %s) RETURNING id", (m0,)).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, hold_s, strategy, status) "
+                     "VALUES ('paper_fly', 'LIVE_CU1', 'PCU1', %s, %s, 1000000, 0.2, 0.0000002, 7200, 'capitulation', 'open')", (m0, paper_did))
+        info = {"pool": "PCU1", "price": 2.2e-7, "resq": 1000.0, "mcap": 5000.0, "decimals": 6, "age_h": 2.0, "program_label": "pumpswap"}
+        ctx = SimpleNamespace(conn=conn, m1=m1, m1_epoch=m1.timestamp(), prices={"LIVE_CU1": 2.2e-7}, resqs={"LIVE_CU1": 1000.0}, fees={},
+                              agg={"LIVE_CU1": 1}, last_resq=lambda m: 1000.0, mcap=lambda m, p: 5000.0, cost_label=lambda m, l=None: l or "pumpswap",
+                              fee=lambda m: None, high=lambda m: 1.0e-6, lag_s=0.0)
+        plan = paper_trading.plan_minute(ctx, book="paper_fly", run_id=run, beat_no=1, broker=PaperBroker("paper_fly"), kind="fly",
+                                         mints=["LIVE_CU1"], infos=[info], scores=np.array([0.04]), threshold=0.01, table=TABLE, horizon_s=7200.0,
+                                         rows=paper_trading.Rows(holds=np.array([7200.0]), strategies=["capitulation"]))
+        assert "LIVE_CU1" in plan["rebuy"] and plan["rebuy"]["LIVE_CU1"]["paper_entry_id"] == paper_did
+        assert plan["entries"] == []
+        out = mirror.minute(ctx, run_id=run, beat_id=plan["beat_id"], line=0.01, table=TABLE, entries=plan["entries"], rebuy=plan["rebuy"])
+        assert out["catchups"] == 1 and out["entered"] == 1 and len(w.submitted) == 1
+        req = w.submitted[0]
+        assert req.mint == "LIVE_CU1" and req.side == "buy" and req.decision_id != paper_did
+        assert req.ref_price == pytest.approx(plan["rebuy"]["LIVE_CU1"]["ref_price"]) and req.hold_s == pytest.approx(7200.0) and req.strategy == "capitulation"
+        dec = conn.execute("SELECT kind, ts, book_targets, reason, detail FROM decisions WHERE id = %s", (req.decision_id,)).fetchone()
+        assert dec["kind"] == "fly_enter" and dec["ts"] == m1 and dec["book_targets"] == ["live"]
+        assert dec["detail"]["book"] == "live" and dec["detail"]["live_only"] is True and dec["detail"]["catchup_of"] == paper_did
+        assert f"paper #{paper_did}" in dec["reason"]
+        # Closing both positions does not pollute gap() since live entered under its own catch-up decision
+        conn.execute("UPDATE positions SET status = 'closed', closed_at = %s, realized_sol = 0.05 WHERE book = 'paper_fly' AND entry_decision_id = %s", (m1 + timedelta(hours=1), paper_did))
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, closed_at, entry_decision_id, qty, cost_sol, entry_price, realized_sol, status) "
+                     "VALUES ('live', 'LIVE_CU1', 'PCU1', %s, %s, %s, 1000000, 0.2, 0.00000022, -0.05, 'closed')", (m1, m1 + timedelta(hours=2), req.decision_id))
+        assert mirror.gap(conn)["trades"] == 0
+
+
+def test_catchup_never_reenters_already_traded_cycle_or_unknown_fill(db_conn, clean):
+    """Catch-up refuses any paper cycle live already traded (directly or via an earlier catch-up, open or closed) and any
+    mint with an unverified unknown live buy fill."""
+    w = _Worker(); mirror = _mirror(w); m0 = datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc); m1 = m0 + timedelta(minutes=30)
+    run = str(uuid.uuid4())
+    with transaction() as conn:
+        beat = conn.execute("INSERT INTO beats (beat_no) VALUES (1) RETURNING id").fetchone()["id"]
+        # A: live filled paper_did directly and took profit / operator-sold while paper still holds it
+        d_a = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CUA', %s) RETURNING id", (m0,)).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, status) "
+                     "VALUES ('paper_fly', 'LIVE_CUA', 'PA', %s, %s, 1000000, 0.2, 2e-7, 'open')", (m0, d_a))
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, closed_at, entry_decision_id, qty, cost_sol, entry_price, realized_sol, status, forced_exit_kind) "
+                     "VALUES ('live', 'LIVE_CUA', 'PA', %s, %s, %s, 1000000, 0.2, 2e-7, 0.1, 'closed', 'operator')", (m0, m0 + timedelta(minutes=10), d_a))
+        # B: live caught up on d_b via d_b_cu and later closed it while paper still holds d_b
+        d_b = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CUB', %s) RETURNING id", (m0,)).fetchone()["id"]
+        d_b_cu = conn.execute("INSERT INTO decisions (kind, mint, ts, detail) VALUES ('fly_enter', 'LIVE_CUB', %s, %s) RETURNING id",
+                              (m0 + timedelta(minutes=5), f'{{"book": "live", "live_only": true, "catchup_of": {d_b}}}')).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, status) "
+                     "VALUES ('paper_fly', 'LIVE_CUB', 'PB', %s, %s, 1000000, 0.2, 2e-7, 'open')", (m0, d_b))
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, closed_at, entry_decision_id, qty, cost_sol, entry_price, realized_sol, status) "
+                     "VALUES ('live', 'LIVE_CUB', 'PB', %s, %s, %s, 1000000, 0.2, 2e-7, 0.02, 'closed')", (m0 + timedelta(minutes=5), m0 + timedelta(minutes=20), d_b_cu))
+        # C: mint has an unverified unknown buy fill on live
+        d_c = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CUC', %s) RETURNING id", (m0,)).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, status) "
+                     "VALUES ('paper_fly', 'LIVE_CUC', 'PC', %s, %s, 1000000, 0.2, 2e-7, 'open')", (m0, d_c))
+        conn.execute("INSERT INTO fills (book, ts, mint, side, token_delta, sol_delta_lamports, verified_by) "
+                     "VALUES ('live', %s, 'LIVE_CUC', 'buy', 0, 0, 'unknown')", (m0,))
+        rebuy = {**_rebuy_cu("LIVE_CUA", d_a), **_rebuy_cu("LIVE_CUB", d_b), **_rebuy_cu("LIVE_CUC", d_c)}
+        out = mirror.minute(_ctx(conn, m1), run_id=run, beat_id=beat, line=0.01, table=TABLE, entries=[], rebuy=rebuy)
+    assert out["catchups"] == 0 and out["entered"] == 0 and w.submitted == []
+
+
+def test_catchup_respects_exhausted_minute_retry_cooldown_and_max_attempts(db_conn, clean, monkeypatch):
+    """Catch-up never fires on the same minute retries are exhausted, supports retryable failures on a catch-up order
+    against paper's open position, and enforces CATCHUP_COOLDOWN_S and MAX_CATCHUP_ATTEMPTS."""
+    from fly_trader.agent import live_mirror
+    monkeypatch.setattr(config, "ENTRY_RETRY_MIN", 2.0)
+    monkeypatch.setattr(live_mirror, "CATCHUP_COOLDOWN_S", 600.0)
+    monkeypatch.setattr(live_mirror, "MAX_CATCHUP_ATTEMPTS", 3)
+    w = _Worker(); mirror = _mirror(w); m0 = datetime(2026, 10, 4, 12, 0, tzinfo=timezone.utc); run = str(uuid.uuid4())
+    with transaction() as conn:
+        paper_did = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CUD', %s) RETURNING id", (m0,)).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, status) "
+                     "VALUES ('paper_fly', 'LIVE_CUD', 'PD', %s, %s, 1000000, 0.2, 2e-7, 'open')", (m0, paper_did))
+        beat = conn.execute("INSERT INTO beats (beat_no) VALUES (1) RETURNING id").fetchone()["id"]
+        rb = _rebuy_cu("LIVE_CUD", paper_did, pool="PD")
+        # Minute 0: original entry submitted, then fails retryably
+        mirror.minute(_ctx(conn, m0), run_id=run, beat_id=beat, line=0.01, table=TABLE, entries=[_entry("LIVE_CUD", paper_did, "PD", 2.1e-7)])
+        w.inflight.clear(); w.results.append(ExecResult(w.submitted[-1], False, error="signer down", retryable=True))
+        # Minute 3: past ENTRY_RETRY_MIN -> retries exhausted; catch-up must NOT fire on this same minute
+        out3 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=3)), run_id=run, beat_id=beat + 1, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out3["retried"] == 0 and out3["catchups"] == 0 and len(w.submitted) == 1
+        # Minute 4: catch-up attempt #1 fires with a fresh decision id
+        out4 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=4)), run_id=run, beat_id=beat + 2, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out4["catchups"] == 1 and len(w.submitted) == 2 and w.submitted[-1].decision_id != paper_did
+        cu1 = w.submitted[-1]
+        # Catch-up attempt #1 hits retryable price ran -> retries at minute 5 (because paper_did is open)
+        w.inflight.clear(); w.results.append(ExecResult(cu1, False, error="price ran: quoted 2.5e-7", retryable=True))
+        out5 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=5)), run_id=run, beat_id=beat + 3, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out5["retried"] == 1 and out5["catchups"] == 0 and w.submitted[-1].decision_id == cu1.decision_id
+        # Retry fails non-retryably -> now inside 10-min cooldown from minute 4
+        w.inflight.clear(); w.results.append(ExecResult(w.submitted[-1], False, error="order_error", retryable=False))
+        out8 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=8)), run_id=run, beat_id=beat + 4, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out8["catchups"] == 0 and len(w.submitted) == 3
+        # Minute 15 (11 min after attempt #1): attempt #2 fires, fails non-retryably
+        out15 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=15)), run_id=run, beat_id=beat + 5, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out15["catchups"] == 1 and len(w.submitted) == 4
+        w.inflight.clear(); w.results.append(ExecResult(w.submitted[-1], False, error="order_error", retryable=False))
+        # Minute 26 (11 min after attempt #2): attempt #3 fires, fails non-retryably
+        out26 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=26)), run_id=run, beat_id=beat + 6, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out26["catchups"] == 1 and len(w.submitted) == 5
+        w.inflight.clear(); w.results.append(ExecResult(w.submitted[-1], False, error="order_error", retryable=False))
+        # Minute 40 (14 min after attempt #3): MAX_CATCHUP_ATTEMPTS=3 reached -> no more catch-ups for paper_did
+        out40 = mirror.minute(_ctx(conn, m0 + timedelta(minutes=40)), run_id=run, beat_id=beat + 7, line=0.01, table=TABLE, entries=[], rebuy=rb)
+        assert out40["catchups"] == 0 and len(w.submitted) == 5
+
+
+def test_catchup_respects_live_crash_cooldown(db_conn, clean, monkeypatch):
+    """If live crashed out of the same token within CRASH_REBUY_COOLDOWN_MIN on an earlier cycle, catch-up waits."""
+    monkeypatch.setattr(config, "CRASH_REBUY_COOLDOWN_MIN", 60.0)
+    w = _Worker(); mirror = _mirror(w); m0 = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc); m1 = m0 + timedelta(minutes=20)
+    run = str(uuid.uuid4())
+    with transaction() as conn:
+        beat = conn.execute("INSERT INTO beats (beat_no) VALUES (1) RETURNING id").fetchone()["id"]
+        d_old = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CUC2', %s) RETURNING id", (m0 - timedelta(minutes=30),)).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, closed_at, entry_decision_id, qty, cost_sol, entry_price, realized_sol, status, forced_exit_kind) "
+                     "VALUES ('live', 'LIVE_CUC2', 'PC2', %s, %s, %s, 1000000, 0.2, 2e-7, -0.05, 'closed', 'crash')",
+                     (m0 - timedelta(minutes=30), m0, d_old))
+        d_new = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', 'LIVE_CUC2', %s) RETURNING id", (m0 + timedelta(minutes=5),)).fetchone()["id"]
+        conn.execute("INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, status) "
+                     "VALUES ('paper_fly', 'LIVE_CUC2', 'PC2', %s, %s, 1000000, 0.2, 2e-7, 'open')", (m0 + timedelta(minutes=5), d_new))
+        out = mirror.minute(_ctx(conn, m1), run_id=run, beat_id=beat, line=0.01, table=TABLE, entries=[], rebuy=_rebuy_cu("LIVE_CUC2", d_new, pool="PC2"))
+    assert out["catchups"] == 0 and w.submitted == []

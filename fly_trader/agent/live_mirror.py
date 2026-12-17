@@ -41,11 +41,13 @@ from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..execution import ledger
 from . import live_first, rails, sizing
-from .paper_trading import at_take_profit
+from .paper_trading import at_take_profit, cooling
 
 DEAD_BAG_S, OVERDUE_S, SWEEP_S = 3 * 3600.0, 600.0, 3600.0
 GAP_TRADES, GAP_MAX = 50, 0.02
 MARK_WAIT_S = 2.0             # how long the wealth mark waits for the wallet and the books to agree (no order between its fill and its booking)
+MAX_CATCHUP_ATTEMPTS = 3      # cap missed-entry catch-ups per paper position (avoids hammering an unbuyable coin)
+CATCHUP_COOLDOWN_S = 600.0    # minimum gap between catch-up attempts for the same paper position (10 min)
 HELD = "an order of this token is queued or in flight"
 ADD_WHY = {"held": HELD, "add: no such position": "the wallet holds no position of this add's entry",
            "v4 paper only": "a plain v4 coin: the wallet waits for the operator (RH_V4_WALLET)"}
@@ -213,10 +215,67 @@ class LiveMirrorBase:
         """Why a failed entry is not tried again (None: it may be)."""
         if (ctx.m1 - f["ts"]).total_seconds() > config.ENTRY_RETRY_MIN * 60.0:
             return f"not filled within {config.ENTRY_RETRY_MIN:g} min of its decision"
+        paper_did = f["e"].get("catchup_of") or did
         if not conn.execute("SELECT 1 FROM positions WHERE book = ANY(%s) AND entry_decision_id = %s AND status = 'open'",
-                            ([self.mirror_book, self.market.selector_book], did)).fetchone():
+                            ([self.mirror_book, self.market.selector_book], paper_did)).fetchone():
             return "its paper position is closed"
         return None
+
+    def _enter_kind(self) -> str:
+        return "fly_enter" if self.market.chain == "sol" else f"fly_{self.market.chain}_enter"
+
+    def _catchup_decision(self, conn, m1, run_id, beat_id, e: dict, size: float, why: str) -> int:
+        """Live-only entry decision for a missed-entry catch-up: fresh clock, fresh take-profit line, tagged ``catchup_of``
+        the paper position's entry decision so ``gap()`` never compares a late fill against paper's earlier entry."""
+        info = e["info"]; strat = e.get("strategy"); sc = float(e["score"]); thr = float(e["threshold"]); paper_did = int(e["catchup_of"])
+        reason = f"catch-up entry (paper #{paper_did}): {strat + ': ' if strat else ''}score {sc:.3f} ≥ {thr:.3f}; {why}"
+        detail = {"book": self.book, "live_only": True, "catchup_of": paper_did, "score": sc, "threshold": thr, "size_sol": float(size),
+                  "sizing": why, "resq": info.get("resq"), "age_h": info.get("age_h"), "price": info.get("price"), "strategy": strat,
+                  "hold_s": e.get("hold_s"), "take_profit_x": e.get("take_profit_x"), "tp_base_x": e.get("tp_base_x"),
+                  **{k: e[k] for k in ("correctness", "size_margin", "stake_x") if k in e}}
+        return int(conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) "
+                                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,%s,%s,%s) RETURNING id",
+                                (beat_id, run_id, m1, e["mint"], info.get("pool"), self._enter_kind(), sc, float(size), reason, [self.book],
+                                 json.dumps(detail, default=str))).fetchone()["id"])
+
+    def _eligible_catchups(self, conn, m1: datetime, candidates: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+        """Filter ``rebuy`` candidates down to paper positions the wallet has never traded (open or closed, directly or via a
+        prior catch-up), whose paper position is still open, with no unverified unknown buy fill, outside live take-profit /
+        crash cooldowns, and within the per-position catch-up attempt cap and cooldown."""
+        if not candidates:
+            return []
+        paper_dids = list({int(v["paper_entry_id"]) for _, v in candidates})
+        mints = list({m for m, _ in candidates})
+        open_paper = {int(r["entry_decision_id"]) for r in conn.execute(
+            "SELECT entry_decision_id FROM positions WHERE book = ANY(%s) AND status = 'open' AND entry_decision_id = ANY(%s)",
+            ([self.mirror_book, self.market.selector_book], paper_dids)).fetchall()}
+        if not open_paper:
+            return []
+        traded = {int(r["paper_did"]) for r in conn.execute(
+            """SELECT DISTINCT COALESCE((d.detail->>'catchup_of')::bigint, p.entry_decision_id) AS paper_did
+               FROM positions p LEFT JOIN decisions d ON d.id = p.entry_decision_id
+               WHERE p.book = %s AND (p.entry_decision_id = ANY(%s) OR (d.detail->>'catchup_of')::bigint = ANY(%s))""",
+            (self.book, paper_dids, paper_dids)).fetchall()}
+        prior = {int(r["paper_did"]): (int(r["n"]), r["last_ts"]) for r in conn.execute(
+            """SELECT (detail->>'catchup_of')::bigint AS paper_did, count(*) AS n, max(ts) AS last_ts
+               FROM decisions WHERE mint = ANY(%s) AND kind = %s AND detail->>'book' = %s AND (detail->>'catchup_of')::bigint = ANY(%s)
+               GROUP BY 1""",
+            (mints, self._enter_kind(), self.book, paper_dids)).fetchall()}
+        unknown = {self._key(r["mint"]) for r in conn.execute(
+            "SELECT DISTINCT mint FROM fills WHERE book = %s AND side = 'buy' AND verified_by = 'unknown' AND mint = ANY(%s) AND ts > %s - interval '1 day'",
+            (self.book, mints, m1)).fetchall()}
+        tp_cool, crash_cool = cooling(conn, self.book, self.market, m1, self.H or 0.0)
+        cooled = {self._key(x) for x in tp_cool | crash_cool}
+        out = []
+        for m, v in candidates:
+            pid = int(v["paper_entry_id"]); mk = self._key(m)
+            if pid not in open_paper or pid in traded or mk in unknown or mk in cooled:
+                continue
+            prev = prior.get(pid)
+            if prev is not None and (prev[0] >= MAX_CATCHUP_ATTEMPTS or (m1 - prev[1]).total_seconds() < CATCHUP_COOLDOWN_S):
+                continue
+            out.append((m, v))
+        return out
 
     def _held(self, p: dict, m1: datetime) -> tuple[float, float]:
         """(seconds held, its hold): from its entry decision's minute (paper's clock), not from its fill (10–20 s later on
@@ -326,10 +385,19 @@ class LiveMirrorBase:
         held_mints = {self._key(p["mint"]) for p in opens if self._key(p["mint"]) not in selling} | (inflight - selling)
         c = rails.load_circuit(conn, self.market.circuit_id)
         blocked = "kill switch" if c.kill_switch else "circuit tripped" if rails.breaker_blocks(c) else "paused" if c.entries_paused else None
-        n_enter = n_retry = n_add = 0; skipped = []
-        if self.failed or entries:
+        n_enter = n_retry = n_add = n_catchup = 0; skipped = []
+        retry_mints = {self._key(f["e"]["mint"]) for f in self.failed.values()}
+        entry_mints = {self._key(e["mint"]) for e in entries}
+        stale = ctx.lag_s > config.ENTRY_MAX_LAG_S
+        catchups = [] if (blocked or stale or not rebuy) else [
+            (m, v) for m, v in rebuy.items()
+            if "ref_price" in v and v.get("info") is not None and v.get("paper_entry_id") is not None
+            and self._key(m) not in held_mints and self._key(m) not in retry_mints and self._key(m) not in entry_mints
+        ]
+        if catchups:
+            catchups = self._eligible_catchups(conn, m1, catchups)
+        if self.failed or entries or catchups:
             bankroll, cash = self._funds(conn, ctx, opens, m1)
-            stale = ctx.lag_s > config.ENTRY_MAX_LAG_S
             for did, f in list(self.failed.items()):     # failed entries first (older decisions), each against every rail again
                 e = f["e"]; mint = self._key(e["mint"]); over = self._retry_over(conn, ctx, did, f)
                 if over:
@@ -380,10 +448,38 @@ class LiveMirrorBase:
                     self._targeted(conn, e)
                 else:
                     skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size)
+            for m, v in catchups:                        # missed-entry catch-up: fresh buy on a paper position the wallet never filled
+                mint = self._key(m)
+                if mint in held_mints:
+                    continue
+                info = v["info"]; paper_did = int(v["paper_entry_id"]); hold_s = v.get("hold_s")
+                if hold_s is None and self.H is not None:
+                    hold_s = self.H
+                e = {"mint": m, "score": float(v["score"]), "threshold": float(v.get("threshold", line)), "table": v.get("table"),
+                     "info": info, "ref_price": v["ref_price"], "hold_s": hold_s, "strategy": v.get("strategy"),
+                     "take_profit_x": v.get("take_profit_x"), "tp_base_x": v.get("tp_base_x"),
+                     "catchup_of": paper_did, "live_only": True,
+                     **{k: v[k] for k in ("size_margin", "correctness", "stake_x") if k in v}}
+                if self._v4_refused(e):
+                    continue
+                route = self._route(conn, e)
+                if self._base_stale(conn, route):
+                    continue
+                size, why = self._size(e, line, table, bankroll, cash, ctx.resqs.get(m) or info["resq"], **self._stake(e))
+                if size <= 0:
+                    continue
+                did_cu = self._catchup_decision(conn, m1, run_id, beat_id, e, size, why)
+                e["decision_id"] = did_cu
+                if self._buy(e, size, route):
+                    n_enter += 1; n_catchup += 1; cash -= size; held_mints.add(mint)
+                    self.sent[did_cu] = {"e": e, "ts": m1, "tries": 1}
+                else:
+                    conn.execute("UPDATE decisions SET kind = 'blocked', rail = 'held', reason = %s WHERE id = %s", (HELD, did_cu))
+                    skipped.append((mint, "held"))
         self.due_mark = self.mark_ctx = (ctx, beat_id)
-        return {"stage": "trading live", self.WALLET: getattr(self, self.WALLET), "entered": n_enter, "retried": n_retry, "added": n_add, "exited": ex["exited"],
-                "liquidated": ex["liquidated"], "in_flight": len(inflight), "blocked": blocked, "skipped": skipped[:10], "failed_orders": sum(1 for r in drained if not r.ok),
-                "awaiting_retry": len(self.failed)}
+        return {"stage": "trading live", self.WALLET: getattr(self, self.WALLET), "entered": n_enter, "retried": n_retry, "added": n_add, "catchups": n_catchup,
+                "exited": ex["exited"], "liquidated": ex["liquidated"], "in_flight": len(inflight), "blocked": blocked, "skipped": skipped[:10],
+                "failed_orders": sum(1 for r in drained if not r.ok), "awaiting_retry": len(self.failed)}
 
     def after(self, conn, ctx, *, run_id: str, beat_id: int) -> dict:
         """The minute's bookkeeping, once every chain's live orders are out: dead-bags written off, the gap monitor."""

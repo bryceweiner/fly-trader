@@ -22,7 +22,8 @@ class Rpc:
 
     def call(self, method: str, params: list):
         r = self.http.post(self.url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise RpcError(f"{method}: HTTP {r.status_code}: {r.reason_phrase}")
         d = r.json()
         if d.get("error"):
             raise RpcError(f"{method}: {d['error']}")

@@ -7,6 +7,7 @@ from datetime import datetime
 
 from ... import markets
 from ...db.queries import q
+from ...logging_setup import scrub
 from ..hub import topic
 from ..state import KALSHI_BOOKS, kalshi_enabled, labels
 
@@ -66,7 +67,8 @@ def memecoin_items(fly_books: list[str], live_books: list[str]) -> list[dict]:
             detail = f"cost {_num(size, 4)} {m.unit}" + (f" — {r['reason']}" if r["reason"] else "")
         else:
             why = RAIL_TEXT.get(r["rail"] or "", r["rail"] or "")
-            detail = why + (f": {r['reason']}" if r["reason"] and "pick not taken" not in r["reason"] else "")
+            reason = scrub(r["reason"]) if r["reason"] else ""
+            detail = why + (f": {reason}" if reason and "pick not taken" not in reason else "")
             if r["m_hat"] is not None:
                 detail += f" (score {float(r['m_hat']):.3f})"
         who = "Live" if live else "Fly"
