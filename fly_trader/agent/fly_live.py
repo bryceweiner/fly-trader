@@ -67,6 +67,10 @@ log = logging.getLogger(__name__)
 BOOK, MIRROR = SOL.live_book, SOL.fly_book
 CLOSE_S = 3600.0              # every hour (and once after a start) the wallet's empty token accounts are looked for, not only after a sale
 CLOSE_GUARD_S = 5.0           # no wait on a token-account close comes this close to the next minute boundary
+RECONCILE_S = 600.0           # every 10 min, mid-minute and non-blocking, compare on-chain wallet vs live ledger
+RECONCILE_SOL_TOL = 0.001     # SOL gap between wallet and latest wealth_mark that triggers a visible reconcile warning
+RECONCILE_KEY = "sol_reconcile"
+INFRA_SELL_STATUSES = frozenset({"sign_refused", "sign_error", "unsent"})
 
 
 class LiveMirror(LiveMirrorBase):
@@ -83,6 +87,11 @@ class LiveMirror(LiveMirrorBase):
             worker = ExecutionWorker(broker)
         self.broker, self.worker = broker, worker
         self.last_close = 0.0
+        self.last_reconcile = 0.0
+        self.last_reconciled: dict | None = None
+        self._reconcile_sig: tuple | None = None
+        self._reconcile_warn_at = 0.0
+        self._infra_warn_at: dict[int, float] = {}
         self.closer: threading.Thread | None = None   # the token-account close running (``close_accounts``)
         self.stopping = False
         super().__init__(horizon_s)
@@ -139,6 +148,88 @@ class LiveMirror(LiveMirrorBase):
     def _dead_bag_detail(self, p: dict) -> dict:
         return {"position": int(p["id"]), "cost_sol": float(p["cost_sol"])}
 
+    def _is_unsellable(self, conn, p: dict) -> bool:
+        """Do not write off a healthy position as -100% ``dead_bag`` when its sells only failed due to signer/RPC outages."""
+        rows = conn.execute(
+            "SELECT status, count(*) AS n FROM orders WHERE book = %s AND side = 'sell' AND input_mint = %s AND ts >= %s GROUP BY status",
+            (BOOK, p["mint"], p["opened_at"]),
+        ).fetchall()
+        statuses = {str(r["status"]) for r in rows if r["status"]}
+        if statuses and statuses <= INFRA_SELL_STATUSES:
+            pid = int(p["id"]); now = time.time()
+            if now - self._infra_warn_at.get(pid, 0.0) >= 3600.0:
+                self._infra_warn_at[pid] = now
+                record_event("warning", self.SOURCE,
+                             f"keeping position #{pid} ({p['mint'][:10]}) open past dead-bag cutoff: sells only failed with {sorted(statuses)}",
+                             {"position": pid, "mint": p["mint"], "statuses": sorted(statuses)})
+            return False
+        return True
+
+    def reconcile(self, conn, snap=None, now: datetime | None = None) -> dict:
+        """Read-only comparison of the live Solana wallet against ``positions`` and ``wealth_marks``. Never mutates
+        positions automatically (a stale RPC read must not corrupt the ledger); writes ``ui_settings['sol_reconcile']``
+        and raises a warning event whenever holdings or SOL drift beyond tolerance."""
+        now = now or datetime.now(timezone.utc)
+        snap = snap or snapshot_balances(self.broker.rpc, self.broker.pubkey)
+        opens = ledger.open_positions(conn, BOOK)
+        open_mints = {p["mint"] for p in opens}
+        missing = []
+        for p in opens:
+            have = snap.token(p["mint"]); want = int(p["qty"])
+            if have < max(1, want * 995 // 1000):
+                missing.append({"position": int(p["id"]), "mint": p["mint"], "db_qty": want, "onchain_qty": have})
+        recent_dead = conn.execute(
+            "SELECT id, mint, qty FROM positions WHERE book = %s AND forced_exit_kind = 'dead_bag' AND closed_at > %s ORDER BY id",
+            (BOOK, now - timedelta(days=30)),
+        ).fetchall()
+        dead_held = [{"position": int(r["id"]), "mint": r["mint"], "onchain_qty": snap.token(r["mint"])}
+                     for r in recent_dead
+                     if r["mint"] not in open_mints and snap.token(r["mint"]) > max(1, int(r["qty"] or 0) // 200)]
+        dead_mints = {r["mint"] for r in recent_dead}
+        recent_closed = conn.execute(
+            """SELECT DISTINCT ON (mint) mint, qty FROM positions
+               WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'dead_bag' AND closed_at > %s
+               ORDER BY mint, closed_at DESC NULLS LAST, id DESC""",
+            (BOOK, now - timedelta(days=30)),
+        ).fetchall()
+        # Match worker.py's 0.5% close-dust threshold so tiny airdrop/rebate/rounding remainders never trigger false drift alerts.
+        stray = [{"mint": r["mint"], "onchain_qty": snap.token(r["mint"])}
+                 for r in recent_closed
+                 if r["mint"] not in open_mints and r["mint"] not in dead_mints
+                 and snap.token(r["mint"]) > max(1, int(r["qty"] or 0) // 200)]
+        wm = conn.execute("SELECT ts, sol_free FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (BOOK,)).fetchone()
+        wallet_sol = snap.lamports / config.LAMPORTS_PER_SOL
+        last_mark_sol = float(wm["sol_free"]) if wm and wm["sol_free"] is not None else None
+        sol_gap = (wallet_sol - last_mark_sol) if last_mark_sol is not None else 0.0
+        sol_drift = last_mark_sol is not None and abs(sol_gap) > RECONCILE_SOL_TOL
+        ok = not missing and not dead_held and not stray and not sol_drift
+        report = {
+            "ok": ok,
+            "ts": now.isoformat(),
+            "wallet_sol": wallet_sol,
+            "last_mark_sol": last_mark_sol,
+            "last_mark_ts": wm["ts"].isoformat() if wm and wm["ts"] is not None else None,
+            "sol_gap": sol_gap,
+            "missing_mints": missing,
+            "dead_bag_held": dead_held,
+            "stray_mints": stray,
+        }
+        conn.execute(
+            "INSERT INTO ui_settings (key, value, updated_at) VALUES (%s, %s::jsonb, now()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            (RECONCILE_KEY, json.dumps(report)),
+        )
+        sig = (ok, tuple(m["mint"] for m in missing), tuple(d["mint"] for d in dead_held), tuple(s["mint"] for s in stray), sol_drift)
+        tnow = time.time()
+        if not ok and (sig != self._reconcile_sig or tnow - self._reconcile_warn_at >= 3600.0):
+            self._reconcile_warn_at = tnow
+            record_event("warning", self.SOURCE,
+                         f"wallet reconcile drift: sol_gap={sol_gap:+.6f} SOL, missing={len(missing)}, dead_bag_held={len(dead_held)}, stray={len(stray)}",
+                         report)
+        self._reconcile_sig = sig
+        self.last_reconciled = report
+        return report
+
     def minute(self, ctx, *, run_id: str, beat_id: int, entries: list, line: float, table: list | None, rebuy: dict | None = None) -> dict:
         """The minute's entries, sent the moment the fly has decided (agent/live_mirror.LiveMirrorBase._minute); ``line`` and
         ``table`` size an entry that carries no line or table of its own."""
@@ -174,6 +265,17 @@ class LiveMirror(LiveMirrorBase):
             self.last_close = now; self.worker.emptied.clear()
             self.closer = threading.Thread(target=self.close_accounts, args=(now,), name="runner-close", daemon=True)
             self.closer.start()
+        elif now - self.last_reconcile >= RECONCILE_S and live_first.mid_minute(now) and not self.worker.pending() \
+                and self.worker.busy.acquire(blocking=False):
+            try:
+                self.last_reconcile = now
+                snap = snapshot_balances(self.broker.rpc, self.broker.pubkey)
+                with transaction() as conn:
+                    self.reconcile(conn, snap=snap)
+            except Exception as e:
+                log.warning("live sol reconcile failed: %s: %s", type(e).__name__, e)
+            finally:
+                self.worker.busy.release()
 
     def close_accounts(self, now: float | None = None) -> dict | None:
         """Close the wallet's empty token accounts, their rent back to it and booked (execution/broker_live.close_empty_atas:

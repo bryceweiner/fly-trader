@@ -289,17 +289,18 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
         (bool(ho) and fly.get("stage") == "trading") or selector_live or (not sel and fly.get("stage") == "trading")
     ))     # actively placing live entries
     # A funded live wallet stays visible on Overview & Trades even while neither book is placing new live entries
-    # (e.g. waiting for a model/replay or paused), so real wallet balances and open live positions (Sell Now)
-    # are never hidden behind a paper book.
-    live_open = int((q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (m.live_book,)) or {}).get("n") or 0) if (seat and runner and signing) else 0
-    live_wallet = bool(live_money or (seat and runner and signing and (
+    # or signing is temporarily disabled (e.g. waiting for a model/replay, paused, or LIVE_ENABLED=0 during an RPC fix),
+    # so real wallet balances and open live positions are never hidden behind a paper book.
+    live_open = int((q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (m.live_book,)) or {}).get("n") or 0) if (seat and runner) else 0
+    live_wallet = bool(live_money or (seat and runner and (
         live_open > 0 or q1("SELECT 1 FROM wealth_marks WHERE book = %s LIMIT 1", (m.live_book,))
     )))
+    reconcile, _ = setting("sol_reconcile") if m.chain == "sol" else ({}, None)
     # the book whose money the pages show: the wallet's while live money trades or the wallet is funded, else the paper
     # book that holds the seat -- the fly's after its handover (the selector book stops then).
     money_book = m.live_book if live_wallet else (m.fly_book if ho else m.selector_book)
     return {"market": m, "workers": ws, "runner": runner, "trading": trading, "trading_why": why, "live_money": live_money, "selector_live": selector_live,
-            "selector_warming": selector_warming, "live_wallet": live_wallet, "live_open": live_open, "money_book": money_book,
+            "selector_warming": selector_warming, "live_wallet": live_wallet, "live_open": live_open, "money_book": money_book, "signing": signing, "reconcile": reconcile or None,
             "fly": fly, "fly_at": fly_at, "handover": ho or None, "replay": rp or None,
             "model": loaded_model(m) if runner else None, "latest": latest_snapshot("selector", chain=m.chain), "deployable": latest_snapshot("selector", deployable=True, chain=m.chain),
             "training": training, "train_status": tr, "train_at": tr_at,
@@ -375,7 +376,11 @@ def memecoin_widgets() -> list[dict]:
         out.append(widget("money", "Money", "Live", "red", "payments", via, "Trades spend real SOL from the bot wallet."))
     elif s.get("live_wallet"):
         n_open = int(s.get("live_open") or 0)
-        if s.get("selector_warming"):
+        if not s.get("signing", True):
+            sub = f"{n_open} open · signing disabled" if n_open > 0 else "wallet funded · signing disabled"
+            out.append(widget("money", "Money", "Live · read-only", "orange", "payments", sub,
+                              "Live signing is disabled (LIVE_ENABLED=0); the funded wallet and any open live positions remain visible here."))
+        elif s.get("selector_warming"):
             out.append(widget("money", "Money", "Live · warming up", "orange", "payments",
                               f"selector #{s['model']['id']} warming up" if s.get("model") else "warming up on 24h history",
                               "The selector is loading the last 24 hours of market minutes; live exits already run on time and live entries begin once warm-up finishes."))
@@ -422,6 +427,22 @@ def memecoin_widgets() -> list[dict]:
     out.append(widget("training", "Training", "Running" if s["training"] else "Idle", "blue" if s["training"] else "gray", "model_training",
                       str(tr.get("stage") or "") if s["training"] else "not training", None))
     out.append(widget("feed", "Market feed", "Live" if s["feed_ok"] else "Stale", "green" if s["feed_ok"] else "red", "sensors", _feed_sub(s["feed_age"]), _feed_help(s["feed_age"])))
+    rec = s.get("reconcile")
+    if isinstance(rec, dict) and rec.get("ok") is False:
+        parts = []
+        sol_gap = float(rec.get("sol_gap") or 0.0)
+        if abs(sol_gap) > 0.001:
+            parts.append(f"SOL {sol_gap:+.4f}")
+        if rec.get("missing_mints"):
+            parts.append(f"{len(rec['missing_mints'])} missing")
+        if rec.get("dead_bag_held"):
+            parts.append(f"{len(rec['dead_bag_held'])} dead-bag")
+        if rec.get("stray_mints"):
+            parts.append(f"{len(rec['stray_mints'])} stray")
+        if parts:
+            out.append(widget("reconcile", "Wallet check", "Drift detected", "red", "warning",
+                              " · ".join(parts),
+                              "On-chain wallet balances disagree with the live database ledger; inspect events and sol_reconcile."))
     return out
 
 
@@ -439,7 +460,11 @@ def _evm_widgets(market: markets.MarketSpec) -> list[dict]:
                           f"Trades spend real {market.unit} from the {market.name} bot wallet."))
     elif s.get("live_wallet"):
         n_open = int(s.get("live_open") or 0)
-        if s.get("selector_warming"):
+        if not s.get("signing", True):
+            sub = f"{n_open} open · signing disabled" if n_open > 0 else "wallet funded · signing disabled"
+            out.append(widget("money", "Money", "Live · read-only", "orange", "payments", sub,
+                              "Live signing is disabled (LIVE_ENABLED=0); the funded wallet and any open live positions remain visible here."))
+        elif s.get("selector_warming"):
             out.append(widget("money", "Money", "Live · warming up", "orange", "payments",
                               f"selector #{s['model']['id']} warming up" if s.get("model") else "warming up on 24h history",
                               f"The {market.name} selector is loading the last 24 hours of market minutes; live exits already run on time and live entries begin once warm-up finishes."))

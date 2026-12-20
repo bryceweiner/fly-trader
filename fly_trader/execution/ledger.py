@@ -162,6 +162,30 @@ def credit(conn, position_id: int, sol: float) -> None:
     conn.execute("UPDATE positions SET realized_sol = COALESCE(realized_sol, 0) + %s WHERE id = %s", (sol, position_id))
 
 
+def record_dead_bag_sweep(conn, *, position_id: int, exit_price: float, proceeds_sol: float, fees_sol: float = 0.0,
+                          full: bool = True, ts: datetime | None = None) -> None:
+    """Book a dead-bag sweep's proceeds onto ``position_id``. When ``full`` is True (sold the held balance), finalize
+    ``exit_price``, ``closed_at`` and ``forced_exit_kind='dead_bag_sweep'`` so it no longer reports as an unsold -100%
+    write-off while keeping ``realized_sol`` exact (``fees_sol`` is informational; Solana balance deltas include fees)."""
+    ts = ts or datetime.now(timezone.utc)
+    if full:
+        conn.execute(
+            """UPDATE positions SET realized_sol = COALESCE(realized_sol, 0) + %s, fees_sol = fees_sol + %s,
+                 exit_price = CASE WHEN %s > 0 THEN %s ELSE exit_price END,
+                 closed_at = %s, forced_exit_kind = 'dead_bag_sweep',
+                 last_mark_price = CASE WHEN %s > 0 THEN %s ELSE last_mark_price END, last_mark_ts = %s
+               WHERE id = %s""",
+            (proceeds_sol, fees_sol, exit_price, exit_price, ts, exit_price, exit_price, ts, position_id),
+        )
+    else:
+        conn.execute(
+            """UPDATE positions SET realized_sol = COALESCE(realized_sol, 0) + %s, fees_sol = fees_sol + %s,
+                 last_mark_price = CASE WHEN %s > 0 THEN %s ELSE last_mark_price END, last_mark_ts = %s
+               WHERE id = %s""",
+            (proceeds_sol, fees_sol, exit_price, exit_price, ts, position_id),
+        )
+
+
 def last_dead_bag(conn, book: str, mint: str) -> int | None:
     """The most recent position of ``mint`` written off as a dead-bag in ``book`` (its later sweeps' proceeds are its)."""
     r = conn.execute("SELECT id FROM positions WHERE book = %s AND mint = %s AND forced_exit_kind = 'dead_bag' ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 1",

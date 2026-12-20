@@ -75,6 +75,19 @@ def tx_deltas(tx: dict, owner: str, mint: str) -> tuple[int, int] | None:
         return None
 
 
+def tx_mint_deposit(tx: dict, owner: str, mint: str) -> int | None:
+    """Lamports the transaction moved into ``owner``'s token account(s) of ``mint`` (< 0: closed and returned to wallet):
+    the ATA rent deposit, read directly from the confirmed transaction so a stale balance snapshot never folds rent into
+    cost or fees. None if unreadable."""
+    try:
+        meta = tx["meta"]; pre, post = meta["preBalances"], meta["postBalances"]
+        idx = {int(r["accountIndex"]) for r in (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or [])
+               if r.get("owner") == owner and r.get("mint") == mint}
+        return sum(int(post[i]) - int(pre[i]) for i in idx)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
 def tx_hop_deposits(tx: dict, owner: str, mint: str) -> dict[str, int] | None:
     """{mint: lamports} the transaction moved into ``owner``'s token accounts of mints other than ``mint`` and wrapped SOL
     (< 0: out of them): the rent of the accounts a multi-hop route opens for its intermediate tokens, left empty for the

@@ -118,6 +118,7 @@ def summary(params: dict) -> dict:
             "n_open": int(w.get("n_open") or 0), "drawdown": w.get("drawdown"), "capital": cap, "closed": int(c.get("n") or 0), "pnl": pnl,
             "wins": int(c.get("wins") or 0), "spark": spark, "pnl_spark": pnl_spark, "dd_spark": dd_spark, "live": live, "book": BOOK,
             "label": "Live wealth" if live else "Paper wealth",
+            "reconcile": s.get("reconcile"),
             "wealth_help": (f"The bot wallet: {u} plus open positions net of exit costs; started at {cap:g} {u}." if live
                             else f"Started at {cap:g} {u}; open positions valued net of exit costs.")}
 

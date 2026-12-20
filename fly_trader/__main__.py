@@ -123,6 +123,16 @@ def _cmd_relay_check(args):
     print(json.dumps(relay_feed.check(args.seconds), indent=1))
 
 
+def _cmd_rpc_coherency_check(args):
+    from . import config
+    from .chain import rpc_check
+    wallet = args.wallet or rpc_check.default_wallet()
+    target = args.rpc_url or (config.solana_http_url() if hasattr(config, "solana_http_url") else config.helius_http_url())
+    out = rpc_check.check_coherency(target, wallet, ref_url=args.ref_url, max_slot_lag=args.max_slot_lag)
+    print(json.dumps(out, indent=1))
+    return 0 if out["ok"] else 1
+
+
 def _cmd_build_corpus_features(args):
     from .train import corpus_features
     corpus_features.main()
@@ -493,6 +503,12 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--chain", default="sol,rh"); rp.add_argument("--reason", default="live funds arrived"); rp.set_defaults(fn=_cmd_reset_paper)
     rt = sub.add_parser("reset-training"); rt.add_argument("--no-archive", action="store_true"); rt.set_defaults(fn=_cmd_reset_training)
     sub.add_parser("verify-fills").set_defaults(fn=_cmd_verify_fills)
+    rc = sub.add_parser("rpc-coherency-check", help="read-only check of candidate RPC getBalance/getTokenAccounts/simulateTransaction vs mainnet")
+    rc.add_argument("--rpc-url", default=None, help="candidate RPC URL (default: configured Solana RPC)")
+    rc.add_argument("--ref-url", default="https://api.mainnet-beta.solana.com", help="reference mainnet RPC URL")
+    rc.add_argument("--wallet", default=None, help="wallet pubkey (default: bot wallet)")
+    rc.add_argument("--max-slot-lag", type=int, default=150)
+    rc.set_defaults(fn=_cmd_rpc_coherency_check)
     sub.add_parser("close-empty-atas").set_defaults(fn=_cmd_close_atas)
     ar = sub.add_parser("apply-release", help="install a verified release's models (the bootstrap calls this)")
     ar.add_argument("dir"); ar.add_argument("--bootstrap", action="store_true"); ar.set_defaults(fn=_cmd_apply_release)

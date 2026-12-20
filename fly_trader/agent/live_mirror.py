@@ -187,6 +187,10 @@ class LiveMirrorBase:
     def _dead_bag_detail(self, p: dict) -> dict:
         return {"position": int(p["id"])}
 
+    def _is_unsellable(self, conn, p: dict) -> bool:
+        """Whether a position overdue by ``DEAD_BAG_S`` is genuinely unsellable (vs blocked by signer/RPC outages)."""
+        return True
+
     # ---- shared
     def _decision(self, conn, m1, run_id, beat_id, p, reason: str, forced: bool) -> int:
         return int(conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, size_sol, forced, reason, detail) VALUES (%s,%s,%s,%s,%s,'fly_exit',%s,%s,%s,%s) RETURNING id",
@@ -486,7 +490,7 @@ class LiveMirrorBase:
         n_dead = 0; inflight = self.orders.pending()
         for p in ledger.open_positions(conn, self.book):
             held, H = self._held(p, ctx.m1)
-            if held < H + DEAD_BAG_S or self._key(p["mint"]) in inflight:
+            if held < H + DEAD_BAG_S or self._key(p["mint"]) in inflight or not self._is_unsellable(conn, p):
                 continue
             did = self._decision(conn, ctx.m1, run_id, beat_id, p, f"dead-bag: unsold {held / 3600:.1f} h after entry", True)
             ledger.close_position(conn, position_id=int(p["id"]), exit_price=0.0, proceeds_sol=0.0, fees_sol=0.0, decision_id=did, forced_kind="dead_bag", ts=ctx.m1)

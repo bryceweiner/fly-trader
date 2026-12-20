@@ -230,12 +230,13 @@ class ExecutionWorker:
                     with self.lock:
                         self.emptied.update(m for m, v in fr.hops.items() if v > 0)
                 ts = datetime.now(timezone.utc)
+                fee_sol = max(int(fr.fee_lamports or 0), 0) / config.LAMPORTS_PER_SOL
                 if req.side == "buy":
                     cost = -fr.lamports_delta / config.LAMPORTS_PER_SOL
                     price = fr.price_sol or (cost / max(fr.token_delta / (10 ** req.decimals), 1e-12))
                     pid = ledger.open_position(conn, book="live", mint=req.mint, pool=req.pool, qty_raw=fr.token_delta,
                                                cost_sol=cost, entry_price=price, decision_id=req.decision_id,
-                                               fees_sol=0.0, ts=ts, hold_s=None if req.add else req.hold_s, strategy=req.strategy,
+                                               fees_sol=fee_sol, ts=ts, hold_s=None if req.add else req.hold_s, strategy=req.strategy,
                                                deposit_sol=max(fr.deposit_lamports, 0) / config.LAMPORTS_PER_SOL,
                                                add_hold_s=req.hold_s if req.add else None)
                     rails.record_notional(conn, cost, "entry")
@@ -248,7 +249,9 @@ class ExecutionWorker:
                     if req.forced_kind == "dead_bag_sweep":    # a written-off position's tokens: what they fetch is that position's
                         pid = ledger.last_dead_bag(conn, "live", req.mint)
                         if pid is not None:
-                            ledger.credit(conn, pid, proceeds)
+                            row = conn.execute("SELECT qty FROM positions WHERE id = %s", (pid,)).fetchone()
+                            full = row is not None and abs(fr.token_delta) >= max(1, int(row["qty"] or 0) * 995 // 1000)
+                            ledger.record_dead_bag_sweep(conn, position_id=pid, exit_price=price, proceeds_sol=proceeds, fees_sol=fee_sol, full=full, ts=ts)
                         return ExecResult(req, True, fr.fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price,
                                           position_id=pid, realized_sol=proceeds if pid is not None else None, closed=pid is not None)
                     pos = conn.execute("SELECT * FROM positions WHERE id=%s FOR UPDATE", (req.position_id,)).fetchone()
@@ -260,10 +263,10 @@ class ExecutionWorker:
                     elif remaining > max(1, int(pos["qty"]) // 200):  # partial fill: keep the remainder open
                         realized = ledger.realize_partial(conn, position_id=req.position_id, qty_raw=-fr.token_delta,
                                                           cost_part=float(pos["cost_sol"]) * (1 - remaining / max(int(pos["qty"]), 1)),
-                                                          proceeds_sol=proceeds, fees_sol=0.0, price=price, ts=ts)
+                                                          proceeds_sol=proceeds, fees_sol=fee_sol, price=price, ts=ts)
                     else:
                         realized = ledger.close_position(conn, position_id=req.position_id, exit_price=price, proceeds_sol=proceeds,
-                                                         fees_sol=0.0, decision_id=req.decision_id, forced_kind=req.forced_kind, ts=ts)
+                                                         fees_sol=fee_sol, decision_id=req.decision_id, forced_kind=req.forced_kind, ts=ts)
                         closed = realized is not None
                     return ExecResult(req, True, fr.fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price,
                                       position_id=req.position_id, realized_sol=realized, closed=closed)

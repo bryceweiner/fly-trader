@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 
 from psycopg.types.json import Jsonb
 from .. import config
-from ..chain.balances import tx_deltas, tx_hop_deposits, Snapshot, compute_delta, snapshot_balances
+from ..chain.balances import tx_deltas, tx_hop_deposits, tx_mint_deposit, Snapshot, compute_delta, snapshot_balances
 from ..chain.cluster_guard import assert_signing_allowed
 from ..chain.jupiter_swap import JupiterError, JupiterSwap
 from ..db.connection import transaction
@@ -87,6 +87,7 @@ class FillResult:
     attempts: int
     deposit_lamports: int = 0         # SOL the swap put into the mint's token account (its rent, a first buy) or took back out (< 0)
     hops: dict = field(default_factory=dict)   # {mint: lamports} it put into the token accounts a multi-hop route opened for its intermediate tokens
+    fee_lamports: int | None = None   # estimated tx/priority fee inside ``lamports_delta`` (informational; ledger must not subtract again)
 
 
 def _int_or_none(v) -> int | None:
@@ -334,10 +335,15 @@ class LiveBroker:
             if exact != (lam, tok):
                 log.warning("fill %s: snapshot deltas (%d, %d) differ from the transaction's (%d, %d); using the transaction",
                             signature[:12], lam, tok, exact[0], exact[1])
+                record_event("warning", "broker_live", "snapshot drift: RPC balance snapshots differed from confirmed tx deltas",
+                             {"order_id": order_id, "signature": signature, "side": side, "mint": mint,
+                              "snapshot_lamports": lam, "snapshot_tokens": tok, "tx_lamports": exact[0], "tx_tokens": exact[1]})
             lam, tok = exact
         # the rent a first buy pays to open the mint's token account (~0.0015 SOL) is a deposit the account's close returns,
-        # not the trade: the trade's SOL, its price and the position's cost leave it out (it is kept on the position)
-        dep = int(post.deposits.get(mint, 0)) - int(pre.deposits.get(mint, 0))
+        # not the trade: the trade's SOL, its price and the position's cost leave it out (it is kept on the position).
+        # Read from the confirmed transaction first so a stale RPC snapshot never folds rent into cost_sol or fee_lamports.
+        tx_dep = tx_mint_deposit(tx, str(taker), mint) if (exact is not None and chain_status == "confirmed") else None
+        dep = int(tx_dep) if tx_dep is not None else int(post.deposits.get(mint, 0)) - int(pre.deposits.get(mint, 0))
         # nor is the rent of the token accounts a multi-hop route opens for its intermediate tokens (~0.0015 SOL each): they
         # are left empty and the mirror's close returns it (execution/worker.py ``emptied``). Read from the swap's own
         # transaction; from the snapshots only when no other swap could have opened accounts between them
@@ -363,7 +369,7 @@ class LiveBroker:
                                         order.get("platformFee"), verified_by, pre, post)
             log.info("fill %s: %s %s token_delta=%d lamports_delta=%d price_sol=%s (%s)",
                      fill_id, side, mint, tok, lam, price, verified_by)
-            return FillResult(True, order_id, fill_id, signature, chain_status, code, error, tok, lam, price, attempt, dep, hops), False
+            return FillResult(True, order_id, fill_id, signature, chain_status, code, error, tok, lam, price, attempt, dep, hops, fee), False
         if jup_status == "Success" or chain_status == "confirmed":
             tx_info = tx
             try:
