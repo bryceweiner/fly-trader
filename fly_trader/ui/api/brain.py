@@ -32,7 +32,7 @@ from ...db.queries import q, q1
 from ...ops.reset import activity_dir, fly_state_dir, kalshi_activity_dir, kalshi_fly_state_dir
 from ..cache import ttl_cache
 from ..hub import TopicError, topic
-from ..state import kalshi_state, system_state
+from ..state import kalshi_enabled, kalshi_state, system_state
 
 GEOMETRY_DIR = Path(__file__).resolve().parents[1] / "static" / "brain"
 EMPHASIS = ["KC", "MBON_APP", "MBON_AV", "MBON_OTHER"]
@@ -218,7 +218,7 @@ def brain_flies(params: dict) -> dict:
     except FileNotFoundError as e:
         return {"version": 2, "unavailable": f"No brain to draw: {e}"}
     sha = meta["connectome_sha256"]; flies = []
-    for name, fly in (("memecoin", system_state()["fly"]), ("kalshi", kalshi_state()["fly"])):
+    for name, fly in (("memecoin", system_state()["fly"]), ("kalshi", {} if not kalshi_enabled() else kalshi_state()["fly"])):
         f = (meta.get("flies") or {}).get(name) or {}
         d = str(_dirs(name)[0]); mins = minutes(d)
         act = activity_at(mins[-1], d) if mins else None

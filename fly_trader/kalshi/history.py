@@ -580,7 +580,11 @@ def counts() -> dict:
 
 
 def main(stop_event: threading.Event | None = None) -> None:
-    setup("kalshi_history"); stop = stop_event
+    setup("kalshi_history")
+    if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
+        log.warning("kalshi_history is deprecated and disabled; exiting without starting")
+        return
+    stop = stop_event
     record_event("info", "kalshi_history", "kalshi history started", {"start": config.KALSHI_HISTORY_START, "dataset": config.KALSHI_DATASET_DIR})
     rest = KalshiRest(subaccount=0)
     try:

@@ -22,12 +22,6 @@ export const NAV: NavGroup[] = [
     { to: '/rh', label: 'Robinhood Chain', icon: 'link' },
     { to: '/ely', label: 'Elysium', icon: 'link' },
   ] },
-  { label: 'Prediction markets', icon: 'bx-target-lock', when: (m) => m.kalshi, items: [
-    { to: '/kalshi', label: 'Kalshi overview', icon: 'visibility' },
-    { to: '/kalshi-trades', label: 'Kalshi trades', icon: 'receipt' },
-    { to: '/kalshi-model', label: 'Kalshi model & training', icon: 'neurology' },
-    { to: '/kalshi-data', label: 'Kalshi data', icon: 'database' },
-  ] },
   { label: 'System', icon: 'bx-cog', items: [
     { to: '/processes', label: 'Processes', icon: 'settings' },
     { to: '/safety', label: 'Safety & wallet', icon: 'shield' },

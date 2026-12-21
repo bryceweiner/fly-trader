@@ -450,7 +450,11 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
 
 
 def main(stop_event: threading.Event | None = None) -> None:
-    setup("kalshi_stream"); agg = Aggregator()
+    setup("kalshi_stream")
+    if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
+        log.warning("kalshi_stream is deprecated and disabled; exiting without starting")
+        return
+    agg = Aggregator()
     record_event("info", "kalshi_stream", "kalshi stream started", {"url": config.KALSHI_WS_URL})
     try:
         asyncio.run(_run(stop_event, agg))

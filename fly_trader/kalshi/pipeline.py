@@ -100,6 +100,10 @@ def run(stop_event: threading.Event | None = None) -> dict:
 
 def main(stop_event: threading.Event | None = None) -> None:
     setup("kalshi_train")
+    from .. import config
+    if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
+        log.warning("kalshi_train is deprecated and disabled; exiting without starting")
+        return
     record_event("info", "kalshi_pipeline", "kalshi training pipeline worker started", {"interval_days": INTERVAL_DAYS})
     while not (stop_event is not None and stop_event.is_set()):
         try:

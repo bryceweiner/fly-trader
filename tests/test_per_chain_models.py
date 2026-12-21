@@ -624,8 +624,10 @@ def test_live_by_default_and_runner_respects_per_chain_live_flags(monkeypatch):
             name = node.targets[0].id
             if isinstance(node.value, ast.Call) and getattr(node.value.func, "id", None) == "env_bool" and len(node.value.args) >= 2:
                 defaults[name] = ast.literal_eval(node.value.args[1])
-    for flag in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "ELY_LIVE_ENABLED", "KALSHI_LIVE_ENABLED", "LIVE_WITHOUT_HANDOVER"):
+    for flag in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "ELY_LIVE_ENABLED", "LIVE_WITHOUT_HANDOVER"):
         assert defaults[flag] is True, f"{flag} must default to True"
+    assert config.KALSHI_DEPRECATED is True and config.KALSHI_ENABLED is False
+    assert not any((config.KALSHI_LIVE_ENABLED, config.KALSHI_TAKER_LIVE, config.KALSHI_MAKER_LIVE))
 
     # 2. Turning off Solana (LIVE_ENABLED=False) must NOT turn off RH or Elysium in runner._main.
     seen = []

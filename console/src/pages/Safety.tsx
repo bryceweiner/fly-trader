@@ -38,11 +38,7 @@ type Circuit = {
 }
 type SettingRow = { setting: string; value: string; meaning: string }
 type Settings = { tables: Record<string, { title: string; rows: SettingRow[] }>; caption: string }
-type KAccount = {
-  enabled: boolean; key?: string; subaccount?: number | null; wealth?: number | null; cash?: number | null; ts?: string | null
-  open_n?: number; open_usd?: number; resting_n?: number; resting_usd?: number
-}
-type Maint = { runner_alive: boolean; kalshi: boolean; kalshi_runner_alive: boolean; archive_dir: string; resetting: boolean; observer: boolean }
+type Maint = { runner_alive: boolean; archive_dir: string; resetting: boolean; observer: boolean }
 type ApiErr = { ts: string; service: string; endpoint: string; status: number | null; error: string | null }
 
 type LiveBook = {
@@ -50,7 +46,7 @@ type LiveBook = {
   n_open: number | null; note?: string | null; series: [string, number][]
 }
 
-const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 4: 'ely', 2: 'kalshi' }
+const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 4: 'ely' }
 
 function fmtPct(frac: number): string {
   const s = (frac * 100).toFixed(1)
@@ -100,8 +96,7 @@ export default function Safety() {
             <div className="row g-4">
               <div className="col-12 col-xl-8"><RailsCard c={c} observer={d.observer} onStop={() => setStopTarget(c)} /></div>
               <div className="col-12 col-xl-4"><DrawdownCard b={live.data?.books.find((b) => b.id === c.id)} c={c} observer={d.observer} loading={!live.data} /></div>
-              <div className={c.id === 2 ? 'col-12 col-xl-7' : 'col-12'}><SettingsCard state={settings} k={SETTINGS_KEY[c.id]} /></div>
-              {c.id === 2 && <div className="col-12 col-xl-5"><KalshiAccount /></div>}
+              <div className="col-12"><SettingsCard state={settings} k={SETTINGS_KEY[c.id]} /></div>
             </div>
           </section>
         ))}
@@ -830,30 +825,6 @@ function SettingsCard({ state, k }: { state: TopicState<Settings>; k: string }) 
   )
 }
 
-function KalshiAccount() {
-  const s = useTopic<KAccount>('safety.kalshi_account')
-  const now = useNow(10000)
-  return (
-    <Card title="Kalshi subaccount" icon="bx-building-house" className="h-100">
-      <Loaded state={s}>
-        {(d) => (!d.enabled
-          ? <Caption>No Kalshi key configured (KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY_PATH).</Caption>
-          : (
-            <>
-              <Md className="caption" text={`Key ${d.key} · subaccount ${d.subaccount ?? 'none'} · fund it with \`fly-trader kalshi-fund --usd N\`; \`fly-trader kalshi-status\` prints balances, orders and settlements.`} />
-              <Metrics min={210}>
-                <Metric label="Live wealth" value={usd(d.wealth)} icon="wealth" help={d.ts ? `as of ${ago(d.ts, now)}` : undefined} />
-                <Metric label="Cash" value={usd(d.cash)} icon="bx-money" />
-                <Metric label="Open live positions" value={int(d.open_n ?? 0)} delta={`${usd(d.open_usd ?? 0)} at cost`} tone="off" icon="open" />
-                <Metric label="Resting live orders" value={int(d.resting_n ?? 0)} delta={`${usd(d.resting_usd ?? 0)} collateral`} tone="off" icon="time" />
-              </Metrics>
-            </>
-          ))}
-      </Loaded>
-    </Card>
-  )
-}
-
 // ---------------------------------------------------------------- maintenance
 const ERR_COLS: Col<ApiErr>[] = [
   { key: 'ts', label: 'ts', width: 150, render: (r) => dt(r.ts, true) },
@@ -909,29 +880,10 @@ function Maintenance() {
                         ),
                       }} />
                   } />
-                {d.kalshi && (
-                  <DangerRow title="Reset Kalshi fly"
-                    text="Archive, then clear the visual fly's paper books, orders, scored rows and learning; it restarts from its bootstrap."
-                    control={
-                      <ActionButton label="Reset Kalshi fly" icon="reset" name="safety.reset_kalshi_fly" variant="danger" disabled={d.kalshi_runner_alive || d.resetting || d.observer}
-                        help={d.observer ? 'This console only observes: reset from the console that hosts the workers.' : d.kalshi_runner_alive ? 'Stop the Kalshi engine first.' : d.resetting ? 'A reset is running.' : undefined}
-                        onDone={(r) => setDone(r.message ?? null)}
-                        confirm={{
-                          title: 'Reset the Kalshi fly?', confirmLabel: 'Reset', danger: true,
-                          body: (
-                            <>
-                              <p>Archive and clear the Kalshi fly's books and learning now?</p>
-                              <p>It archives to <code>{d.archive_dir}/reset_kalshi_fly_&lt;time&gt;/</code>, then deletes the taker and maker paper books (positions, orders, fills, wealth marks and their halts), the Kalshi fly's sessions with their decisions and beats, its learned state (plastic snapshots, scored rows, calibrations, updates, rollbacks, its state directory) and its recorded activity. The fly restarts from its bootstrap.</p>
-                              <p className="mb-0">Kept: the live Kalshi books and the bootstrap snapshots.</p>
-                            </>
-                          ),
-                        }} />
-                    } />
-                )}
                 <Caption>
-                  {d.runner_alive || d.kalshi_runner_alive
-                    ? `A reset runs only while its engine is stopped (${[d.runner_alive ? 'the trading engine' : null, d.kalshi_runner_alive ? 'the Kalshi engine' : null].filter(Boolean).join(' and ')} ${d.runner_alive && d.kalshi_runner_alive ? 'are' : 'is'} running): stop it on Processes first.`
-                    : 'Both resets archive before they delete; the archive stays under data/pg_archive.'}
+                  {d.runner_alive
+                    ? 'A reset runs only while the trading engine is stopped: stop it on Processes first.'
+                    : 'The reset archives before it deletes; the archive stays under data/pg_archive.'}
                 </Caption>
                 {done && <Callout kind="success">{done}</Callout>}
               </>

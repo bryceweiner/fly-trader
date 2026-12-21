@@ -1,6 +1,6 @@
-// The live fly ticker (fly_trader/ui/api/ticker.py): the newest buys, sells and picks not taken on the fly books, the
-// bot wallets' live trades and fills, and the visual fly's Kalshi moves. TickerCard lists them (Overview); LiveToasts,
-// mounted on every page, toasts each new live-money one.
+// The live fly ticker (fly_trader/ui/api/ticker.py): the newest buys, sells and picks not taken on the fly books, and the
+// bot wallets' live trades and fills. TickerCard lists them (Overview); LiveToasts, mounted on every page, toasts each
+// new live-money one.
 import { useEffect, useRef, useState } from 'react'
 import { useApp, type InspectTarget } from '../context'
 import { Card, Empty, Icon, Loaded, RowGroup, Segmented, Tip } from '../components/ui'
@@ -9,13 +9,13 @@ import { useNow, useStored, useTopic } from '../lib/hooks'
 import { ago, hm } from '../lib/format'
 
 export type TickerItem = {
-  id: string; ts: string; chain: 'sol' | 'rh' | 'ely' | 'kalshi'; book: string | null; kind: string; action: string; side: string | null
+  id: string; ts: string; chain: 'sol' | 'rh' | 'ely'; book: string | null; kind: string; action: string; side: string | null
   mint: string | null; ticker: string | null; token: string; size: number | null; unit: string; price: number | null; live: boolean
   strategy: string | null; detail: string; text: string; signature?: string | null
 }
-type TickerData = { items: TickerItem[]; kalshi: boolean; chains: string[] }
+type TickerData = { items: TickerItem[]; chains: string[] }
 
-const CHAIN_NAME: Record<string, string> = { sol: 'Solana', rh: 'RH', ely: 'Elysium', kalshi: 'Kalshi' }
+const CHAIN_NAME: Record<string, string> = { sol: 'Solana', rh: 'RH', ely: 'Elysium' }
 const MAX_TOASTS = 4
 
 export function targetOf(it: { chain: string; mint?: string | null; ticker?: string | null }): InspectTarget | null {

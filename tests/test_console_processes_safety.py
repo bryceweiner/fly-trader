@@ -43,7 +43,8 @@ def test_worker_cards_are_grouped_as_the_menu_and_without_dormant_kalshi(console
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
     console.sup.alive_set.add("runner")
     d = console.topic("processes.workers").json()
-    assert [g["title"] for g in d["groups"]] == ["Memecoins", "Prediction markets"]
+    assert [g["title"] for g in d["groups"]] == ["Memecoins"]
+    assert not any(w["name"].startswith("kalshi") for g in d["groups"] for w in g["workers"])
     runner = d["groups"][0]["workers"][0]
     assert runner["name"] == "runner" and runner["state"] == "running" and runner["alive"]
     assert KEY not in json.dumps(d) and KEY[:8] not in json.dumps(d)
@@ -183,8 +184,7 @@ def test_live_drawdown_is_read_against_each_circuits_kill_limit(console, monkeyp
         assert [p[1] for p in b["series"]][-2:] == [5.0, 4.4]
         monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
         books = {x["id"]: x for x in console.topic("safety.live_books").json()["books"]}
-        assert list(books) == [1, 3, 2] and books[3]["book"] == "live_rh" and books[2]["unit"] == "USD"
-        assert books[2]["limit"] == config.KALSHI_KILL_SWITCH_DRAWDOWN
+        assert list(books) == [1, 3] and books[3]["book"] == "live_rh"
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM wealth_marks WHERE beat_id IN (-515151, -515152)")
@@ -319,13 +319,13 @@ def test_circuits_and_halts_follow_what_the_install_trades(console, circuits, mo
     assert r.status_code == 400
     monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
     d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
-    assert list(d) == [1, 3, 2] and d[3]["section"] == "Robinhood Chain memecoins" and d[2]["title"] == "Kalshi trading rails"
-    assert [b["book"] for b in d[3]["halted"]] == ["paper_rh_fly"] and [b["book"] for b in d[2]["halted"]] == ["paper_kalshi_taker"]
+    assert list(d) == [1, 3] and d[3]["section"] == "Robinhood Chain memecoins"
+    assert [b["book"] for b in d[3]["halted"]] == ["paper_rh_fly"]
     assert console.act("safety.clear_halt", {"circuit": 3, "book": "paper_selector"}).status_code == 400
     assert console.act("safety.clear_halt", {"circuit": 1, "book": "paper_selector"}).status_code == 200
     r = console.act("safety.clear_halt", {"circuit": 1, "book": "paper_selector"})
     assert r.status_code == 409 and "not halted" in r.json()["error"]
-    assert console.act("safety.clear_halt", {"circuit": 2, "book": "paper_kalshi_taker"}).status_code == 200
+    assert console.act("safety.clear_halt", {"circuit": 2, "book": "paper_kalshi_taker"}).status_code == 400
 
 
 def test_drawdown_policy_unhalt_and_ignore_actions(console, circuits, monkeypatch):
@@ -344,7 +344,7 @@ def test_drawdown_policy_unhalt_and_ignore_actions(console, circuits, monkeypatc
     assert console.act("safety.drawdown_policy", {"circuit": 3, "limit": 0.20}).status_code == 200
     d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
     assert d[1]["drawdown_limit"] == 0.45 and d[1]["drawdown_custom"] == 0.45 and d[1]["drawdown_ignored"] is False
-    assert d[3]["drawdown_limit"] == 0.20 and d[2]["drawdown_limit"] == config.KALSHI_KILL_SWITCH_DRAWDOWN
+    assert d[3]["drawdown_limit"] == 0.20 and 2 not in d
     books = {b["id"]: b for b in console.topic("safety.live_books").json()["books"]}
     assert books[1]["limit"] == 0.45 and books[3]["limit"] == 0.20
     # Un-halt button clears paper books + drawdown kill switch on that network only
@@ -394,18 +394,15 @@ def test_resets_are_refused_while_an_engine_runs(console, monkeypatch):
     monkeypatch.setattr(safety, "runs_elsewhere", lambda name: None)
     r = console.act("safety.reset_training")
     assert r.status_code == 200 and r.json()["message"] == "Archived to /tmp/a" and calls == [("paper", "console button")]
-    assert console.act("safety.reset_kalshi_fly").status_code == 409 and len(calls) == 1        # dormant Kalshi
+    assert console.act("safety.reset_kalshi_fly").status_code == 409 and len(calls) == 1        # retired Kalshi
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
-    console.sup.alive_set.add("kalshi_runner")
     r = console.act("safety.reset_kalshi_fly")
-    assert r.status_code == 409 and "Kalshi engine" in r.json()["error"] and len(calls) == 1
-    console.sup.alive_set.discard("kalshi_runner")
-    assert console.act("safety.reset_kalshi_fly").status_code == 200 and calls[-1] == ("kalshi", "console button")
+    assert r.status_code == 409 and "deprecated" in r.json()["error"] and len(calls) == 1
     with safety.no_reset():                                                            # an engine never starts under a reset
         r = console.act("processes.start", {"name": "runner"})
         assert r.status_code == 409 and "reset" in r.json()["error"]
         assert console.act("safety.reset_training").status_code == 409
-    assert ("start", "runner", "console") not in console.sup.calls and len(calls) == 2
+    assert ("start", "runner", "console") not in console.sup.calls and len(calls) == 1
 
 
 # ---------------------------------------------------------------- Kalshi: the key never shown, dormant Kalshi hidden
@@ -420,9 +417,9 @@ def test_the_kalshi_key_id_never_appears_in_any_topic(console, monkeypatch):
     monkeypatch.setattr(wallets, "summary", lambda chain: _summary(chain, None, 0.0, 100.0))
     monkeypatch.setattr(wallets, "address", lambda chain: None)
     acct = console.topic("safety.kalshi_account").json()
-    assert acct["enabled"] is True and acct["key"] == "configured"
-    assert "kalshi" in console.topic("safety.settings").json()["tables"]
-    assert console.topic("safety.maintenance").json()["kalshi"] is True
+    assert acct == {"enabled": False}
+    assert "kalshi" not in console.topic("safety.settings").json()["tables"]
+    assert console.topic("safety.maintenance").json()["kalshi"] is False
     for name in ("safety.wallets", "safety.rails", "safety.settings", "safety.kalshi_account", "safety.maintenance", "safety.api_errors",
                  "processes.workers", "processes.events"):
         text = console.topic(name).text

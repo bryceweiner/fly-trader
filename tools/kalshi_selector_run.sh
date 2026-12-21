@@ -1,4 +1,7 @@
 #!/bin/zsh
+# DEPRECATED / RETIRED (2026-12-21): Kalshi prediction markets have been retired.
+echo "DEPRECATED: Kalshi prediction markets have been retired." >&2
+exit 1
 # Detached Kalshi selector run ($1 days or "all", $2 holdout days) with a memory guard: every 10 s it logs the process's true
 # footprint (macOS `footprint`, which counts compressed pages; ps RSS does not) and system free memory, and stops the run if
 # free memory falls below 15 % or the footprint exceeds 70 GB — losing a run beats a watchdog reboot (2026-10-06).

@@ -1,6 +1,6 @@
 // What the system is doing, as Dashtreme colour static widgets (fly_trader/ui/state.py status_rows, pushed every second):
 // paper or live, trading or not, which model, the fly, training, whether the feed is current. A memecoin page shows its
-// chain's row, a Kalshi page Kalshi's, a system page one widget per market.
+// chain's row, a system page one widget per market.
 import { useLocation } from 'react-router'
 import { useApp } from '../context'
 import { useTopic } from '../lib/hooks'
@@ -19,9 +19,8 @@ function Tile({ w }: { w: StatusWidget }) {
   return w.help ? <Tip text={w.help}>{tile}</Tip> : tile
 }
 
-/** Which row a route shows: kalshi pages → kalshi, /rh → rh, memecoin pages → the chosen chain, system pages → all. */
+/** Which row a route shows: /rh → rh, /ely → ely, memecoin pages → the chosen chain, system pages → all. */
 export function rowFor(path: string, chain: string): string | 'all' {
-  if (path.startsWith('/kalshi')) return 'kalshi'
   if (path.startsWith('/rh')) return 'rh'
   if (path.startsWith('/ely')) return 'ely'
   if (path === '/' || path.startsWith('/trades')) return chain

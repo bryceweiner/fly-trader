@@ -38,28 +38,13 @@ def _entry(name: str):
     if name == "pumpstream":
         from ..ingest import pumpstream
         return pumpstream.main
-    if name == "kalshi_history":               # the Kalshi corpus: settled markets, candles, trades, feature rows (kalshi/history.py)
-        from ..kalshi import history
-        return history.main
-    if name == "rh_stream":                    # Robinhood Chain: the Pons / Uniswap v4 index, marks and minutes (rh/stream.py)
-        from ..rh import stream as rh_stream
-        return rh_stream.main
     if name == "ely_stream":                   # Elysium L2: Montra / Uniswap v4 index, marks and minutes (ely/__init__.py)
         from .. import ely
         return ely.run_stream
-    if name == "kalshi_stream":                # the Kalshi live feed (kalshi/stream.py)
-        from ..kalshi import stream
-        return stream.main
-    if name == "kalshi_runner":                # the Kalshi trading engine (kalshi/engine.py)
-        from ..kalshi import engine
-        return engine.main
-    if name == "kalshi_train":                 # the Kalshi training pipeline (kalshi/pipeline.py)
-        from ..kalshi import pipeline
-        return pipeline.main
     raise KeyError(name)
 
 
-WORKERS = ("discover", "runner", "train", "replay", "pumpstream", "rh_stream", "ely_stream", "kalshi_stream", "kalshi_runner", "kalshi_history", "kalshi_train")
+WORKERS = ("discover", "runner", "train", "replay", "pumpstream", "rh_stream", "ely_stream")
 REPLACE_WAIT_S = 20.0        # how long a new console waits for the one it replaces to finish winding down (its workers flush on stop)
 
 

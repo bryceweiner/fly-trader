@@ -13,8 +13,8 @@ from ...db.queries import q, q1
 from ..hub import ActionError, TopicError, topic
 from ..state import KALSHI_BOOKS, kalshi_enabled, kalshi_state
 
-DORMANT = {"dormant": True}
-NOT_SET_UP = "Kalshi is not set up on this install: set KALSHI_API_KEY_ID (and KALSHI_PRIVATE_KEY_PATH) in .env and restart the console."
+DORMANT = {"dormant": True, "deprecated": True}
+NOT_SET_UP = "Kalshi prediction markets have been deprecated and retired (2026-12-21)."
 
 
 def kalshi_topic(name: str, every: float):

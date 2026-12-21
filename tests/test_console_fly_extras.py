@@ -156,10 +156,9 @@ def test_ticker_ids_unique_stable_and_live_flags(console, seeded, monkeypatch):
     assert by[f"d:{d_enter}"]["live"] is False and by[f"d:{d_enter}"]["action"] == "bought" and by[f"d:{d_enter}"]["token"].startswith(mint[:6])
     assert by[f"d:{d_live}"]["live"] is True and by[f"d:{d_live}"]["side"] == "sell"
     assert by[f"f:{f_paper}"]["live"] is False and by[f"f:{f_live}"]["live"] is True and by[f"f:{f_live}"]["size"] == pytest.approx(0.11)
-    assert by[f"d:{k_dec}"]["chain"] == "kalshi" and by[f"d:{k_dec}"]["live"] is False and by[f"d:{k_dec}"]["ticker"] == "KXTICK-1"
-    assert by[f"k:{trade}"]["live"] is True
+    assert f"d:{k_dec}" not in by and f"k:{trade}" not in by                             # retired Kalshi excluded from ticker
     assert ids[0] == f"f:{f_live}"                                                         # newest first
-    assert "kalshi" in a["chains"]
+    assert "kalshi" not in a["chains"]
 
 
 # ---------------------------------------------------------------- notifications

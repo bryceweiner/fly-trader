@@ -3,6 +3,20 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## 2026-12-21, release 28: Kalshi prediction markets retired
+
+### Upgrading
+
+- **Nothing to do on a Docker install:** its updater installs this release within the hour. Solana, Robinhood Chain, and Elysium trading and models are unchanged.
+
+### Deprecated & removed from runtime
+
+- **Officially deprecated and retired Kalshi prediction markets.** Research and live trading showed no algorithmic edge on Kalshi prediction markets. The `fly_trader/kalshi` package and historical DB tables stay in the repository for reference, while all runtime paths are disabled:
+  - `config.KALSHI_DEPRECATED = True`, `config.KALSHI_ENABLED = False`, and live switches (`KALSHI_LIVE_ENABLED`, `KALSHI_TAKER_LIVE`, `KALSHI_MAKER_LIVE`) hardcoded `False`.
+  - Removed all `kalshi_*` workers from `ops/supervisor.py` and `ops/procs.py`.
+  - Removed Kalshi navigation, routes, status strip row, Safety account/reset controls, ticker entries, search results, and Logs titles from the console dashboard.
+  - Guarded deprecated Kalshi worker entry points, subaccount/funding helpers, and `tools/kalshi_*.sh` scripts so they refuse to run.
+
 ## 2026-12-05, release 25: Per-network drawdown halt controls on Safety and paper-book peak re-basing
 
 ### Upgrading

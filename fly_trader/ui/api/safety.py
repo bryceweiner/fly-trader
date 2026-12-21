@@ -634,7 +634,7 @@ def reset_training(body: dict) -> dict:
 def reset_kalshi(body: dict) -> dict:
     """Archive, then clear the visual fly's paper books and learning (ops/reset.reset_kalshi_fly). Refused while the Kalshi engine runs."""
     if not kalshi_enabled():
-        raise ActionError("Kalshi is not set up on this install.")
+        raise ActionError("Kalshi prediction markets have been deprecated and retired (2026-12-21).")
     engine_stopped("kalshi_runner", "Kalshi engine")
     with no_reset():
         engine_stopped("kalshi_runner", "Kalshi engine")

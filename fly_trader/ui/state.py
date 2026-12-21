@@ -23,28 +23,22 @@ WORKER_INFO = {   # name → (title, icon, what it does, role)
     "discover": ("Token stats", "query_stats", "Records Jupiter stats (holders, organic score, top-holder share) every 10 minutes for every token the selector can trade: history for future model inputs.", "optional"),
     "rh_stream": ("Robinhood Chain feed", "sensors", "Indexes Pons launches, graduations and Uniswap v4 swaps from Robinhood Chain into 1-minute rows in ETH (backfill from Pons V2, then live). The engine's Robinhood books read these.", "trade"),
     "ely_stream": ("Elysium feed", "sensors", "Indexes Montra launches, graduations and Uniswap v4 swaps from Elysium L2 into 1-minute rows in HYPE (backfill from Montra launch, then live). The engine's Elysium books read these.", "trade"),
-    "kalshi_runner": ("Kalshi trading engine", "candlestick", "Scores every quoted Kalshi market once a minute with the visual fly, trades its taker and maker paper books (and the subaccount when live) and lets it learn from settlements.", "trade"),
-    "kalshi_stream": ("Kalshi market feed", "sensors", "Streams every Kalshi quote, trade and market lifecycle event into 1-minute rows. The Kalshi engine reads these.", "trade"),
-    "kalshi_train": ("Kalshi trainer", "model_training", "Fits the Kalshi strategy stack walk-forward by settlement day and bootstraps the visual fly when none exists.", "train"),
-    "kalshi_history": ("Kalshi history", "history", "Seeds settled markets and trades from the open dataset, fills 1-minute candles from the API and builds the feature rows.", "train"),
 }
-WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins",
-               "kalshi_runner": "prediction markets", "kalshi_stream": "prediction markets", "kalshi_train": "prediction markets",
-               "kalshi_history": "prediction markets"}
+WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins"}
 ROLE_LABEL = {"trade": "needed to trade", "train": "needed to train", "optional": "optional"}
 KALSHI_WORKERS = ("kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
 KALSHI_BOOKS = {"paper_kalshi_taker": "Taker · paper", "paper_kalshi_maker": "Maker · paper", "live_kalshi_taker": "Taker · live", "live_kalshi_maker": "Maker · live"}
 
 
 def kalshi_enabled() -> bool:
-    """The distribution ships Kalshi dormant: its pages, status row and worker cards appear once it is set up."""
-    return bool(config.KALSHI_API_KEY_ID)
+    """Kalshi prediction markets were officially deprecated and retired (2026-12-21)."""
+    return False
 
 
 def worker_order() -> list[str]:
     from ..ops.supervisor import WORKERS
-    names = ("runner", "pumpstream", "rh_stream", "ely_stream", "train", "replay", "discover", "kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
-    return [n for n in names if n in WORKERS and (kalshi_enabled() or n not in KALSHI_WORKERS)]
+    names = ("runner", "pumpstream", "rh_stream", "ely_stream", "train", "replay", "discover")
+    return [n for n in names if n in WORKERS]
 
 
 # ---------------------------------------------------------------- formatting (server-side sentences)
@@ -541,7 +535,7 @@ def status_rows() -> list[dict]:
     """Every market's widgets; a market whose state cannot be read says why instead of taking the others down."""
     rows = []
     for key, label, fn, on in (("sol", "Solana", memecoin_widgets, True), ("rh", "Robinhood Chain", rh_widgets, config.RH_ENABLED),
-                               ("ely", "Elysium", ely_widgets, config.ELY_ENABLED), ("kalshi", "Kalshi", kalshi_widgets, kalshi_enabled())):
+                               ("ely", "Elysium", ely_widgets, config.ELY_ENABLED)):
         if not on:
             continue
         try:

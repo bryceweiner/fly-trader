@@ -306,7 +306,9 @@ def rest() -> KalshiRest:
 
 # ---- operator commands (fly-trader kalshi-subaccount / kalshi-fund / kalshi-status) ----
 def subaccount_create(write_env: bool = True) -> int:
-    """Create the dedicated subaccount and record it in .env (``KALSHI_SUBACCOUNT``); refuses when one is already set."""
+    """Create the dedicated subaccount and record it in .env (``KALSHI_SUBACCOUNT``); refuses when deprecated or already set."""
+    if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
+        raise RuntimeError("Kalshi is deprecated and disabled; refusing to create a subaccount")
     import re
     from ..db.apilog import record_event
     if config.KALSHI_SUBACCOUNT > 0:
@@ -322,6 +324,8 @@ def subaccount_create(write_env: bool = True) -> int:
 
 def fund(usd: float, to_subaccount: int | None = None) -> dict:
     """Move ``usd`` from the primary account into the fly's subaccount."""
+    if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
+        raise RuntimeError("Kalshi is deprecated and disabled; refusing to fund subaccount")
     from ..db.apilog import record_event
     to = config.KALSHI_SUBACCOUNT if to_subaccount is None else int(to_subaccount)
     if to <= 0:

@@ -472,7 +472,12 @@ def ely_live_prerequisites_missing() -> list[str]:
     return missing
 
 
-# ---- Kalshi prediction markets (fly_trader/kalshi; the same key names as better_bot, whose client is vendored) ----
+# ---- Kalshi prediction markets (DEPRECATED / RETIRED 2026-12-21) ----
+# Algorithmic trading on Kalshi prediction markets showed no edge in research or live trading.
+# The package remains in fly_trader/kalshi for historical reference, but all runtime paths,
+# workers, UI pages, and live trading gates are officially disabled.
+KALSHI_DEPRECATED = True
+KALSHI_ENABLED = False
 KALSHI_API_KEY_ID = env_str("KALSHI_API_KEY_ID")
 KALSHI_PRIVATE_KEY_PATH = env_str("KALSHI_PRIVATE_KEY_PATH")
 KALSHI_API_BASE_URL = env_str("KALSHI_API_BASE_URL", "https://api.elections.kalshi.com/trade-api/v2")
@@ -480,12 +485,12 @@ KALSHI_WS_URL = env_str("KALSHI_WS_URL", "wss://api.elections.kalshi.com/trade-a
 KALSHI_SUBACCOUNT = env_int("KALSHI_SUBACCOUNT", 0)                # 0 = the primary account: only a dedicated subaccount may trade live
 KALSHI_FEE_FACTOR = env_float("KALSHI_FEE_FACTOR", 0.07)            # taker fee per contract = factor x multiplier x P(1-P)
 KALSHI_MAKER_FEE_FACTOR = env_float("KALSHI_MAKER_FEE_FACTOR", 0.0175)
-KALSHI_CAPITAL_USD = env_float("KALSHI_CAPITAL_USD", 100.0)         # the cap both Kalshi arms share (paper start; live never sizes above it)
-KALSHI_CASH_FLOOR_USD = env_float("KALSHI_CASH_FLOOR_USD", 5.0)     # the gas reserve's analogue: never spent
+KALSHI_CAPITAL_USD = env_float("KALSHI_CAPITAL_USD", 100.0)         # historical cap (retired)
+KALSHI_CASH_FLOOR_USD = env_float("KALSHI_CASH_FLOOR_USD", 5.0)     # historical cash floor (retired)
 KALSHI_MIN_PAYOUT_CENTS = env_int("KALSHI_MIN_PAYOUT_CENTS", 25)    # a fill whose winning profit is below this is skipped
-KALSHI_LIVE_ENABLED = env_bool("KALSHI_LIVE_ENABLED", True)
-KALSHI_TAKER_LIVE = env_bool("KALSHI_TAKER_LIVE", True)
-KALSHI_MAKER_LIVE = env_bool("KALSHI_MAKER_LIVE", True)
+KALSHI_LIVE_ENABLED = False
+KALSHI_TAKER_LIVE = False
+KALSHI_MAKER_LIVE = False
 KALSHI_KILL_SWITCH_DRAWDOWN = env_float("KALSHI_KILL_SWITCH_DRAWDOWN", 0.30)
 KALSHI_MAX_SLATE_FRACTION = env_float("KALSHI_MAX_SLATE_FRACTION", 0.50)   # of the cap deployed at once across every open position
 KALSHI_MAX_DAYS_TO_CLOSE = env_float("KALSHI_MAX_DAYS_TO_CLOSE", 10.0)     # the evidence base (Whelan 2026) covers the last 10 days
@@ -509,6 +514,8 @@ KALSHI_RPS = env_float("KALSHI_RPS", 16.0)                                 # per
 
 def kalshi_live_prerequisites_missing() -> list[str]:
     missing = []
+    if KALSHI_DEPRECATED or not KALSHI_ENABLED:
+        missing.append("Kalshi is deprecated and disabled")
     if not KALSHI_LIVE_ENABLED:
         missing.append("KALSHI_LIVE_ENABLED=1")
     if not KALSHI_API_KEY_ID:

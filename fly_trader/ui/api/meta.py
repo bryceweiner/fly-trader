@@ -13,7 +13,7 @@ from ... import config, markets
 from ...db.queries import q
 from .. import runtime
 from ..hub import topic
-from ..state import KALSHI_BOOKS, kalshi_enabled, market_info, setting
+from ..state import market_info, setting
 
 
 def _version() -> str:
@@ -98,6 +98,6 @@ def model_versions() -> list[dict]:
 
 @topic("meta", every=30)
 def meta(params: dict) -> dict:
-    return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": kalshi_enabled(), "rh": bool(config.RH_ENABLED),
+    return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": False, "rh": bool(config.RH_ENABLED),
             "ely": bool(config.ELY_ENABLED), "markets": [market_info(m) for m in markets.enabled()],
-            "kalshi_books": KALSHI_BOOKS, "version": _version(), "versions": {"code": CODE, "models": model_versions()}}
+            "kalshi_books": {}, "version": _version(), "versions": {"code": CODE, "models": model_versions()}}

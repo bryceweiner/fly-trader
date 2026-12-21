@@ -4,10 +4,6 @@ import { AppProvider } from './context'
 import { FeedbackProvider } from './components/feedback'
 import { Layout } from './components/Layout'
 import Data from './pages/Data'
-import KalshiData from './pages/KalshiData'
-import KalshiModel from './pages/KalshiModel'
-import KalshiOverview from './pages/KalshiOverview'
-import KalshiTrades from './pages/KalshiTrades'
 import Logs from './pages/Logs'
 import Model from './pages/Model'
 import NotFound from './pages/NotFound'
@@ -30,10 +26,6 @@ export function App() {
               <Route path="/data" element={<Data />} />
               <Route path="/rh" element={<RH />} />
               <Route path="/ely" element={<Elysium />} />
-              <Route path="/kalshi" element={<KalshiOverview />} />
-              <Route path="/kalshi-trades" element={<KalshiTrades />} />
-              <Route path="/kalshi-model" element={<KalshiModel />} />
-              <Route path="/kalshi-data" element={<KalshiData />} />
               <Route path="/processes" element={<Processes />} />
               <Route path="/safety" element={<Safety />} />
               <Route path="/logs" element={<Logs />} />

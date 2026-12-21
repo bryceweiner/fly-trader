@@ -1,4 +1,7 @@
 #!/bin/zsh
+# DEPRECATED / RETIRED (2026-12-21): Kalshi prediction markets have been retired.
+echo "DEPRECATED: Kalshi prediction markets have been retired." >&2
+exit 1
 # Run the Kalshi selector (tools/kalshi_selector_run.sh $1 $2) only when the shared Mac has room: free memory >= $3 % (default
 # 45) for ten consecutive minutes. If the run ends without saving a new snapshot (the memory guard stopped it because another
 # job filled the machine), wait for room again and retry, up to $4 attempts (default 6); each retry resumes from the

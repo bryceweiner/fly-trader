@@ -271,6 +271,9 @@ def acquire_lock():
 
 def main(stop_event: threading.Event | None = None) -> None:
     setup("kalshi_runner")
+    if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
+        log.warning("kalshi_runner is deprecated and disabled; exiting without starting")
+        return
     try:
         lock_conn = acquire_lock()
     except RuntimeError as e:

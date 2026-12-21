@@ -1,4 +1,7 @@
 #!/bin/zsh
+# DEPRECATED / RETIRED (2026-12-21): Kalshi prediction markets have been retired.
+echo "DEPRECATED: Kalshi prediction markets have been retired." >&2
+exit 1
 # After a Kalshi selector run newer than snapshot $1 (default 156): if that selector is deployable, bootstrap the visual fly
 # from it on the full history, with the same memory guard as tools/kalshi_selector_run.sh (true footprint; stop below 15 %
 # free or above 70 GB).
