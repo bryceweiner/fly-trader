@@ -495,3 +495,42 @@ def test_beside_other_swaps_an_unreadable_transaction_is_an_unknown_fill_never_a
     finally:
         with transaction() as conn:
             conn.execute("UPDATE circuit_state SET entries_paused = %s WHERE id = 1", (before,))
+
+
+def test_confirmed_tx_deltas_settle_fill_even_when_post_snapshot_fails(db_conn, gate_open, monkeypatch):
+    """If snapshot_balances keeps failing (e.g. HTTP 429) while getTransaction returns the confirmed swap,
+    broker_live must settle from the confirmed tx's exact deltas instead of recording an unknown fill."""
+    broker, rpc, jup = _broker(["success_buy"])
+    real_snap = broker_live.snapshot_balances
+    calls = {"n": 0}
+
+    def flaky_snap(r, pk):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_snap(r, pk)
+        raise RuntimeError("HTTP 429: Too many requests")
+
+    fake_tx = {
+        "slot": 100_000,
+        "meta": {
+            "err": None,
+            "fee": 7_376,
+            "preBalances": [1_000_000_000, 0],
+            "postBalances": [1_000_000_000 - (BUY_LAMPORTS + 7_376 + 767_350), 767_350],
+            "preTokenBalances": [],
+            "postTokenBalances": [{"accountIndex": 1, "owner": broker.pubkey, "mint": MINT,
+                                   "uiTokenAmount": {"amount": str(BUY_TOKENS), "decimals": 6}}],
+        },
+        "transaction": {"message": {"accountKeys": [{"pubkey": broker.pubkey}, {"pubkey": "ATA111"}]}},
+    }
+    monkeypatch.setattr(broker_live, "snapshot_balances", flaky_snap)
+    monkeypatch.setattr(broker, "_landed", lambda sig: fake_tx)
+    monkeypatch.setattr(broker_live.time, "sleep", lambda _s: None)
+    did = random.randrange(1 << 40)
+    res = _swap(broker, db_conn, did)
+    assert res.ok
+    assert res.token_delta == BUY_TOKENS
+    assert res.deposit_lamports == 767_350
+    assert res.lamports_delta == -(BUY_LAMPORTS + 7_376)
+    f = _fills(db_conn, [o["id"] for o in _orders(db_conn, did)])
+    assert len(f) == 1 and f[0]["verified_by"] == "balance_delta" and int(f[0]["token_delta"]) == BUY_TOKENS

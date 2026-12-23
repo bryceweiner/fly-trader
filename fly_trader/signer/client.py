@@ -52,7 +52,8 @@ def local_signer():
     from .ledger import Ledger
     from .rpc import Rpc
     url = config.SIGNER_RPC_URL or config.helius_http_url()
-    return Signer(load_keypair(), Rpc(url), SignerConfig.from_env(os.environ),
+    return Signer(load_keypair(), Rpc(url, fallback_urls=config.signer_rpc_fallback_urls()),
+                  SignerConfig.from_env(os.environ),
                   Ledger(os.environ.get("SIGNER_DB") or config.DATA_DIR / "signer" / "ledger.sqlite"))
 
 

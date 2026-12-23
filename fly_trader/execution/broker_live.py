@@ -297,18 +297,38 @@ class LiveBroker:
                                status="executed", error_code=code, error=error, latency_ms=ex.get("_latency_ms"))
 
         # 4. confirm (or expire), 5. verify: the balances after, beside the swap's own transaction — retried: a transport
-        # error here must not leave a landed swap unrecorded
+        # error here must not leave a landed swap unrecorded. Collect post_f and tx_f independently so a snapshot 429
+        # never discards a readable confirmed transaction (whose exact deltas are authoritative).
         chain_status = st = post = tx = None; last_exc = None
         for k in range(4):
-            try:
-                if chain_status is None:
+            if chain_status is None:
+                try:
                     chain_status, st = await_confirmation(self.rpc, signature, lvbh)
                     self._update_order(conn, order_id, status=chain_status)
-                post_f = _IO.submit(snapshot_balances, self.rpc, taker)
-                tx_f = _IO.submit(self._landed, signature) if chain_status == "confirmed" else None
-                post = post_f.result(); tx = tx_f.result() if tx_f is not None else None; break
-            except Exception as e:                       # RPC transport / RPC errors
-                last_exc = e; log.warning("confirm/verify attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+                except Exception as e:                       # RPC transport / RPC errors
+                    last_exc = e; log.warning("confirm attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+                    if k < 3:
+                        time.sleep(2.0 * (k + 1))
+                    continue
+            post_f = _IO.submit(snapshot_balances, self.rpc, taker) if post is None else None
+            tx_f = _IO.submit(self._landed, signature) if (chain_status == "confirmed" and tx is None) else None
+            if post_f is not None:
+                try:
+                    post = post_f.result()
+                except Exception as e:
+                    last_exc = e; log.warning("verify snapshot attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+            if tx_f is not None:
+                try:
+                    tx = tx_f.result()
+                except Exception as e:
+                    last_exc = e; log.warning("verify tx attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+            with _SWAPS_LOCK:
+                moved = seen[0] > 0 or _SWAPS["started"] - seen[1] > 1
+            if post is not None and (chain_status != "confirmed" or tx is not None or not moved):
+                break
+            if chain_status == "confirmed" and tx is not None and tx_deltas(tx, str(taker), mint) is not None and k >= 1:
+                break
+            if k < 3:
                 time.sleep(2.0 * (k + 1))
         # another swap, a deposit or a token-account close left unsettled may move the wallet between the
         # two snapshots: the fill is the swap's own transaction's deltas, so SOL landing meanwhile never becomes part of a
@@ -316,7 +336,8 @@ class LiveBroker:
         exact = tx_deltas(tx, str(taker), mint) if tx else None
         with _SWAPS_LOCK:
             moved = seen[0] > 0 or _SWAPS["started"] - seen[1] > 1
-        if post is None or (chain_status == "confirmed" and exact is None and moved):
+        use_tx_only = (post is None and chain_status == "confirmed" and exact is not None)
+        if (post is None and not use_tx_only) or (chain_status == "confirmed" and exact is None and moved):
             why = "could not confirm or verify after retries" if post is None else "its transaction could not be read and other swaps moved the wallet meanwhile"
             fill_id = self._insert_fill(conn, order_id, book, signature, None, mint, side, 0, 0, None, None, order.get("platformFee"), "unknown", pre, post or pre)
             record_event("error", "broker_live", f"fill unknown: {why}; entries paused until reconciled (verify-fills)",
@@ -328,28 +349,40 @@ class LiveBroker:
             except Exception:
                 log.exception("could not pause entries after an unknown fill")
             raise RuntimeError(f"confirm/verify failed for {signature}: {why}") from last_exc
-        delta = compute_delta(pre, post)
-        lam = int(delta["lamports_delta"])
-        tok = int(delta["token_deltas"].get(mint, 0))
-        if exact is not None and chain_status == "confirmed":
-            if exact != (lam, tok):
-                log.warning("fill %s: snapshot deltas (%d, %d) differ from the transaction's (%d, %d); using the transaction",
-                            signature[:12], lam, tok, exact[0], exact[1])
-                record_event("warning", "broker_live", "snapshot drift: RPC balance snapshots differed from confirmed tx deltas",
-                             {"order_id": order_id, "signature": signature, "side": side, "mint": mint,
-                              "snapshot_lamports": lam, "snapshot_tokens": tok, "tx_lamports": exact[0], "tx_tokens": exact[1]})
+        if use_tx_only:
             lam, tok = exact
+            log.warning("fill %s: post-trade balance snapshot failed; settling from confirmed tx deltas (%d, %d)",
+                        signature[:12], lam, tok)
+            post_snap = pre
+        else:
+            delta = compute_delta(pre, post)
+            lam = int(delta["lamports_delta"])
+            tok = int(delta["token_deltas"].get(mint, 0))
+            if exact is not None and chain_status == "confirmed":
+                if exact != (lam, tok):
+                    log.warning("fill %s: snapshot deltas (%d, %d) differ from the transaction's (%d, %d); using the transaction",
+                                signature[:12], lam, tok, exact[0], exact[1])
+                    record_event("warning", "broker_live", "snapshot drift: RPC balance snapshots differed from confirmed tx deltas",
+                                 {"order_id": order_id, "signature": signature, "side": side, "mint": mint,
+                                  "snapshot_lamports": lam, "snapshot_tokens": tok, "tx_lamports": exact[0], "tx_tokens": exact[1]})
+                lam, tok = exact
+            post_snap = post
         # the rent a first buy pays to open the mint's token account (~0.0015 SOL) is a deposit the account's close returns,
         # not the trade: the trade's SOL, its price and the position's cost leave it out (it is kept on the position).
         # Read from the confirmed transaction first so a stale RPC snapshot never folds rent into cost_sol or fee_lamports.
         tx_dep = tx_mint_deposit(tx, str(taker), mint) if (exact is not None and chain_status == "confirmed") else None
-        dep = int(tx_dep) if tx_dep is not None else int(post.deposits.get(mint, 0)) - int(pre.deposits.get(mint, 0))
+        if tx_dep is not None:
+            dep = int(tx_dep)
+        elif post is not None:
+            dep = int(post.deposits.get(mint, 0)) - int(pre.deposits.get(mint, 0))
+        else:
+            dep = 0
         # nor is the rent of the token accounts a multi-hop route opens for its intermediate tokens (~0.0015 SOL each): they
         # are left empty and the mirror's close returns it (execution/worker.py ``emptied``). Read from the swap's own
         # transaction; from the snapshots only when no other swap could have opened accounts between them
         if exact is not None and chain_status == "confirmed":
             hops = tx_hop_deposits(tx, str(taker), mint) or {}
-        elif not moved:
+        elif not moved and post is not None:
             hops = {m: int(post.deposits.get(m, 0)) - int(pre.deposits.get(m, 0)) for m in set(pre.deposits) | set(post.deposits) if m != mint}
             hops = {m: v for m, v in hops.items() if v}
         else:
@@ -361,12 +394,14 @@ class LiveBroker:
         slot = _int_or_none((ex or {}).get("slot")) or _int_or_none((st or {}).get("slot"))
         if verified:
             verified_by = "balance_delta" if jup_status == "Success" else "balance_delta_despite_failed"
-            decimals = self._decimals(conn, mint, pre, post)
+            decimals = self._tx_decimals(tx, str(taker), mint) if use_tx_only else None
+            if decimals is None:
+                decimals = self._decimals(conn, mint, pre, post_snap)
             sol = abs(lam) if side == "buy" else max(lam, 0)
             price = (sol / config.LAMPORTS_PER_SOL) / (abs(tok) / 10 ** decimals) if decimals is not None else None
             fee = self._fee_lamports(side, lam, amount_in, ex, order)
             fill_id = self._insert_fill(conn, order_id, book, signature, slot, mint, side, tok, lam, price, fee,
-                                        order.get("platformFee"), verified_by, pre, post)
+                                        order.get("platformFee"), verified_by, pre, post_snap)
             log.info("fill %s: %s %s token_delta=%d lamports_delta=%d price_sol=%s (%s)",
                      fill_id, side, mint, tok, lam, price, verified_by)
             return FillResult(True, order_id, fill_id, signature, chain_status, code, error, tok, lam, price, attempt, dep, hops, fee), False
@@ -384,7 +419,7 @@ class LiveBroker:
                           "jupiter_status": jup_status, "tx_found": tx_info is not None,
                           "tx_err": meta.get("err"), "tx_fee": meta.get("fee"), "tx_slot": (tx_info or {}).get("slot")})
             fill_id = self._insert_fill(conn, order_id, book, signature, slot, mint, side, tok, lam, None, None,
-                                        order.get("platformFee"), "unverified", pre, post)
+                                        order.get("platformFee"), "unverified", pre, post_snap)
             return FillResult(False, order_id, fill_id, signature, chain_status, code, error, tok, lam, None, attempt), False
         retryable = (code in RETRY_CODES) or bool(error and _SLIPPAGE_RE.search(str(error)))
         log.error("%s %s attempt %d not filled: chain=%s jupiter=%s code=%s error=%s lamports_delta=%d token_delta=%d",
@@ -402,6 +437,19 @@ class LiveBroker:
             if tx:
                 return tx
             time.sleep(0.3 * (k + 1))
+        return None
+
+    @staticmethod
+    def _tx_decimals(tx: dict | None, owner: str, mint: str) -> int | None:
+        try:
+            meta = (tx or {}).get("meta") or {}
+            for row in (meta.get("postTokenBalances") or []) + (meta.get("preTokenBalances") or []):
+                if row.get("owner") == owner and row.get("mint") == mint:
+                    d = (row.get("uiTokenAmount") or {}).get("decimals")
+                    if d is not None:
+                        return int(d)
+        except (TypeError, ValueError, AttributeError):
+            pass
         return None
 
     def _decimals(self, conn, mint: str, pre: Snapshot, post: Snapshot) -> int | None:

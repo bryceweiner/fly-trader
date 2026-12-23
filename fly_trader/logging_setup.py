@@ -31,8 +31,12 @@ def scrub(text: str) -> str:
     text = _API_KEY_HDR.sub(r"\1<redacted>", text)
     for name in config.SECRET_ENV_NAMES:
         val = config.env_str(name)
-        if val and len(val) >= 8 and val in text:
-            text = text.replace(val, "<redacted>")
+        if not val:
+            continue
+        parts = [p.strip() for p in val.split(",")] if name.endswith("_URLS") else [val]
+        for part in parts:
+            if len(part) >= 8 and part in text:
+                text = text.replace(part, "<redacted>")
     return text
 
 

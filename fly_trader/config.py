@@ -15,7 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 SECRET_ENV_NAMES = ("HELIUS_API_KEY", "JUPITER_API_KEY", "BOT_PRIVATE_KEY", "KALSHI_API_KEY_ID", "KALSHI_PRIVATE_KEY_PATH",
-                    "SIGNER_RPC_URL", "RH_BOT_PRIVATE_KEY", "RH_RPC_URL_LOGS", "ENVIO_API_TOKEN", "QUICKNODE_API_KEY",
+                    "SIGNER_RPC_URL", "SIGNER_RPC_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS",
+                    "RH_BOT_PRIVATE_KEY", "RH_RPC_URL_LOGS", "ENVIO_API_TOKEN", "QUICKNODE_API_KEY",
                     "QUICKNODE_RH_API_KEY", "QUICKNODE_RH_API_URL", "RH_RPC_URL_TX", "STREAM_RELAY_TOKEN", "ALCHEMY_API_KEY",
                     "ELY_BOT_PRIVATE_KEY", "ELY_RPC_URL_LOGS", "ELY_RPC_URL_TX")
 
@@ -283,6 +284,34 @@ def live_prerequisites_missing() -> list[str]:
 
 FUNDING_ADDRESSES = env_list("FUNDING_ADDRESSES", [])              # your own Solana wallets: the console withdraws only to these
 SIGNER_RPC_URL = env_str("SIGNER_RPC_URL")                          # the signer's own RPC (a second provider)
+SIGNER_RPC_FALLBACK_URLS = env_list("SIGNER_RPC_FALLBACK_URLS", []) # comma-separated signer fallback RPC URLs (used on 503/-32005/401/403/429/transport errors)
+SOLANA_RPC_FALLBACK_URLS = env_list("SOLANA_RPC_FALLBACK_URLS", []) # comma-separated read fallback RPC URLs
+
+
+def _dedupe_urls(primary: str | None, urls: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    p = (primary or "").strip()
+    out: list[str] = []
+    for u in urls:
+        us = str(u).strip()
+        if us and us != p and us not in out:
+            out.append(us)
+    return tuple(out)
+
+
+def signer_rpc_fallback_urls() -> tuple[str, ...]:
+    """Ordered fallback RPC URLs for the signer: explicit ``SIGNER_RPC_FALLBACK_URLS`` (or ``SOLANA_RPC_FALLBACK_URLS``)."""
+    primary = SIGNER_RPC_URL or (helius_http_url() if HELIUS_API_KEY else "")
+    if SIGNER_RPC_FALLBACK_URLS:
+        return _dedupe_urls(primary, SIGNER_RPC_FALLBACK_URLS)
+    if SOLANA_RPC_FALLBACK_URLS:
+        return _dedupe_urls(primary, SOLANA_RPC_FALLBACK_URLS)
+    return ()
+
+
+def solana_rpc_fallback_urls(primary: str | None = None) -> tuple[str, ...]:
+    """Ordered fallback RPC URLs for ``HttpSolanaRpc`` reads."""
+    p = primary if primary is not None else (helius_http_url() if HELIUS_API_KEY else "")
+    return _dedupe_urls(p, SOLANA_RPC_FALLBACK_URLS) if SOLANA_RPC_FALLBACK_URLS else ()
 RH_CHAIN_ID = env_int("RH_CHAIN_ID", 4663)
 RH_RPC_URL = env_str("RH_RPC_URL", "https://rpc.mainnet.chain.robinhood.com")
 

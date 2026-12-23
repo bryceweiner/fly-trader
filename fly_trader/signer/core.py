@@ -65,8 +65,8 @@ class Signer:
         tx = VersionedTransaction(msg, signers)
         return {"tx": _b64(tx), "signature": str(tx.signatures[0]), "last_valid_block_height": lvbh, "blockhash": bh}
 
-    def _resolve_alt(self, table: Pubkey) -> list[Pubkey]:
-        acc = self.rpc.account(table)
+    def _resolve_alt(self, table: Pubkey, rpc=None) -> list[Pubkey]:
+        acc = (rpc or self.rpc).account(table)
         if acc is None:
             raise PolicyError(f"lookup table {table} not found")
         return list(AddressLookupTable.deserialize(acc["data"]).addresses)
@@ -98,27 +98,45 @@ class Signer:
             if spent + in_amount > self.cfg.daily_buy_lamports:
                 raise PolicyError("daily buy volume cap reached", code="cap")
         vt = VersionedTransaction.from_bytes(base64.b64decode(tx))
-        chk = policy.check_swap_static(vt, me, self._resolve_alt, self.cfg.max_priority_lamports)
-        # every token account the trading wallet owns, plus those this swap opens for it: the in and out tokens' and a
-        # multi-hop route's for its intermediate tokens, whose rent stays the wallet's (their close returns it) and is not
-        # spent (the reads side by side: a live order waits on this signature)
         tok = out_m if buy else in_m
-        f_mints = _IO.submit(self.rpc.accounts, [in_m, out_m])
-        f_spl, f_t22 = _IO.submit(self.rpc.token_accounts, me, TOKEN), _IO.submit(self.rpc.token_accounts, me, TOKEN_2022)
         f_prices = _IO.submit(self.rpc.usd_prices, [str(tok), str(NATIVE_MINT)])
-        mint_acc = f_mints.result()
-        progs = {m: (a["owner"] if a else TOKEN) for m, a in zip((in_m, out_m), mint_acc)}
-        addrs = [me] + f_spl.result() + f_t22.result()
-        for a in [policy.ata(me, m, progs[m]) for m in (in_m, out_m)] + chk.opens + chk.writable:   # writable: accounts the route opens
-            if a not in addrs:
-                addrs.append(a)
-        f_pre = _IO.submit(self.rpc.accounts, addrs)
-        f_sims = [_IO.submit(self.rpc.simulate, tx, addrs[i:i + SIM_MAX_ACCOUNTS]) for i in range(0, len(addrs), SIM_MAX_ACCOUNTS)]   # in chunks: the RPC caps accounts per simulation
-        pre_accs = f_pre.result()
+        use_pinning = callable(getattr(self.rpc, "candidate_urls", None)) and callable(getattr(self.rpc, "view", None))
+        cands = self.rpc.candidate_urls() if use_pinning else [None]
+        url_idx = 0
+        while True:
+            cur_url = cands[url_idx]
+            active_rpc = self.rpc.view(cur_url) if use_pinning else self.rpc
+            try:
+                chk = policy.check_swap_static(vt, me, lambda table, _r=active_rpc: self._resolve_alt(table, _r),
+                                               self.cfg.max_priority_lamports)
+                # every token account the trading wallet owns, plus those this swap opens for it: the in and out tokens' and a
+                # multi-hop route's for its intermediate tokens, whose rent stays the wallet's (their close returns it) and is not
+                # spent (the reads side by side: a live order waits on this signature)
+                f_mints = _IO.submit(active_rpc.accounts, [in_m, out_m])
+                f_spl, f_t22 = _IO.submit(active_rpc.token_accounts, me, TOKEN), _IO.submit(active_rpc.token_accounts, me, TOKEN_2022)
+                mint_acc = f_mints.result()
+                progs = {m: (a["owner"] if a else TOKEN) for m, a in zip((in_m, out_m), mint_acc)}
+                addrs = [me] + f_spl.result() + f_t22.result()
+                for a in [policy.ata(me, m, progs[m]) for m in (in_m, out_m)] + chk.opens + chk.writable:   # writable: accounts the route opens
+                    if a not in addrs:
+                        addrs.append(a)
+                f_pre = _IO.submit(active_rpc.accounts, addrs)
+                f_sims = [_IO.submit(active_rpc.simulate, tx, addrs[i:i + SIM_MAX_ACCOUNTS]) for i in range(0, len(addrs), SIM_MAX_ACCOUNTS)]   # in chunks: the RPC caps accounts per simulation
+                pre_accs = f_pre.result()
+                sim_results = [f.result() for f in f_sims]
+                if use_pinning and cur_url is not None:
+                    self.rpc.mark_healthy(cur_url)
+                break
+            except Exception as e:
+                if use_pinning and cur_url is not None and getattr(e, "failover", False) and url_idx + 1 < len(cands):
+                    if getattr(e, "cooldown", True):
+                        self.rpc.mark_unhealthy(cur_url)
+                    url_idx += 1
+                    continue
+                raise
         pre = self._snapshot(pre_accs, addrs)
         post_accs: list[dict | None] = []
-        for f in f_sims:
-            sim = f.result()
+        for sim in sim_results:
             if sim.get("err") is not None:
                 raise PolicyError(f"the swap fails in simulation: {sim['err']} {(sim.get('logs') or [])[-3:]}", code="in_flight")
             post_accs += [None if a is None else {"lamports": a["lamports"], "owner": Pubkey.from_string(a["owner"]), "data": base64.b64decode(a["data"][0])}

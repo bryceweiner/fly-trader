@@ -96,25 +96,71 @@ def _token_accounts(res, program: str) -> list[dict]:
 
 
 class HttpSolanaRpc:
-    def __init__(self, url: str | None = None, timeout_s: float = RPC_TIMEOUT_S):
-        self._url = url or config.helius_http_url()
+    def __init__(self, url: str | None = None, timeout_s: float = RPC_TIMEOUT_S, *,
+                 fallback_urls: list[str] | tuple[str, ...] | None = None,
+                 health_ttl_s: float = 30.0):
+        explicit = url is not None
+        self._url = url if explicit else config.helius_http_url()
+        if fallback_urls is not None:
+            fb_urls = tuple(u.strip() for u in fallback_urls if u and u.strip() and u.strip() != self._url)
+        elif not explicit:
+            fb_urls = config.solana_rpc_fallback_urls(self._url)
+        else:
+            fb_urls = ()
+        self._fallback_urls: tuple[str, ...] = fb_urls
         self._client = httpx.Client(timeout=timeout_s)
         self._id = 0
         self._lock = threading.Lock()
+        self._health_lock = threading.Lock()
+        self._health_ttl_s = float(health_ttl_s)
+        self._unhealthy_until: dict[str, float] = {}
 
     def _next_id(self) -> int:
         with self._lock:
             self._id += 1
             return self._id
 
-    def _post(self, payload: dict | list, endpoint: str, summary: dict | None):
+    @staticmethod
+    def _is_rate_limit(exc: Exception) -> bool:
+        if isinstance(exc, RpcTransportError):
+            return "HTTP 429" in str(exc) or "rate limit" in str(exc).lower()
+        if isinstance(exc, RpcError):
+            m = (exc.message or "").lower()
+            return "429" in m or "rate limit" in m or "too many requests" in m
+        return False
+
+    @staticmethod
+    def _fallback_decision(exc: Exception) -> tuple[bool, bool]:
+        """(should_retry_on_fallback, mark_unhealthy)."""
+        if isinstance(exc, RpcTransportError):
+            # A transient 429 fails over for this call without putting a healthy primary node on a 30s timeout.
+            return True, not HttpSolanaRpc._is_rate_limit(exc)
+        if isinstance(exc, RpcError):
+            if exc.code == -32005:                                       # NodeUnhealthy / behind (or upstream 429 proxy error)
+                return True, not HttpSolanaRpc._is_rate_limit(exc)
+            if exc.code == -32602 and exc.method == "getTokenAccountsByOwner":
+                return True, False
+        return False, False
+
+    def _candidate_urls(self) -> list[str]:
+        all_urls = (self._url, *self._fallback_urls)
+        now = time.monotonic()
+        with self._health_lock:
+            healthy = [u for u in all_urls if self._unhealthy_until.get(u, 0.0) <= now]
+            unhealthy = sorted((u for u in all_urls if self._unhealthy_until.get(u, 0.0) > now),
+                               key=lambda u: self._unhealthy_until[u])
+        return healthy + unhealthy
+
+    def _post(self, payload: dict | list, endpoint: str, summary: dict | None, *, url: str | None = None):
+        target_url = url or self._url
+        svc = "helius" if "helius-rpc.com" in target_url.lower() else "solana_rpc"
         t0 = time.monotonic()
         status: int | None = None
         err: str | None = None
         nbytes: int | None = None
         try:
             try:
-                r = self._client.post(self._url, json=payload)
+                r = self._client.post(target_url, json=payload)
             except httpx.HTTPError as e:
                 raise RpcTransportError(f"{endpoint}: {type(e).__name__}: {scrub(str(e))}") from None
             status = r.status_code
@@ -147,27 +193,55 @@ class HttpSolanaRpc:
             err = str(e)
             raise
         finally:
-            record_api_call("helius", endpoint, "POST", status, int((time.monotonic() - t0) * 1000),
+            record_api_call(svc, endpoint, "POST", status, int((time.monotonic() - t0) * 1000),
                             err is None, err, request=summary, response_bytes=nbytes)
+
+    def _post_read(self, payload: dict | list, endpoint: str, summary: dict | None):
+        if not self._fallback_urls:
+            return self._post(payload, endpoint, summary, url=self._url)
+        cands = self._candidate_urls()
+        last_exc: Exception | None = None
+        for idx, u in enumerate(cands):
+            try:
+                res = self._post(payload, endpoint, summary, url=u)
+                with self._health_lock:
+                    self._unhealthy_until.pop(u, None)
+                return res
+            except Exception as exc:
+                last_exc = exc
+                should_fb, mark_down = self._fallback_decision(exc)
+                if not (should_fb and idx + 1 < len(cands)):
+                    raise
+                if mark_down:
+                    with self._health_lock:
+                        self._unhealthy_until[u] = time.monotonic() + self._health_ttl_s
+                log.warning("%s failed on RPC #%d (%s); retrying on fallback", endpoint, idx, type(exc).__name__)
+        assert last_exc is not None
+        raise last_exc
 
     # ---- generic ----
     def call(self, method: str, params: list | None = None):
         if method == "sendTransaction":
             from ..netguard import refuse_broadcast
             refuse_broadcast(self._url, "a Solana transaction")       # never from a test run (fly_trader/netguard.py)
+            payload = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params or []}
+            return self._post(payload, method, _request_summary(method, params), url=self._url)
         payload = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params or []}
-        return self._post(payload, method, _request_summary(method, params))
+        return self._post_read(payload, method, _request_summary(method, params))
 
     def batch(self, calls: list[tuple[str, list | None]]) -> list:
         """Send several calls in one HTTP request; results in call order. Raises on the first error."""
-        if any(m == "sendTransaction" for m, _ in calls):
+        has_send = any(m == "sendTransaction" for m, _ in calls)
+        if has_send:
             from ..netguard import refuse_broadcast
             refuse_broadcast(self._url, "a Solana transaction")       # never from a test run (fly_trader/netguard.py)
         if not calls:
             return []
         payload = [{"jsonrpc": "2.0", "id": self._next_id(), "method": m, "params": p or []} for m, p in calls]
         methods = [m for m, _ in calls]
-        return self._post(payload, "batch:" + ",".join(methods), {"methods": methods})
+        if has_send:
+            return self._post(payload, "batch:" + ",".join(methods), {"methods": methods}, url=self._url)
+        return self._post_read(payload, "batch:" + ",".join(methods), {"methods": methods})
 
     # ---- typed helpers ----
     def get_balance(self, pubkey) -> int:
