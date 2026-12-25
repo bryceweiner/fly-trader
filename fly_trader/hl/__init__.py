@@ -26,5 +26,5 @@ HL_BOOKS: dict[str, str] = {
     LIVE_BOOK: "Live · v2",
 }
 LEGACY_BOOKS: tuple[str, ...] = ("paper_perp_dir", "paper_perp_carry", "paper_perp_mm")
-DATA_VERSION = "hl-v2-4"
-GATE_FINGERPRINT = "hl-m4-tranche12-db3-cpcv-spa-rw-2x"
+DATA_VERSION = "hl-v2-5"
+GATE_FINGERPRINT = "hl-e5050-tranche-db3-cpcv-spa-rw-2x"

@@ -473,14 +473,14 @@ class HyperliquidV2Engine:
                 }
 
     def _evaluate_ensemble_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
-        """Rebalance ``m4_tranche12_db3`` on completed 4h bar boundaries with 3% deadband & Stages 3-5 gates."""
+        """Rebalance ``e5050_tranche_db3`` on completed 4h bar boundaries with 3% deadband & Stages 3-5 gates."""
         assert isinstance(self.model, HLV3EnsembleModel) and self.state is not None and self.ws is not None
         key_4h = int(now.timestamp()) // 14_400
         if self._last_4h_key == key_4h:
             return
         self._last_4h_key = key_4h
         with transaction() as conn:
-            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=150)
+            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=180)
         if panel.empty:
             return
         eq = max(self._equity(mids), 1.0)

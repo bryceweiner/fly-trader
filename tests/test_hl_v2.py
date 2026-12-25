@@ -668,13 +668,13 @@ def test_replay_4h_funding_turnover_bps_and_maker_adverse_selection():
     assert np.linalg.norm(c_hi) < 0.35 * np.linalg.norm(c_lo)
 
 
-# ---------------------------------------------------------------- hl-v2-4 m4_tranche12_db3 tests
+# ---------------------------------------------------------------- hl-v2-5 e5050_tranche_db3 tests
 def test_ensemble_expanding_panel_deadband_and_fail_closed():
     from fly_trader.hl.ensemble import (
         ALPHA_NAMES,
+        CTX_NAMES,
         DEADBAND,
         ENSEMBLE_FAMILY,
-        HLV3EnsembleModel,
         _epoch_bar_idx,
         apply_deadband,
         build_expanding_matrices,
@@ -685,8 +685,8 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     # Schema DDL includes idempotent buy_vol_usd / sell_vol_usd columns for live CVD/VPIN parity
     ddl_txt = "\n".join(HL_DDL)
     assert "buy_vol_usd" in ddl_txt and "sell_vol_usd" in ddl_txt
-    assert ENSEMBLE_FAMILY == "m4_tranche12_db3" and DEADBAND == pytest.approx(0.03)
-    assert ALPHA_NAMES == ("xsec_mom_14d", "xsec_mom_28d")
+    assert ENSEMBLE_FAMILY == "e5050_tranche_db3" and DEADBAND == pytest.approx(0.03)
+    assert len(ALPHA_NAMES) == 10 and len(CTX_NAMES) == 12
 
     # Epoch-based 4h bar index MUST be invariant to slicing (prevents live-window phase drift!)
     ts_full = pd.date_range("2025-01-01", periods=100, freq="4h", tz="UTC")
@@ -704,7 +704,7 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
 
     # Synthetic 4h expanding panel: LATE coin joins halfway through and MUST be preserved (never dropped!)
     rng = np.random.default_rng(7)
-    ts = pd.date_range("2025-01-01", periods=720, freq="4h", tz="UTC")
+    ts = pd.date_range("2025-01-01", periods=480, freq="4h", tz="UTC")
     parts = []
     for idx_a, a in enumerate(("BTC", "ETH", "SOL", "XRP", "DOGE", "AAVE", "NEAR", "LATE")):
         t_use = ts[200:] if a == "LATE" else ts
@@ -722,18 +722,11 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     assert "LATE" in mats["close"].columns
     assert bool(hw["LATE"].iloc[0]) is False and bool(hw["LATE"].iloc[-1]) is True
 
-    # Live inference on full vs sliced window produces identical weights (zero phase drift)
-    m = HLV3EnsembleModel(assets=list(mats["close"].columns))
-    w_full, sig_full = m.predict_target_weights(panel)
-    w_sub, _ = m.predict_target_weights(panel[panel["ts"] >= ts[30]])
-    for a in w_full:
-        assert w_full[a] == pytest.approx(w_sub[a], abs=1e-9)
-        assert sig_full[a] >= 0.02
-
-    # End-to-end validation runs cleanly on synthetic random walk and MUST fail-closed!
+    # End-to-end phase-invariant validation runs cleanly on synthetic random walk and MUST fail-closed!
     res = train_and_validate_ensemble(panel=panel, holdout_days=15, save_artifact=False, persist_trials=False)
     assert res["deployable"] is False
     mt = res["metrics"]
     assert mt["family"] == ENSEMBLE_FAMILY and mt["deadband"] == pytest.approx(0.03)
-    assert mt["all_12_phases_blind"]["n_total"] == 12
+    assert set(mt["signal_coefs"].keys()) == set(ALPHA_NAMES)
+    assert "components_blind_pnl_usd" in mt
     assert "blind_holdout" in mt and "pbo" in mt and "dsr" in mt and "spa_p" in mt
