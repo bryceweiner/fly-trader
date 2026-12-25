@@ -1,5 +1,5 @@
-"""Trades: closed trades with their results, the decision log (every buy, sell and pick not taken) and fills, for either
-memecoin chain."""
+"""Trades: closed trades with their results, the decision log (every buy, sell, already-held skip and pick not taken)
+and fills, for either memecoin chain."""
 from __future__ import annotations
 
 from ... import markets
@@ -7,10 +7,13 @@ from ...db.queries import q, q1
 from ...ops.wallets import explorer, money
 from ..hub import TopicError, topic
 from ..state import system_state, labels, market_param
+from .ticker import held_why, is_held
 
 # The decision log's "Show" pills → the decision kinds each covers (the selector's, the fly's and the older generic kinds).
-KINDS = {"Bought": ("selector_enter", "fly_enter", "rising_enter", "enter"), "Sold": ("selector_exit", "fly_exit", "rising_exit", "exit"), "Not taken": ("blocked",)}
-ACTION = {k: p for p, ks in KINDS.items() for k in ks}
+# ``blocked`` rows split by ``rail == 'held'`` (Already held) vs everything else (Not taken).
+KINDS = {"Bought": ("selector_enter", "fly_enter", "rising_enter", "enter"), "Sold": ("selector_exit", "fly_exit", "rising_exit", "exit"),
+         "Not taken": ("blocked",), "Already held": ("blocked",)}
+ACTION = {k: p for p, ks in KINDS.items() for k in ks if k != "blocked"}
 LIMIT = 300
 
 
@@ -92,13 +95,28 @@ def decisions(params: dict) -> dict:
     show = params.get("show", list(KINDS))
     if not isinstance(show, list) or not all(isinstance(s, str) for s in show):
         raise TopicError("show must be a list of " + ", ".join(KINDS))
-    want = [k for p in show if p in KINDS for k in KINDS[p]]
-    rows = q("SELECT ts, kind, mint, m_hat, size_sol, rail, reason FROM decisions WHERE kind = ANY(%s) AND (detail->>'book' = %s OR %s = ANY(book_targets)) "
-             "ORDER BY id DESC LIMIT %s", (want, book, book, LIMIT)) if want else []
+    clauses, args = [], []
+    plain = [k for p in show if p in ("Bought", "Sold") for k in KINDS[p]]
+    if plain:
+        clauses.append("kind = ANY(%s)"); args.append(plain)
+    want_nt, want_held = "Not taken" in show, "Already held" in show
+    if want_nt and want_held:
+        clauses.append("kind = 'blocked'")
+    elif want_nt:
+        clauses.append("(kind = 'blocked' AND COALESCE(rail, '') <> 'held')")
+    elif want_held:
+        clauses.append("(kind = 'blocked' AND rail = 'held')")
+    rows = q(f"SELECT ts, kind, mint, m_hat, size_sol, rail, reason FROM decisions WHERE ({' OR '.join(clauses)}) "
+             "AND (detail->>'book' = %s OR %s = ANY(book_targets)) ORDER BY id DESC LIMIT %s",
+             (*args, book, book, LIMIT)) if clauses else []
     names = labels([r["mint"] for r in rows])
-    out = [{"ts": r["ts"], "action": ACTION.get(r["kind"], r["kind"]), "kind": r["kind"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]),
-            "score": float(r["m_hat"]) if r["m_hat"] is not None else None, "size": float(r["size_sol"] or 0),
-            "why": (f"{r['rail']}: " if r["rail"] else "") + (r["reason"] or "")} for r in rows]
+    out = []
+    for r in rows:
+        held = is_held(r["kind"], r["rail"])
+        action = "Already held" if held else "Not taken" if r["kind"] == "blocked" else ACTION.get(r["kind"], r["kind"])
+        why = held_why(r["reason"]) if held else (f"{r['rail']}: " if r["rail"] else "") + (r["reason"] or "")
+        out.append({"ts": r["ts"], "action": action, "kind": r["kind"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]),
+                    "score": float(r["m_hat"]) if r["m_hat"] is not None else None, "size": float(r["size_sol"] or 0), "why": why})
     return {"chain": mk.chain, "book": book, "unit": mk.unit, "show": [p for p in KINDS if p in show], "rows": out}
 
 

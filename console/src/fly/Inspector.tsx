@@ -19,7 +19,7 @@ type Stat = {
   label_all?: number | null; mean_correction: number | null; first: string | null; last: string | null
 }
 type Decision = { id: number; ts: string; kind: string; side?: string | null; m_hat: number | null; size_sol: number | null; rail: string | null; reason: string | null
-  book: string | null; strategy?: string | null; threshold?: number | null; correctness?: number | null; action: string; actor: string }
+  why?: string; book: string | null; strategy?: string | null; threshold?: number | null; correctness?: number | null; action: string; actor: string }
 type Position = { id: number; book: string; status: string; opened_at: string; closed_at: string | null; strategy: string | null; hold_s: number | null; cost_sol: number
   entry_price: number | null; last_mark_price: number | null; exit_price: number | null; realized_sol: number | null; fees_sol: number; forced_exit_kind: string | null
   return: number | null; held_min: number | null }
@@ -50,7 +50,7 @@ type MarketData = {
 
 type PMode = 'bootstrap' | '24h'
 const STATE_COLOR: Record<string, string> = { pending: 'blue', resolved: 'green', unknown: 'gray', dropped: 'orange' }
-const ACTION_COLOR: Record<string, string> = { bought: 'green', sold: 'magenta', 'not taken': 'gray', posted: 'blue', filled: 'green', settled: 'violet', cancelled: 'gray' }
+const ACTION_COLOR: Record<string, string> = { bought: 'green', sold: 'magenta', 'already held': 'blue', 'not taken': 'gray', posted: 'blue', filled: 'green', settled: 'violet', cancelled: 'gray' }
 const f4 = (v: number | null | undefined) => (v === null || v === undefined ? '—' : v.toFixed(4))
 const share = (a?: number, b?: number) => (b ? `${int(a)} of ${int(b)} (${((100 * (a ?? 0)) / b).toFixed(0)}%)` : '—')
 const frac = (a?: number, b?: number) => (b ? (a ?? 0) / b : 0)
@@ -166,8 +166,8 @@ function DecisionTable({ rows, unit, kalshi }: { rows: Decision[]; unit: string;
     ...(kalshi ? [] : [{ key: 'threshold', label: 'line', num: true, render: (r: Decision) => f4(r.threshold ?? null) } as Col<Decision>,
       { key: 'correctness', label: 'correctness', num: true, render: (r: Decision) => (r.correctness == null ? '—' : pct(r.correctness, 0, false)) } as Col<Decision>]),
     { key: 'size_sol', label: kalshi ? 'dollars' : `size (${unit})`, num: true, render: (r) => (kalshi ? usd(r.size_sol) : num(r.size_sol, unit === 'SOL' ? 4 : 6)) },
-    { key: 'why', label: 'why', value: (r) => (r.rail ? `${r.rail}: ` : '') + (r.reason ?? ''),
-      render: (r) => { const w = (r.rail ? `${r.rail}: ` : '') + (r.reason ?? ''); return <span title={w}>{w}</span> } },
+    { key: 'why', label: 'why', value: (r) => r.why ?? ((r.rail ? `${r.rail}: ` : '') + (r.reason ?? '')),
+      render: (r) => { const w = r.why ?? ((r.rail ? `${r.rail}: ` : '') + (r.reason ?? '')); return <span title={w}>{w}</span> } },
   ]
   return <DataTable rows={rows} cols={cols} filename="inspector-decisions" empty={kalshi ? 'No decisions on the Kalshi books.' : "No decisions on this chain's books."} />
 }
@@ -318,7 +318,7 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
 
             <StrategyCard stats={d.stats} />
 
-            <Card title="Decisions" icon="trades" sub={`every buy, sell and pick not taken on ${d.books.selector} (the selector), ${d.books.fly} (the fly) and ${d.books.live} (the bot wallet)`}>
+            <Card title="Decisions" icon="trades" sub={`every buy, sell, already-held skip and pick not taken on ${d.books.selector} (the selector), ${d.books.fly} (the fly) and ${d.books.live} (the bot wallet)`}>
               <DecisionTable rows={d.decisions} unit={u} />
             </Card>
 

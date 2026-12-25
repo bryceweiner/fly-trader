@@ -1,6 +1,6 @@
-"""The live fly ticker: the newest things the flies did, across chains — buys, sells and picks not taken on the fly books,
-the bot wallets' live trades and fills, and the visual fly's Kalshi entries, posts, fills and settlements. The Overview
-card lists them; every page toasts the new live-money ones (console/src/fly/Ticker.tsx)."""
+"""The live fly ticker: the newest things the flies did, across chains — buys, sells, already-held skips and picks not
+taken on the fly books, the bot wallets' live trades and fills, and the visual fly's Kalshi entries, posts, fills and
+settlements. The Overview card lists them; every page toasts the new live-money ones (console/src/fly/Ticker.tsx)."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -22,10 +22,25 @@ RAIL_TEXT = {"held": "already holding it", "filtered": "a filter said no", "pape
              "crashed": "sold in a crash within the hour"}
 
 
-def action_of(kind: str) -> str:
-    """A decision kind as a verb: bought / sold / not taken, or the Kalshi arm's own (posted, filled, settled…)."""
+def is_held(kind: str, rail: str | None) -> bool:
+    """Whether a blocked decision is simply a duplicate-buy skip because the book already holds the position."""
+    return kind == "blocked" and (rail or "") == "held"
+
+
+def held_why(reason: str | None) -> str:
+    """Clear explanation for a ``rail == 'held'`` skip, replacing misleading 'pick not taken' phrasing."""
+    clean = scrub(reason).strip() if reason else ""
+    if not clean or "pick not taken" in clean.lower():
+        return "already holding this position (duplicate buy skipped)"
+    return clean if "hold" in clean.lower() else f"already holding ({clean})"
+
+
+def action_of(kind: str, rail: str | None = None) -> str:
+    """A decision kind as a verb: bought / sold / already held / not taken, or the Kalshi arm's own (posted, filled, settled…)."""
     if kind in KALSHI_ACTION:
         return KALSHI_ACTION[kind]
+    if is_held(kind, rail):
+        return "already held"
     return ("bought" if kind.endswith("_enter") or kind == "enter" else "added" if kind.endswith("_add") else "sold" if kind.endswith("_exit") or kind == "exit"
             else "not taken" if kind == "blocked" else kind)
 
@@ -59,12 +74,14 @@ def memecoin_items(fly_books: list[str], live_books: list[str]) -> list[dict]:
               (books, N))
     names = labels([r["mint"] for r in dec] + [r["mint"] for r in fills])
     for r in dec:
-        m = markets.for_book(r["book"] or ""); live = (r["book"] or "").startswith("live"); act = action_of(r["kind"])
+        m = markets.for_book(r["book"] or ""); live = (r["book"] or "").startswith("live"); act = action_of(r["kind"], r["rail"])
         size = float(r["size_sol"]) if r["size_sol"] is not None else None
         if act in ("bought", "added"):
             detail = f"{_num(size, 4)} {m.unit}" + (f" — {r['reason']}" if r["reason"] else "")
         elif act == "sold":
             detail = f"cost {_num(size, 4)} {m.unit}" + (f" — {r['reason']}" if r["reason"] else "")
+        elif act == "already held":
+            detail = held_why(r["reason"]) + (f" (score {float(r['m_hat']):.3f})" if r["m_hat"] is not None else "")
         else:
             why = RAIL_TEXT.get(r["rail"] or "", r["rail"] or "")
             reason = scrub(r["reason"]) if r["reason"] else ""
@@ -72,11 +89,13 @@ def memecoin_items(fly_books: list[str], live_books: list[str]) -> list[dict]:
             if r["m_hat"] is not None:
                 detail += f" (score {float(r['m_hat']):.3f})"
         who = "Live" if live else "Fly"
+        text = (f"{who} skipped duplicate buy of {names.get(r['mint'], r['mint'])} on {m.name}: {detail.strip()}"
+                if act == "already held"
+                else f"{who} {act} {names.get(r['mint'], r['mint'])} on {m.name}: {detail.strip()}")
         out.append({"id": f"d:{r['id']}", "ts": r["ts"], "chain": m.chain, "book": r["book"], "kind": r["kind"], "action": act,
                     "side": "buy" if act in ("bought", "added") else "sell" if act == "sold" else None, "mint": r["mint"], "ticker": None,
                     "token": names.get(r["mint"], (r["mint"] or "")[:6]), "size": size, "unit": m.unit, "price": None, "live": live,
-                    "strategy": r["strategy"], "detail": detail.strip(),
-                    "text": f"{who} {act} {names.get(r['mint'], r['mint'])} on {m.name}: {detail.strip()}"})
+                    "strategy": r["strategy"], "detail": detail.strip(), "text": text})
     for r in fills:
         m = markets.for_book(r["book"]); live = r["book"].startswith("live"); amt = abs((r["sol_delta_lamports"] or 0) / 1e9)
         src = "simulated" if r["verified_by"] == "model" else r["verified_by"] or ""
@@ -119,7 +138,7 @@ def kalshi_items() -> list[dict]:
     titles = {r["ticker"]: r["title"] for r in q("SELECT ticker, title FROM kalshi_markets WHERE ticker = ANY(%s)", (tickers,))} if tickers else {}
     out = []
     for r in dec:
-        live = (r["book"] or "").startswith("live"); act = action_of(r["kind"]); usd = float(r["size_sol"]) if r["size_sol"] is not None else None
+        live = (r["book"] or "").startswith("live"); act = action_of(r["kind"], r["rail"]); usd = float(r["size_sol"]) if r["size_sol"] is not None else None
         detail = f"{str(r['side'] or '').upper()} ${_num(usd, 2)}" + (f" · edge {float(r['m_hat']):+.3f}" if r["m_hat"] is not None else "") + (f" — {r['reason']}" if r["reason"] else "")
         out.append({"id": f"d:{r['id']}", "ts": r["ts"], "chain": "kalshi", "book": r["book"], "kind": r["kind"], "action": act, "side": r["side"], "mint": None,
                     "ticker": r["ticker"], "token": titles.get(r["ticker"]) or r["ticker"], "size": usd, "unit": "USD", "price": None, "live": live,

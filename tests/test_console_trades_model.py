@@ -137,13 +137,27 @@ def test_long_series_are_thinned():
 def test_decision_log_show_pills(console, seeded):
     book = seeded["book"]
     d = _get(console, "trades.decisions", chain="sol", book=book)                           # default: every pill
-    assert d["show"] == ["Bought", "Sold", "Not taken"]
+    assert d["show"] == ["Bought", "Sold", "Not taken", "Already held"]
     assert [(r["action"], r["mint"]) for r in d["rows"]] == [("Not taken", "MintBBBBBBBB"), ("Sold", "MintAAAAAAAA"), ("Bought", "MintAAAAAAAA")]
     blocked, sold, bought = d["rows"]
     assert blocked["why"] == "kill: switch tripped" and sold["why"] == "held 120 min" and sold["score"] is None    # book_targets counts as this book
     assert bought["score"] == pytest.approx(0.123, rel=1e-4) and bought["size"] == 0.5
-    only = _get(console, "trades.decisions", chain="sol", book=book, show=["Not taken"])
-    assert [r["kind"] for r in only["rows"]] == ["blocked"]
+    with transaction() as conn:
+        held_id = conn.execute("INSERT INTO decisions (ts, kind, mint, m_hat, size_sol, rail, reason, detail) VALUES (%s, 'blocked', 'MintAAAAAAAA', 0.14, 0.0, 'held', 'selector pick not taken', %s) RETURNING id",
+                               (datetime(2026, 10, 1, 12, 5, tzinfo=timezone.utc), json.dumps({"book": book}))).fetchone()["id"]
+    try:
+        all_d = _get(console, "trades.decisions", chain="sol", book=book)
+        assert [(r["action"], r["mint"]) for r in all_d["rows"]] == [("Already held", "MintAAAAAAAA"), ("Not taken", "MintBBBBBBBB"), ("Sold", "MintAAAAAAAA"), ("Bought", "MintAAAAAAAA")]
+        assert all_d["rows"][0]["why"] == "already holding this position (duplicate buy skipped)"
+        only_nt = _get(console, "trades.decisions", chain="sol", book=book, show=["Not taken"])
+        assert [r["mint"] for r in only_nt["rows"]] == ["MintBBBBBBBB"] and [r["kind"] for r in only_nt["rows"]] == ["blocked"]
+        only_held = _get(console, "trades.decisions", chain="sol", book=book, show=["Already held"])
+        assert [r["mint"] for r in only_held["rows"]] == ["MintAAAAAAAA"] and only_held["rows"][0]["action"] == "Already held"
+        ui_default = _get(console, "trades.decisions", chain="sol", book=book, show=["Bought", "Sold", "Not taken"])
+        assert [r["action"] for r in ui_default["rows"]] == ["Not taken", "Sold", "Bought"]
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM decisions WHERE id = %s", (held_id,))
     assert _get(console, "trades.decisions", chain="sol", book=book, show=["Bought", "Sold"])["show"] == ["Bought", "Sold"]
     assert _get(console, "trades.decisions", chain="sol", book=book, show=[])["rows"] == []
     assert console.topic("trades.decisions", chain="sol", book=book, show="Bought").status_code == 400

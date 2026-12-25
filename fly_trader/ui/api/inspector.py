@@ -14,7 +14,7 @@ from ...db.queries import q, q1
 from ..hub import TopicError, topic
 from ..state import KALSHI_BOOKS, ago, kalshi_enabled, labels, setting
 from . import brain
-from .ticker import action_of, actor_of
+from .ticker import action_of, actor_of, held_why, is_held
 
 MINT_RE = re.compile(r"^[A-Za-z0-9]{20,64}$")         # base58 mints (32–44 chars) and 0x addresses (42)
 TICKER_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
@@ -177,7 +177,8 @@ def token(params: dict) -> dict:
                             (detail->>'threshold')::float AS threshold, (detail->>'correctness')::float AS correctness
                      FROM decisions WHERE mint = %s AND (detail->>'book' = ANY(%s) OR book_targets && %s::text[]) ORDER BY id DESC LIMIT 200""", (mint, books, books))
     for d in decisions:
-        d["action"], d["actor"] = action_of(d["kind"]), actor_of(d["kind"], d["book"])
+        d["action"], d["actor"] = action_of(d["kind"], d["rail"]), actor_of(d["kind"], d["book"])
+        d["why"] = held_why(d["reason"]) if is_held(d["kind"], d["rail"]) else (f"{d['rail']}: " if d["rail"] else "") + (d["reason"] or "")
     positions = q("""SELECT id, book, status, opened_at, closed_at, strategy, hold_s, cost_sol, entry_price, last_mark_price, last_mark_ts, exit_price, realized_sol,
                             fees_sol, forced_exit_kind FROM positions WHERE mint = %s AND book = ANY(%s) ORDER BY opened_at DESC LIMIT 100""", (mint, books))
     for p in positions:
@@ -248,7 +249,8 @@ def market(params: dict) -> dict:
     decisions = q("""SELECT id, ts, kind, pool AS side, m_hat, size_sol, rail, reason, detail->>'book' AS book FROM decisions
                      WHERE mint = %s AND detail->>'book' = ANY(%s) ORDER BY id DESC LIMIT 200""", (ticker, books))
     for d in decisions:
-        d["action"], d["actor"] = action_of(d["kind"]), actor_of(d["kind"], d["book"])
+        d["action"], d["actor"] = action_of(d["kind"], d["rail"]), actor_of(d["kind"], d["book"])
+        d["why"] = held_why(d["reason"]) if is_held(d["kind"], d["rail"]) else (f"{d['rail']}: " if d["rail"] else "") + (d["reason"] or "")
     orders = q("""SELECT id, ts, book, status, side, action, price_cents, count, fill_count, tif, post_only, expiration_ts, strategy, order_id, error
                   FROM kalshi_orders WHERE ticker = %s ORDER BY id DESC LIMIT 100""", (ticker,))
     positions = q("""SELECT id, book, status, side, strategy, arm, contracts, cost_cents, fee_cents, avg_price_cents, opened_at, closed_at, result, payout_cents,

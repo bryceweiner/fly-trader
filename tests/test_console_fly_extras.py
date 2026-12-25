@@ -161,6 +161,30 @@ def test_ticker_ids_unique_stable_and_live_flags(console, seeded, monkeypatch):
     assert "kalshi" not in a["chains"]
 
 
+def test_already_held_distinct_from_not_taken(console, seeded):
+    from fly_trader.ui.api import ticker
+    assert ticker.action_of("blocked", "held") == "already held"
+    assert ticker.action_of("blocked", "kill") == "not taken"
+    assert ticker.action_of("blocked", None) == "not taken"
+    assert ticker.held_why("selector_rh pick not taken") == "already holding this position (duplicate buy skipped)"
+    assert ticker.held_why("an order of this token is queued or in flight") == "already holding (an order of this token is queued or in flight)"
+    assert ticker.held_why("the wallet holds this token or has an order of it queued") == "the wallet holds this token or has an order of it queued"
+    mint = _mint("held"); now = datetime.now(timezone.utc) + timedelta(days=3651)
+    with transaction() as conn:
+        d_held = _ins(conn, seeded, "decisions", {"ts": now, "mint": mint, "kind": "blocked", "m_hat": 0.121, "size_sol": 0.0,
+                                                  "rail": "held", "reason": "fly pick not taken", "detail": {"book": "live"}})
+        d_kill = _ins(conn, seeded, "decisions", {"ts": now - timedelta(seconds=1), "mint": mint, "kind": "blocked", "m_hat": 0.15, "size_sol": 0.0,
+                                                  "rail": "kill", "reason": "switch tripped", "detail": {"book": "live"}})
+    t_items = {x["id"]: x for x in console.topic("ticker.recent").json()["items"]}
+    assert t_items[f"d:{d_held}"]["action"] == "already held"
+    assert "duplicate buy skipped" in t_items[f"d:{d_held}"]["detail"] and "pick not taken" not in t_items[f"d:{d_held}"]["text"].lower()
+    assert t_items[f"d:{d_held}"]["text"].startswith("Live skipped duplicate buy of ")
+    assert t_items[f"d:{d_kill}"]["action"] == "not taken" and "kill: switch tripped" in t_items[f"d:{d_kill}"]["detail"]
+    insp = {x["id"]: x for x in console.topic("inspector.token", chain="sol", mint=mint).json()["decisions"]}
+    assert insp[d_held]["action"] == "already held" and insp[d_held]["why"] == "already holding this position (duplicate buy skipped)"
+    assert insp[d_kill]["action"] == "not taken" and insp[d_kill]["why"] == "kill: switch tripped"
+
+
 # ---------------------------------------------------------------- notifications
 def test_notifications_warnings_errors_circuit_and_live_fills(console, seeded):
     mint = _mint("note"); src = "test-" + uuid.uuid4().hex[:6]

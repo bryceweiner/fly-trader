@@ -1,6 +1,6 @@
 // Trades: a book's results as a Dashtreme dashboard — KPI widgets, realized P&L cumulated and per day, trades by strategy
-// and by exit — then the trade log (closed trades, the decision log of every buy, sell and pick not taken, fills) for
-// either memecoin chain (topics in fly_trader/ui/api/trades.py).
+// and by exit — then the trade log (closed trades, the decision log of every buy, sell, already-held skip and pick not
+// taken, and fills) for either memecoin chain (topics in fly_trader/ui/api/trades.py).
 import type { ApexOptions } from 'apexcharts'
 import { useApp, type InspectTarget } from '../context'
 import { useStored, useTopic } from '../lib/hooks'
@@ -12,9 +12,10 @@ import { PageHead } from '../components/ChainPicker'
 
 const VIEWS = ['Closed trades', 'Decision log', 'Fills'] as const
 type View = (typeof VIEWS)[number]
-const SHOW = ['Bought', 'Sold', 'Not taken'] as const
+const SHOW = ['Bought', 'Sold', 'Not taken', 'Already held'] as const
 type Show = (typeof SHOW)[number]
-const ACTION_COLOR: Record<string, string> = { Bought: 'green', Sold: 'violet', 'Not taken': 'orange' }
+const DEFAULT_SHOW: Show[] = ['Bought', 'Sold', 'Not taken']    // keep minute-by-minute duplicate-hold skips opt-in so they don't fill LIMIT 300
+const ACTION_COLOR: Record<string, string> = { Bought: 'green', Sold: 'violet', 'Not taken': 'orange', 'Already held': 'blue' }
 const DONUT = ['#ffffff', 'rgba(255,255,255,0.6)', 'rgba(255,255,255,0.35)', 'rgba(255,255,255,0.18)', '#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff']
 
 type Books = { chain: string; unit: string; books: string[]; default: string; help: string; live?: boolean }
@@ -208,7 +209,7 @@ function ClosedView({ chain, book }: { chain: string; book: string }) {
 
 function DecisionView({ chain, book }: { chain: string; book: string }) {
   const { openInspector } = useApp()
-  const [rawShow, setShow] = useStored<Show[]>('dec_kinds', [...SHOW])
+  const [rawShow, setShow] = useStored<Show[]>('dec_kinds', DEFAULT_SHOW)
   const show = SHOW.filter((x) => Array.isArray(rawShow) && rawShow.includes(x))      // a stable order, so one selection is one subscription
   const s = useTopic<DecisionData>('trades.decisions', { chain, book, show })
   return (
