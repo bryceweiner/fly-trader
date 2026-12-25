@@ -140,10 +140,12 @@ def _hop_key(h: dict) -> tuple[str, str]:
     return h["emitter"].lower(), h["pool"].lower()
 
 
-def scan_asset(conn, rpc, asset: str, hops: list[dict], lo: int, hi: int, state: dict, times, logs_by_hop: dict | None = None) -> int:
+def scan_asset(conn, rpc, asset: str, hops: list[dict], lo: int, hi: int, state: dict, times, logs_by_hop: dict | None = None,
+               *, stable_asset: str | None = None, stable_px_fn=None) -> int:
     """Minute closes of ``asset`` over blocks lo..hi → rh_base_prices. ``state`` carries each hop's last (t, sqrtP) across
     ranges; ``times(blocks) -> {block: ts}`` times the swaps. ``logs_by_hop``: swap logs already fetched per hop
     (``_hop_key``), shared by every asset whose path uses that pool. Returns minutes written."""
+    from ..evm.prices import usd_from_native
     per_hop = []
     for i, h in enumerate(hops):
         got = logs_by_hop[_hop_key(h)] if logs_by_hop is not None else _swap_logs(rpc, h, lo, hi)
@@ -167,10 +169,13 @@ def scan_asset(conn, rpc, asset: str, hops: list[dict], lo: int, hi: int, state:
                 stale = True
             price *= hop_price(h, int(last[1]))
         if price is not None and price > 0:
-            rows.append((asset, m, price, n_obs, stale))
+            is_st = bool(stable_asset and asset.lower() == stable_asset.lower())
+            spx = None if is_st else (stable_px_fn(end) if stable_px_fn is not None else None)
+            p_usd = usd_from_native(price, spx, is_stable=is_st)
+            rows.append((asset, m, price, p_usd, n_obs, stale))
     if rows:
-        conn.cursor().executemany("INSERT INTO rh_base_prices (asset, ts, price_eth, n_obs, stale) VALUES (%s, to_timestamp(%s), %s, %s, %s) "
-                                  "ON CONFLICT (asset, ts) DO UPDATE SET price_eth = EXCLUDED.price_eth, n_obs = EXCLUDED.n_obs, stale = EXCLUDED.stale", rows)
+        conn.cursor().executemany("INSERT INTO rh_base_prices (asset, ts, price_eth, price_usd, n_obs, stale) VALUES (%s, to_timestamp(%s), %s, %s, %s, %s) "
+                                  "ON CONFLICT (asset, ts) DO UPDATE SET price_eth = EXCLUDED.price_eth, price_usd = EXCLUDED.price_usd, n_obs = EXCLUDED.n_obs, stale = EXCLUDED.stale", rows)
     return len(rows)
 
 
@@ -246,8 +251,14 @@ def run_once(max_ranges: int = 1, rpc=None) -> dict:
             if blocks:
                 ts.update(blocktime.times(rpc, lo, hi, blocks))
             with transaction() as conn:
-                for a in group:
-                    n = scan_asset(conn, rpc, a["asset"], a["hops"], a["at"] + 1, hi, a["state"], lambda bs: {b: ts[b] for b in bs}, logs)
+                from ..evm.prices import stable_native_px
+                sr = conn.execute("SELECT asset FROM rh_assets WHERE class = 'stable' ORDER BY asset LIMIT 1").fetchone()
+                st_asset = sr["asset"] if sr else None
+                ordered = sorted(group, key=lambda x: (0 if st_asset and x["asset"].lower() == st_asset.lower() else 1, x["asset"]))
+                spx_fn = (lambda t_s: stable_native_px(conn, "rh_assets", "rh_base_prices", "price_eth", t_s)) if st_asset else None
+                for a in ordered:
+                    n = scan_asset(conn, rpc, a["asset"], a["hops"], a["at"] + 1, hi, a["state"], lambda bs: {b: ts[b] for b in bs}, logs,
+                                   stable_asset=st_asset, stable_px_fn=spx_fn)
                     a["at"] = hi; a["rng"] = scan.grow(rng)
                     scan.set_cursor(conn, f"price:{a['asset']}", hi, a["rng"], {"state": a["state"]})
                     out[a["asset"]] = out.get(a["asset"], 0) + n

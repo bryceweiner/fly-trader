@@ -184,7 +184,8 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     names = fly.strategies; NS = len(names); holds_min = [int(fly.rules[k]["hold_min"]) for k in names]
     lags = [h * 60.0 + LABEL_LAG_S for h in holds_min]
     S_epoch = datetime(S.year, S.month, S.day, tzinfo=timezone.utc).timestamp()
-    uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+    uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None),
+                               farm_flag=getattr(ds, "farm_flag", None))
     hist_from = S_epoch - fly_calibrate.WINDOW_DAYS * DAY_S
     rows = np.flatnonzero(uni & (ds.ts >= hist_from))
     order = rows[np.argsort(ds.ts[rows], kind="stable")]

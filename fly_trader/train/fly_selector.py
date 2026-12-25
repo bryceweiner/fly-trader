@@ -852,7 +852,7 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
     checkpoint file (``train_fly``)."""
     from .decisions import LEGACY_COLS
     train_end = S - timedelta(days=CALIB_DAYS + PURGE_DAYS)
-    train = ds.day < train_end; uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+    train = ds.day < train_end; uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None), farm_flag=getattr(ds, "farm_flag", None))
     if not train.any():
         raise RuntimeError(f"no training days before {train_end}")
     stack_info = None
@@ -991,7 +991,7 @@ def bootstrap_matched(ds: DecisionSet, teacher: StackTeacher, fit: np.ndarray, e
     (``_match_lines``; ``match_days``: on the last N of those days only, since scoring every training candidate costs
     about one forward pass over them). It trades from the day after its last training day (``S``). Its evidence is set
     by the caller (``oos_report``: ``info['oos']``), which ``deployable`` reads; nothing here looks at a later day."""
-    uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None)); train = np.asarray(fit, bool) & uni
+    uni = selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None), farm_flag=getattr(ds, "farm_flag", None)); train = np.asarray(fit, bool) & uni
     if not train.any():
         raise RuntimeError("the teacher's fit rows hold no tradable minute")
     od = day_ords(ds)[train]; first, last = date.fromordinal(int(od.min())), date.fromordinal(int(od.max())); S = last + timedelta(days=1)
@@ -1062,7 +1062,7 @@ def oos_report(ds: DecisionSet, models: dict, fly: FlyModel | None, days: list) 
     if not days:
         return {}
     days = sorted(days)
-    pool_all = np.isin(day_ords(ds), [d.toordinal() for d in days]) & selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+    pool_all = np.isin(day_ords(ds), [d.toordinal() for d in days]) & selector.in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None), farm_flag=getattr(ds, "farm_flag", None))
     rows = np.flatnonzero(pool_all); names = list((models.get("strategies") or {}))
     holds = {k: int(v["hold_min"]) for k, v in models["strategies"].items()}
     s_str = np.full(len(rows), None, dtype=object); s_ok = np.zeros(len(rows), bool); f_str = np.full(len(rows), None, dtype=object)

@@ -52,6 +52,7 @@ RULES: dict[str, dict[str, bool | str]] = {
                                                                                                                        # creator probe; minute_engine's refused list)
     "v4_wallet":            {"sol": False,                 "rh": "RH_V4_WALLET",        "ely": "ELY_V4_WALLET"},       # live: the wallet buys plain v4 coins
     "strategy_rotator":     {"sol": False,                 "rh": True,                  "ely": False},                 # agent/regime.StrategyRotator, built by agent/minute_engine (live_rh also requires config.RH_ROTATOR_LIVE)
+    "farm_guard":           {"sol": "SOL_FARM_GUARD",      "rh": False,                 "ely": False},                 # train/flow.is_pump_farm (opt-in causal Solana farm filter; live & train symmetric)
 }
 
 

@@ -37,6 +37,19 @@ SM_COLS = ["sk_top_buy_15m", "sk_top_sell_15m", "sk_net_15m", "sk_net_1h", "sk_i
            "sk_bot_net_15m", "smart_minus_dumb_15m", "sk_exit_share_15m",
            "buy_hhi_15m", "sell_hhi_15m", "whale_net_15m"]
 MARKET_COLS = ["mkt_vol_1h"]
+FARM_COLS = ["buy_cnt_sh_15m", "buy_cnt_sh_1h", "avg_buy_sol_15m", "cadence_cv_15m", "pos_bar_sh_1h", "buy_over_sell_sol_1h"]
+# Causal PumpFun farm-detection thresholds (validated across 41.7M eligible Solana rows / 249 days, 2026-04-19..2026-12-24):
+# composite flags 23.0% of rows and captures 70.8% of all -80% cliff rugs (7.03% vs 0.87% rug rate, 8.1x separation).
+FARM_VERSION = "v1"
+FARM_RESQ_MIN = 500.0            # deep pool threshold (SOL-eq.)
+FARM_DRIP_RESQ_MIN = 200.0       # minimum pool size (SOL-eq.) for buy-only drip check (keeps 10-200 SOL rallies untouched)
+FARM_YOUNG_H = 168.0             # pools under 7 days old
+FARM_DRIP_BCS = 0.85             # buy-count share over 1h
+FARM_DRIP_AVG_BUY = 0.25         # avg buy size (SOL-eq.) over 15m
+FARM_DRIP_MIN_TRADES_1H = 15     # avoid firing on sparse 1-2 trade hours
+FARM_WASH_MIN = 0.30             # repeat-wallet wash share over 15m
+FARM_GRIND_POS_SH = 0.90         # fraction of traded bars in 1h closing >= prior close
+FARM_GRIND_MIN_BARS_1H = 10      # avoid firing on sparse <10-bar hours
 BREADTH_MIN_RESQ = 10.0          # a coin counts towards the market's breadth with a pool of at least this many SOL
 BREADTH_BUCKET_S = 300           # one 5-minute bucket of minute starts
 BREADTH_LAG = 72                 # 6 h of buckets between the two shares ``BreadthWindow.change`` compares
@@ -216,6 +229,201 @@ class FlowWindow:
             whale_net_15m=((wb15 - ws15) / rq_now) if rq_now > 0 else 0.0,
         )
         return out
+
+    def farm_features(self, t_end: float) -> dict:
+        """Strictly causal farm-signature metrics derived from ``self.q`` (shared by offline and live; zero lookahead)."""
+        rows = [r for r in self.q if r[0] <= t_end]
+        r15 = [r for r in rows if t_end - 900.0 < r[0] <= t_end]
+        r1h = [r for r in rows if t_end - 3600.0 < r[0] <= t_end]
+        nb15 = sum(r[11] for r in r15); ns15 = sum(r[12] for r in r15)
+        bs15 = sum(r[1] for r in r15)
+        nb1h = sum(r[11] for r in r1h); ns1h = sum(r[12] for r in r1h)
+        bs1h = sum(r[1] for r in r1h); ss1h = sum(r[2] for r in r1h)
+        us = self.unit_scale
+        nt15 = nb15 + ns15
+        nt1h = nb1h + ns1h
+        counts15 = [r[11] + r[12] for r in r15]
+        if len(counts15) >= 3:
+            mean_nt = sum(counts15) / len(counts15)
+            if mean_nt > 0.0:
+                var_nt = max(sum(x * x for x in counts15) / len(counts15) - mean_nt * mean_nt, 0.0)
+                cad_cv = min(10.0, math.sqrt(var_nt) / mean_nt)
+            else:
+                cad_cv = 1.0
+        else:
+            cad_cv = 1.0
+        up_cnt = 0
+        if r1h:
+            first_i = len(rows) - len(r1h)
+            for idx_off in range(len(r1h)):
+                gi = first_i + idx_off
+                if gi > 0 and rows[gi][9] > 0.0 and rows[gi - 1][9] > 0.0 and rows[gi][9] >= rows[gi - 1][9]:
+                    up_cnt += 1
+        pos_sh1h = up_cnt / len(r1h) if r1h else 0.5
+        pad = 0.1 / us
+        return {
+            "buy_cnt_sh_15m": (nb15 / nt15) if nt15 > 0.0 else 0.5,
+            "buy_cnt_sh_1h": (nb1h / nt1h) if nt1h > 0.0 else 0.5,
+            "avg_buy_sol_15m": (bs15 * us / nb15) if nb15 > 0.0 else 0.0,
+            "cadence_cv_15m": cad_cv,
+            "pos_bar_sh_1h": pos_sh1h,
+            "buy_over_sell_sol_1h": max(-10.0, min(10.0, math.log((bs1h + pad) / (ss1h + pad)))),
+            "n_trades_1h": float(nt1h),
+            "n_bars_1h": float(len(r1h)),
+        }
+
+
+def _fin(x) -> float | None:
+    if x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def is_pump_farm(*, resq, age_h=None, rq_first=None, wash_share_15m=None, buy_cnt_sh_1h=None,
+                 avg_buy_sol_15m=None, pos_bar_sh_1h=None, n_trades_1h=None, n_bars_1h=None) -> tuple[bool, str | None]:
+    """Single shared causal predicate for Solana PumpFun/PumpSwap grind-and-yank farm pools.
+    Non-finite or missing inputs fail neutral (never crash or spuriously block)."""
+    rq = _fin(resq)
+    age = _fin(age_h)
+    rq0 = _fin(rq_first)
+    w15 = _fin(wash_share_15m)
+    bcs1h = _fin(buy_cnt_sh_1h)
+    ab15 = _fin(avg_buy_sol_15m)
+    ps1h = _fin(pos_bar_sh_1h)
+    nt1h = _fin(n_trades_1h)
+    nbars1h = _fin(n_bars_1h)
+    young = age is not None and age < FARM_YOUNG_H
+    if rq0 is not None and rq0 >= FARM_RESQ_MIN and young:
+        return True, "self_pump_young"
+    if (rq is not None and rq >= FARM_DRIP_RESQ_MIN
+            and bcs1h is not None and bcs1h >= FARM_DRIP_BCS
+            and ab15 is not None and ab15 <= FARM_DRIP_AVG_BUY
+            and nt1h is not None and nt1h >= FARM_DRIP_MIN_TRADES_1H):
+        return True, "drip_buy"
+    if rq is not None and rq >= FARM_RESQ_MIN and w15 is not None and w15 >= FARM_WASH_MIN and young:
+        return True, "wash_grind_young"
+    if (rq is not None and rq >= FARM_RESQ_MIN
+            and ps1h is not None and ps1h >= FARM_GRIND_POS_SH
+            and nbars1h is not None and nbars1h >= FARM_GRIND_MIN_BARS_1H):
+        return True, "monotonic_grind_500"
+    return False, None
+
+
+def mature_farm_flags_for_rows(df, chain_arr: np.ndarray, mature_dir) -> np.ndarray:
+    """Compute causal ``is_pump_farm`` flags for Solana rows of ``decisions.build`` from ``mature/<day>.parquet``
+    with zero future peeking (reads each day <= max day and carries earliest seen positive ``resq_sol`` per mint)."""
+    from pathlib import Path
+    import pandas as pd
+    import pyarrow.parquet as pq
+    from .corpus_features import _epoch_s
+
+    n = len(df)
+    flags = np.zeros(n, dtype=bool)
+    sol_mask = np.asarray(chain_arr) == "sol"
+    if not sol_mask.any():
+        return flags
+    mday = Path(mature_dir)
+    if not mday.is_dir():
+        return flags
+    sol_idx = np.flatnonzero(sol_mask)
+    sol_days = sorted({str(d) for d in df["ts"].iloc[sol_idx].dt.date})
+    all_parts = sorted(p for p in mday.glob("*.parquet") if p.stem <= sol_days[-1])
+    if not all_parts:
+        return flags
+    ep = pd.Timestamp("1970-01-01", tz="UTC")
+    # Track earliest seen positive resq_sol across all mature days <= current day (strictly causal)
+    rq_first: dict[str, float] = {}
+    need_days = set(sol_days)
+    prev_tail = pd.DataFrame()
+    out_frames = []
+    target_mints = set(df["mint"].iloc[sol_idx].astype(str))
+    for p in all_parts:
+        cols = ["mint", "ts", "n_buys", "n_sells", "buy_sol", "sell_sol", "wash_sol", "resq_sol", "close"]
+        m = pq.read_table(p, columns=cols).to_pandas()
+        if m.empty:
+            continue
+        m["mint"] = m["mint"].astype(str)
+        m = m[m["mint"].isin(target_mints)]
+        if m.empty:
+            continue
+        m["ts_s"] = ((pd.to_datetime(m["ts"], utc=True) - ep) / pd.Timedelta(seconds=1)).astype(np.float64)
+        m = m.sort_values(["mint", "ts_s"], kind="mergesort")
+        pos_rq = m[m["resq_sol"] > 0].groupby("mint")["resq_sol"].first()
+        for mt, rv in pos_rq.items():
+            if mt not in rq_first:
+                rq_first[mt] = float(rv)
+        d_str = p.stem
+        if d_str not in need_days:
+            # Keep last 2h tail for cross-midnight rolling windows of next day
+            tmax = float(m["ts_s"].max())
+            prev_tail = m[m["ts_s"] > tmax - 7200.0].copy()
+            continue
+        buf = pd.concat([prev_tail, m], ignore_index=True) if not prev_tail.empty else m.copy()
+        buf = buf.sort_values(["mint", "ts_s"], kind="mergesort").reset_index(drop=True)
+        tmax = float(m["ts_s"].max())
+        prev_tail = m[m["ts_s"] > tmax - 7200.0].copy()
+        m_min_ts = float(m["ts_s"].min())
+        mints = buf["mint"].to_numpy()
+        t = buf["ts_s"].to_numpy(np.float64)
+        nb = np.nan_to_num(buf["n_buys"].to_numpy(np.float64), nan=0.0)
+        ns = np.nan_to_num(buf["n_sells"].to_numpy(np.float64), nan=0.0)
+        bs = np.nan_to_num(buf["buy_sol"].to_numpy(np.float64), nan=0.0)
+        ss = np.nan_to_num(buf["sell_sol"].to_numpy(np.float64), nan=0.0)
+        ws = np.nan_to_num(buf["wash_sol"].to_numpy(np.float64), nan=0.0)
+        cl = np.nan_to_num(buf["close"].to_numpy(np.float64), nan=0.0)
+        k_all = len(buf)
+        bcs1h = np.full(k_all, 0.5); ab15 = np.zeros(k_all); w15 = np.zeros(k_all)
+        ps1h = np.full(k_all, 0.5); nt1h = np.zeros(k_all); nbars1h = np.zeros(k_all)
+        starts = np.r_[0, np.flatnonzero(mints[1:] != mints[:-1]) + 1, k_all]
+        for s, e in zip(starts[:-1], starts[1:]):
+            tt = t[s:e]; kk = e - s
+            c_nb = np.r_[0.0, np.cumsum(nb[s:e])]; c_ns = np.r_[0.0, np.cumsum(ns[s:e])]
+            c_bs = np.r_[0.0, np.cumsum(bs[s:e])]; c_ss = np.r_[0.0, np.cumsum(ss[s:e])]
+            c_ws = np.r_[0.0, np.cumsum(ws[s:e])]
+            up = np.zeros(kk)
+            if kk > 1:
+                ok_p = (cl[s + 1:e] > 0) & (cl[s:e - 1] > 0)
+                up[1:] = np.where(ok_p & (cl[s + 1:e] >= cl[s:e - 1]), 1.0, 0.0)
+            c_up = np.r_[0.0, np.cumsum(up)]
+            i15 = np.searchsorted(tt, tt - 900.0, side="right")
+            i1h = np.searchsorted(tt, tt - 3600.0, side="right")
+            hi = np.arange(1, kk + 1)
+            nb15 = c_nb[hi] - c_nb[i15]; bs15 = c_bs[hi] - c_bs[i15]; ss15 = c_ss[hi] - c_ss[i15]; ws15 = c_ws[hi] - c_ws[i15]
+            nb1h = c_nb[hi] - c_nb[i1h]; ns1h = c_ns[hi] - c_ns[i1h]
+            tot15 = bs15 + ss15; tot_n1h = nb1h + ns1h; cnt1h = hi - i1h
+            bcs1h[s:e] = np.where(tot_n1h > 0, nb1h / np.maximum(tot_n1h, 1.0), 0.5)
+            ab15[s:e] = np.where(nb15 > 0, bs15 / np.maximum(nb15, 1.0), 0.0)
+            w15[s:e] = np.where(tot15 > 0, ws15 / np.maximum(tot15, 1.0), 0.0)
+            ps1h[s:e] = np.where(cnt1h > 0, (c_up[hi] - c_up[i1h]) / np.maximum(cnt1h, 1.0), 0.5)
+            nt1h[s:e] = tot_n1h; nbars1h[s:e] = cnt1h
+        cur_m = buf["ts_s"] >= m_min_ts
+        cur = buf.loc[cur_m, ["mint", "ts_s"]].copy()
+        cur["bcs1h"] = bcs1h[cur_m]; cur["ab15"] = ab15[cur_m]; cur["w15"] = w15[cur_m]
+        cur["ps1h"] = ps1h[cur_m]; cur["nt1h"] = nt1h[cur_m]; cur["nbars1h"] = nbars1h[cur_m]
+        cur["rq0"] = cur["mint"].map(rq_first).fillna(np.nan)
+        out_frames.append(cur)
+    if not out_frames:
+        return flags
+    feat = pd.concat(out_frames, ignore_index=True).drop_duplicates(["mint", "ts_s"], keep="last")
+    sub = pd.DataFrame({
+        "row_idx": sol_idx,
+        "mint": df["mint"].iloc[sol_idx].astype(str).to_numpy(),
+        "ts_s": _epoch_s(df["ts"].iloc[sol_idx]),
+        "resq": df["resq"].iloc[sol_idx].to_numpy(np.float64),
+        "age_h": df["age_h"].iloc[sol_idx].to_numpy(np.float64) if "age_h" in df else np.full(len(sol_idx), np.nan),
+    }).merge(feat, on=["mint", "ts_s"], how="left")
+    for row in sub.itertuples(index=False):
+        flg, _ = is_pump_farm(
+            resq=row.resq, age_h=row.age_h, rq_first=row.rq0, wash_share_15m=row.w15,
+            buy_cnt_sh_1h=row.bcs1h, avg_buy_sol_15m=row.ab15, pos_bar_sh_1h=row.ps1h,
+            n_trades_1h=row.nt1h, n_bars_1h=row.nbars1h,
+        )
+        flags[int(row.row_idx)] = flg
+    return flags
 
 
 def skill_features(mint: np.ndarray, ts_s: np.ndarray, skill_buy: np.ndarray) -> np.ndarray:

@@ -600,6 +600,7 @@ STREAM_RELAY_TOKEN = env_str("STREAM_RELAY_TOKEN")                   # the relay
 STREAM_RELAY_CA_FILE = env_str("STREAM_RELAY_CA_FILE")               # the CA of a self-signed relay certificate (else the usual roots)
 HELIUS_FEED_COMMITMENT = env_str("HELIUS_FEED_COMMITMENT", "processed")
 PUMP_MINUTES_KEEP_DAYS = env_int("PUMP_MINUTES_KEEP_DAYS", 7)       # older minute rows are archived to Parquet, then removed from the table
+SOL_FARM_GUARD = env_bool("SOL_FARM_GUARD", False)                  # causal Solana farm filter (train/flow.is_pump_farm); opt-in pending full-corpus re-validation
 
 # ---- Hyperliquid Perpetuals v2.0 Execution Contract (fly_trader/hl; default-deny live) ----
 HL_ENABLED = env_bool("HL_ENABLED", env_bool("PERPS_ENABLED", False))

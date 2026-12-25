@@ -22,6 +22,7 @@ TABLE = {                    # rule: (Solana, Robinhood Chain, Elysium), at the 
     "plain_v4":             (False, True,  True),
     "v4_wallet":            (False, False, False),      # RH_V4_WALLET / ELY_V4_WALLET
     "strategy_rotator":     (False, True,  False),
+    "farm_guard":           (False, False, False),      # SOL_FARM_GUARD
 }
 KELLY = (0.25, 0.25, 0.25)   # KELLY_FRACTION, RH_KELLY_FRACTION, ELY_KELLY_FRACTION
 MAX_POS = (0.05, 0.10, 0.10) # SOL 5%, RH 10%, ELY 10%
@@ -34,6 +35,7 @@ def code_defaults(monkeypatch):
     monkeypatch.setattr(config, "REPICK_ADD_CHAINS", ["sol", "rh", "ely"])
     monkeypatch.setattr(config, "RH_V4_WALLET", False)
     monkeypatch.setattr(config, "ELY_V4_WALLET", False)
+    monkeypatch.setattr(config, "SOL_FARM_GUARD", False)
 
 
 def test_the_rule_by_chain_table(code_defaults, capsys):

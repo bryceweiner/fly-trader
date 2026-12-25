@@ -132,6 +132,7 @@ class DecisionSet:
     tb_h: dict = field(default_factory=dict)     # hold (min) → [N] float32 Triple-Barrier (+50%/-30%) net return over that hold (training target)
     chain: np.ndarray | None = None               # [N] 'sol' | 'rh' | 'ely' (None: every row Solana)
     fee_rate: np.ndarray | None = None            # [N] float32 causal one-way pool/hook fee (for ELY_MAX_FEE_RATE buy gate)
+    farm_flag: np.ndarray | None = None           # [N] bool causal Solana farm flag (populated when SOL_FARM_GUARD=1)
 
     def chains(self) -> np.ndarray:
         return self.chain if self.chain is not None else np.full(len(self.y), "sol", dtype=object)
@@ -147,7 +148,8 @@ class DecisionSet:
                           cols=list(self.cols), horizon_s=self.horizon_s, fwd_h={h: v[m] for h, v in self.fwd_h.items()},
                           tb_h={h: v[m] for h, v in self.tb_h.items()},
                           chain=None if self.chain is None else self.chain[m],
-                          fee_rate=None if self.fee_rate is None else self.fee_rate[m])
+                          fee_rate=None if self.fee_rate is None else self.fee_rate[m],
+                          farm_flag=None if self.farm_flag is None else self.farm_flag[m])
         # Preserve dataset-level metadata (e.g. Kalshi's significance gate, row cap, feature version, rolling window, PF bar) across subsets.
         for attr in ("gate", "train_max_rows", "data_version", "train_window_days", "pf_min"):
             if hasattr(self, attr):
@@ -379,12 +381,16 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         ec01_e = np.clip(df["exit_cost_0p1"].to_numpy(dtype=float), 0.0, 1.0)
         imp01_e = np.where(np.isfinite(rq_e) & (rq_e > 0), ref_e / (ref_e + rq_e), 1.0)
         fee_rate_arr = np.clip(ec01_e - imp01_e - config.ELY_TX_FEE_HYPE / ref_e, 0.0, 1.0).astype(np.float32)
+    farm_flag_arr = None
+    if config.SOL_FARM_GUARD and (chain_arr == "sol").any():
+        from .flow import mature_farm_flags_for_rows
+        farm_flag_arr = mature_farm_flags_for_rows(df, chain_arr, config.CORPUS_DIR / "mature")
     return DecisionSet(X=X, y=(fwd > label_thr).astype(np.int8), fwd=fwd.astype(np.float32), fwd_pess=fwdp.astype(np.float32),
                        day=df["ts"].dt.date.to_numpy(), ts=ts, mint=df["mint"].to_numpy(), cols=list(X_COLS), horizon_s=H,
                        fwd_h={hm: fh[hm][elig].astype(np.float32) for hm in hold_list},
                        tb_h={hm: tbh[hm][elig].astype(np.float32) for hm in tb_list},
                        chain=None if (chain_arr == "sol").all() else chain_arr.astype(object),
-                       fee_rate=fee_rate_arr)
+                       fee_rate=fee_rate_arr, farm_flag=farm_flag_arr)
 
 
 def _rh_quote_classes() -> pd.DataFrame:

@@ -117,6 +117,9 @@ def data_version(chain: str | None = None) -> dict:
     }
     if c == "sol":
         base["skill"] = _skill_version()
+        if config.SOL_FARM_GUARD:
+            from .flow import FARM_VERSION
+            base["farm_guard"] = FARM_VERSION
     elif c == "rh":
         base.update(_rh_version())
     elif c == "ely":
@@ -159,10 +162,12 @@ def creator_heavy(dev_share) -> bool:
     return dev_share is not None and np.isfinite(float(dev_share)) and float(dev_share) > CREATOR_HEAVY_SHARE
 
 
-def in_universe(X: np.ndarray, cols: list[str], *, chain: str | None = None, fee_rate: np.ndarray | None = None) -> np.ndarray:
+def in_universe(X: np.ndarray, cols: list[str], *, chain: str | None = None, fee_rate: np.ndarray | None = None,
+                farm_flag: np.ndarray | None = None) -> np.ndarray:
     """Rows the models may trade: at least ``MIN_AGE_H`` hours past graduation, never a serial rugger's coin,
     never creator-heavy, never missing launch/curve metadata. On Elysium, also enforces ``ELY_MAX_FEE_RATE`` as a buy
-    gate (keeping all fee tiers in training while gating entries symmetrically with live ``MinuteEngine.eligible``)."""
+    gate (keeping all fee tiers in training while gating entries symmetrically with live ``MinuteEngine.eligible``).
+    On Solana, enforces ``SOL_FARM_GUARD`` (``train/flow.is_pump_farm``) symmetrically when enabled."""
     X = np.atleast_2d(X); c = {n: i for i, n in enumerate(cols)}
     known = X[:, c["age_known"]] != 0; age = np.expm1(X[:, c["log_age_h"]])
     ok = ~known | (age >= MIN_AGE_H)
@@ -187,6 +192,11 @@ def in_universe(X: np.ndarray, cols: list[str], *, chain: str | None = None, fee
                 imp01 = np.where(resq_nat > 0, ref / (ref + resq_nat), 1.0)
                 est_fee = np.clip(X[:, c["exit_cost_0p1"]].astype(np.float64) - imp01 - config.ELY_TX_FEE_HYPE / ref, 0.0, 1.0)
                 ok &= (~is_ely) | (est_fee <= cap)
+    if config.SOL_FARM_GUARD and farm_flag is not None:
+        is_sol = np.ones(len(X), dtype=bool) if chain is None else (
+            np.full(len(X), chain == "sol", dtype=bool) if isinstance(chain, str) else (np.asarray(chain) == "sol")
+        )
+        ok &= (~is_sol) | (~np.asarray(farm_flag, dtype=bool))
     return ok
 
 
@@ -374,7 +384,8 @@ class SelectorModel:
 
 def fit(ds: DecisionSet, train: np.ndarray, seed: int = 0) -> SelectorModel:
     """Regression of the net return (pessimistic fill, paper costs, clipped to ±100 %) on in-universe training minutes."""
-    uni = (in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+    uni = (in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None),
+                       farm_flag=getattr(ds, "farm_flag", None))
            if "age_known" in ds.cols and "log_age_h" in ds.cols else np.ones(len(ds.y), bool))
     mask = np.asarray(train, bool) & uni
     if not mask.any():

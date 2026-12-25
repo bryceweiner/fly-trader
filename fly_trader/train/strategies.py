@@ -1509,7 +1509,8 @@ def _ds_in_universe(sp: StackSpec, ds: DecisionSet) -> np.ndarray:
     """Universe mask for ``ds``, passing chain + causal pool fee to ``selector.in_universe`` for memecoins."""
     if sp.name == "memecoin" and sp.in_universe is _memecoin_in_universe:
         from .selector import in_universe
-        return in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None))
+        return in_universe(ds.X, ds.cols, chain=getattr(ds, "chain", None), fee_rate=getattr(ds, "fee_rate", None),
+                           farm_flag=getattr(ds, "farm_flag", None))
     return sp.in_universe(ds.X, ds.cols)
 
 

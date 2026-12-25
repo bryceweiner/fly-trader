@@ -56,7 +56,7 @@ from ..market.exit_cost import cost_at_size, cost_label
 from ..market.features import FEATURES, FIDX, TokenMeta, TokenState
 from ..train.corpus_meta import FEATURE_COLS as META_COLS, sol_select
 from ..train.decisions import MIN_RESQ_SOL, MIN_VOL_15M_SOL, X_COLS, normalize_chain_units
-from ..train.flow import BreadthWindow, FlowWindow, MarketWindow
+from ..train.flow import BreadthWindow, FlowWindow, MarketWindow, is_pump_farm
 from ..train.mature import MASKED
 from ..train.selector import creator_heavy, in_universe
 from . import live_first, regime
@@ -81,7 +81,7 @@ _LIVE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="runner-live")
 
 class MintState:
     __slots__ = ("st", "meta", "hist", "decimals", "pool", "program_label", "graduated_at", "meta_row", "prev_close", "broken", "flow", "fee", "first_seen",
-                 "hi", "hi_before")
+                 "first_resq", "hi", "hi_before")
 
     def __init__(self, mint: str, decimals: int, pool: str | None, program_label: str | None, graduated_at: float | None, meta_row: dict | None,
                  unit_scale: float = 1.0):
@@ -92,6 +92,7 @@ class MintState:
         self.flow = FlowWindow(unit_scale=unit_scale)   # wallet flow, AMM & smart-money inputs (train/flow.py, as mature.build_day)
         self.fee: float | None = None               # the last pool fee a minute of this mint reported (Minute.fee)
         self.first_seen: float | None = None        # end of the first minute this engine fed (warm-up included)
+        self.first_resq: float | None = None        # earliest positive pool reserve seen (seeded from DB on restart for Solana farm guard)
         self.hi: float | None = None                # the highest close this engine fed (``MinuteEngine._high``)
         self.hi_before: float | None = None         # the stream's highest close before ``first_seen`` (None: not read yet)
 
@@ -211,6 +212,10 @@ class MinuteEngine:
         if g != s.graduated_at:                     # same source as training: corpus_meta.graduated_at
             s.graduated_at = g; s.meta.graduated_at = g
         s.meta.supply = float(row["supply"]) if row and row.get("supply") else PUMP_SUPPLY   # as training (train/mature.build_day)
+        if not self.rh and s.first_resq is None:
+            r0 = conn.execute("SELECT resq_sol FROM pump_minutes WHERE mint = %s AND resq_sol > 0 ORDER BY ts ASC LIMIT 1", (mint,)).fetchone()
+            if r0 and r0["resq_sol"] is not None:
+                s.first_resq = float(r0["resq_sol"])
         return s
 
     def _last_resq(self, conn, mint: str) -> float | None:
@@ -336,17 +341,33 @@ class MinuteEngine:
         qc = meta.get("quote_class")
         mh = bool(self.evm is not None and qc not in (None, self.evm.native_class))
         hf = self.evm.hop_fee(qc) if self.evm is not None else None
+        age_h = (t_end - s.graduated_at) / 3600 if s.graduated_at else None
+        if resq is not None and resq > 0 and s.first_resq is None:
+            s.first_resq = float(resq)
+        farm_flag, farm_why, farm_metrics = False, None, None
+        if not self.rh:
+            farm_metrics = s.flow.farm_features(t_end)
+            farm_flag, farm_why = is_pump_farm(
+                resq=resq, age_h=age_h, rq_first=s.first_resq,
+                wash_share_15m=by_name.get("wash_share_15m"),
+                buy_cnt_sh_1h=farm_metrics["buy_cnt_sh_1h"],
+                avg_buy_sol_15m=farm_metrics["avg_buy_sol_15m"],
+                pos_bar_sh_1h=farm_metrics["pos_bar_sh_1h"],
+                n_trades_1h=farm_metrics["n_trades_1h"],
+                n_bars_1h=farm_metrics["n_bars_1h"],
+            )
         info = {"price": price, "open": float(a["open"]) if a.get("open") else price, "resq": resq, "logvol_15m": f[FIDX["logvol_15m"]],
                 # "ec" is the training label's own cost model (market/exit_cost.cost_at_size), at the size the book trades
                 "ec": float(cost_at_size(f[FIDX["exit_cost_0p1"]], resq, market=self.spec if self.evm else None, multihop=mh, hop_fee=hf)),
-                "age_h": (t_end - s.graduated_at) / 3600 if s.graduated_at else None,
+                "age_h": age_h,
                 "mcap": price * s.meta.supply, "fee_rate": a.get("fee_rate"), "eff_fee": s.meta.pool_fee,
                 "decimals": s.decimals, "pool": s.pool, "program_label": s.program_label, "broken": s.broken,
                 "skill_missing": a.get("skill_buy") is None, "curve_known": bool(meta.get("curve_known")), "chain": self.spec.chain,
                 "quote_class": qc, "source": meta.get("source"), "seen_h": (t_end - s.first_seen) / 3600.0,
                 "creator_heavy": creator_heavy(meta.get("dev_share")),          # its buys are capped (agent/sizing.size_position)
                 "grad_hhi": meta.get("grad_hhi"),                               # a clean launch (agent/rising_clean.py): None, not known
-                "creator_held": meta.get("dev_hold_share")}                     # the creator's share at graduation (``eligible``)
+                "creator_held": meta.get("dev_hold_share"),                     # the creator's share at graduation (``eligible``)
+                "farm_flag": farm_flag, "farm_reason": farm_why, "farm_metrics": farm_metrics}
         return x, info
 
     def _refresh_refused(self, conn, now: float) -> None:
@@ -374,6 +395,8 @@ class MinuteEngine:
             if max_fee > 0 and fee is not None and float(fee) > max_fee + 1e-6:
                 return False
             return not info["broken"] and info["resq"] is not None and info["resq"] >= self.spec.min_resq() and info["logvol_15m"] >= math.log1p(self.spec.min_vol_15m())
+        if self.spec.has("farm_guard") and info.get("farm_flag"):
+            return False
         if self.quiet is not None and self.quiet.blocks(info):
             return False
         return not info["broken"] and info["resq"] is not None and info["resq"] >= MIN_RESQ_SOL and info["logvol_15m"] >= math.log1p(MIN_VOL_15M_SOL)
@@ -404,7 +427,8 @@ class MinuteEngine:
                 fee_arr = np.array([np.nan if fee_v is None else float(fee_v)], dtype=np.float32)
                 in_uni = in_universe(x[None], X_COLS, chain="ely", fee_rate=fee_arr)[0]
             else:
-                in_uni = in_universe(x[None], X_COLS)[0]
+                ff_arr = np.array([bool(info.get("farm_flag"))], dtype=bool)
+                in_uni = in_universe(x[None], X_COLS, chain=self.spec.chain, farm_flag=ff_arr)[0]
             if in_uni and self.eligible(info) and mint not in self.refused:   # the models' universe (train/selector.in_universe)
                 xs.append(x); infos.append(info); mints.append(mint)
         return (np.stack(xs) if xs else np.zeros((0, len(X_COLS)), np.float32)), infos, mints, bars

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 
 from ..db.connection import transaction
 from . import abi, blocktime, kyber as K, scan, v4
@@ -121,7 +122,49 @@ def fetch_pool_logs(rpc, pools: dict, lo: int, hi: int) -> dict:
     return out
 
 
-def scan_asset(conn, rpc, spec: EvmChainSpec, asset: str, hops: list[dict], lo: int, hi: int, state: dict, times, logs_by_hop: dict | None = None) -> int:
+def usd_from_native(price_native, stable_native, *, is_stable: bool = False) -> float | None:
+    """Convert native-per-asset mark to USD-per-asset using a stablecoin's native-per-USD mark:
+    (native / asset) / (native / USD) = USD / asset. Returns None when inputs are missing, non-finite, or <= 0."""
+    try:
+        pn = float(price_native)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(pn) or pn <= 0.0:
+        return None
+    if is_stable:
+        return 1.0
+    try:
+        sn = float(stable_native)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(sn) or sn <= 0.0:
+        return None
+    val = pn / sn
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def stable_native_px(conn, assets_tbl: str, prices_tbl: str, price_col: str, ts_epoch: float, stale_s: float = STALE_S) -> float | None:
+    """Latest non-stale ``class = 'stable'`` native-per-USD mark at or before ``ts_epoch`` (None if absent or stale)."""
+    r = conn.execute(
+        f"SELECT EXTRACT(EPOCH FROM b.ts) AS ts_s, b.{price_col} AS px, b.stale "
+        f"FROM {prices_tbl} b JOIN {assets_tbl} a ON a.asset = b.asset "
+        f"WHERE a.class = 'stable' AND b.ts <= to_timestamp(%s) AND b.{price_col} IS NOT NULL "
+        f"ORDER BY b.ts DESC LIMIT 1",
+        (ts_epoch,),
+    ).fetchone()
+    if r is None or r["px"] is None or bool(r["stale"]):
+        return None
+    if ts_epoch - float(r["ts_s"]) > stale_s:
+        return None
+    try:
+        px = float(r["px"])
+    except (TypeError, ValueError):
+        return None
+    return px if math.isfinite(px) and px > 0.0 else None
+
+
+def scan_asset(conn, rpc, spec: EvmChainSpec, asset: str, hops: list[dict], lo: int, hi: int, state: dict, times, logs_by_hop: dict | None = None,
+               *, stable_asset: str | None = None, stable_px_fn=None) -> int:
     per_hop = []
     for h in hops:
         got = logs_by_hop[_hop_key(h)] if logs_by_hop is not None else (
@@ -145,12 +188,15 @@ def scan_asset(conn, rpc, spec: EvmChainSpec, asset: str, hops: list[dict], lo: 
                 stale = True
             price *= hop_price(h, int(last[1]))
         if price is not None and price > 0:
-            rows.append((asset, m, price, n_obs, stale))
+            is_st = bool(stable_asset and asset.lower() == stable_asset.lower())
+            spx = None if is_st else (stable_px_fn(end) if stable_px_fn is not None else None)
+            p_usd = usd_from_native(price, spx, is_stable=is_st)
+            rows.append((asset, m, price, p_usd, n_obs, stale))
     if rows:
         u = spec.u
         conn.cursor().executemany(
-            f"INSERT INTO {spec.t('base_prices')} (asset, ts, price_{u}, n_obs, stale) VALUES (%s, to_timestamp(%s), %s, %s, %s) "
-            f"ON CONFLICT (asset, ts) DO UPDATE SET price_{u} = EXCLUDED.price_{u}, n_obs = EXCLUDED.n_obs, stale = EXCLUDED.stale", rows)
+            f"INSERT INTO {spec.t('base_prices')} (asset, ts, price_{u}, price_usd, n_obs, stale) VALUES (%s, to_timestamp(%s), %s, %s, %s, %s) "
+            f"ON CONFLICT (asset, ts) DO UPDATE SET price_{u} = EXCLUDED.price_{u}, price_usd = EXCLUDED.price_usd, n_obs = EXCLUDED.n_obs, stale = EXCLUDED.stale", rows)
     return len(rows)
 
 
@@ -219,8 +265,15 @@ def run_once(spec: EvmChainSpec, max_ranges: int = 1, rpc=None) -> dict:
             if blocks:
                 ts.update(blocktime.times(rpc, lo, hi, blocks))
             with transaction() as conn:
-                for a in group:
-                    n = scan_asset(conn, rpc, spec, a["asset"], a["hops"], a["at"] + 1, hi, a["state"], lambda bs: {b: ts[b] for b in bs}, logs)
+                sr = conn.execute(f"SELECT asset FROM {a_tbl} WHERE class = 'stable' ORDER BY asset LIMIT 1").fetchone()
+                st_asset = sr["asset"] if sr else None
+                # Write stablecoin marks before non-stable assets so same-range USD conversions see fresh marks.
+                ordered = sorted(group, key=lambda x: (0 if st_asset and x["asset"].lower() == st_asset.lower() else 1, x["asset"]))
+                p_tbl, p_col = spec.t("base_prices"), f"price_{spec.u}"
+                spx_fn = (lambda t_s: stable_native_px(conn, a_tbl, p_tbl, p_col, t_s)) if st_asset else None
+                for a in ordered:
+                    n = scan_asset(conn, rpc, spec, a["asset"], a["hops"], a["at"] + 1, hi, a["state"], lambda bs: {b: ts[b] for b in bs}, logs,
+                                   stable_asset=st_asset, stable_px_fn=spx_fn)
                     a["at"] = hi; a["rng"] = scan.grow(rng)
                     scan.set_cursor(conn, spec, f"price:{a['asset']}", hi, a["rng"], {"state": a["state"]})
                     out[a["asset"]] = out.get(a["asset"], 0) + n
