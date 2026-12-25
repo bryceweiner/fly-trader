@@ -222,16 +222,15 @@ def act_flatten(params: dict) -> dict:
 @action("hl.backfill")
 def act_backfill(params: dict) -> dict:
     _require_hl()
-    days = int(params.get("days") or 180)
-    from ...hl.recorder import backfill_universe
-    threading.Thread(target=backfill_universe, kwargs={"days": max(7, min(365, days))}, daemon=True, name="hl_backfill").start()
-    return {"message": f"Started {days}d Hyperliquid universe backfill in background."}
+    from ...hl.recorder import backfill_max_4h
+    threading.Thread(target=backfill_max_4h, daemon=True, name="hl_backfill").start()
+    return {"message": "Started incremental max-depth 4h Hyperliquid backfill in background."}
 
 
 @action("hl.train")
 def act_train(params: dict) -> dict:
     _require_hl()
-    days = int(params.get("days") or 180)
-    from ...hl.alpha import train_and_validate
-    threading.Thread(target=train_and_validate, kwargs={"days": max(30, min(365, days))}, daemon=True, name="hl_train").start()
-    return {"message": f"Started Hyperliquid v2 CPCV/DSR validation run ({days}d) in background."}
+    holdout_days = int(params.get("holdout_days") or 180)
+    from ...hl.ensemble import train_and_validate_ensemble
+    threading.Thread(target=train_and_validate_ensemble, kwargs={"holdout_days": max(30, min(365, holdout_days))}, daemon=True, name="hl_train").start()
+    return {"message": f"Started hl-v2-3 E_50_50_deadband5 validation (blind {holdout_days}d holdout) in background."}

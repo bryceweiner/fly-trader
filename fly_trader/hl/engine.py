@@ -29,9 +29,10 @@ from ..logging_setup import setup
 from . import HL_VERSION, LIVE_BOOK, SHADOW_BOOK
 from .alpha import HLV2AlphaModel, bar_minutes_from_rule, compute_signal_panels, load_latest_model, prepare_matrices
 from .edge import evaluate_edge
+from .ensemble import HLV3EnsembleModel, load_latest_ensemble
 from .monitor import TieredKillSwitch, persist_drift_event, record_markout_fill, update_due_markouts
 from .reconciler import reconcile_live_account
-from .recorder import DailyParquetRecorder, resample_asset_frame
+from .recorder import DailyParquetRecorder, load_live_4h_panel, resample_asset_frame
 from .risk import blended_covariance, check_order_risk, fractional_kelly_weights
 from .router import LocalCancelWatchdog, OrderIntent, OrderRouter
 from .venue import QuotaTracker, VenueState, format_price, format_size, persist_universe, sync_venue_state
@@ -63,7 +64,7 @@ class HyperliquidV2Engine:
         self.kill = TieredKillSwitch()
         self.recorder = DailyParquetRecorder()
         self.model_id: int | None = None
-        self.model: HLV2AlphaModel | None = None
+        self.model: HLV2AlphaModel | HLV3EnsembleModel | None = None
         self.state: VenueState | None = None
         self.ws: HLWebSocketFeed | None = None
         self.cash = self.cap
@@ -86,7 +87,10 @@ class HyperliquidV2Engine:
         self._ws_hold_logged = False
         self._last_rail_reset_ts: datetime | None = None
         self._bar_vol: dict[str, float] = {}
+        self._bar_buy_vol: dict[str, float] = {}
+        self._bar_sell_vol: dict[str, float] = {}
         self._bar_trades: dict[str, int] = {}
+        self._last_4h_key: int | None = None
 
     def restore(self, conn) -> None:
         reset_ts = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
@@ -121,12 +125,14 @@ class HyperliquidV2Engine:
             self.router.reconcile_pending_intents()
 
     def reload_model(self) -> None:
-        found = load_latest_model(require_deployable=True)
+        found = load_latest_ensemble(require_deployable=True)
+        if found is None:
+            found = load_latest_model(require_deployable=True)
         if found is None:
             self.model_id, self.model = None, None
         elif found[0] != self.model_id:
             self.model_id, self.model = found
-            log.info("hl_engine loaded deployable model #%d (%s)", self.model_id, self.model.assets)
+            log.info("hl_engine loaded deployable model #%d (%s, %d assets)", self.model_id, type(self.model).__name__, len(self.model.assets))
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -134,7 +140,12 @@ class HyperliquidV2Engine:
 
     def _on_trade(self, t) -> None:
         if t.venue == "hyperliquid":
-            self._bar_vol[t.asset] = self._bar_vol.get(t.asset, 0.0) + float(t.usd)
+            usd = float(t.usd)
+            self._bar_vol[t.asset] = self._bar_vol.get(t.asset, 0.0) + usd
+            if t.is_buy:
+                self._bar_buy_vol[t.asset] = self._bar_buy_vol.get(t.asset, 0.0) + usd
+            else:
+                self._bar_sell_vol[t.asset] = self._bar_sell_vol.get(t.asset, 0.0) + usd
             self._bar_trades[t.asset] = self._bar_trades.get(t.asset, 0) + 1
         self.recorder.record("trades", {
             "asset": t.asset, "venue": t.venue, "px": t.px, "sz": t.sz, "usd": t.usd,
@@ -197,10 +208,13 @@ class HyperliquidV2Engine:
                 mids[a] = mid
                 cex_mid, cex_lag, _n = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
                 bar_vol = float(self._bar_vol.pop(a, 0.0))
+                bar_buy = float(self._bar_buy_vol.pop(a, 0.0))
+                bar_sell = float(self._bar_sell_vol.pop(a, 0.0))
                 bar_nt = int(self._bar_trades.pop(a, 0))
                 bar_row = {
                     "asset": a, "ts": m_dt.isoformat(), "mid": mid, "bid": m["bid"], "ask": m["ask"],
-                    "micro_px": m["micro_px"], "vol_usd": bar_vol, "n_trades": bar_nt,
+                    "micro_px": m["micro_px"], "vol_usd": bar_vol, "buy_vol_usd": bar_buy, "sell_vol_usd": bar_sell,
+                    "n_trades": bar_nt,
                     "funding_1h": st.funding_1h, "premium_bps": st.premium_bps,
                     "open_interest": st.open_interest, "cex_mid": cex_mid, "cex_lag_ms": cex_lag,
                     "hl_lag_ms": st.hl_lag_ms, "spread_bps": m["spread_bps"], "sar_bps": m["sar_bps"],
@@ -208,13 +222,16 @@ class HyperliquidV2Engine:
                 self.recorder.record("bars", bar_row, m_dt.timestamp())
                 conn.execute(
                     """INSERT INTO hl_bars (
-                        asset, ts, open, high, low, close, vol_usd, n_trades, bid, ask, micro_px, funding_1h,
-                        premium_bps, open_interest, cex_mid, cex_lag_ms, hl_lag_ms, ofi_l5, sar_bps, spread_bps, source
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'hl_ws+cex')
+                        asset, ts, open, high, low, close, vol_usd, buy_vol_usd, sell_vol_usd, n_trades,
+                        bid, ask, micro_px, funding_1h, premium_bps, open_interest, cex_mid, cex_lag_ms,
+                        hl_lag_ms, ofi_l5, sar_bps, spread_bps, source
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'hl_ws+cex')
                     ON CONFLICT (asset, ts) DO UPDATE SET
                         close = EXCLUDED.close, high = GREATEST(hl_bars.high, EXCLUDED.high),
                         low = LEAST(hl_bars.low, EXCLUDED.low),
                         vol_usd = hl_bars.vol_usd + EXCLUDED.vol_usd,
+                        buy_vol_usd = hl_bars.buy_vol_usd + EXCLUDED.buy_vol_usd,
+                        sell_vol_usd = hl_bars.sell_vol_usd + EXCLUDED.sell_vol_usd,
                         n_trades = hl_bars.n_trades + EXCLUDED.n_trades,
                         bid = EXCLUDED.bid, ask = EXCLUDED.ask,
                         micro_px = EXCLUDED.micro_px, funding_1h = EXCLUDED.funding_1h,
@@ -222,7 +239,8 @@ class HyperliquidV2Engine:
                         cex_mid = EXCLUDED.cex_mid, cex_lag_ms = EXCLUDED.cex_lag_ms,
                         hl_lag_ms = EXCLUDED.hl_lag_ms, sar_bps = EXCLUDED.sar_bps, spread_bps = EXCLUDED.spread_bps""",
                     (
-                        a, m_dt, mid, mid, mid, mid, bar_vol, bar_nt, m["bid"], m["ask"], m["micro_px"],
+                        a, m_dt, mid, mid, mid, mid, bar_vol, bar_buy, bar_sell, bar_nt,
+                        m["bid"], m["ask"], m["micro_px"],
                         st.funding_1h if math.isfinite(st.funding_1h) else None,
                         st.premium_bps if math.isfinite(st.premium_bps) else None,
                         st.open_interest if math.isfinite(st.open_interest) else None,
@@ -320,6 +338,9 @@ class HyperliquidV2Engine:
 
     def _evaluate_alpha_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
         assert self.model is not None and self.state is not None and self.ws is not None
+        if isinstance(self.model, HLV3EnsembleModel):
+            self._evaluate_ensemble_step(now, mids, daily_loss_pct)
+            return
         resample_rule = str(self.model.params.get("resample_rule", "15min"))
         bar_minutes = bar_minutes_from_rule(resample_rule)
         pca_window = int(self.model.params.get("pca_window", 96))
@@ -451,6 +472,201 @@ class HyperliquidV2Engine:
                     "fee_usd": f_fee, "funding_usd": 0.0, "entry_cloid": res["cloid"], "due_at": due_at,
                 }
 
+    def _evaluate_ensemble_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
+        """Rebalance ``hl_v3_e5050_db5`` on completed 4h bar boundaries with 5% deadband & Stages 3-5 gates."""
+        assert isinstance(self.model, HLV3EnsembleModel) and self.state is not None and self.ws is not None
+        key_4h = int(now.timestamp()) // 14_400
+        if self._last_4h_key == key_4h:
+            return
+        self._last_4h_key = key_4h
+        with transaction() as conn:
+            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=120)
+        if panel.empty:
+            return
+        eq = max(self._equity(mids), 1.0)
+        prev_w = {
+            a: int(pos["side"]) * float(pos["qty"]) * (mids.get(a) or float(pos["entry_px"])) / eq
+            for a, pos in self.open_pos.items()
+        }
+        try:
+            target_w, sig_72h = self.model.predict_target_weights(panel, prev_w=prev_w)
+        except Exception as e:
+            log.warning("hl_engine ensemble step skipped: %s", e)
+            return
+        now_ms = now.timestamp() * 1000.0
+        exp_bps = max(35.0, float(self.model.metrics.get("dev_mean_bps") or 40.0))
+        # 1. Always close flipped/zero targets first (reduceOnly, never gated by stress blackout!)
+        for a, pos in list(self.open_pos.items()):
+            mid = mids.get(a)
+            if not mid:
+                continue
+            tw = float(target_w.get(a, 0.0))
+            cur_side = int(pos["side"])
+            if abs(tw) < 1e-4 or (tw > 0 and cur_side < 0) or (tw < 0 and cur_side > 0):
+                self._close_position(a, mid, now, reason="ensemble_exit")
+        # 2. Enter / resize active targets respecting deadband, Stage 3 edge, Stage 4 risk, Stage 5 WAL router
+        for a, tw in target_w.items():
+            if abs(tw) < 1e-4 or a not in mids or a not in self.state.assets:
+                continue
+            mid = mids[a]
+            spec = self.state.assets[a]
+            st = self.ws.states.get(a)
+            if st is None:
+                continue
+            pos = self.open_pos.get(a)
+            cur_w = prev_w.get(a, 0.0) if pos else 0.0
+            dw = float(tw) - cur_w
+            if abs(dw) < self.model.deadband:
+                continue
+            side = 1 if dw > 0 else -1
+            is_trim = bool(pos and side == -int(pos["side"]))
+            if is_trim and pos is not None:
+                trim_qty = format_size(min(float(pos["qty"]), abs(dw) * eq / mid), spec.sz_decimals)
+                if trim_qty <= 0 or trim_qty * mid < 10.0:
+                    continue
+                lim_px = format_price(mid * (1.002 if side > 0 else 0.998), spec.sz_decimals, rounding="up" if side > 0 else "down")
+                intent = OrderIntent(
+                    book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
+                    sz_decimals=spec.sz_decimals, side=side, qty=trim_qty, limit_px=lim_px,
+                    tif="Ioc", reduce_only=True, strategy="ensemble_trim",
+                    signal_ts_ms=int(now_ms), seq=self._next_seq(),
+                )
+                res = self.router.submit(
+                    intent, best_bid=mid, best_ask=mid,
+                    maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
+                    live_broadcast=self.live_mode,
+                )
+                if res.get("state") == "filled":
+                    ex_px = float(res.get("avg_fill_px") or mid)
+                    f_qty = float(res.get("filled_qty") or trim_qty)
+                    ex_fee = float(res.get("fee_usd") or 0.0)
+                    gross = int(pos["side"]) * f_qty * (ex_px - float(pos["entry_px"]))
+                    rem_qty = max(0.0, float(pos["qty"]) - f_qty)
+                    self.realized += gross
+                    self.fees += ex_fee
+                    self.cash += gross - ex_fee
+                    pos["qty"] = rem_qty
+                    pos["notional_usd"] = rem_qty * ex_px
+                    pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + ex_fee
+                    if rem_qty <= 1e-12 or rem_qty * ex_px < 10.0:
+                        with transaction() as conn:
+                            conn.execute(
+                                "UPDATE hl_positions SET status='closed', qty=0, exit_px=%s, mark_px=%s, fee_usd=%s, "
+                                "realized_usd=%s, exit_reason='ensemble_trim_close', exit_cloid=%s, closed_at=%s WHERE id=%s",
+                                (ex_px, ex_px, pos["fee_usd"], gross + float(pos.get("funding_usd") or 0.0) - pos["fee_usd"], res["cloid"], now, pos["id"]),
+                            )
+                            record_markout_fill(
+                                conn, cloid=res["cloid"], book=self.book, asset=a, side=side,
+                                qty=f_qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
+                                modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy="ensemble_trim_close", fill_ts=now,
+                            )
+                        del self.open_pos[a]
+                    else:
+                        with transaction() as conn:
+                            conn.execute(
+                                "UPDATE hl_positions SET qty=%s, notional_usd=%s, mark_px=%s, fee_usd=%s WHERE id=%s",
+                                (rem_qty, rem_qty * ex_px, ex_px, pos["fee_usd"], pos["id"]),
+                            )
+                            record_markout_fill(
+                                conn, cloid=res["cloid"], book=self.book, asset=a, side=side,
+                                qty=f_qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
+                                modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy="ensemble_trim", fill_ts=now,
+                            )
+                continue
+            m = st.metrics(sar_notional_usd=max(1000.0, abs(dw) * eq))
+            cex_mid, _lag, n_cex = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
+            div_bps = ((mid - cex_mid) / cex_mid * 1e4) if (n_cex > 0 and math.isfinite(cex_mid) and cex_mid > 0) else 0.0
+            fund_carry = (st.funding_1h if math.isfinite(st.funding_1h) else 0.0) * 72.0 * 1e4
+            sigma_72 = float(sig_72h.get(a, 0.05))
+            q_usd = abs(dw) * eq
+            ed = evaluate_edge(
+                mu_price_bps=side * exp_bps, funding_carry_bps=fund_carry, sigma_bps=sigma_72 * 1e4,
+                q_usd=q_usd, bar_vol_usd=max(spec.day_ntl_vlm / 6.0, 10_000.0),
+                half_spread_bps=0.5 * m["spread_bps"],
+                fee_maker=self.state.account.maker_fee, fee_taker=self.state.account.taker_fee,
+                sar_bps=m["sar_bps"], max_sar_bps=config.HL_MAX_SAR_BPS, spread_bps=m["spread_bps"],
+                cex_oracle_div_bps=div_bps, quota=self.quota, ts_s=now.timestamp(),
+                macro_windows=config.HL_MACRO_BLACKOUT_UTC,
+            )
+            if ed.mode == "skip" or ed.side == 0:
+                continue
+            cur_sq = (int(pos["side"]) * float(pos["qty"])) if pos else 0.0
+            rv = check_order_risk(
+                asset=a, target_weight=tw, cur_signed_qty=cur_sq,
+                entry_px=float(pos["entry_px"]) if pos else mid, mark_px=mid,
+                liq_px=None, sigma_jump=max(sigma_72, 0.02),
+                daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
+                kill_tier=self.kill.tier, max_asset_frac=0.35,
+            )
+            if not rv.allowed:
+                continue
+            qty = format_size(q_usd / mid, spec.sz_decimals)
+            if qty <= 0 or qty * mid < 10.0:
+                continue
+            # Match replay_portfolio's exact conservative taker model (collar-protected Ioc, zero orphaned shadow Alo rests)
+            lim_px = format_price(mid * (1.0015 if ed.side > 0 else 0.9985), spec.sz_decimals, rounding="up" if ed.side > 0 else "down")
+            intent = OrderIntent(
+                book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
+                sz_decimals=spec.sz_decimals, side=ed.side, qty=qty, limit_px=lim_px,
+                tif="Ioc", reduce_only=False, strategy="hl_v3_e5050_db5",
+                signal_ts_ms=int(now_ms), expected_cost_bps=exp_bps - ed.e_take_bps,
+                expected_edge_bps=ed.e_take_bps,
+                seq=self._next_seq(),
+            )
+            res = self.router.submit(
+                intent, best_bid=m["bid"], best_ask=m["ask"],
+                maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
+                live_broadcast=self.live_mode,
+            )
+            if res.get("state") == "filled":
+                f_px = float(res.get("avg_fill_px") or lim_px)
+                f_qty = float(res.get("filled_qty") or qty)
+                f_fee = float(res.get("fee_usd") or 0.0)
+                stop_dist = max(0.05, 2.5 * sigma_72)
+                stop_px = f_px * (1.0 - stop_dist if ed.side > 0 else 1.0 + stop_dist)
+                due_at = now + timedelta(days=7)
+                self.fees += f_fee
+                self.cash -= f_fee
+                if pos is None:
+                    with transaction() as conn:
+                        pid = conn.execute(
+                            """INSERT INTO hl_positions (
+                                book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                                fee_usd, funding_usd, status, strategy, entry_cloid, opened_at, due_at
+                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL,%s,0,'open','hl_v3_e5050_db5',%s,%s,%s) RETURNING id""",
+                            (self.book, a, ed.side, f_qty, f_qty * f_px, f_px, f_px, stop_px, f_fee, res["cloid"], now, due_at),
+                        ).fetchone()["id"]
+                        record_markout_fill(
+                            conn, cloid=res["cloid"], book=self.book, asset=a, side=ed.side,
+                            qty=f_qty, fill_px=f_px, decision_mid=mid, fee_usd=f_fee,
+                            modeled_cost_bps=intent.expected_cost_bps, strategy="hl_v3_e5050_db5", fill_ts=now,
+                        )
+                    self.open_pos[a] = {
+                        "id": int(pid), "asset": a, "side": ed.side, "qty": f_qty, "notional_usd": f_qty * f_px,
+                        "entry_px": f_px, "mark_px": f_px, "stop_px": stop_px, "tp_px": None,
+                        "fee_usd": f_fee, "funding_usd": 0.0, "entry_cloid": res["cloid"], "due_at": due_at,
+                    }
+                else:
+                    old_q = float(pos["qty"])
+                    new_q = old_q + f_qty
+                    avg_ep = (old_q * float(pos["entry_px"]) + f_qty * f_px) / max(new_q, 1e-12)
+                    pos["qty"] = new_q
+                    pos["entry_px"] = avg_ep
+                    pos["notional_usd"] = new_q * f_px
+                    pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + f_fee
+                    pos["stop_px"] = stop_px
+                    pos["due_at"] = due_at
+                    with transaction() as conn:
+                        conn.execute(
+                            "UPDATE hl_positions SET qty=%s, entry_px=%s, notional_usd=%s, mark_px=%s, stop_px=%s, fee_usd=%s, due_at=%s WHERE id=%s",
+                            (new_q, avg_ep, new_q * f_px, f_px, stop_px, pos["fee_usd"], due_at, pos["id"]),
+                        )
+                        record_markout_fill(
+                            conn, cloid=res["cloid"], book=self.book, asset=a, side=ed.side,
+                            qty=f_qty, fill_px=f_px, decision_mid=mid, fee_usd=f_fee,
+                            modeled_cost_bps=intent.expected_cost_bps, strategy="hl_v3_e5050_db5", fill_ts=now,
+                        )
+
     def _close_position(self, asset: str, mid: float, now: datetime, *, reason: str) -> None:
         pos = self.open_pos.get(asset)
         if not pos or self.state is None or asset not in self.state.assets:
@@ -542,6 +758,7 @@ class HyperliquidV2Engine:
             "book": self.book,
             "live_mode": self.live_mode,
             "model_id": self.model_id,
+            "model_family": (self.model.metrics.get("family") if isinstance(self.model, HLV3EnsembleModel) else "hl_v2_combo") if self.model is not None else None,
             "model_state": "deployable" if self.model is not None else "no deployable model (fail-closed)",
             "ws_ok": ws_ok,
             "ws_status": ws_why,

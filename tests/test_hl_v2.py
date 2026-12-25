@@ -666,3 +666,58 @@ def test_replay_4h_funding_turnover_bps_and_maker_adverse_selection():
     _, c_hi, b0_hi = _fit_orthogonal_ridge(X, y, ridge_lambda=5.0)
     assert b0_lo == 0.0 and b0_hi == 0.0
     assert np.linalg.norm(c_hi) < 0.35 * np.linalg.norm(c_lo)
+
+
+# ---------------------------------------------------------------- hl-v2-3 E_50_50_deadband5 ensemble tests
+def test_ensemble_expanding_panel_deadband_and_fail_closed():
+    from fly_trader.hl.ensemble import (
+        ALPHA_NAMES,
+        CTX_NAMES,
+        ENSEMBLE_FAMILY,
+        apply_deadband,
+        build_expanding_matrices,
+        train_and_validate_ensemble,
+    )
+    from fly_trader.hl.schema import HL_DDL
+
+    # Schema DDL includes idempotent buy_vol_usd / sell_vol_usd columns for live CVD/VPIN parity
+    ddl_txt = "\n".join(HL_DDL)
+    assert "buy_vol_usd" in ddl_txt and "sell_vol_usd" in ddl_txt
+    assert len(ALPHA_NAMES) == 10 and len(CTX_NAMES) == 12
+
+    # Deadband holds weights within ±5% same-sign and always executes sign flips / zero exits
+    w_in = np.array([[0.20, -0.15, 0.20], [0.23, -0.12, -0.10], [0.0, 0.15, -0.14]])
+    w_db = apply_deadband(w_in, band=0.05)
+    assert w_db[1, 0] == pytest.approx(0.20)   # held (+0.03 < 0.05)
+    assert w_db[1, 1] == pytest.approx(-0.15)  # held (+0.03 < 0.05)
+    assert w_db[1, 2] == pytest.approx(-0.10)  # sign flip ALWAYS executed
+    assert w_db[2, 0] == pytest.approx(0.0)    # exit to zero ALWAYS executed
+    assert w_db[2, 1] == pytest.approx(0.15)   # sign flip ALWAYS executed
+    assert w_db[2, 2] == pytest.approx(-0.10)  # held at -0.10 (|-0.14 - -0.10| = 0.04 < 0.05)!
+
+    # Synthetic 4h expanding panel: LATE coin joins halfway through and MUST be preserved (never dropped!)
+    rng = np.random.default_rng(7)
+    ts = pd.date_range("2025-01-01", periods=360, freq="4h", tz="UTC")
+    parts = []
+    for idx_a, a in enumerate(("BTC", "ETH", "SOL", "XRP", "DOGE", "AAVE", "NEAR", "LATE")):
+        t_use = ts[180:] if a == "LATE" else ts
+        px = (100.0 + idx_a * 10.0) * np.exp(np.cumsum(rng.normal(0, 0.015, len(t_use))))
+        vol = np.full(len(t_use), 2e7)
+        bv = vol * rng.uniform(0.4, 0.6, len(t_use))
+        parts.append(pd.DataFrame({
+            "ts": t_use, "asset": a, "open": px, "high": px * 1.01, "low": px * 0.99, "close": px,
+            "vol_usd": vol, "buy_vol_usd": bv, "sell_vol_usd": vol - bv,
+            "funding_1h": rng.normal(0.00002, 0.00008, len(t_use)),
+            "premium_bps": rng.normal(0.0, 2.0, len(t_use)),
+        }))
+    panel = pd.concat(parts, ignore_index=True)
+    mats, hw = build_expanding_matrices(panel, warmup_bars=84, min_assets_start=6)
+    assert "LATE" in mats["close"].columns
+    assert bool(hw["LATE"].iloc[0]) is False and bool(hw["LATE"].iloc[-1]) is True
+
+    # End-to-end ensemble validation runs cleanly on synthetic random walk and MUST fail-closed!
+    res = train_and_validate_ensemble(panel=panel, holdout_days=15, save_artifact=False, persist_trials=False)
+    assert res["deployable"] is False
+    m = res["metrics"]
+    assert m["family"] == ENSEMBLE_FAMILY and set(m["signal_coefs"].keys()) == set(ALPHA_NAMES)
+    assert "blind_holdout" in m and "pbo" in m and "dsr" in m and "spa_p" in m

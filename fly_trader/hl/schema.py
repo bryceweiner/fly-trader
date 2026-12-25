@@ -204,6 +204,8 @@ HL_DDL: list[str] = [
         low double precision,
         close double precision,
         vol_usd double precision NOT NULL DEFAULT 0,
+        buy_vol_usd double precision NOT NULL DEFAULT 0,
+        sell_vol_usd double precision NOT NULL DEFAULT 0,
         n_trades int NOT NULL DEFAULT 0,
         bid double precision,
         ask double precision,
@@ -224,5 +226,7 @@ HL_DDL: list[str] = [
         source text,
         PRIMARY KEY (asset, ts)
     )""",
+    "ALTER TABLE hl_bars ADD COLUMN IF NOT EXISTS buy_vol_usd double precision NOT NULL DEFAULT 0",
+    "ALTER TABLE hl_bars ADD COLUMN IF NOT EXISTS sell_vol_usd double precision NOT NULL DEFAULT 0",
     "CREATE INDEX IF NOT EXISTS hl_bars_ts_idx ON hl_bars (ts DESC)",
 ]

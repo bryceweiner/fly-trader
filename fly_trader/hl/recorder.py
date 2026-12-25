@@ -396,3 +396,202 @@ def load_history_panel(
     if not parts:
         return pd.DataFrame()
     return pd.concat(parts, ignore_index=True).sort_values(["ts", "asset"]).reset_index(drop=True)
+
+
+def max_history_dir() -> Path:
+    return config.DATA_DIR / "hl_history_max" / "v1"
+
+
+def _fetch_binance_funding_8h_div8(cli: httpx.Client, asset: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Fetch Binance 8h perpetual funding normalized to exact 1h equivalent (``rate / 8``)."""
+    sym = f"{asset.upper()}USDT"
+    out: list[dict] = []
+    seen: set[int] = set()
+    cur = int(start_ms)
+    while cur < end_ms:
+        r = _get_with_retry(
+            cli, "https://fapi.binance.com/fapi/v1/fundingRate",
+            params={"symbol": sym, "startTime": cur, "endTime": int(end_ms), "limit": 1000},
+            venue="binance",
+        )
+        if r.status_code in (400, 404, 451):
+            break
+        r.raise_for_status()
+        arr = r.json() or []
+        if not arr:
+            break
+        prog = False
+        for row in arr:
+            t_ms = int(row["fundingTime"])
+            if t_ms in seen:
+                continue
+            seen.add(t_ms)
+            prog = True
+            out.append({
+                "ts_ms": t_ms,
+                "funding_1h": float(row.get("fundingRate") or 0.0) / 8.0,
+                "premium_bps": float("nan"),
+                "fund_source": "binance_8h_div8",
+            })
+        last_ms = max(int(x["fundingTime"]) for x in arr)
+        if not prog or len(arr) < 900 or last_ms <= cur:
+            break
+        cur = last_ms + 1
+        time.sleep(0.20)
+    return out
+
+
+def backfill_max_4h(
+    *,
+    assets: list[str] | None = None,
+    out_dir: Path | None = None,
+    api_url: str | None = None,
+) -> dict:
+    """Incrementally pull max-depth Binance ``4h`` OHLCV (+ taker buy/sell quote vol) + normalized funding + HL overlay."""
+    url = api_url or config.HL_API_URL
+    dst = out_dir or max_history_dir()
+    dst.mkdir(parents=True, exist_ok=True)
+    if assets:
+        use_assets = sorted({a.upper() for a in assets})
+    else:
+        st = sync_venue_state(api_url=url, max_assets=config.HL_MAX_ASSETS, fetch_l2=False)
+        use_assets = st.eligible_assets or select_liquid_universe(st.assets, max_assets=config.HL_MAX_ASSETS)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    genesis_ms = int(datetime(2019, 9, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    summary: dict[str, dict] = {}
+    with httpx.Client(timeout=20.0) as cli:
+        for asset in use_assets:
+            path = dst / f"{asset}.parquet"
+            existing = pd.read_parquet(path) if path.is_file() else pd.DataFrame()
+            start_ms = max(genesis_ms, int(existing["ts_ms"].max()) - 2 * 14_400_000) if (not existing.empty and "ts_ms" in existing.columns) else genesis_ms
+            try:
+                bars: list[dict] = []
+                cur = start_ms
+                sym = f"{asset}USDT"
+                while cur < now_ms:
+                    r = _get_with_retry(
+                        cli, "https://fapi.binance.com/fapi/v1/klines",
+                        params={"symbol": sym, "interval": "4h", "startTime": cur, "endTime": now_ms, "limit": 1500},
+                        venue="binance",
+                    )
+                    if r.status_code in (400, 404, 451):
+                        break
+                    r.raise_for_status()
+                    arr = r.json() or []
+                    if not arr:
+                        break
+                    for k in arr:
+                        t_ms = (int(k[0]) // 14_400_000) * 14_400_000
+                        tot_q, buy_q = float(k[7]), float(k[10])
+                        bars.append({
+                            "ts_ms": t_ms,
+                            "open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4]),
+                            "vol_usd": tot_q, "buy_vol_usd": buy_q, "sell_vol_usd": max(0.0, tot_q - buy_q),
+                            "n_trades": float(k[8]), "source": "binance_fapi_4h",
+                        })
+                    last_ms = int(arr[-1][0])
+                    if last_ms <= cur or len(arr) < 1000:
+                        break
+                    cur = last_ms + 14_400_000
+                    time.sleep(0.25)
+                if not bars and existing.empty:
+                    summary[asset] = {"rows": 0, "error": "no 4h bars"}
+                    continue
+                if bars:
+                    df_b = pd.DataFrame(sorted({b["ts_ms"]: b for b in bars}.values(), key=lambda x: x["ts_ms"]))
+                    s_f = int(df_b["ts_ms"].min())
+                    bn_f = _fetch_binance_funding_8h_div8(cli, asset, s_f, now_ms)
+                    hl_f = _fetch_hl_funding(cli, url, asset, max(s_f, int(datetime(2023, 6, 1, tzinfo=timezone.utc).timestamp() * 1000)), now_ms)
+                    df_bn = pd.DataFrame(bn_f).sort_values("ts_ms") if bn_f else pd.DataFrame(columns=["ts_ms", "funding_1h", "premium_bps", "fund_source"])
+                    df_new = pd.merge_asof(df_b.sort_values("ts_ms"), df_bn[["ts_ms", "funding_1h", "premium_bps", "fund_source"]], on="ts_ms", direction="backward", tolerance=12 * 3_600_000)
+                    if hl_f:
+                        df_hl = pd.DataFrame(hl_f).drop_duplicates("ts_ms", keep="last").sort_values("ts_ms")
+                        ov = pd.merge_asof(df_b[["ts_ms"]].sort_values("ts_ms"), df_hl[["ts_ms", "funding_1h", "premium_bps"]], on="ts_ms", direction="backward", tolerance=2 * 3_600_000)
+                        has_hl = ov["funding_1h"].notna()
+                        df_new.loc[has_hl, "funding_1h"] = ov.loc[has_hl, "funding_1h"].to_numpy()
+                        df_new.loc[has_hl, "premium_bps"] = ov.loc[has_hl, "premium_bps"].to_numpy()
+                        df_new.loc[has_hl, "fund_source"] = "hl_1h"
+                    df_new["asset"] = asset
+                    df_new["ts"] = pd.to_datetime(df_new["ts_ms"], unit="ms", utc=True)
+                    df = pd.concat([existing, df_new], ignore_index=True) if not existing.empty else df_new
+                    df = df.drop_duplicates("ts_ms", keep="last").sort_values("ts_ms").reset_index(drop=True)
+                else:
+                    df = existing
+                df.to_parquet(path, index=False, compression="zstd")
+                summary[asset] = {"rows": len(df), "new_bars": len(bars), "path": str(path)}
+            except Exception as e:
+                summary[asset] = {"rows": len(existing), "error": f"{type(e).__name__}: {e}"}
+                log.warning("hl backfill_max_4h %s failed: %s", asset, e)
+    return {"assets": use_assets, "out_dir": str(dst), "results": summary}
+
+
+def load_max_history_panel(
+    *,
+    assets: list[str] | None = None,
+    lookback_days: int | None = None,
+    src_dir: Path | None = None,
+) -> pd.DataFrame:
+    """Load the 4h ``data/hl_history_max/v1/`` archive preserving real ``buy_vol_usd`` / ``sell_vol_usd``."""
+    d = src_dir or max_history_dir()
+    if not d.is_dir():
+        return pd.DataFrame()
+    files = sorted(d.glob("*.parquet"))
+    if assets:
+        want = {a.upper() for a in assets}
+        files = [f for f in files if f.stem.upper() in want]
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(lookback_days))) if lookback_days else None
+    parts = []
+    for f in files:
+        df = pd.read_parquet(f)
+        if df.empty:
+            continue
+        df["ts"] = pd.to_datetime(df["ts"], utc=True)
+        if cutoff is not None:
+            df = df[df["ts"] >= cutoff]
+        if df.empty:
+            continue
+        if "asset" not in df.columns:
+            df["asset"] = f.stem.upper()
+        parts.append(df)
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True).sort_values(["ts", "asset"]).reset_index(drop=True)
+
+
+def load_live_4h_panel(
+    conn,
+    assets: list[str],
+    *,
+    lookback_days: int = 120,
+    src_dir: Path | None = None,
+) -> pd.DataFrame:
+    """Merge trailing ``data/hl_history_max/v1`` 4h archive with newer live ``hl_bars`` (zero cold-start blind window)."""
+    hist = load_max_history_panel(assets=assets, lookback_days=lookback_days, src_dir=src_dir)
+    rows = conn.execute(
+        "SELECT asset, ts, open, high, low, close, vol_usd, buy_vol_usd, sell_vol_usd, funding_1h, premium_bps "
+        "FROM hl_bars WHERE ts >= now() - make_interval(days => %s) ORDER BY ts ASC",
+        (int(lookback_days),),
+    ).fetchall()
+    parts = []
+    if not hist.empty:
+        keep_cols = [c for c in ("asset", "ts", "open", "high", "low", "close", "vol_usd", "buy_vol_usd", "sell_vol_usd", "funding_1h", "premium_bps") if c in hist.columns]
+        parts.append(hist[keep_cols])
+    if rows:
+        live_raw = pd.DataFrame([dict(r) for r in rows])
+        live_raw["ts"] = pd.to_datetime(live_raw["ts"], utc=True)
+        want = {a.upper() for a in assets}
+        live_parts = [
+            resample_asset_frame(grp, str(a), resample_rule="4h")
+            for a, grp in live_raw.groupby("asset")
+            if str(a).upper() in want
+        ]
+        if live_parts:
+            live_4h = pd.concat(live_parts, ignore_index=True)
+            if not hist.empty:
+                max_h = hist.groupby("asset")["ts"].max().to_dict()
+                live_4h = live_4h[[r.ts > max_h.get(r.asset, pd.Timestamp.min.tz_localize("UTC")) for r in live_4h.itertuples(index=False)]]
+            if not live_4h.empty:
+                parts.append(live_4h)
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True).sort_values(["ts", "asset"]).reset_index(drop=True)

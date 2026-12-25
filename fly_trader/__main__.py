@@ -579,11 +579,18 @@ def build_parser() -> argparse.ArgumentParser:
     hb.add_argument("--assets", default=None, help="comma-separated asset override")
     hb.add_argument("--skip-existing", action="store_true", help="skip assets that already have sufficient parquet rows")
     hb.set_defaults(fn=_cmd_hl_backfill)
+    hbm = sub.add_parser("hl-backfill-max", help="incrementally backfill max-depth Binance 4h OHLCV (+ buy/sell vol) + funding + HL overlay")
+    hbm.add_argument("--assets", default=None, help="comma-separated asset override")
+    hbm.set_defaults(fn=_cmd_hl_backfill_max)
     ht = sub.add_parser("hl-train", help="run Hyperliquid v2 purged CPCV + PBO/DSR/SPA/bootstrap/2x-friction validation")
     ht.add_argument("--days", type=int, default=180); ht.add_argument("--resample", default="15min")
     ht.add_argument("--horizon-bars", type=int, default=None, help="forward hold in bars (default: 16 on 15m=4h, 8 on 1h=8h, 6 on 4h=24h)")
     ht.add_argument("--assets", default=None, help="comma-separated asset override")
     ht.set_defaults(fn=_cmd_hl_train)
+    hte = sub.add_parser("hl-train-ensemble", help="train & validate the hl-v2-3 E_50_50_deadband5 16-signal contextual ensemble")
+    hte.add_argument("--holdout-days", type=int, default=180)
+    hte.add_argument("--assets", default=None, help="comma-separated asset override")
+    hte.set_defaults(fn=_cmd_hl_train_ensemble)
     sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
     sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
     hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
@@ -719,11 +726,25 @@ def _cmd_hl_backfill(args) -> None:
     print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets, skip_existing=args.skip_existing), indent=2))
 
 
+def _cmd_hl_backfill_max(args) -> None:
+    import json as _json
+    from .hl.recorder import backfill_max_4h
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(backfill_max_4h(assets=assets), indent=2))
+
+
 def _cmd_hl_train(args) -> None:
     import json as _json
     from .hl.alpha import train_and_validate
     assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
     print(_json.dumps(train_and_validate(days=args.days, resample_rule=args.resample, horizon_bars=args.horizon_bars, assets=assets), indent=2, default=str))
+
+
+def _cmd_hl_train_ensemble(args) -> None:
+    import json as _json
+    from .hl.ensemble import train_and_validate_ensemble
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(train_and_validate_ensemble(assets=assets, holdout_days=args.holdout_days), indent=2, default=str))
 
 
 def _cmd_hl_run(args) -> None:
