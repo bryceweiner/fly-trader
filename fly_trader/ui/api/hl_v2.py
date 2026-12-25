@@ -182,16 +182,14 @@ def act_pause(params: dict) -> dict:
 @action("hl.resume")
 def act_resume(params: dict) -> dict:
     _require_hl()
-    with transaction() as conn:
-        rails.resume_entries(conn, circuit_id=rails.HYPERLIQUID_CIRCUIT)
+    rails.set_entries_paused(False, rails.HYPERLIQUID_CIRCUIT)
     return {"message": "Hyperliquid v2 entries resumed."}
 
 
 @action("hl.reset_kill")
 def act_reset_kill(params: dict) -> dict:
     _require_hl()
-    with transaction() as conn:
-        rails.reset_circuit(conn, kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
+    rails.reset_circuit(kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
     return {"message": "Hyperliquid circuit 5 reset."}
 
 

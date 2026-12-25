@@ -23,6 +23,62 @@ from .venue import select_liquid_universe, sync_venue_state
 
 log = logging.getLogger(__name__)
 
+BINANCE_PAGE_SLEEP_S = 0.40  # limit=1500 costs weight 10 -> 150 req/min = 1500/2400 weight/min
+BYBIT_PAGE_SLEEP_S = 0.15
+MAX_RATE_LIMIT_RETRIES = 4
+
+
+class RateLimitError(RuntimeError):
+    """Raised when an upstream market-data endpoint remains rate-limited after retries."""
+
+
+def _retry_after_s(resp: httpx.Response, attempt: int) -> float:
+    raw = resp.headers.get("Retry-After")
+    if raw:
+        try:
+            return max(2.0, min(90.0, float(raw)))
+        except ValueError:
+            pass
+    return min(60.0, 5.0 * (2 ** attempt))
+
+
+def _get_with_retry(
+    cli: httpx.Client,
+    url: str,
+    *,
+    params: dict,
+    venue: str,
+    max_retries: int = MAX_RATE_LIMIT_RETRIES,
+) -> httpx.Response:
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            r = cli.get(url, params=params)
+        except httpx.TransportError as e:
+            last_err = e
+            if attempt >= max_retries:
+                raise
+            wait = min(30.0, 2.0 * (2 ** attempt))
+            log.warning("hl backfill %s transport error (%s), retry %d/%d in %.1fs", venue, e, attempt + 1, max_retries, wait)
+            time.sleep(wait)
+            continue
+        if r.status_code in (429, 418):
+            if attempt >= max_retries:
+                raise RateLimitError(f"{venue} HTTP {r.status_code} after {max_retries + 1} attempts for {params.get('symbol')}")
+            wait = _retry_after_s(r, attempt)
+            log.warning("hl backfill %s HTTP %d for %s, retry %d/%d in %.1fs", venue, r.status_code, params.get("symbol"), attempt + 1, max_retries, wait)
+            time.sleep(wait)
+            continue
+        if r.status_code >= 500:
+            if attempt >= max_retries:
+                r.raise_for_status()
+            wait = min(30.0, 2.0 * (2 ** attempt))
+            log.warning("hl backfill %s HTTP %d for %s, retry %d/%d in %.1fs", venue, r.status_code, params.get("symbol"), attempt + 1, max_retries, wait)
+            time.sleep(wait)
+            continue
+        return r
+    raise RateLimitError(f"{venue} retry loop exhausted: {last_err}")
+
 
 def ws_dir() -> Path:
     return config.DATA_DIR / "hl_ws" / "v1"
@@ -126,9 +182,12 @@ def _fetch_binance_klines_1m(cli: httpx.Client, asset: str, start_ms: int, end_m
     out: list[dict] = []
     cur = int(start_ms)
     while cur < end_ms:
-        r = cli.get("https://fapi.binance.com/fapi/v1/klines", params={
-            "symbol": sym, "interval": "1m", "startTime": cur, "endTime": int(end_ms), "limit": 1500,
-        })
+        r = _get_with_retry(
+            cli,
+            "https://fapi.binance.com/fapi/v1/klines",
+            params={"symbol": sym, "interval": "1m", "startTime": cur, "endTime": int(end_ms), "limit": 1500},
+            venue="binance",
+        )
         if r.status_code in (400, 404, 451):
             break
         r.raise_for_status()
@@ -149,7 +208,12 @@ def _fetch_binance_klines_1m(cli: httpx.Client, asset: str, start_ms: int, end_m
         if last_ms <= cur or len(arr) < 1000:
             break
         cur = last_ms + 60_000
-        time.sleep(0.05)
+        used_w = r.headers.get("X-MBX-USED-WEIGHT-1M")
+        if used_w and used_w.isdigit() and int(used_w) >= 1800:
+            log.info("hl backfill binance weight %s/2400; cooling down 15s", used_w)
+            time.sleep(15.0)
+        else:
+            time.sleep(BINANCE_PAGE_SLEEP_S)
     return out
 
 
@@ -158,12 +222,25 @@ def _fetch_bybit_klines_1m(cli: httpx.Client, asset: str, start_ms: int, end_ms:
     out: list[dict] = []
     hi = int(end_ms)
     while hi > start_ms:
-        r = cli.get("https://api.bybit.com/v5/market/kline", params={
-            "category": "linear", "symbol": sym, "interval": "1", "start": int(start_ms), "end": hi, "limit": 1000,
-        })
-        if r.status_code != 200:
+        body: dict = {}
+        for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+            r = _get_with_retry(
+                cli,
+                "https://api.bybit.com/v5/market/kline",
+                params={"category": "linear", "symbol": sym, "interval": "1", "start": int(start_ms), "end": hi, "limit": 1000},
+                venue="bybit",
+            )
+            if r.status_code != 200:
+                return out
+            body = r.json() or {}
+            if body.get("retCode") == 10006:
+                if attempt >= MAX_RATE_LIMIT_RETRIES:
+                    raise RateLimitError(f"bybit retCode=10006 after {MAX_RATE_LIMIT_RETRIES + 1} attempts for {sym}")
+                wait = _retry_after_s(r, attempt)
+                log.warning("hl backfill bybit rate limit (10006) for %s, retry %d/%d in %.1fs", sym, attempt + 1, MAX_RATE_LIMIT_RETRIES, wait)
+                time.sleep(wait)
+                continue
             break
-        body = r.json() or {}
         if body.get("retCode") != 0:
             break
         arr = (body.get("result") or {}).get("list") or []
@@ -181,7 +258,7 @@ def _fetch_bybit_klines_1m(cli: httpx.Client, asset: str, start_ms: int, end_ms:
         if earliest >= hi or len(arr) < 500:
             break
         hi = earliest - 60_000
-        time.sleep(0.05)
+        time.sleep(BYBIT_PAGE_SLEEP_S)
     return out
 
 
@@ -192,6 +269,7 @@ def backfill_universe(
     assets: list[str] | None = None,
     out_dir: Path | None = None,
     api_url: str | None = None,
+    skip_existing: bool = False,
 ) -> dict:
     """Backfill real Hyperliquid hourly ``fundingHistory`` + 1m perp OHLCV for the top-N liquid HL perps."""
     url = api_url or config.HL_API_URL
@@ -205,17 +283,36 @@ def backfill_universe(
     now_dt = datetime.now(timezone.utc)
     end_ms = int(now_dt.timestamp() * 1000)
     start_ms = int((now_dt - timedelta(days=int(days))).timestamp() * 1000)
+    min_existing_rows = max(1000, int(int(days) * 1440 * 0.5))
     summary: dict[str, dict] = {}
     with httpx.Client(timeout=15.0) as cli:
         for asset in use_assets:
+            path = dst / f"{asset}.parquet"
+            if skip_existing and path.is_file():
+                try:
+                    n_rows = int(pq.read_metadata(path).num_rows)
+                    if n_rows >= min_existing_rows:
+                        summary[asset] = {"bars": n_rows, "skipped_existing": True, "path": str(path)}
+                        log.info("hl backfill %s: skipped existing (%d rows)", asset, n_rows)
+                        continue
+                except Exception as e:
+                    log.warning("hl backfill %s: unreadable existing parquet (%s), refetching", asset, e)
             try:
                 fund = _fetch_hl_funding(cli, url, asset, start_ms, end_ms)
-                bars = _fetch_binance_klines_1m(cli, asset, start_ms, end_ms)
+                primary_source = "binance_fapi_1m"
+                try:
+                    bars = _fetch_binance_klines_1m(cli, asset, start_ms, end_ms)
+                except RateLimitError as e:
+                    log.warning("hl backfill %s: Binance rate-limited (%s), falling back to Bybit", asset, e)
+                    bars = []
                 if not bars:
+                    primary_source = "bybit_linear_1m"
                     bars = _fetch_bybit_klines_1m(cli, asset, start_ms, end_ms)
                 # Overlay HL native 1m candles on the recent window (~3.5d) where available
                 hl_bars = _fetch_hl_candles_1m(cli, url, asset, max(start_ms, end_ms - 4 * 86_400_000), end_ms)
                 by_t: dict[int, dict] = {b["ts_ms"]: b for b in bars}
+                if not bars and hl_bars:
+                    primary_source = "hl_1m"
                 for hb in hl_bars:
                     prev = by_t.get(hb["ts_ms"])
                     if prev is not None:
@@ -239,10 +336,9 @@ def backfill_universe(
                     df = df_b.copy()
                     df["funding_1h"] = float("nan")
                     df["premium_bps"] = float("nan")
-                path = dst / f"{asset}.parquet"
                 df.to_parquet(path, index=False, compression="zstd")
-                summary[asset] = {"bars": len(df), "funding_rows": len(fund), "path": str(path)}
-                log.info("hl backfill %s: %d 1m bars, %d funding rows", asset, len(df), len(fund))
+                summary[asset] = {"bars": len(df), "funding_rows": len(fund), "primary_source": primary_source, "path": str(path)}
+                log.info("hl backfill %s: %d 1m bars (%s), %d funding rows", asset, len(df), primary_source, len(fund))
             except Exception as e:
                 summary[asset] = {"bars": 0, "error": f"{type(e).__name__}: {e}"}
                 log.warning("hl backfill %s failed: %s", asset, e)

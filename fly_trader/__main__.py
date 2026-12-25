@@ -576,7 +576,9 @@ def build_parser() -> argparse.ArgumentParser:
     hu.add_argument("--max-assets", type=int, default=None); hu.set_defaults(fn=_cmd_hl_sync_universe)
     hb = sub.add_parser("hl-backfill", help="backfill real Hyperliquid fundingHistory + 1m perp OHLCV for top-N liquid perps")
     hb.add_argument("--days", type=int, default=180); hb.add_argument("--max-assets", type=int, default=None)
-    hb.add_argument("--assets", default=None, help="comma-separated asset override"); hb.set_defaults(fn=_cmd_hl_backfill)
+    hb.add_argument("--assets", default=None, help="comma-separated asset override")
+    hb.add_argument("--skip-existing", action="store_true", help="skip assets that already have sufficient parquet rows")
+    hb.set_defaults(fn=_cmd_hl_backfill)
     ht = sub.add_parser("hl-train", help="run Hyperliquid v2 purged CPCV + PBO/DSR/SPA/bootstrap/2x-friction validation")
     ht.add_argument("--days", type=int, default=180); ht.add_argument("--resample", default="15min"); ht.set_defaults(fn=_cmd_hl_train)
     sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
@@ -711,7 +713,7 @@ def _cmd_hl_backfill(args) -> None:
     import json as _json
     from .hl.recorder import backfill_universe
     assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
-    print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets), indent=2))
+    print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets, skip_existing=args.skip_existing), indent=2))
 
 
 def _cmd_hl_train(args) -> None:

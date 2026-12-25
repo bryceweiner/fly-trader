@@ -319,6 +319,22 @@ def reset_circuit(kill: bool = False, circuit_id: int = SOLANA_CIRCUIT) -> None:
     print("circuit reset" + (" + kill switch cleared" if kill else ""))
 
 
+def pause_entries(conn, reason: str, circuit_id: int = SOLANA_CIRCUIT) -> bool:
+    """Pause entries on ``circuit_id`` inside the caller's transaction, recording ``reason`` only on transition."""
+    conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
+    r = conn.execute(
+        "UPDATE circuit_state c SET entries_paused = true, updated_at = now() "
+        "FROM (SELECT entries_paused FROM circuit_state WHERE id = %s) o "
+        "WHERE c.id = %s RETURNING o.entries_paused AS was",
+        (circuit_id, circuit_id),
+    ).fetchone()
+    if not r or not r["was"]:
+        _event(conn, "paused", {"reason": reason}, circuit_id)
+        record_event("error", "rails", f"entries paused: {reason}", {"circuit": circuit_id, "reason": reason})
+        return True
+    return False
+
+
 def set_entries_paused(paused: bool, circuit_id: int = SOLANA_CIRCUIT) -> None:
     with transaction() as conn:
         conn.execute("UPDATE circuit_state SET entries_paused = %s, updated_at = now() WHERE id = %s", (paused, circuit_id))

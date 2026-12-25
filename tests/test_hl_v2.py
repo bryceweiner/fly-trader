@@ -438,3 +438,176 @@ def test_alpha_train_and_validate_end_to_end():
     ht, rr, _ei = triple_barrier_labels(mats["close"], np.sign(sp["stat_arb_pca"].to_numpy()), horizon_bars=8)
     fin = ht[np.isfinite(ht)]
     assert set(np.unique(fin)).issubset({0.0, 1.0}) and np.all(np.isfinite(rr[np.isfinite(ht)]))
+
+
+# ---------------------------------------------------------------- Regression tests: rails, WS grace, recorder 429
+def test_rails_pause_reconcile_drift_and_console_actions(console, monkeypatch):
+    from fly_trader.hl.monitor import persist_drift_event
+
+    monkeypatch.setattr(config, "HL_ENABLED", True)
+    with transaction() as conn:
+        prev = conn.execute("SELECT * FROM circuit_state WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,)).fetchone()
+        max_ev = int(conn.execute("SELECT COALESCE(max(id), 0) AS m FROM circuit_events").fetchone()["m"])
+        max_dr = int(conn.execute("SELECT COALESCE(max(id), 0) AS m FROM hl_drift_events").fetchone()["m"])
+        max_rc = int(conn.execute("SELECT COALESCE(max(id), 0) AS m FROM hl_reconcile_events").fetchone()["m"])
+    try:
+        # Tier-2 drift pauses circuit 5 cleanly inside caller's transaction (no AttributeError, no duplicate events)
+        with transaction() as conn:
+            conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (rails.HYPERLIQUID_CIRCUIT,))
+            conn.execute("UPDATE circuit_state SET entries_paused = false, kill_switch = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
+            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "test sustained outage")
+            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "test duplicate outage")
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
+            n_pause_ev = int(conn.execute(
+                "SELECT count(*) AS n FROM circuit_events WHERE id > %s AND kind = 'paused' AND COALESCE((detail->>'circuit')::int, 1) = %s",
+                (max_ev, rails.HYPERLIQUID_CIRCUIT),
+            ).fetchone()["n"])
+        assert n_pause_ev == 1
+
+        # Console pause/resume/reset_kill actions wire cleanly to real rails helpers
+        assert console.act("hl.resume").status_code == 200
+        with transaction() as conn:
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is False
+        assert console.act("hl.pause").status_code == 200
+        with transaction() as conn:
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
+        assert console.act("hl.reset_kill").status_code == 200
+
+        # Reconciler with pause_on_drift=True pauses circuit 5 cleanly
+        with transaction() as conn:
+            conn.execute("UPDATE circuit_state SET entries_paused = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
+        vs = VenueState(
+            ts=datetime.now(timezone.utc),
+            assets={},
+            account=AccountState(
+                wallet="0x" + "aa" * 20, equity_usd=1000.0,
+                positions={"BTC": {"szi": 0.5, "entry_px": 50000.0}},
+                open_orders=[],
+            ),
+        )
+        res = reconcile_live_account(vs, book=LIVE_BOOK, pause_on_drift=True)
+        assert not res["ok"]
+        with transaction() as conn:
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
+
+        # TieredKillSwitch de-duplicates repeated ws_gap events within one outage episode and re-arms after recovery
+        ks = TieredKillSwitch()
+        assert len(ks.evaluate(ws_degraded=True)) == 1
+        assert len(ks.evaluate(ws_degraded=True)) == 0
+        assert len(ks.evaluate(ws_degraded=False)) == 0
+        assert len(ks.evaluate(ws_degraded=True)) == 1
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM hl_drift_events WHERE id > %s", (max_dr,))
+            conn.execute("DELETE FROM hl_reconcile_events WHERE id > %s", (max_rc,))
+            conn.execute("DELETE FROM circuit_events WHERE id > %s", (max_ev,))
+            if prev:
+                conn.execute(
+                    "UPDATE circuit_state SET fail_count=%s, tripped=%s, kill_switch=%s, kill_reason=%s, "
+                    "peak_wealth=%s, entries_paused=%s, last_failure_ts=%s WHERE id=%s",
+                    (prev["fail_count"], prev["tripped"], prev["kill_switch"], prev["kill_reason"],
+                     prev["peak_wealth"], prev["entries_paused"], prev["last_failure_ts"], rails.HYPERLIQUID_CIRCUIT),
+                )
+            else:
+                conn.execute("DELETE FROM circuit_state WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
+
+
+def test_engine_ws_startup_grace_and_reset_restore():
+    from fly_trader.hl.engine import HyperliquidV2Engine, WS_DEGRADE_ESCALATE_S, WS_STARTUP_GRACE_S
+
+    eng = HyperliquidV2Engine(book=SHADOW_BOOK, capital_usd=1000.0)
+    eng._ws_started_at = 100.0
+    # During startup handshake grace, disconnected WS holds entries dynamically without latching Tier 2
+    assert eng._ws_degraded_sustained(False, "HL WebSocket disconnected", 110.0) is False
+    assert eng._ws_degraded_sustained(False, "HL WebSocket disconnected", 100.0 + WS_STARTUP_GRACE_S - 1.0) is False
+    # Once grace expires, still requires WS_DEGRADE_ESCALATE_S continuously before escalating
+    assert eng._ws_degraded_sustained(False, "HL WebSocket disconnected", 100.0 + WS_STARTUP_GRACE_S + 1.0) is False
+    assert eng._ws_degraded_sustained(True, "ok", 100.0 + WS_STARTUP_GRACE_S + 5.0) is False
+    # After first connect, brief disconnect does NOT escalate; sustained outage DOES
+    assert eng._ws_degraded_sustained(False, "stale", 200.0) is False
+    assert eng._ws_degraded_sustained(False, "stale", 200.0 + WS_DEGRADE_ESCALATE_S - 1.0) is False
+    assert eng._ws_degraded_sustained(False, "stale", 200.0 + WS_DEGRADE_ESCALATE_S + 1.0) is True
+
+    # restore() skips stale pre-reset kill_tier in hl_equity when circuit 5 was reset afterwards
+    book = f"shadow_test_{uuid.uuid4().hex[:6]}"
+    t_old = datetime.now(timezone.utc) - timedelta(minutes=10)
+    with transaction() as conn:
+        max_ev = int(conn.execute("SELECT COALESCE(max(id), 0) AS m FROM circuit_events").fetchone()["m"])
+        conn.execute(
+            "INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,1000,1000,2)",
+            (book, t_old),
+        )
+        conn.execute(
+            "INSERT INTO circuit_events (kind, detail) VALUES ('reset', %s)",
+            ('{"kill": true, "circuit": 5}',),
+        )
+    try:
+        eng2 = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+        with transaction() as conn:
+            eng2.restore(conn)
+        assert eng2.kill.tier == 0
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM hl_equity WHERE book = %s", (book,))
+            conn.execute("DELETE FROM circuit_events WHERE id > %s", (max_ev,))
+
+
+def test_recorder_binance_429_bybit_fallback_and_skip_existing(tmp_path, monkeypatch):
+    from fly_trader.hl import recorder
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(recorder.time, "sleep", lambda s: sleeps.append(s))
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000) // 60_000 * 60_000
+    binance_calls = 0
+    bybit_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal binance_calls, bybit_calls
+        url = str(request.url)
+        if "fapi.binance.com" in url:
+            binance_calls += 1
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"msg": "Too many requests"})
+        if "api.bybit.com" in url:
+            bybit_calls += 1
+            rows = [
+                [str(now_ms - i * 60_000), "100", "101", "99", "100.5", "10", "1000"]
+                for i in range(1200)
+            ]
+            return httpx.Response(200, json={"retCode": 0, "result": {"list": rows}})
+        if request.method == "POST":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(recorder.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw))
+
+    r1 = recorder.backfill_universe(days=1, assets=["BTC"], out_dir=tmp_path, skip_existing=True)
+    assert binance_calls == recorder.MAX_RATE_LIMIT_RETRIES + 1
+    assert bybit_calls >= 1
+    assert r1["results"]["BTC"]["primary_source"] == "bybit_linear_1m"
+    assert r1["results"]["BTC"]["bars"] == 1200
+    assert (tmp_path / "BTC.parquet").is_file()
+
+    # Second run skips existing parquet with sufficient rows without hitting HTTP
+    before_b, before_y = binance_calls, bybit_calls
+    r2 = recorder.backfill_universe(days=1, assets=["BTC"], out_dir=tmp_path, skip_existing=True)
+    assert r2["results"]["BTC"].get("skipped_existing") is True
+    assert binance_calls == before_b and bybit_calls == before_y
+
+    # Verify Binance weight-limit cooldown triggers sleep
+    sleeps.clear()
+    w_calls = 0
+    def weight_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal w_calls
+        w_calls += 1
+        if w_calls > 1:
+            return httpx.Response(200, json=[])
+        base = now_ms - 1500 * 60_000
+        return httpx.Response(
+            200,
+            headers={"X-MBX-USED-WEIGHT-1M": "1950"},
+            json=[[base + i * 60_000, "100", "101", "99", "100", "1", "100", "100", 5, "0.5", "50", "0"] for i in range(1500)],
+        )
+    with orig_client(transport=httpx.MockTransport(weight_handler)) as cli:
+        bars = recorder._fetch_binance_klines_1m(cli, "BTC", now_ms - 1500 * 60_000, now_ms)
+    assert len(bars) == 1500 and 15.0 in sleeps

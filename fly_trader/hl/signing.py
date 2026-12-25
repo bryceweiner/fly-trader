@@ -11,8 +11,13 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from coincurve import PrivateKey
+from Crypto.Hash import keccak as _keccak
 
-from ..chain.evm import keccak256
+
+def keccak256(data: bytes) -> bytes:
+    h = _keccak.new(digest_bits=256)
+    h.update(data)
+    return h.digest()
 
 DOMAIN_TYPEHASH = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
 AGENT_TYPEHASH = keccak256(b"Agent(string source,bytes32 connectionId)")

@@ -99,6 +99,7 @@ class TieredKillSwitch:
         self.e_mon = EValueMonitor(bet_frac=0.5, alert_e=20.0)
         self.tier = 0
         self.reason = "nominal"
+        self._emitted: set[str] = set()
 
     def evaluate(
         self,
@@ -111,31 +112,53 @@ class TieredKillSwitch:
         orphan_leg: bool = False,
         ws_degraded: bool = False,
     ) -> list[tuple[str, int, float, float, str]]:
-        """Update detectors and escalate ``self.tier`` conservatively; returns drift events to persist."""
+        """Update detectors and escalate ``self.tier`` conservatively; returns newly triggered drift events."""
         events: list[tuple[str, int, float, float, str]] = []
+        if not ws_degraded:
+            self._emitted.discard("ws_gap")
+        if reconcile_ok and not orphan_leg:
+            self._emitted.discard("reconcile")
         if markout_resid_bps is not None:
             hit_c, val_c = self.cusum.update(markout_resid_bps)
             if hit_c:
-                self._escalate(1, f"CUSUM negative markout drift ({val_c:.1f} >= {self.cusum.h:.1f})")
-                events.append(("cusum", 1, val_c, self.cusum.h, self.reason))
+                msg_c = f"CUSUM negative markout drift ({val_c:.1f} >= {self.cusum.h:.1f})"
+                self._escalate(1, msg_c)
+                if "cusum" not in self._emitted:
+                    self._emitted.add("cusum")
+                    events.append(("cusum", 1, val_c, self.cusum.h, msg_c))
             hit_p, val_p = self.ph.update(markout_resid_bps)
             if hit_p:
-                self._escalate(1, f"Page-Hinkley markout shift ({val_p:.1f} >= {self.ph.lam:.1f})")
-                events.append(("page_hinkley", 1, val_p, self.ph.lam, self.reason))
+                msg_p = f"Page-Hinkley markout shift ({val_p:.1f} >= {self.ph.lam:.1f})"
+                self._escalate(1, msg_p)
+                if "page_hinkley" not in self._emitted:
+                    self._emitted.add("page_hinkley")
+                    events.append(("page_hinkley", 1, val_p, self.ph.lam, msg_p))
         if daily_ret is not None:
             hit_e, val_e = self.e_mon.update(daily_ret)
             if hit_e:
-                self._escalate(2, f"anytime-valid e-value breach ({val_e:.1f} >= {self.e_mon.alert_e:.1f})")
-                events.append(("e_value", 2, val_e, self.e_mon.alert_e, self.reason))
+                msg_e = f"anytime-valid e-value breach ({val_e:.1f} >= {self.e_mon.alert_e:.1f})"
+                self._escalate(2, msg_e)
+                if "e_value" not in self._emitted:
+                    self._emitted.add("e_value")
+                    events.append(("e_value", 2, val_e, self.e_mon.alert_e, msg_e))
         if ws_degraded:
-            self._escalate(2, "WebSocket feed degraded or sequence gap")
-            events.append(("ws_gap", 2, 1.0, 0.0, self.reason))
+            msg_w = "WebSocket feed degraded or sequence gap"
+            self._escalate(2, msg_w)
+            if "ws_gap" not in self._emitted:
+                self._emitted.add("ws_gap")
+                events.append(("ws_gap", 2, 1.0, 0.0, msg_w))
         if orphan_leg or not reconcile_ok:
-            self._escalate(2, "orphan leg detected" if orphan_leg else "reconciliation drift detected")
-            events.append(("reconcile", 2, 1.0, 0.0, self.reason))
+            msg_r = "orphan leg detected" if orphan_leg else "reconciliation drift detected"
+            self._escalate(2, msg_r)
+            if "reconcile" not in self._emitted:
+                self._emitted.add("reconcile")
+                events.append(("reconcile", 2, 1.0, 0.0, msg_r))
         if daily_loss_pct <= -abs(daily_loss_limit_pct):
-            self._escalate(3, f"daily loss hard kill ({daily_loss_pct * 100:.2f}% <= -{abs(daily_loss_limit_pct) * 100:.2f}%)")
-            events.append(("daily_loss", 3, daily_loss_pct * 100.0, -abs(daily_loss_limit_pct) * 100.0, self.reason))
+            msg_d = f"daily loss hard kill ({daily_loss_pct * 100:.2f}% <= -{abs(daily_loss_limit_pct) * 100:.2f}%)"
+            self._escalate(3, msg_d)
+            if "daily_loss" not in self._emitted:
+                self._emitted.add("daily_loss")
+                events.append(("daily_loss", 3, daily_loss_pct * 100.0, -abs(daily_loss_limit_pct) * 100.0, msg_d))
         return events
 
     def _escalate(self, tier: int, reason: str) -> None:
@@ -146,6 +169,7 @@ class TieredKillSwitch:
     def reset(self) -> None:
         self.tier = 0
         self.reason = "operator reset"
+        self._emitted.clear()
         self.cusum.reset()
         self.e_mon.reset()
 

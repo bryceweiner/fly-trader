@@ -45,6 +45,8 @@ BAR_FLUSH_S = 60.0
 UNIVERSE_REFRESH_S = 300.0
 RECONCILE_INTERVAL_S = 60.0
 MODEL_RELOAD_S = 300.0
+WS_STARTUP_GRACE_S = 60.0
+WS_DEGRADE_ESCALATE_S = 120.0
 
 
 class HyperliquidV2Engine:
@@ -78,10 +80,17 @@ class HyperliquidV2Engine:
         self._last_recon = 0.0
         self._last_model = 0.0
         self._last_sc_hb = 0.0
+        self._ws_started_at = 0.0
+        self._ws_ever_connected = False
+        self._ws_degraded_since: float | None = None
+        self._ws_hold_logged = False
+        self._last_rail_reset_ts: datetime | None = None
 
     def restore(self, conn) -> None:
+        reset_ts = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
+        self._last_rail_reset_ts = reset_ts
         eq = conn.execute(
-            "SELECT cash_usd, realized_usd, fee_usd, funding_usd, kill_tier FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1",
+            "SELECT ts, cash_usd, realized_usd, fee_usd, funding_usd, kill_tier FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1",
             (self.book,),
         ).fetchone()
         if eq:
@@ -89,7 +98,12 @@ class HyperliquidV2Engine:
             self.realized = float(eq["realized_usd"] or 0.0)
             self.fees = float(eq["fee_usd"] or 0.0)
             self.funding = float(eq["funding_usd"] or 0.0)
-            self.kill.tier = int(eq["kill_tier"] or 0)
+            eq_ts = eq.get("ts")
+            if reset_ts is not None and eq_ts is not None and eq_ts <= reset_ts:
+                self.kill.reset()
+                log.info("hl_engine skipped stale pre-reset kill_tier=%s (reset at %s)", eq["kill_tier"], reset_ts)
+            else:
+                self.kill.tier = int(eq["kill_tier"] or 0)
         rows = conn.execute(
             "SELECT * FROM hl_positions WHERE book = %s AND status = 'open' ORDER BY opened_at DESC, id DESC",
             (self.book,),
@@ -131,7 +145,33 @@ class HyperliquidV2Engine:
                 on_gap=lambda a, why: log.warning("hl_ws gap %s: %s", a, why),
             )
             self.ws.start()
+            self._ws_started_at = time.monotonic()
+            self._ws_ever_connected = False
+            self._ws_degraded_since = None
         self._last_uni = time.monotonic()
+
+    def _ws_degraded_sustained(self, ws_ok: bool, ws_why: str, mono_now: float) -> bool:
+        """Return True only when WS stays unhealthy past startup grace and ``WS_DEGRADE_ESCALATE_S``.
+
+        Momentary disconnects and initial handshake latency hold new entries dynamically via ``ws_ok`` without
+        permanently latching ``kill_tier = 2``.
+        """
+        if ws_ok:
+            if self._ws_hold_logged:
+                log.info("hl_engine WS recovered; clearing transient entry hold")
+                self._ws_hold_logged = False
+            self._ws_ever_connected = True
+            self._ws_degraded_since = None
+            return False
+        if not self._ws_ever_connected and (mono_now - self._ws_started_at) < WS_STARTUP_GRACE_S:
+            return False
+        if self._ws_degraded_since is None:
+            self._ws_degraded_since = mono_now
+            if not self._ws_hold_logged:
+                log.warning("hl_engine WS unhealthy (%s); holding new entries dynamically", ws_why)
+                self._ws_hold_logged = True
+            return False
+        return (mono_now - self._ws_degraded_since) >= WS_DEGRADE_ESCALATE_S
 
     def _flush_bars(self, now: datetime) -> dict[str, float]:
         """Write 1m summary rows to ``hl_bars`` and Parquet; return current mid prices map."""
@@ -207,10 +247,18 @@ class HyperliquidV2Engine:
         assert self.state is not None and self.ws is not None
         now_ms = now.timestamp() * 1000.0
         ws_ok, ws_why = self.ws.healthy(now_ms)
+        ws_latched = self._ws_degraded_sustained(ws_ok, ws_why, time.monotonic())
+        with transaction() as conn:
+            cur_reset = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
+        if cur_reset is not None and (self._last_rail_reset_ts is None or cur_reset > self._last_rail_reset_ts):
+            self._last_rail_reset_ts = cur_reset
+            if self.kill.tier > 0:
+                log.info("hl_engine observed circuit 5 reset (%s); resetting in-memory kill switch", cur_reset)
+                self.kill.reset()
         if now.date() != self.last_day:
             cur_eq = self._equity(mids)
             day_ret = (cur_eq - self.day_start_eq) / max(self.day_start_eq, 1.0)
-            events = self.kill.evaluate(daily_ret=day_ret, daily_loss_pct=day_ret, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=not ws_ok)
+            events = self.kill.evaluate(daily_ret=day_ret, daily_loss_pct=day_ret, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=ws_latched)
             with transaction() as conn:
                 for det, tier, met, thr, msg in events:
                     persist_drift_event(conn, self.book, det, tier, met, thr, msg)
@@ -219,7 +267,7 @@ class HyperliquidV2Engine:
 
         cur_eq = self._equity(mids)
         daily_loss_pct = (cur_eq - self.day_start_eq) / max(self.day_start_eq, 1.0)
-        events = self.kill.evaluate(daily_loss_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=not ws_ok)
+        events = self.kill.evaluate(daily_loss_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=ws_latched)
         with transaction() as conn:
             for det, tier, met, thr, msg in events:
                 persist_drift_event(conn, self.book, det, tier, met, thr, msg)
@@ -495,6 +543,8 @@ def main(stop_event: threading.Event | None = None) -> None:
         conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (rails.HYPERLIQUID_CIRCUIT,))
         eng.restore(conn)
     eng._sync_and_start_ws()
+    # Give WS connections time to complete handshake before the first bar flush & status snapshot.
+    eng._last_bar_flush = time.monotonic() - (BAR_FLUSH_S - 15.0)
     if not (eng.state and eng.state.schedule_cancel_supported):
         eng.watchdog.start()
     record_event("info", "hl_engine", f"hl_engine started ({eng.book})", {
