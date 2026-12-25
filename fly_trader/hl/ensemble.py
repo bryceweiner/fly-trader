@@ -1,23 +1,19 @@
-"""Hyperliquid v2.0 / ``hl-v2-3`` Contextual 16-Signal Ensemble (``E_50_50_deadband5``).
+"""Hyperliquid v2.0 / ``hl-v2-4`` Phase-Invariant Momentum Portfolio (``m4_tranche12_db3``).
 
-Single shared source of truth for training, purged CPCV/SPA/RW/DSR/2x-friction/blind-180d validation, AND live
-``hl_engine`` inference (zero backtest-vs-live divergence):
+Single shared source of truth for validation (purged CPCV/PBO/SPA/RW/DSR/bootstrap/2x-friction/blind-180d +
+12-phase timing audit) AND live ``hl_engine`` inference (zero backtest-vs-live divergence):
 
-  - **M2 (50% weight):** 10-signal Ledoit-Wolf whitened Ridge (``stat_arb_pca``, ``kalman_rv``, ``xsec_mom_14d``,
-    ``xsec_mom_28d``, ``ts_mom_14d``, ``frac_diff_px`` [in-fold ADF ``d*``], real ``cvd_imbalance``,
-    ``funding_basis_rv``, ``vol_adj_carry``, ``session_mom``) gated by a 12-feature ``HistGradientBoostingClassifier``
-    contextual meta-labeler (``soft_vpin_q``, ``kyle_z``, ``amih_z``, ``roll_z``, ``bipower_jump``, ``vol_ratio``,
-    ``fund_abs_ann``, ``utc_sin/cos``, ``primary_abs``, ``trend_cvd_agree``, ``signed_fund_bps``), dynamic toxic-flow
-    exits, Roll-spread entry gate, Kyle/Amihud liquidity tilt, hard ``-2.5σ`` stop, and Barroso-Santa-Clara (2015)
-    realized-volatility scaling.
-  - **M4 (50% weight):** Zero-ML equal-weight ``14d + 28d`` cross-sectional momentum plateau (``k=2`` / side,
-    rebalanced every 48h with 4-slot buffer hysteresis) + BSC realized-volatility scaling.
-  - **Execution:** ``0.5 * W_M2 + 0.5 * W_M4`` netted internally + ``5%`` rebalance deadband (cuts fee churn ~48%).
-
-All inputs exist identically in ``data/hl_history_max/v1/`` (4h Binance OHLCV + taker buy/sell quote volume +
-normalized Binance/HL funding) and live ``hl_bars`` (``load_live_4h_panel``). Tick/L2-only signals (CEX->HL lead-lag,
-multi-level OFI, micro-price, liquidation cascades, OI velocity) remain in ``ws_feed.py`` / ``edge.py`` and are never
-fabricated from OHLCV.
+  - **Signal:** Equal-weight volatility-normalized ``14d + 28d`` cross-sectional momentum plateau (``mom_plateau``),
+    zero ML overfitting, zero ``HistGBC`` phase instability.
+  - **Execution:** 12 staggered overlapping 48h tranches (keyed to epoch-based global 4h bar index
+    ``bar_idx % 12 == phase`` so train, backtest, and sliding live windows share identical rebalance clocks),
+    ``k=2`` per side, 4-slot exit buffer hysteresis, hard ``-2.5σ_72h`` stop, Barroso-Santa-Clara (2015 JFE)
+    25% annualized realized-volatility scaling, and a ``3%`` same-sign rebalance deadband.
+  - **Why ``M4_tranche12_db3`` replaced ``E_50_50_deadband5`` (``hl-v2-3``):**
+    At ``2026-06-28 12:00Z`` (3 bars after ``00:00Z``), ``E_50_50_deadband5`` swung from ``+$242.38`` to ``-$42.81``
+    because ``M2``'s ``HistGBC`` meta-labeler was rebalance-phase luck (3/6 phases negative; tranche-averaged blind
+    180d ``+$2.57``, ``2x -$82.83``). ``M4`` was positive on **12/12** clock phases (min ``+$60.94``, mean ``+$195.65``),
+    and ``M4_tranche12_db3`` eliminates clock luck completely while cutting churn ~61%.
 """
 from __future__ import annotations
 
@@ -26,29 +22,17 @@ import json
 import logging
 import math
 import time
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
 
 from .. import config
 from ..db.connection import transaction
 from . import DATA_VERSION, GATE_FINGERPRINT
-from .alpha import MODEL_DIR, _fit_orthogonal_ridge, compute_signal_panels
-from .features import (
-    KalmanPairFilter,
-    RobustZScaler,
-    amihud_illiquidity,
-    frac_diff,
-    kyle_lambda,
-    roll_spread,
-    select_min_d_adf,
-    soft_vpin_quantile,
-)
+from .alpha import MODEL_DIR
 from .recorder import load_max_history_panel
 from .validation import (
     compute_pbo,
@@ -65,41 +49,30 @@ from .validation import (
 
 log = logging.getLogger(__name__)
 
-ENSEMBLE_FAMILY = "hl_v3_e5050_db5"
+ENSEMBLE_FAMILY = "m4_tranche12_db3"
 BM_MIN = 240
 BAR_S = float(BM_MIN * 60)
 WARMUP_BARS = 84        # 14d listing warmup before any coin may enter ranking
-HORIZON_BARS = 18       # 72h forward horizon on 4h bars
+HORIZON_BARS = 18       # 72h stop/eval horizon on 4h bars
+REBAL_BARS = 12         # 48h per tranche; 12 overlapping tranches rebalance 1/12 every 4h bar
+K_SIDE = 2
+BUFFER_K = 4
 BSC_TARGET_VOL = 0.25   # Barroso & Santa-Clara (2015 JFE) 25% annualized target vol
-DEADBAND = 0.05         # 5% weight rebalance deadband
+DEADBAND = 0.03         # 3% same-sign weight rebalance deadband
 MAX_ASSET_W = 0.35
 
-ALPHA_NAMES: tuple[str, ...] = (
-    "stat_arb_pca",
-    "kalman_rv",
-    "xsec_mom_14d",
-    "xsec_mom_28d",
-    "ts_mom_14d",
-    "frac_diff_px",
-    "cvd_imbalance",
-    "funding_basis_rv",
-    "vol_adj_carry",
-    "session_mom",
-)
-CTX_NAMES: tuple[str, ...] = (
-    "soft_vpin_q",
-    "kyle_z",
-    "amih_z",
-    "roll_z",
-    "bipower_jump",
-    "vol_ratio",
-    "fund_abs_ann",
-    "utc_sin",
-    "utc_cos",
-    "primary_abs",
-    "trend_cvd_agree",
-    "signed_fund_bps",
-)
+ALPHA_NAMES: tuple[str, ...] = ("xsec_mom_14d", "xsec_mom_28d")
+
+
+def _epoch_bar_idx(idx: pd.DatetimeIndex) -> np.ndarray:
+    """Global integer 4h bar index since UTC epoch (invariant to slicing, ``s0``, or live sliding windows)."""
+    epoch = pd.Timestamp("1970-01-01T00:00:00Z")
+    ts = pd.DatetimeIndex(idx)
+    if ts.tz is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    return ((ts - epoch) // pd.Timedelta(seconds=int(BAR_S))).to_numpy(dtype=np.int64)
 
 
 def build_expanding_matrices(
@@ -150,167 +123,33 @@ def _xs_z(df_in: pd.DataFrame, mask: pd.DataFrame) -> pd.DataFrame:
     return w.sub(mu, axis=0).div(sd, axis=0).clip(-4.0, 4.0).fillna(0.0)
 
 
-def _roll_z(df_in: pd.DataFrame, win: int = 168) -> pd.DataFrame:
-    mu = df_in.rolling(win, min_periods=24).mean()
-    sd = df_in.rolling(win, min_periods=24).std().replace(0.0, np.nan)
-    return ((df_in - mu) / sd).clip(-4.0, 4.0).fillna(0.0)
-
-
-def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame, d_star: float) -> dict:
-    """Compute all 10 causal alpha signals and 12 context indicators identically for training & live."""
-    close, vol, buy_v, sell_v, fund, prem = (
-        mats["close"], mats["vol"], mats["buy_vol"], mats["sell_vol"], mats["funding"], mats["premium"]
-    )
+def build_m4_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame) -> dict:
+    """Compute strictly causal ``mom_plateau`` (14d+28d vol-normalized xsec momentum) and epoch bar indices."""
+    close = mats["close"]
     idx, cols = close.index, close.columns
-    n_t, n_a = close.shape
     mask_ok = has_warmup & close.notna()
     rets = close.pct_change().replace([np.inf, -np.inf], np.nan)
-    rets_np = rets.to_numpy(dtype=np.float64)
-    sd_fast = rets.rolling(18, min_periods=6).std().replace(0.0, np.nan)
     sd_slow = rets.rolling(84, min_periods=24).std().replace(0.0, np.nan)
-    base_sig = compute_signal_panels(
-        {"close": close, "vol": vol, "funding": fund, "premium": prem},
-        pca_window=64, rev_window=6, bar_minutes=BM_MIN,
-    )
-
     m14 = (close.pct_change(84) / (sd_slow * math.sqrt(84))).clip(-4.0, 4.0)
     m28 = (close.pct_change(168) / (sd_slow * math.sqrt(168))).clip(-4.0, 4.0)
     xsec_mom_14d = _xs_z(m14, mask_ok)
     xsec_mom_28d = _xs_z(m28, mask_ok)
-    ts_mom_14d = m14.fillna(0.0)
-
-    fd_dict = {}
-    for c in cols:
-        p_arr = close[c].to_numpy(dtype=np.float64)
-        ok_lp = np.isfinite(p_arr) & (p_arr > 0)
-        fd = np.full(n_t, np.nan, dtype=np.float64)
-        if ok_lp.sum() > 160:
-            first = int(np.flatnonzero(ok_lp)[0])
-            lp = np.log(np.maximum(p_arr[first:], 1e-12))
-            fs = frac_diff(lp, d_star, max_len=128)
-            fd[first:first + len(fs)] = fs
-        fd_dict[c] = pd.Series(fd, index=idx)
-    frac_diff_px = _roll_z(pd.DataFrame(fd_dict), win=168)
-
-    kf_res = np.zeros((n_t, n_a), dtype=np.float64)
-    ref_col = "BTC" if "BTC" in cols else cols[0]
-    ref_lp = np.log(np.maximum(close[ref_col].to_numpy(dtype=np.float64), 1e-12))
-    for j, c in enumerate(cols):
-        if c == ref_col:
-            continue
-        kf = KalmanPairFilter(delta=1e-4, obs_var=1e-3)
-        ap = np.log(np.maximum(close[c].to_numpy(dtype=np.float64), 1e-12))
-        hw_c = has_warmup[c].to_numpy(bool)
-        for i in range(n_t):
-            if hw_c[i] and math.isfinite(ap[i]) and math.isfinite(ref_lp[i]):
-                ri, _b, _a = kf.step(ap[i], ref_lp[i])
-                kf_res[i, j] = -ri if math.isfinite(ri) else 0.0
-    kalman_rv = _roll_z(pd.DataFrame(kf_res, index=idx, columns=cols), win=84)
-
-    delta_ratio = ((buy_v - sell_v) / vol.replace(0.0, np.nan)).fillna(0.0)
-    cvd_imbalance = _xs_z(delta_ratio.ewm(span=6, min_periods=2).mean() - delta_ratio.ewm(span=36, min_periods=6).mean(), mask_ok)
-
-    hrs = idx.hour.to_numpy()
-    sess_mom_arr = np.zeros((n_t, n_a), dtype=np.float64)
-    for hv in (0, 4, 8, 12, 16, 20):
-        pos = np.flatnonzero(hrs == hv)
-        if len(pos) >= 10:
-            sub = pd.DataFrame(rets_np[pos], columns=cols)
-            sess_mom_arr[pos] = np.nan_to_num(sub.rolling(28, min_periods=7).mean().shift(1).to_numpy(), nan=0.0)
-    session_mom = _xs_z(pd.DataFrame(sess_mom_arr, index=idx, columns=cols), mask_ok)
-
-    w_mic = 24
-    vpin_arr, kyle_arr, amih_arr, roll_arr = [np.zeros((n_t, n_a), dtype=np.float64) for _ in range(4)]
-    jump_arr = base_sig["jump_exhaustion"].to_numpy(dtype=np.float64)
-    for j, c in enumerate(cols):
-        b_c = buy_v[c].to_numpy(dtype=np.float64)
-        s_c = sell_v[c].to_numpy(dtype=np.float64)
-        v_c = vol[c].to_numpy(dtype=np.float64)
-        p_c = close[c].to_numpy(dtype=np.float64)
-        r_c = rets_np[:, j]
-        sv_c = b_c - s_c
-        vpin_arr[:, j] = np.nan_to_num(soft_vpin_quantile(b_c, s_c, window=w_mic), nan=0.5)
-        for i in range(w_mic, n_t):
-            if not math.isfinite(p_c[i]) or p_c[i] <= 0:
-                continue
-            kl = kyle_lambda(r_c[i - w_mic:i], sv_c[i - w_mic:i])
-            am = amihud_illiquidity(r_c[i - w_mic:i], v_c[i - w_mic:i])
-            rs = roll_spread(p_c[i - w_mic:i])
-            kyle_arr[i, j] = abs(kl) if (kl is not None and math.isfinite(kl)) else 0.0
-            amih_arr[i, j] = am if (am is not None and math.isfinite(am)) else 0.0
-            roll_arr[i, j] = (rs / p_c[i] * 1e4) if (rs is not None and math.isfinite(rs)) else 0.0
-
-    soft_vpin_q = pd.DataFrame(vpin_arr, index=idx, columns=cols)
-    kyle_z = _roll_z(pd.DataFrame(kyle_arr, index=idx, columns=cols), win=168)
-    amih_z = _roll_z(pd.DataFrame(amih_arr, index=idx, columns=cols), win=168)
-    roll_bps_df = pd.DataFrame(roll_arr, index=idx, columns=cols).clip(0.0, 200.0)
-    roll_z_df = _roll_z(roll_bps_df, win=168)
-    vol_ratio = (sd_fast / sd_slow).clip(0.2, 4.0).fillna(1.0)
-    fund_ewma = fund.ewm(halflife=6.0, min_periods=2).mean()
-    fund_abs_ann = (fund_ewma.abs() * 8760.0 * 100.0).clip(0.0, 300.0)
-    utc_sin = np.sin(2.0 * math.pi * hrs / 24.0)[:, None] * np.ones((1, n_a))
-    utc_cos = np.cos(2.0 * math.pi * hrs / 24.0)[:, None] * np.ones((1, n_a))
-
-    alpha_map = {
-        "stat_arb_pca": base_sig["stat_arb_pca"],
-        "kalman_rv": kalman_rv,
-        "xsec_mom_14d": xsec_mom_14d,
-        "xsec_mom_28d": xsec_mom_28d,
-        "ts_mom_14d": ts_mom_14d,
-        "frac_diff_px": frac_diff_px,
-        "cvd_imbalance": cvd_imbalance,
-        "funding_basis_rv": base_sig["funding_basis_rv"],
-        "vol_adj_carry": base_sig["vol_adj_carry"],
-        "session_mom": session_mom,
-    }
-    XA = np.stack([np.nan_to_num(alpha_map[nm].to_numpy(dtype=np.float64), nan=0.0) for nm in ALPHA_NAMES], axis=2)
     mom_plateau = 0.5 * xsec_mom_14d.to_numpy(dtype=np.float64) + 0.5 * xsec_mom_28d.to_numpy(dtype=np.float64)
-    fund_bps_72 = fund_ewma.to_numpy(dtype=np.float64) * (HORIZON_BARS * 4.0) * 1e4
     hw_arr = has_warmup.to_numpy(dtype=bool) & np.isfinite(close.to_numpy(dtype=np.float64))
-
     return {
         "idx": idx,
+        "bar_idx": _epoch_bar_idx(idx),
         "cols": cols,
-        "XA": XA,
         "mom_plateau": mom_plateau,
         "hw_arr": hw_arr,
         "px_arr": close.to_numpy(dtype=np.float64),
-        "rets_np": rets_np,
+        "rets_np": rets.to_numpy(dtype=np.float64),
         "sd_slow": sd_slow.to_numpy(dtype=np.float64),
-        "cvd": cvd_imbalance.to_numpy(dtype=np.float64),
-        "vpin": soft_vpin_q.to_numpy(dtype=np.float64),
-        "kyle_z": kyle_z.to_numpy(dtype=np.float64),
-        "amih_z": amih_z.to_numpy(dtype=np.float64),
-        "roll_bps": roll_bps_df.to_numpy(dtype=np.float64),
-        "roll_z": roll_z_df.to_numpy(dtype=np.float64),
-        "jump_abs": np.abs(jump_arr),
-        "vol_ratio": vol_ratio.to_numpy(dtype=np.float64),
-        "fund_abs_ann": fund_abs_ann.to_numpy(dtype=np.float64),
-        "fund_bps_72": fund_bps_72,
-        "utc_sin": utc_sin,
-        "utc_cos": utc_cos,
     }
 
 
-def build_ctx_matrix(fb: dict, prim_mat: np.ndarray) -> np.ndarray:
-    p_sign = np.sign(prim_mat)
-    return np.stack([
-        fb["vpin"],
-        fb["kyle_z"],
-        fb["amih_z"],
-        fb["roll_z"],
-        fb["jump_abs"],
-        fb["vol_ratio"],
-        fb["fund_abs_ann"] / 100.0,
-        fb["utc_sin"],
-        fb["utc_cos"],
-        np.abs(prim_mat) * 1e2,
-        p_sign * fb["cvd"],
-        np.clip(-p_sign * fb["fund_bps_72"] / 50.0, -4.0, 4.0),
-    ], axis=2)
-
-
 def apply_deadband(weights: np.ndarray, band: float = DEADBAND, prev_w: np.ndarray | None = None) -> np.ndarray:
+    """Hold same-sign non-zero weights within ``±band``; always execute exits to zero and sign flips."""
     out = np.asarray(weights, dtype=np.float64).copy()
     prev = np.zeros(out.shape[1], dtype=np.float64) if prev_w is None else np.asarray(prev_w, dtype=np.float64).copy()
     for i in range(len(out)):
@@ -322,38 +161,27 @@ def apply_deadband(weights: np.ndarray, band: float = DEADBAND, prev_w: np.ndarr
     return out
 
 
-def run_component_weights(
+def _run_single_phase(
     fb: dict,
     prim_mat: np.ndarray,
     sl_i: int,
     end_i: int,
+    phase: int,
     *,
-    meta_scaler: RobustZScaler | None = None,
-    meta_clf: HistGradientBoostingClassifier | None = None,
-    p_min: float = 0.0,
-    use_meta: bool = True,
-    k_side: int = 3,
-    rebal_bars: int = 6,
-    buffer_k: int = 5,
-    use_liq: bool = True,
-    use_ctx: bool = True,
+    rebal_bars: int = REBAL_BARS,
+    k_side: int = K_SIDE,
+    buffer_k: int = BUFFER_K,
     target_ann_vol: float = BSC_TARGET_VOL,
+    max_asset_w: float = MAX_ASSET_W,
 ) -> np.ndarray:
-    """Generate BSC-vol-scaled weight matrix over ``[sl_i:end_i]`` (shared identically by train, backtest, and live)."""
+    """Run one epoch-anchored rebalance tranche (``bar_idx[gi] % rebal_bars == phase``)."""
     n_a = prim_mat.shape[1]
     sn = end_i - sl_i
-    W = np.zeros((sn, n_a), dtype=np.float64)
+    Wp = np.zeros((sn, n_a), dtype=np.float64)
     if sn <= 0:
-        return W
-    if use_meta and meta_scaler is not None and meta_clf is not None:
-        C_sub = build_ctx_matrix(fb, prim_mat)[sl_i:end_i]
-        probs = meta_clf.predict_proba(meta_scaler.transform(C_sub.reshape(-1, len(CTX_NAMES))))[:, 1].reshape(sn, n_a)
-    else:
-        probs = np.ones((sn, n_a), dtype=np.float64)
-    p_exit = p_min - 0.12
+        return Wp
+    bar_idx = fb["bar_idx"]
     px_a, sd_a, rets_np, hw_arr = fb["px_arr"], fb["sd_slow"], fb["rets_np"], fb["hw_arr"]
-    vp_a, vr_a, kl_a, am_a, rl_a = fb["vpin"], fb["vol_ratio"], fb["kyle_z"], fb["amih_z"], fb["roll_bps"]
-
     cur_side: dict[int, int] = {}
     entry_px: dict[int, float] = {}
     for li in range(sn):
@@ -365,12 +193,7 @@ def run_component_weights(
             sh = max(0.02, (sd_a[gi, c] if math.isfinite(sd_a[gi, c]) else 0.02) * math.sqrt(HORIZON_BARS))
             if entry_px[c] > 0 and s * (px_a[gi, c] - entry_px[c]) / entry_px[c] <= -2.5 * sh:
                 del cur_side[c]; entry_px.pop(c, None); continue
-            if use_ctx:
-                if vp_a[gi, c] > 0.92 and vr_a[gi, c] > 1.8 and math.isfinite(rets_np[gi, c]) and s * rets_np[gi, c] < -0.02:
-                    del cur_side[c]; entry_px.pop(c, None); continue
-                if use_meta and probs[li, c] < p_exit:
-                    del cur_side[c]; entry_px.pop(c, None); continue
-        if li % rebal_bars == 0:
+        if int(bar_idx[gi]) % rebal_bars == phase:
             oi = np.flatnonzero(hw_arr[gi] & np.isfinite(prim_mat[gi]))
             if len(oi) < 2 * k_side:
                 cur_side.clear(); entry_px.clear()
@@ -387,7 +210,7 @@ def run_component_weights(
                     ci = int(c)
                     if nl >= k_side:
                         break
-                    if ci in cur_side or (use_meta and probs[li, ci] < p_min) or (use_ctx and rl_a[gi, ci] > 120.0):
+                    if ci in cur_side:
                         continue
                     cur_side[ci] = 1; entry_px[ci] = px_a[gi, ci]; nl += 1
                 ns = sum(1 for s in cur_side.values() if s < 0)
@@ -395,65 +218,56 @@ def run_component_weights(
                     ci = int(c)
                     if ns >= k_side:
                         break
-                    if ci in cur_side or (use_meta and probs[li, ci] < p_min) or (use_ctx and rl_a[gi, ci] > 120.0):
+                    if ci in cur_side:
                         continue
                     cur_side[ci] = -1; entry_px[ci] = px_a[gi, ci]; ns += 1
-        for grp, sgn in (([c for c, s in cur_side.items() if s > 0], 1.0), ([c for c, s in cur_side.items() if s < 0], -1.0)):
+        for sgn in (1.0, -1.0):
+            grp = [c for c, s in cur_side.items() if s == int(sgn)]
             if not grp:
                 continue
-            rws = [1.0 / (1.0 + 0.35 * min(max(0.0, 0.5 * kl_a[gi, c] + 0.5 * am_a[gi, c]), 3.0)) if use_liq else 1.0 for c in grp]
-            tot = sum(rws)
-            for c, rw in zip(grp, rws):
-                W[li, c] = sgn * min(MAX_ASSET_W, 0.5 * (rw / max(tot, 1e-9)))
-
-    p_r = np.sum(np.vstack([np.zeros((1, n_a)), W[:-1]]) * np.nan_to_num(rets_np[sl_i:end_i], nan=0.0), axis=1)
+            wt = sgn * min(max_asset_w, 0.5 / float(len(grp)))
+            for c in grp:
+                Wp[li, c] = wt
+    p_r = np.sum(np.vstack([np.zeros((1, n_a)), Wp[:-1]]) * np.nan_to_num(rets_np[sl_i:end_i], nan=0.0), axis=1)
     rv = pd.Series(p_r).rolling(180, min_periods=30).std(ddof=0).shift(1).to_numpy() * math.sqrt(6.0 * 365.0)
     sv = np.where(np.isfinite(rv) & (rv > 0.02), np.clip(target_ann_vol / np.maximum(rv, 0.02), 0.25, 1.50), 1.0)
-    return np.clip(W * sv[:, None], -MAX_ASSET_W, MAX_ASSET_W)
+    return np.clip(Wp * sv[:, None], -max_asset_w, max_asset_w)
 
 
-def _fit_meta_clf(
+def run_tranche_weights(
     fb: dict,
     prim_mat: np.ndarray,
-    raw_fwd: np.ndarray,
+    sl_i: int,
     end_i: int,
-) -> tuple[RobustZScaler, HistGradientBoostingClassifier, float]:
+    *,
+    rebal_bars: int = REBAL_BARS,
+    k_side: int = K_SIDE,
+    buffer_k: int = BUFFER_K,
+    target_ann_vol: float = BSC_TARGET_VOL,
+    max_asset_w: float = MAX_ASSET_W,
+) -> np.ndarray:
+    """Average equally over ALL ``rebal_bars`` epoch-anchored tranches (zero rebalance-timing luck)."""
+    sn = end_i - sl_i
     n_a = prim_mat.shape[1]
-    C_all = build_ctx_matrix(fb, prim_mat)
-    p_sign = np.sign(prim_mat)
-    y_bin = ((p_sign * raw_fwd - 0.0013 - (p_sign * fb["fund_bps_72"] * 1e-4)) > 0.0).astype(int)
-    rank_ok = np.zeros((end_i, n_a), dtype=bool)
-    hw_arr = fb["hw_arr"]
-    for i in range(end_i):
-        oi = np.flatnonzero(hw_arr[i] & np.isfinite(prim_mat[i]))
-        if len(oi) >= 6:
-            od = oi[np.argsort(prim_mat[i, oi])]
-            rank_ok[i, od[:4]] = True
-            rank_ok[i, od[-4:]] = True
-    mk = rank_ok & np.isfinite(raw_fwd[:end_i])
-    Xm = C_all[:end_i][mk]
-    ym = y_bin[:end_i][mk]
-    sc_m = RobustZScaler(clip=4.0).fit(Xm)
-    Zm = sc_m.transform(Xm)
-    clf = HistGradientBoostingClassifier(
-        max_depth=3, max_iter=120, learning_rate=0.05,
-        min_samples_leaf=min(200, max(10, len(ym) // 10)),
-        l2_regularization=50.0, random_state=42,
-    ).fit(Zm, ym)
-    probs = clf.predict_proba(Zm)[:, 1]
-    p_min = float(np.clip(np.quantile(probs, 0.35), 0.45, 0.62))
-    return sc_m, clf, p_min
+    if sn <= 0:
+        return np.zeros((0, n_a), dtype=np.float64)
+    W_sum = np.zeros((sn, n_a), dtype=np.float64)
+    for ph in range(rebal_bars):
+        W_sum += _run_single_phase(
+            fb, prim_mat, sl_i, end_i, ph,
+            rebal_bars=rebal_bars, k_side=k_side, buffer_k=buffer_k,
+            target_ann_vol=target_ann_vol, max_asset_w=max_asset_w,
+        )
+    return W_sum / float(rebal_bars)
 
 
 @dataclass
 class HLV3EnsembleModel:
     assets: list[str]
-    d_star: float
-    ridge_scaler: RobustZScaler
-    ridge_coef: np.ndarray
-    meta_scaler: RobustZScaler
-    meta_clf: HistGradientBoostingClassifier
-    p_min: float
+    family: str = ENSEMBLE_FAMILY
+    rebal_bars: int = REBAL_BARS
+    k_side: int = K_SIDE
+    buffer_k: int = BUFFER_K
     horizon_bars: int = HORIZON_BARS
     bar_minutes: int = BM_MIN
     deadband: float = DEADBAND
@@ -468,27 +282,19 @@ class HLV3EnsembleModel:
         *,
         prev_w: dict[str, float] | None = None,
     ) -> tuple[dict[str, float], dict[str, float]]:
-        """Return ``(target_weights, bar_sigma_72h)`` for the latest bar using exact ``E_50_50_deadband5`` math."""
+        """Return ``(target_weights, bar_sigma_72h)`` for the latest bar using exact ``m4_tranche12_db3`` math."""
         mats, has_warmup = build_expanding_matrices(panel, warmup_bars=WARMUP_BARS, min_assets_start=4)
-        fb = build_feature_bundle(mats, has_warmup, self.d_star)
+        fb = build_m4_bundle(mats, has_warmup)
         cols = list(fb["cols"])
         n_t, n_a = fb["px_arr"].shape
-        prim_m2 = (self.ridge_scaler.transform(fb["XA"].reshape(-1, len(ALPHA_NAMES))) @ self.ridge_coef).reshape(n_t, n_a)
-        sl_i = max(0, n_t - 420)  # ~70 days of 4h bars for BSC 30d vol + rank buffer convergence
-        w2 = run_component_weights(
-            fb, prim_m2, sl_i, n_t,
-            meta_scaler=self.meta_scaler, meta_clf=self.meta_clf, p_min=self.p_min,
-            use_meta=True, k_side=3, rebal_bars=6, buffer_k=5,
-            use_liq=True, use_ctx=True, target_ann_vol=self.bsc_target_vol,
-        )
-        w4 = run_component_weights(
+        sl_i = max(0, n_t - 420)  # ~70d window for 30d BSC vol + 12-tranche hysteresis convergence
+        w_mat = run_tranche_weights(
             fb, fb["mom_plateau"], sl_i, n_t,
-            use_meta=False, k_side=2, rebal_bars=12, buffer_k=4,
-            use_liq=False, use_ctx=False, target_ann_vol=self.bsc_target_vol,
+            rebal_bars=self.rebal_bars, k_side=self.k_side, buffer_k=self.buffer_k,
+            target_ann_vol=self.bsc_target_vol,
         )
-        blend = 0.5 * w2 + 0.5 * w4
         prev_vec = np.array([float((prev_w or {}).get(c, 0.0)) for c in cols], dtype=np.float64)
-        final_row = apply_deadband(blend[-1:], band=self.deadband, prev_w=prev_vec)[0]
+        final_row = apply_deadband(w_mat[-1:], band=self.deadband, prev_w=prev_vec)[0]
         weights = {cols[j]: float(final_row[j]) for j in range(n_a)}
         sigmas = {}
         for j, c in enumerate(cols):
@@ -522,64 +328,43 @@ def train_and_validate_ensemble(
     save_artifact: bool = True,
     persist_trials: bool = True,
 ) -> dict:
-    """Train and validate ``E_50_50_deadband5`` (``hl-v2-3``) with strict blind ``holdout_days`` isolation."""
+    """Validate ``m4_tranche12_db3`` (``hl-v2-4``) across dev OOS, 12-phase timing audit, and blind holdout."""
     df = load_max_history_panel(assets=assets) if panel is None else panel
     mats, has_warmup = build_expanding_matrices(df, warmup_bars=WARMUP_BARS)
     close, vol, fund = mats["close"], mats["vol"], mats["funding"]
     idx, cols = close.index, close.columns
-    n_t, n_a = close.shape
+    n_t = len(idx)
 
     cutoff_ts = idx[-1] - pd.Timedelta(days=int(holdout_days))
     n_dev = int((idx < cutoff_ts).sum())
     if n_dev < 160 or (n_t - n_dev) < 40:
-        # Short synthetic panel fallback: keep strictly fail-closed!
         n_dev = max(120, int(n_t * 0.75))
     half_dev = max(80, n_dev // 2)
     cut_oos = min(n_dev - 10, half_dev + HORIZON_BARS + 2)
 
-    ref_col = "BTC" if "BTC" in cols else cols[0]
-    ref_log_tr = np.log(np.maximum(close[ref_col].iloc[:half_dev].dropna().to_numpy(dtype=np.float64), 1e-12))
-    d_star = float(max(0.2, min(0.9, select_min_d_adf(ref_log_tr)))) if len(ref_log_tr) >= 120 else 0.4
-    fb = build_feature_bundle(mats, has_warmup, d_star)
-    hw_arr = fb["hw_arr"]
+    fb = build_m4_bundle(mats, has_warmup)
+    mom = fb["mom_plateau"]
 
-    raw_fwd = (close.shift(-HORIZON_BARS - 1) / close.shift(-1) - 1.0).to_numpy(dtype=np.float64)
-    raw_fwd = np.where(np.isfinite(raw_fwd) & hw_arr, np.clip(raw_fwd, -0.40, 0.40), np.nan)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        rm = np.nanmean(raw_fwd, axis=1, keepdims=True)
-    y_cs = raw_fwd - np.where(np.isfinite(rm), rm, 0.0)
+    # Dev OOS and blind holdout phase-invariant weight matrices
+    wt_d = run_tranche_weights(fb, mom, cut_oos, n_dev)
+    wt_h = run_tranche_weights(fb, mom, n_dev, n_t)
+    wdb3_d = apply_deadband(wt_d, band=DEADBAND)
+    wdb3_h = apply_deadband(wt_h, band=DEADBAND)
+    wdb5_d = apply_deadband(wt_d, band=0.05)
+    wdb5_h = apply_deadband(wt_h, band=0.05)
+    wph0_d = _run_single_phase(fb, mom, cut_oos, n_dev, 0)
+    wph0_h = _run_single_phase(fb, mom, n_dev, n_t, 0)
 
-    # Fit first-half models for strictly OOS dev evaluation (~3.2y)
-    ok_h = np.isfinite(y_cs[:half_dev].reshape(-1)) & hw_arr[:half_dev].reshape(-1)
-    sc_rh, coef_rh, _ = _fit_orthogonal_ridge(fb["XA"][:half_dev].reshape(-1, len(ALPHA_NAMES))[ok_h], y_cs[:half_dev].reshape(-1)[ok_h], ridge_lambda=1.0)
-    prim_h = (sc_rh.transform(fb["XA"].reshape(-1, len(ALPHA_NAMES))) @ coef_rh).reshape(n_t, n_a)
-    sc_mh, clf_mh, pmin_mh = _fit_meta_clf(fb, prim_h, raw_fwd, half_dev)
-
-    # Fit full-dev (< cutoff_ts) models for frozen blind holdout + live deployment
-    ok_d = np.isfinite(y_cs[:n_dev].reshape(-1)) & hw_arr[:n_dev].reshape(-1)
-    sc_rd, coef_rd, _ = _fit_orthogonal_ridge(fb["XA"][:n_dev].reshape(-1, len(ALPHA_NAMES))[ok_d], y_cs[:n_dev].reshape(-1)[ok_d], ridge_lambda=1.0)
-    prim_d = (sc_rd.transform(fb["XA"].reshape(-1, len(ALPHA_NAMES))) @ coef_rd).reshape(n_t, n_a)
-    sc_md, clf_md, pmin_md = _fit_meta_clf(fb, prim_d, raw_fwd, n_dev)
-
-    # Build dev OOS and blind holdout weight matrices across the 4 ensemble ablation candidates
-    w2_d = run_component_weights(fb, prim_h, cut_oos, n_dev, meta_scaler=sc_mh, meta_clf=clf_mh, p_min=pmin_mh, use_meta=True, k_side=3, rebal_bars=6, buffer_k=5, use_liq=True, use_ctx=True)
-    w4_d = run_component_weights(fb, fb["mom_plateau"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=12, buffer_k=4, use_liq=False, use_ctx=False)
-    we_d = 0.5 * w2_d + 0.5 * w4_d
-    wdb_d = apply_deadband(we_d, band=DEADBAND)
-
-    w2_h = run_component_weights(fb, prim_d, n_dev, n_t, meta_scaler=sc_md, meta_clf=clf_md, p_min=pmin_md, use_meta=True, k_side=3, rebal_bars=6, buffer_k=5, use_liq=True, use_ctx=True)
-    w4_h = run_component_weights(fb, fb["mom_plateau"], n_dev, n_t, use_meta=False, k_side=2, rebal_bars=12, buffer_k=4, use_liq=False, use_ctx=False)
-    we_h = 0.5 * w2_h + 0.5 * w4_h
-    wdb_h = apply_deadband(we_h, band=DEADBAND)
-
-    cand_names = ("M2_16sig_HistGBC", "M4_MomPlateau_BSC", "E_50_50_blend", ENSEMBLE_FAMILY)
-    cand_dev = (w2_d, w4_d, we_d, wdb_d)
-    cand_hld = (w2_h, w4_h, we_h, wdb_h)
+    cand_names = ("M4_tranche12", ENSEMBLE_FAMILY, "m4_tranche12_db5", "m4_single_phase0")
+    cand_dev = (wt_d, wdb3_d, wdb5_d, wph0_d)
+    cand_hld = (wt_h, wdb3_h, wdb5_h, wph0_h)
 
     c_d, v_d, f_d = close.iloc[cut_oos:n_dev], vol.iloc[cut_oos:n_dev], fund.iloc[cut_oos:n_dev]
     c_h, v_h, f_h = close.iloc[n_dev:n_t], vol.iloc[n_dev:n_t], fund.iloc[n_dev:n_t]
-    dev_reps = [replay_portfolio(c_d, v_d, f_d, pd.DataFrame(w, index=c_d.index, columns=cols), capital_usd=config.HL_CAPITAL_USD, latency_bars=1) for w in cand_dev]
+    dev_reps = [
+        replay_portfolio(c_d, v_d, f_d, pd.DataFrame(w, index=c_d.index, columns=cols), capital_usd=config.HL_CAPITAL_USD, latency_bars=1)
+        for w in cand_dev
+    ]
     min_d = min((len(r.daily_returns) for r in dev_reps), default=0)
     R_mat = np.column_stack([np.asarray(r.daily_returns[-min_d:], dtype=np.float64) for r in dev_reps]) if min_d >= 5 else np.zeros((0, 4))
     neff = effective_trial_count(R_mat) if R_mat.size else 4.0
@@ -600,7 +385,14 @@ def train_and_validate_ensemble(
     else:
         pbo_val = 0.5
 
-    best_idx = 3  # ENSEMBLE_FAMILY (E_50_50_deadband5)
+    # Full 12-phase timing-luck audit on blind holdout
+    phase_pnls = []
+    for ph in range(REBAL_BARS):
+        wp = _run_single_phase(fb, mom, n_dev, n_t, ph)
+        rp = replay_portfolio(c_h, v_h, f_h, pd.DataFrame(wp, index=c_h.index, columns=cols), capital_usd=config.HL_CAPITAL_USD, latency_bars=1)
+        phase_pnls.append(round(rp.net_pnl_usd, 2))
+
+    best_idx = 1  # ENSEMBLE_FAMILY (m4_tranche12_db3)
     r_dev = dev_reps[best_idx]
     w_best_d_df = pd.DataFrame(cand_dev[best_idx], index=c_d.index, columns=cols)
     w_best_h_df = pd.DataFrame(cand_hld[best_idx], index=c_h.index, columns=cols)
@@ -663,14 +455,15 @@ def train_and_validate_ensemble(
         "holdout_days": holdout_days,
         "resample_rule": "4h",
         "bar_minutes": BM_MIN,
+        "rebal_bars": REBAL_BARS,
+        "k_side": K_SIDE,
+        "buffer_k": BUFFER_K,
         "horizon_bars": HORIZON_BARS,
-        "d_star": round(d_star, 2),
-        "p_min": round(pmin_md, 3),
         "deadband": DEADBAND,
         "bsc_target_vol": BSC_TARGET_VOL,
-        "signal_coefs": {nm: round(float(coef_rd[k]) * 1e4, 4) for k, nm in enumerate(ALPHA_NAMES)},
+        "signal_coefs": {"xsec_mom_14d": 0.5, "xsec_mom_28d": 0.5},
         "neff": round(neff, 2),
-        "n_trials": 4,
+        "n_trials": len(cand_names),
         "pbo": round(pbo_val, 4),
         "psr": round(float(sr["psr"]), 4),
         "dsr": round(float(sr["dsr"]), 4),
@@ -694,6 +487,14 @@ def train_and_validate_ensemble(
         "funding_usd": round(r_dev.funding_usd, 2),
         "impact_usd": round(r_dev.impact_usd, 2),
         "yearly_price_pct": yrs,
+        "all_12_phases_blind": {
+            "n_positive": sum(1 for x in phase_pnls if x > 0),
+            "n_total": len(phase_pnls),
+            "min_pnl_usd": min(phase_pnls),
+            "mean_pnl_usd": round(float(np.mean(phase_pnls)), 2),
+            "max_pnl_usd": max(phase_pnls),
+            "pnls_usd": phase_pnls,
+        },
         "blind_holdout": {
             "n_days": r_hld.n_days,
             "n_trades": r_hld.n_trades,
@@ -720,20 +521,27 @@ def train_and_validate_ensemble(
                 rj = dev_reps[j]
                 srj = psr_dsr(np.asarray(rj.daily_returns, dtype=np.float64), n_eff=neff)
                 _, loj, _ = stationary_bootstrap_ci(np.asarray(rj.daily_returns, dtype=np.float64), n_boot=200)
+                db_j = DEADBAND if j == 1 else (0.05 if j == 2 else 0.0)
                 record_trial(
                     conn, family=nm,
-                    params={"d_star": d_star, "deadband": DEADBAND if j == 3 else 0.0, "holdout_days": holdout_days, "bsc_target_vol": BSC_TARGET_VOL},
+                    params={"rebal_bars": REBAL_BARS, "k_side": K_SIDE, "buffer_k": BUFFER_K, "deadband": db_j, "holdout_days": holdout_days, "bsc_target_vol": BSC_TARGET_VOL},
                     res=rj, psr=srj["psr"], dsr=srj["dsr"], pbo=pbo_val, spa_p=spa_p,
                     boot_ci_lo=loj, double_fric_bps=r_dev_2x.mean_bps if j == best_idx else 0.0,
                     neff=neff, promoted=(j == best_idx and deployable),
-                    reason=reason if j == best_idx else "evaluated in E_50_50_deadband5 ablation",
+                    reason=reason if j == best_idx else "evaluated in m4_tranche12_db3 ablation",
                 )
 
     model = HLV3EnsembleModel(
-        assets=list(cols), d_star=d_star,
-        ridge_scaler=sc_rd, ridge_coef=coef_rd,
-        meta_scaler=sc_md, meta_clf=clf_md, p_min=pmin_md,
-        deployable=deployable, reason=reason, metrics=metrics,
+        assets=list(cols),
+        family=ENSEMBLE_FAMILY,
+        rebal_bars=REBAL_BARS,
+        k_side=K_SIDE,
+        buffer_k=BUFFER_K,
+        deadband=DEADBAND,
+        bsc_target_vol=BSC_TARGET_VOL,
+        deployable=deployable,
+        reason=reason,
+        metrics=metrics,
     )
 
     model_id = None

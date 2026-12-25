@@ -668,12 +668,14 @@ def test_replay_4h_funding_turnover_bps_and_maker_adverse_selection():
     assert np.linalg.norm(c_hi) < 0.35 * np.linalg.norm(c_lo)
 
 
-# ---------------------------------------------------------------- hl-v2-3 E_50_50_deadband5 ensemble tests
+# ---------------------------------------------------------------- hl-v2-4 m4_tranche12_db3 tests
 def test_ensemble_expanding_panel_deadband_and_fail_closed():
     from fly_trader.hl.ensemble import (
         ALPHA_NAMES,
-        CTX_NAMES,
+        DEADBAND,
         ENSEMBLE_FAMILY,
+        HLV3EnsembleModel,
+        _epoch_bar_idx,
         apply_deadband,
         build_expanding_matrices,
         train_and_validate_ensemble,
@@ -683,24 +685,29 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     # Schema DDL includes idempotent buy_vol_usd / sell_vol_usd columns for live CVD/VPIN parity
     ddl_txt = "\n".join(HL_DDL)
     assert "buy_vol_usd" in ddl_txt and "sell_vol_usd" in ddl_txt
-    assert len(ALPHA_NAMES) == 10 and len(CTX_NAMES) == 12
+    assert ENSEMBLE_FAMILY == "m4_tranche12_db3" and DEADBAND == pytest.approx(0.03)
+    assert ALPHA_NAMES == ("xsec_mom_14d", "xsec_mom_28d")
 
-    # Deadband holds weights within ±5% same-sign and always executes sign flips / zero exits
-    w_in = np.array([[0.20, -0.15, 0.20], [0.23, -0.12, -0.10], [0.0, 0.15, -0.14]])
-    w_db = apply_deadband(w_in, band=0.05)
-    assert w_db[1, 0] == pytest.approx(0.20)   # held (+0.03 < 0.05)
-    assert w_db[1, 1] == pytest.approx(-0.15)  # held (+0.03 < 0.05)
+    # Epoch-based 4h bar index MUST be invariant to slicing (prevents live-window phase drift!)
+    ts_full = pd.date_range("2025-01-01", periods=100, freq="4h", tz="UTC")
+    assert np.array_equal(_epoch_bar_idx(ts_full)[25:], _epoch_bar_idx(ts_full[25:]))
+
+    # Deadband holds weights within ±3% same-sign and always executes sign flips / zero exits
+    w_in = np.array([[0.20, -0.15, 0.20], [0.22, -0.13, -0.10], [0.0, 0.15, -0.125]])
+    w_db = apply_deadband(w_in, band=0.03)
+    assert w_db[1, 0] == pytest.approx(0.20)   # held (+0.02 < 0.03)
+    assert w_db[1, 1] == pytest.approx(-0.15)  # held (+0.02 < 0.03)
     assert w_db[1, 2] == pytest.approx(-0.10)  # sign flip ALWAYS executed
     assert w_db[2, 0] == pytest.approx(0.0)    # exit to zero ALWAYS executed
     assert w_db[2, 1] == pytest.approx(0.15)   # sign flip ALWAYS executed
-    assert w_db[2, 2] == pytest.approx(-0.10)  # held at -0.10 (|-0.14 - -0.10| = 0.04 < 0.05)!
+    assert w_db[2, 2] == pytest.approx(-0.10)  # held at -0.10 (|-0.125 - -0.10| = 0.025 < 0.03)
 
     # Synthetic 4h expanding panel: LATE coin joins halfway through and MUST be preserved (never dropped!)
     rng = np.random.default_rng(7)
-    ts = pd.date_range("2025-01-01", periods=360, freq="4h", tz="UTC")
+    ts = pd.date_range("2025-01-01", periods=720, freq="4h", tz="UTC")
     parts = []
     for idx_a, a in enumerate(("BTC", "ETH", "SOL", "XRP", "DOGE", "AAVE", "NEAR", "LATE")):
-        t_use = ts[180:] if a == "LATE" else ts
+        t_use = ts[200:] if a == "LATE" else ts
         px = (100.0 + idx_a * 10.0) * np.exp(np.cumsum(rng.normal(0, 0.015, len(t_use))))
         vol = np.full(len(t_use), 2e7)
         bv = vol * rng.uniform(0.4, 0.6, len(t_use))
@@ -715,9 +722,18 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     assert "LATE" in mats["close"].columns
     assert bool(hw["LATE"].iloc[0]) is False and bool(hw["LATE"].iloc[-1]) is True
 
-    # End-to-end ensemble validation runs cleanly on synthetic random walk and MUST fail-closed!
+    # Live inference on full vs sliced window produces identical weights (zero phase drift)
+    m = HLV3EnsembleModel(assets=list(mats["close"].columns))
+    w_full, sig_full = m.predict_target_weights(panel)
+    w_sub, _ = m.predict_target_weights(panel[panel["ts"] >= ts[30]])
+    for a in w_full:
+        assert w_full[a] == pytest.approx(w_sub[a], abs=1e-9)
+        assert sig_full[a] >= 0.02
+
+    # End-to-end validation runs cleanly on synthetic random walk and MUST fail-closed!
     res = train_and_validate_ensemble(panel=panel, holdout_days=15, save_artifact=False, persist_trials=False)
     assert res["deployable"] is False
-    m = res["metrics"]
-    assert m["family"] == ENSEMBLE_FAMILY and set(m["signal_coefs"].keys()) == set(ALPHA_NAMES)
-    assert "blind_holdout" in m and "pbo" in m and "dsr" in m and "spa_p" in m
+    mt = res["metrics"]
+    assert mt["family"] == ENSEMBLE_FAMILY and mt["deadband"] == pytest.approx(0.03)
+    assert mt["all_12_phases_blind"]["n_total"] == 12
+    assert "blind_holdout" in mt and "pbo" in mt and "dsr" in mt and "spa_p" in mt

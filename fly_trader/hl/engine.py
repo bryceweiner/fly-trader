@@ -473,14 +473,14 @@ class HyperliquidV2Engine:
                 }
 
     def _evaluate_ensemble_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
-        """Rebalance ``hl_v3_e5050_db5`` on completed 4h bar boundaries with 5% deadband & Stages 3-5 gates."""
+        """Rebalance ``m4_tranche12_db3`` on completed 4h bar boundaries with 3% deadband & Stages 3-5 gates."""
         assert isinstance(self.model, HLV3EnsembleModel) and self.state is not None and self.ws is not None
         key_4h = int(now.timestamp()) // 14_400
         if self._last_4h_key == key_4h:
             return
         self._last_4h_key = key_4h
         with transaction() as conn:
-            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=120)
+            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=150)
         if panel.empty:
             return
         eq = max(self._equity(mids), 1.0)
@@ -608,7 +608,7 @@ class HyperliquidV2Engine:
             intent = OrderIntent(
                 book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
                 sz_decimals=spec.sz_decimals, side=ed.side, qty=qty, limit_px=lim_px,
-                tif="Ioc", reduce_only=False, strategy="hl_v3_e5050_db5",
+                tif="Ioc", reduce_only=False, strategy=self.model.family,
                 signal_ts_ms=int(now_ms), expected_cost_bps=exp_bps - ed.e_take_bps,
                 expected_edge_bps=ed.e_take_bps,
                 seq=self._next_seq(),

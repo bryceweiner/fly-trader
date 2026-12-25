@@ -233,4 +233,4 @@ def act_train(params: dict) -> dict:
     holdout_days = int(params.get("holdout_days") or 180)
     from ...hl.ensemble import train_and_validate_ensemble
     threading.Thread(target=train_and_validate_ensemble, kwargs={"holdout_days": max(30, min(365, holdout_days))}, daemon=True, name="hl_train").start()
-    return {"message": f"Started hl-v2-3 E_50_50_deadband5 validation (blind {holdout_days}d holdout) in background."}
+    return {"message": f"Started hl-v2-4 m4_tranche12_db3 validation (blind {holdout_days}d holdout) in background."}
