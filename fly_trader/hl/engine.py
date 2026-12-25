@@ -125,14 +125,22 @@ class HyperliquidV2Engine:
             self.router.reconcile_pending_intents()
 
     def reload_model(self) -> None:
-        found = load_latest_ensemble(require_deployable=True)
+        # Paper shadow book loads latest trained model so shadow parity can run over unverified gates;
+        # live real-money execution ALWAYS requires deployable=True (unrelaxed promotion gates).
+        req_dep = bool(self.live_mode)
+        found = load_latest_ensemble(require_deployable=req_dep)
         if found is None:
-            found = load_latest_model(require_deployable=True)
+            found = load_latest_model(require_deployable=req_dep)
         if found is None:
             self.model_id, self.model = None, None
         elif found[0] != self.model_id:
             self.model_id, self.model = found
-            log.info("hl_engine loaded deployable model #%d (%s, %d assets)", self.model_id, type(self.model).__name__, len(self.model.assets))
+            log.info(
+                "hl_engine loaded %s model #%d (%s, %d assets, deployable=%s)",
+                "deployable" if req_dep else "shadow",
+                self.model_id, type(self.model).__name__, len(self.model.assets),
+                bool(getattr(self.model, "deployable", False)),
+            )
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -763,7 +771,10 @@ class HyperliquidV2Engine:
             "live_mode": self.live_mode,
             "model_id": self.model_id,
             "model_family": (self.model.metrics.get("family") if isinstance(self.model, HLV3EnsembleModel) else "hl_v2_combo") if self.model is not None else None,
-            "model_state": "deployable" if self.model is not None else "no deployable model (fail-closed)",
+            "model_state": (
+                ("deployable" if getattr(self.model, "deployable", False) else "shadow (unverified gates)")
+                if self.model is not None else "no deployable model (fail-closed)"
+            ),
             "ws_ok": ws_ok,
             "ws_status": ws_why,
             "cex_connected": dict(self.ws.connected_cex) if self.ws else {},

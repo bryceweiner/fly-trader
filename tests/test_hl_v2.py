@@ -752,3 +752,31 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     w1, _ = m.predict_target_weights(panel)
     w2, _ = m.predict_target_weights(panel)
     assert w1 == w2 and set(m.last_alloc_snapshot.keys()) >= {"M2_rw", "M4", "M3", "CASH", "ood_q", "corr_q", "disp_q"}
+
+
+def test_engine_reload_model_shadow_vs_live_gate(monkeypatch):
+    from fly_trader.hl import engine as eng_mod
+
+    calls: list[tuple[str, bool]] = []
+
+    def fake_ens(*, require_deployable=True):
+        calls.append(("ens", require_deployable))
+        return None if require_deployable else (13, type("M", (), {"assets": ["BTC"], "deployable": False})())
+
+    def fake_mod(*, require_deployable=True):
+        calls.append(("mod", require_deployable))
+        return None
+
+    monkeypatch.setattr(eng_mod, "load_latest_ensemble", fake_ens)
+    monkeypatch.setattr(eng_mod, "load_latest_model", fake_mod)
+
+    e = eng_mod.HyperliquidV2Engine(book="shadow_hl_v2", capital_usd=1000.0)
+    e.live_mode = False
+    e.reload_model()
+    assert e.model_id == 13 and calls[-1] == ("ens", False)
+
+    calls.clear()
+    e.live_mode = True
+    e.reload_model()
+    assert e.model_id is None and e.model is None
+    assert ("ens", True) in calls and ("mod", True) in calls
