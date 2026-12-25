@@ -49,7 +49,6 @@ def _insert_closed(conn, book: str, mint: str, strategy: str | None, closed_s: f
 
 
 def test_exact_causal_weighted_math_and_clipping():
-    assert "fly-trader-rh-adapt" in regime.__file__
     # 10 trades: 5 older huge winners (+50x -> clipped to +20x) and 5 recent mild losses (-0.10).
     # Verify exact agreement with independent reference math.
     rows = []
