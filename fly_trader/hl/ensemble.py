@@ -62,16 +62,17 @@ from .validation import (
 
 log = logging.getLogger(__name__)
 
-ENSEMBLE_FAMILY = "e5050_tranche_db3"
+ENSEMBLE_FAMILY = "e5050_tranche_15x"
 BM_MIN = 240
 BAR_S = float(BM_MIN * 60)
 WARMUP_BARS = 84        # 14d listing warmup before any coin may enter ranking
 HORIZON_BARS = 18       # 72h forward horizon on 4h bars
 M2_REBAL_BARS = 6       # 6 overlapping 24h tranches
 M4_REBAL_BARS = 12      # 12 overlapping 48h tranches
-BSC_TARGET_VOL = 0.25   # Barroso & Santa-Clara (2015 JFE) 25% annualized target vol
-DEADBAND = 0.03         # 3% same-sign weight rebalance deadband
-MAX_ASSET_W = 0.35
+GROSS_MULT = 1.5        # 1.5x gross notional (no BSC vol throttle)
+BSC_TARGET_VOL: float | None = None
+DEADBAND = 0.045        # 0.03 * 1.5 = 4.5% same-sign weight rebalance deadband
+MAX_ASSET_W = 0.75      # 0.5 * 1.5 ceiling (no artificial 0.35 clipping)
 
 ALPHA_NAMES: tuple[str, ...] = (
     "stat_arb_pca",
@@ -350,7 +351,8 @@ def run_tranche_weights(
     buffer_k: int = 5,
     use_liq: bool = True,
     use_ctx: bool = True,
-    target_ann_vol: float = BSC_TARGET_VOL,
+    target_ann_vol: float | None = BSC_TARGET_VOL,
+    gross_mult: float = 1.0,
 ) -> np.ndarray:
     """Average equally over ALL ``rebal_bars`` epoch-anchored tranches (zero rebalance-timing luck)."""
     n_a = prim_mat.shape[1]
@@ -420,13 +422,16 @@ def run_tranche_weights(
                 rws = [1.0 / (1.0 + 0.35 * min(max(0.0, 0.5 * kl_a[gi, c] + 0.5 * am_a[gi, c]), 3.0)) if use_liq else 1.0 for c in grp]
                 tot = sum(rws)
                 for c, rw in zip(grp, rws):
-                    Wp[li, c] = sgn * min(MAX_ASSET_W, 0.5 * (rw / max(tot, 1e-9)))
+                    Wp[li, c] = sgn * (0.5 * (rw / max(tot, 1e-9)))
 
-        p_r = np.sum(np.vstack([np.zeros((1, n_a)), Wp[:-1]]) * np.nan_to_num(rets_np[sl_i:end_i], nan=0.0), axis=1)
-        rv = pd.Series(p_r).rolling(180, min_periods=30).std(ddof=0).shift(1).to_numpy() * math.sqrt(6.0 * 365.0)
-        sv = np.where(np.isfinite(rv) & (rv > 0.02), np.clip(target_ann_vol / np.maximum(rv, 0.02), 0.25, 1.50), 1.0)
-        W_sum += np.clip(Wp * sv[:, None], -MAX_ASSET_W, MAX_ASSET_W)
-    return W_sum / float(rebal_bars)
+        if target_ann_vol is not None:
+            p_r = np.sum(np.vstack([np.zeros((1, n_a)), Wp[:-1]]) * np.nan_to_num(rets_np[sl_i:end_i], nan=0.0), axis=1)
+            rv = pd.Series(p_r).rolling(180, min_periods=30).std(ddof=0).shift(1).to_numpy() * math.sqrt(6.0 * 365.0)
+            sv = np.where(np.isfinite(rv) & (rv > 0.02), np.clip(target_ann_vol / np.maximum(rv, 0.02), 0.25, 1.50), 1.0)
+            W_sum += np.clip(Wp * sv[:, None], -MAX_ASSET_W, MAX_ASSET_W)
+        else:
+            W_sum += Wp
+    return (W_sum / float(rebal_bars)) * float(gross_mult)
 
 
 def _fit_meta_clf(
@@ -475,7 +480,9 @@ class HLV3EnsembleModel:
     horizon_bars: int = HORIZON_BARS
     bar_minutes: int = BM_MIN
     deadband: float = DEADBAND
-    bsc_target_vol: float = BSC_TARGET_VOL
+    bsc_target_vol: float | None = BSC_TARGET_VOL
+    gross_mult: float = GROSS_MULT
+    max_asset_w: float = MAX_ASSET_W
     deployable: bool = False
     reason: str = ""
     metrics: dict = field(default_factory=dict)
@@ -486,23 +493,23 @@ class HLV3EnsembleModel:
         *,
         prev_w: dict[str, float] | None = None,
     ) -> tuple[dict[str, float], dict[str, float]]:
-        """Return ``(target_weights, bar_sigma_72h)`` for the latest bar using exact ``e5050_tranche_db3`` math."""
+        """Return ``(target_weights, bar_sigma_72h)`` for the latest bar using exact ``e5050_tranche_15x`` math."""
         mats, has_warmup = build_expanding_matrices(panel, warmup_bars=WARMUP_BARS, min_assets_start=4)
         fb = build_feature_bundle(mats, has_warmup, self.d_star)
         cols = list(fb["cols"])
         n_t, n_a = fb["px_arr"].shape
         prim_m2 = (self.ridge_scaler.transform(fb["XA"].reshape(-1, len(ALPHA_NAMES))) @ self.ridge_coef).reshape(n_t, n_a)
-        sl_i = max(0, n_t - 420)  # ~70d window for 30d BSC vol + tranche hysteresis convergence
+        sl_i = max(0, n_t - 420)  # ~70d window for tranche hysteresis convergence
         w2 = run_tranche_weights(
             fb, prim_m2, sl_i, n_t,
             meta_scaler=self.meta_scaler, meta_clf=self.meta_clf, p_min=self.p_min,
             use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5,
-            use_liq=True, use_ctx=True, target_ann_vol=self.bsc_target_vol,
+            use_liq=True, use_ctx=True, target_ann_vol=self.bsc_target_vol, gross_mult=self.gross_mult,
         )
         w4 = run_tranche_weights(
             fb, fb["mom_plateau"], sl_i, n_t,
             use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4,
-            use_liq=False, use_ctx=False, target_ann_vol=self.bsc_target_vol,
+            use_liq=False, use_ctx=False, target_ann_vol=self.bsc_target_vol, gross_mult=self.gross_mult,
         )
         blend = 0.5 * w2 + 0.5 * w4
         prev_vec = np.array([float((prev_w or {}).get(c, 0.0)) for c in cols], dtype=np.float64)
@@ -579,15 +586,15 @@ def train_and_validate_ensemble(
     prim_d = (sc_rd.transform(fb["XA"].reshape(-1, len(ALPHA_NAMES))) @ coef_rd).reshape(n_t, n_a)
     sc_md, clf_md, pmin_md = _fit_meta_clf(fb, prim_d, raw_fwd, n_dev)
 
-    # Phase-invariant overlapping-tranche components
-    w2_d = run_tranche_weights(fb, prim_h, cut_oos, n_dev, meta_scaler=sc_mh, meta_clf=clf_mh, p_min=pmin_mh, use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5, use_liq=True, use_ctx=True)
-    w4_d = run_tranche_weights(fb, fb["mom_plateau"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False)
+    # Phase-invariant overlapping-tranche components (NO BSC vol throttle, 1.5x gross!)
+    w2_d = run_tranche_weights(fb, prim_h, cut_oos, n_dev, meta_scaler=sc_mh, meta_clf=clf_mh, p_min=pmin_mh, use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5, use_liq=True, use_ctx=True, target_ann_vol=BSC_TARGET_VOL, gross_mult=GROSS_MULT)
+    w4_d = run_tranche_weights(fb, fb["mom_plateau"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False, target_ann_vol=BSC_TARGET_VOL, gross_mult=GROSS_MULT)
     wdb_d = apply_deadband(0.5 * w2_d + 0.5 * w4_d, band=DEADBAND)
-    wrev_d = apply_deadband(run_tranche_weights(fb, fb["rev_1d"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False), band=DEADBAND)
-    wcar_d = apply_deadband(run_tranche_weights(fb, fb["carry_sig"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False), band=DEADBAND)
+    wrev_d = apply_deadband(run_tranche_weights(fb, fb["rev_1d"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False, target_ann_vol=BSC_TARGET_VOL, gross_mult=GROSS_MULT), band=DEADBAND)
+    wcar_d = apply_deadband(run_tranche_weights(fb, fb["carry_sig"], cut_oos, n_dev, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False, target_ann_vol=BSC_TARGET_VOL, gross_mult=GROSS_MULT), band=DEADBAND)
 
-    w2_h = run_tranche_weights(fb, prim_d, n_dev, n_t, meta_scaler=sc_md, meta_clf=clf_md, p_min=pmin_md, use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5, use_liq=True, use_ctx=True)
-    w4_h = run_tranche_weights(fb, fb["mom_plateau"], n_dev, n_t, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False)
+    w2_h = run_tranche_weights(fb, prim_d, n_dev, n_t, meta_scaler=sc_md, meta_clf=clf_md, p_min=pmin_md, use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5, use_liq=True, use_ctx=True, target_ann_vol=BSC_TARGET_VOL, gross_mult=GROSS_MULT)
+    w4_h = run_tranche_weights(fb, fb["mom_plateau"], n_dev, n_t, use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4, use_liq=False, use_ctx=False, target_ann_vol=BSC_TARGET_VOL, gross_mult=GROSS_MULT)
     wdb_h = apply_deadband(0.5 * w2_h + 0.5 * w4_h, band=DEADBAND)
 
     cand_names = ("M2_tranche6", "M4_tranche12", ENSEMBLE_FAMILY, "rev_1d_t12", "carry_t12")
@@ -692,6 +699,8 @@ def train_and_validate_ensemble(
         "p_min": round(pmin_md, 3),
         "deadband": DEADBAND,
         "bsc_target_vol": BSC_TARGET_VOL,
+        "gross_mult": GROSS_MULT,
+        "max_asset_w": MAX_ASSET_W,
         "signal_coefs": {nm: round(float(coef_rd[k]) * 1e4, 4) for k, nm in enumerate(ALPHA_NAMES)},
         "neff": round(neff, 2),
         "n_trials": len(cand_names),
@@ -764,6 +773,8 @@ def train_and_validate_ensemble(
         family=ENSEMBLE_FAMILY,
         deadband=DEADBAND,
         bsc_target_vol=BSC_TARGET_VOL,
+        gross_mult=GROSS_MULT,
+        max_asset_w=MAX_ASSET_W,
         deployable=deployable, reason=reason, metrics=metrics,
     )
 

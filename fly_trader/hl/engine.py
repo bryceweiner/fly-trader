@@ -473,7 +473,7 @@ class HyperliquidV2Engine:
                 }
 
     def _evaluate_ensemble_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
-        """Rebalance ``e5050_tranche_db3`` on completed 4h bar boundaries with 3% deadband & Stages 3-5 gates."""
+        """Rebalance ``e5050_tranche_15x`` on completed 4h bar boundaries with 4.5% deadband & Stages 3-5 gates."""
         assert isinstance(self.model, HLV3EnsembleModel) and self.state is not None and self.ws is not None
         key_4h = int(now.timestamp()) // 14_400
         if self._last_4h_key == key_4h:
@@ -596,10 +596,14 @@ class HyperliquidV2Engine:
                 entry_px=float(pos["entry_px"]) if pos else mid, mark_px=mid,
                 liq_px=None, sigma_jump=max(sigma_72, 0.02),
                 daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
-                kill_tier=self.kill.tier, max_asset_frac=0.35,
+                kill_tier=self.kill.tier, max_asset_frac=self.model.max_asset_w,
             )
             if not rv.allowed:
                 continue
+            eff_w = rv.clipped_weight
+            if (eff_w - cur_w) * side <= 1e-6:
+                continue
+            q_usd = abs(eff_w - cur_w) * eq
             qty = format_size(q_usd / mid, spec.sz_decimals)
             if qty <= 0 or qty * mid < 10.0:
                 continue
@@ -633,13 +637,13 @@ class HyperliquidV2Engine:
                             """INSERT INTO hl_positions (
                                 book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
                                 fee_usd, funding_usd, status, strategy, entry_cloid, opened_at, due_at
-                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL,%s,0,'open','hl_v3_e5050_db5',%s,%s,%s) RETURNING id""",
-                            (self.book, a, ed.side, f_qty, f_qty * f_px, f_px, f_px, stop_px, f_fee, res["cloid"], now, due_at),
+                            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL,%s,0,'open',%s,%s,%s,%s) RETURNING id""",
+                            (self.book, a, ed.side, f_qty, f_qty * f_px, f_px, f_px, stop_px, f_fee, self.model.family, res["cloid"], now, due_at),
                         ).fetchone()["id"]
                         record_markout_fill(
                             conn, cloid=res["cloid"], book=self.book, asset=a, side=ed.side,
                             qty=f_qty, fill_px=f_px, decision_mid=mid, fee_usd=f_fee,
-                            modeled_cost_bps=intent.expected_cost_bps, strategy="hl_v3_e5050_db5", fill_ts=now,
+                            modeled_cost_bps=intent.expected_cost_bps, strategy=self.model.family, fill_ts=now,
                         )
                     self.open_pos[a] = {
                         "id": int(pid), "asset": a, "side": ed.side, "qty": f_qty, "notional_usd": f_qty * f_px,
@@ -664,7 +668,7 @@ class HyperliquidV2Engine:
                         record_markout_fill(
                             conn, cloid=res["cloid"], book=self.book, asset=a, side=ed.side,
                             qty=f_qty, fill_px=f_px, decision_mid=mid, fee_usd=f_fee,
-                            modeled_cost_bps=intent.expected_cost_bps, strategy="hl_v3_e5050_db5", fill_ts=now,
+                            modeled_cost_bps=intent.expected_cost_bps, strategy=self.model.family, fill_ts=now,
                         )
 
     def _close_position(self, asset: str, mid: float, now: datetime, *, reason: str) -> None:

@@ -587,7 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     ht.add_argument("--horizon-bars", type=int, default=None, help="forward hold in bars (default: 16 on 15m=4h, 8 on 1h=8h, 6 on 4h=24h)")
     ht.add_argument("--assets", default=None, help="comma-separated asset override")
     ht.set_defaults(fn=_cmd_hl_train)
-    hte = sub.add_parser("hl-train-ensemble", help="train & validate hl-v2-5 e5050_tranche_db3 (phase-invariant 50/50 16-sig + momentum)")
+    hte = sub.add_parser("hl-train-ensemble", help="train & validate hl-v2-6 e5050_tranche_15x (no BSC cap, 1.5x gross, 4.5% deadband)")
     hte.add_argument("--holdout-days", type=int, default=180)
     hte.add_argument("--assets", default=None, help="comma-separated asset override")
     hte.set_defaults(fn=_cmd_hl_train_ensemble)
