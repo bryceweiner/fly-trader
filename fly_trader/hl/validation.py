@@ -336,6 +336,7 @@ def replay_portfolio(
     maker_fee: float = 0.00015,
     taker_fee: float = 0.00045,
     half_spread_bps: float = 1.0,
+    adv_sel_bps: float = 1.5,
     eta: float = 0.35,
     beta: float = 0.50,
     latency_bars: int = 1,
@@ -347,6 +348,7 @@ def replay_portfolio(
 
     ``weights_df`` indexed by UTC timestamp holds target signed notional fraction per asset (e.g. ``+0.15`` = +15% NAV).
     Execution occurs ``latency_bars`` bars AFTER the signal timestamp (never filling on the signal close!).
+    When ``use_maker=True``, ``adv_sel_bps`` models passive winner's-curse adverse selection (never zero-cost fills).
     """
     assets = list(close_df.columns)
     idx = close_df.index
@@ -361,47 +363,47 @@ def replay_portfolio(
     # Apply latency lag cleanly so weights decided at bar t execute at bar t + latency_bars
     lag = max(1, int(latency_bars))
     wt_exec = np.zeros_like(wt)
-    wt_exec[lag:] = wt[:-lag]
+    if lag < n_t:
+        wt_exec[lag:] = wt[:-lag]
 
-    # Rolling bar volatility (used in square-root impact eta * sigma * (Q / V)^beta)
+    # Vectorized strictly causal rolling bar volatility (ddof=0, shifted 1 bar so bar i never sees rets[i])
     rets = np.zeros_like(px)
     rets[1:] = np.where((px[:-1] > 0) & np.isfinite(px[:-1]) & np.isfinite(px[1:]), (px[1:] - px[:-1]) / np.maximum(px[:-1], 1e-12), 0.0)
-    sigma = np.full_like(px, 0.002)
-    for j in range(len(assets)):
-        r_col = rets[:, j]
-        for i in range(12, n_t):
-            s = float(np.std(r_col[max(0, i - 48):i]))
-            if math.isfinite(s) and s > 1e-6:
-                sigma[i, j] = s
+    import pandas as _pd
+    sig_raw = _pd.DataFrame(rets).rolling(48, min_periods=12).std(ddof=0).shift(1).to_numpy(dtype=np.float64)
+    sigma = np.where(np.isfinite(sig_raw) & (sig_raw > 1e-6), sig_raw, 0.002)
+    sigma[:12, :] = 0.002
 
     fee_rate = (maker_fee if use_maker else taker_fee) * friction_mult
-    spread_rate = (0.0 if use_maker else half_spread_bps * 1e-4) * friction_mult
+    spread_rate = ((adv_sel_bps if use_maker else half_spread_bps) * 1e-4) * friction_mult
     ts_s = np.array([t.timestamp() for t in idx], dtype=np.float64)
     days = [t.date() for t in idx]
 
     cur_w = np.zeros(len(assets), dtype=np.float64)
+    has_pos = False
     eq = capital_usd
-    fee_tot = fund_tot = imp_tot = 0.0
+    fee_tot = fund_tot = imp_tot = turnover_usd = 0.0
     n_trades = 0
     is_bps_samples: list[float] = []
     daily_pnl: dict[object, float] = {}
+    hrs_arr = np.maximum(0, np.minimum(24, (ts_s[1:] // funding_interval_s).astype(np.int64) - (ts_s[:-1] // funding_interval_s).astype(np.int64)))
 
     for i in range(1, n_t):
         d = days[i]
         dp = 0.0
-        # 1. Existing position mark-to-market over bar i-1 -> i
-        price_pnl = float(np.dot(cur_w * eq, rets[i]))
-        dp += price_pnl
-        # 2. Hourly funding on UTC hour boundary (longs pay positive funding, shorts receive)
-        if int(round(ts_s[i])) % funding_interval_s == 0:
-            fc = -float(np.dot(cur_w * eq, fr[i]))
-            dp += fc
-            fund_tot += fc
+        if has_pos:
+            # 1. Existing position mark-to-market over bar i-1 -> i
+            dp += float(np.dot(cur_w * eq, rets[i]))
+            # 2. Exact UTC funding hours crossed (handles 15m, 1h, 4h, and irregular bars without under-counting!)
+            hc = int(hrs_arr[i - 1])
+            if hc > 0:
+                fc = -float(np.dot(cur_w * eq, fr[i])) * hc
+                dp += fc
+                fund_tot += fc
         # 3. Rebalance toward delayed target weights
         dw = wt_exec[i] - cur_w
-        moved = np.abs(dw) > 1e-6
-        if np.any(moved):
-            for j in np.flatnonzero(moved):
+        if np.any(np.abs(dw) > 1e-6):
+            for j in np.flatnonzero(np.abs(dw) > 1e-6):
                 q_usd = abs(dw[j]) * max(eq, 0.0)
                 if q_usd < 10.0:
                     continue
@@ -414,17 +416,21 @@ def replay_portfolio(
                 dp -= tot_c
                 fee_tot += f_usd
                 imp_tot += s_usd + i_usd
+                turnover_usd += q_usd
                 is_bps_samples.append((tot_c / q_usd) * 1e4)
                 n_trades += 1
                 cur_w[j] = wt_exec[i, j]
+            has_pos = bool(np.any(cur_w != 0.0))
         eq = max(1.0, eq + dp)
         daily_pnl[d] = daily_pnl.get(d, 0.0) + dp
 
     d_keys = sorted(daily_pnl)
     eq_curve = [capital_usd]
+    d_rets: list[float] = []
     for d in d_keys:
-        eq_curve.append(max(1.0, eq_curve[-1] + daily_pnl[d]))
-    d_rets = [daily_pnl[d] / capital_usd for d in d_keys]
+        prev_eq = eq_curve[-1]
+        d_rets.append(daily_pnl[d] / max(prev_eq, 1.0))
+        eq_curve.append(max(1.0, prev_eq + daily_pnl[d]))
     r_arr = np.asarray(d_rets, dtype=np.float64)
     mu = float(r_arr.mean()) if len(r_arr) else 0.0
     sd = float(r_arr.std(ddof=1)) if len(r_arr) > 1 else 0.0
@@ -440,7 +446,7 @@ def replay_portfolio(
     q99 = float(np.quantile(r_arr, 0.01)) if len(r_arr) >= 5 else float(np.min(r_arr)) if len(r_arr) else 0.0
     tail = r_arr[r_arr <= q99]
     cvar99 = float(-np.mean(tail) * 100.0) if len(tail) else 0.0
-    mean_bps = float(((ec[-1] - capital_usd) / max(n_trades * capital_usd * 0.1, capital_usd)) * 1e4) if n_trades else 0.0
+    mean_bps = float(((ec[-1] - capital_usd) / max(turnover_usd, 1.0)) * 1e4) if (n_trades and turnover_usd > 0) else 0.0
     is_bps = float(np.mean(is_bps_samples)) if is_bps_samples else 0.0
     return ReplayResult(
         equity_curve=eq_curve, daily_returns=d_rets, n_trades=n_trades, n_days=len(d_rets),

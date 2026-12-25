@@ -27,11 +27,11 @@ from ..db.apilog import record_event
 from ..db.connection import connect, transaction
 from ..logging_setup import setup
 from . import HL_VERSION, LIVE_BOOK, SHADOW_BOOK
-from .alpha import HLV2AlphaModel, SIGNAL_NAMES, compute_signal_panels, load_latest_model, prepare_matrices
+from .alpha import HLV2AlphaModel, bar_minutes_from_rule, compute_signal_panels, load_latest_model, prepare_matrices
 from .edge import evaluate_edge
 from .monitor import TieredKillSwitch, persist_drift_event, record_markout_fill, update_due_markouts
 from .reconciler import reconcile_live_account
-from .recorder import DailyParquetRecorder
+from .recorder import DailyParquetRecorder, resample_asset_frame
 from .risk import blended_covariance, check_order_risk, fractional_kelly_weights
 from .router import LocalCancelWatchdog, OrderIntent, OrderRouter
 from .venue import QuotaTracker, VenueState, format_price, format_size, persist_universe, sync_venue_state
@@ -85,6 +85,8 @@ class HyperliquidV2Engine:
         self._ws_degraded_since: float | None = None
         self._ws_hold_logged = False
         self._last_rail_reset_ts: datetime | None = None
+        self._bar_vol: dict[str, float] = {}
+        self._bar_trades: dict[str, int] = {}
 
     def restore(self, conn) -> None:
         reset_ts = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
@@ -130,6 +132,15 @@ class HyperliquidV2Engine:
         self._seq += 1
         return self._seq
 
+    def _on_trade(self, t) -> None:
+        if t.venue == "hyperliquid":
+            self._bar_vol[t.asset] = self._bar_vol.get(t.asset, 0.0) + float(t.usd)
+            self._bar_trades[t.asset] = self._bar_trades.get(t.asset, 0) + 1
+        self.recorder.record("trades", {
+            "asset": t.asset, "venue": t.venue, "px": t.px, "sz": t.sz, "usd": t.usd,
+            "is_buy": t.is_buy, "is_liq": t.is_liq, "ex_ts_ms": t.ex_ts_ms, "recv_ts_ms": t.recv_ts_ms,
+        }, t.recv_ts_ms / 1000.0)
+
     def _sync_and_start_ws(self) -> None:
         self.state = sync_venue_state(fetch_l2=True)
         assets = self.state.eligible_assets or ["BTC", "ETH", "SOL"]
@@ -138,10 +149,7 @@ class HyperliquidV2Engine:
         if self.ws is None:
             self.ws = HLWebSocketFeed(
                 assets,
-                on_trade=lambda t: self.recorder.record("trades", {
-                    "asset": t.asset, "venue": t.venue, "px": t.px, "sz": t.sz, "usd": t.usd,
-                    "is_buy": t.is_buy, "is_liq": t.is_liq, "ex_ts_ms": t.ex_ts_ms, "recv_ts_ms": t.recv_ts_ms,
-                }, t.recv_ts_ms / 1000.0),
+                on_trade=self._on_trade,
                 on_gap=lambda a, why: log.warning("hl_ws gap %s: %s", a, why),
             )
             self.ws.start()
@@ -188,27 +196,33 @@ class HyperliquidV2Engine:
                     continue
                 mids[a] = mid
                 cex_mid, cex_lag, _n = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
+                bar_vol = float(self._bar_vol.pop(a, 0.0))
+                bar_nt = int(self._bar_trades.pop(a, 0))
                 bar_row = {
                     "asset": a, "ts": m_dt.isoformat(), "mid": mid, "bid": m["bid"], "ask": m["ask"],
-                    "micro_px": m["micro_px"], "funding_1h": st.funding_1h, "premium_bps": st.premium_bps,
+                    "micro_px": m["micro_px"], "vol_usd": bar_vol, "n_trades": bar_nt,
+                    "funding_1h": st.funding_1h, "premium_bps": st.premium_bps,
                     "open_interest": st.open_interest, "cex_mid": cex_mid, "cex_lag_ms": cex_lag,
                     "hl_lag_ms": st.hl_lag_ms, "spread_bps": m["spread_bps"], "sar_bps": m["sar_bps"],
                 }
                 self.recorder.record("bars", bar_row, m_dt.timestamp())
                 conn.execute(
                     """INSERT INTO hl_bars (
-                        asset, ts, open, high, low, close, bid, ask, micro_px, funding_1h, premium_bps,
-                        open_interest, cex_mid, cex_lag_ms, hl_lag_ms, ofi_l5, sar_bps, spread_bps, source
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'hl_ws+cex')
+                        asset, ts, open, high, low, close, vol_usd, n_trades, bid, ask, micro_px, funding_1h,
+                        premium_bps, open_interest, cex_mid, cex_lag_ms, hl_lag_ms, ofi_l5, sar_bps, spread_bps, source
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'hl_ws+cex')
                     ON CONFLICT (asset, ts) DO UPDATE SET
                         close = EXCLUDED.close, high = GREATEST(hl_bars.high, EXCLUDED.high),
-                        low = LEAST(hl_bars.low, EXCLUDED.low), bid = EXCLUDED.bid, ask = EXCLUDED.ask,
+                        low = LEAST(hl_bars.low, EXCLUDED.low),
+                        vol_usd = hl_bars.vol_usd + EXCLUDED.vol_usd,
+                        n_trades = hl_bars.n_trades + EXCLUDED.n_trades,
+                        bid = EXCLUDED.bid, ask = EXCLUDED.ask,
                         micro_px = EXCLUDED.micro_px, funding_1h = EXCLUDED.funding_1h,
                         premium_bps = EXCLUDED.premium_bps, open_interest = EXCLUDED.open_interest,
                         cex_mid = EXCLUDED.cex_mid, cex_lag_ms = EXCLUDED.cex_lag_ms,
                         hl_lag_ms = EXCLUDED.hl_lag_ms, sar_bps = EXCLUDED.sar_bps, spread_bps = EXCLUDED.spread_bps""",
                     (
-                        a, m_dt, mid, mid, mid, mid, m["bid"], m["ask"], m["micro_px"],
+                        a, m_dt, mid, mid, mid, mid, bar_vol, bar_nt, m["bid"], m["ask"], m["micro_px"],
                         st.funding_1h if math.isfinite(st.funding_1h) else None,
                         st.premium_bps if math.isfinite(st.premium_bps) else None,
                         st.open_interest if math.isfinite(st.open_interest) else None,
@@ -306,20 +320,35 @@ class HyperliquidV2Engine:
 
     def _evaluate_alpha_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
         assert self.model is not None and self.state is not None and self.ws is not None
+        resample_rule = str(self.model.params.get("resample_rule", "15min"))
+        bar_minutes = bar_minutes_from_rule(resample_rule)
+        pca_window = int(self.model.params.get("pca_window", 96))
+        rev_window = int(self.model.params.get("rev_window", 8))
+        horizon_hours = float(self.model.horizon_bars * bar_minutes) / 60.0
+        lookback_days = max(3, int(math.ceil((pca_window * 2 + rev_window * 4 + 48) * bar_minutes / 1440.0)))
         with transaction() as conn:
             rows = conn.execute(
-                "SELECT asset, ts, close, vol_usd, funding_1h, premium_bps FROM hl_bars WHERE ts >= now() - interval '3 days' ORDER BY ts ASC"
+                "SELECT asset, ts, open, high, low, close, vol_usd, funding_1h, premium_bps "
+                "FROM hl_bars WHERE ts >= now() - make_interval(days => %s) ORDER BY ts ASC",
+                (lookback_days,),
             ).fetchall()
         if len(rows) < 60:
             return
-        panel = pd.DataFrame([dict(r) for r in rows])
-        panel["ts"] = pd.to_datetime(panel["ts"], utc=True)
+        raw_df = pd.DataFrame([dict(r) for r in rows])
+        raw_df["ts"] = pd.to_datetime(raw_df["ts"], utc=True)
+        panel = pd.concat(
+            [resample_asset_frame(grp, str(a), resample_rule=resample_rule) for a, grp in raw_df.groupby("asset")],
+            ignore_index=True,
+        )
         try:
             mats = prepare_matrices(panel)
+            if len(mats["close"]) < max(pca_window + 8, 60):
+                return
             sig_p = compute_signal_panels(
                 mats,
-                pca_window=int(self.model.params.get("pca_window", 96)),
-                rev_window=int(self.model.params.get("rev_window", 8)),
+                pca_window=pca_window,
+                rev_window=rev_window,
+                bar_minutes=bar_minutes,
             )
         except Exception as e:
             log.debug("hl alpha feature step skipped: %s", e)
@@ -327,9 +356,11 @@ class HyperliquidV2Engine:
         assets = [a for a in self.model.assets if a in mats["close"].columns and a in mids and a in self.state.assets]
         if len(assets) < 3:
             return
-        sig_row = np.column_stack([sig_p[nm][assets].iloc[-1].to_numpy(dtype=np.float64) for nm in SIGNAL_NAMES])
+        sig_row = np.column_stack([sig_p[nm][assets].iloc[-1].to_numpy(dtype=np.float64) for nm in self.model.signal_names])
         mu_bps, side_arr, _p_meta = self.model.predict_asset_scores(sig_row)
-        rets_mat = mats["close"][assets].pct_change().dropna().tail(96).to_numpy(dtype=np.float64)
+        # Match _build_target_weights cross-sectional demeaning so partial asset availability never injects drift
+        mu_bps = mu_bps - float(np.mean(mu_bps))
+        rets_mat = mats["close"][assets].pct_change().dropna().tail(max(48, pca_window)).to_numpy(dtype=np.float64)
         cov = blended_covariance(rets_mat)
         # Convert mu_bps -> per-bar decimal return for fractional Kelly sizing
         w_kelly = fractional_kelly_weights(
@@ -339,6 +370,7 @@ class HyperliquidV2Engine:
             cvar_99_limit=config.HL_CVAR_99_LIMIT,
         )
         now_ms = now.timestamp() * 1000.0
+        bars_per_day = max(1.0, 1440.0 / float(bar_minutes))
         for i, a in enumerate(assets):
             if a in self.open_pos:
                 continue
@@ -351,12 +383,12 @@ class HyperliquidV2Engine:
             mid = mids[a]
             cex_mid, _lag, n_cex = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
             div_bps = ((mid - cex_mid) / cex_mid * 1e4) if (n_cex > 0 and math.isfinite(cex_mid) and cex_mid > 0) else 0.0
-            fund_carry = (st.funding_1h if math.isfinite(st.funding_1h) else 0.0) * (self.model.horizon_bars / 4.0) * 1e4
+            fund_carry = (st.funding_1h if math.isfinite(st.funding_1h) else 0.0) * horizon_hours * 1e4
             sigma_bps = float(math.sqrt(max(cov[i, i], 1e-6)) * 1e4)
             q_usd = abs(wt) * self.cap
             ed = evaluate_edge(
                 mu_price_bps=float(mu_bps[i]), funding_carry_bps=fund_carry, sigma_bps=sigma_bps,
-                q_usd=q_usd, bar_vol_usd=max(spec.day_ntl_vlm / 96.0, 10_000.0),
+                q_usd=q_usd, bar_vol_usd=max(spec.day_ntl_vlm / bars_per_day, 10_000.0),
                 half_spread_bps=0.5 * m["spread_bps"],
                 fee_maker=self.state.account.maker_fee, fee_taker=self.state.account.taker_fee,
                 sar_bps=m["sar_bps"], max_sar_bps=config.HL_MAX_SAR_BPS, spread_bps=m["spread_bps"],
@@ -397,7 +429,7 @@ class HyperliquidV2Engine:
                 stop_dist = max(0.015, 2.5 * sigma_bps * 1e-4)
                 stop_px = f_px * (1.0 - stop_dist if ed.side > 0 else 1.0 + stop_dist)
                 tp_px = f_px * (1.0 + stop_dist * 1.6 if ed.side > 0 else 1.0 - stop_dist * 1.6)
-                due_at = now + timedelta(minutes=self.model.horizon_bars * 15)
+                due_at = now + timedelta(minutes=self.model.horizon_bars * bar_minutes)
                 self.fees += f_fee
                 self.cash -= f_fee
                 with transaction() as conn:

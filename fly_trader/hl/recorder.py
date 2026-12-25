@@ -345,6 +345,27 @@ def backfill_universe(
     return {"days": days, "assets": use_assets, "out_dir": str(dst), "results": summary}
 
 
+def resample_asset_frame(df: pd.DataFrame, asset: str, resample_rule: str = "15min") -> pd.DataFrame:
+    """Resample one asset's 1m frame to ``resample_rule`` using the exact shared aggregation for train & live."""
+    if df.empty:
+        return df.copy()
+    work = df.copy()
+    work["ts"] = pd.to_datetime(work["ts"], utc=True)
+    work = work.sort_values("ts").set_index("ts")
+    if resample_rule and resample_rule != "1min":
+        agg = {
+            "open": "first", "high": "max", "low": "min", "close": "last",
+            "vol_usd": "sum", "buy_vol_usd": "sum", "sell_vol_usd": "sum",
+            "n_trades": "sum", "funding_1h": "last", "premium_bps": "last",
+        }
+        rs = work.resample(resample_rule, label="right", closed="right").agg({k: v for k, v in agg.items() if k in work.columns})
+        rs = rs.dropna(subset=["close"])
+        rs["asset"] = asset.upper()
+        return rs.reset_index()
+    work["asset"] = asset.upper()
+    return work.reset_index()
+
+
 def load_history_panel(
     *,
     days: int | None = None,
@@ -371,20 +392,7 @@ def load_history_panel(
             df = df[df["ts"] >= cutoff]
         if df.empty:
             continue
-        df = df.sort_values("ts").set_index("ts")
-        if resample_rule and resample_rule != "1min":
-            agg = {
-                "open": "first", "high": "max", "low": "min", "close": "last",
-                "vol_usd": "sum", "buy_vol_usd": "sum", "sell_vol_usd": "sum",
-                "n_trades": "sum", "funding_1h": "last", "premium_bps": "last",
-            }
-            rs = df.resample(resample_rule, label="right", closed="right").agg({k: v for k, v in agg.items() if k in df.columns})
-            rs = rs.dropna(subset=["close"])
-            rs["asset"] = f.stem.upper()
-            rs = rs.reset_index()
-            parts.append(rs)
-        else:
-            parts.append(df.reset_index())
+        parts.append(resample_asset_frame(df, f.stem.upper(), resample_rule=resample_rule))
     if not parts:
         return pd.DataFrame()
     return pd.concat(parts, ignore_index=True).sort_values(["ts", "asset"]).reset_index(drop=True)

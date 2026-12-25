@@ -434,10 +434,18 @@ def test_alpha_train_and_validate_end_to_end():
     # Triple-barrier labels strictly binary & bounded
     mats = prepare_matrices(panel)
     sp = compute_signal_panels(mats, pca_window=64, rev_window=4)
-    assert set(sp.keys()) == {"stat_arb_pca", "funding_basis_rv", "jump_exhaustion"}
+    assert set(sp.keys()) == {
+        "stat_arb_pca", "ts_momentum", "xsec_momentum",
+        "funding_basis_rv", "vol_adj_carry", "jump_exhaustion",
+    }
     ht, rr, _ei = triple_barrier_labels(mats["close"], np.sign(sp["stat_arb_pca"].to_numpy()), horizon_bars=8)
     fin = ht[np.isfinite(ht)]
     assert set(np.unique(fin)).issubset({0.0, 1.0}) and np.all(np.isfinite(rr[np.isfinite(ht)]))
+    # Verify CPCV grid never tests below-taker-cost hurdles and records realistic scaled metrics
+    assert m["resample_rule"] == "15min" and m["horizon_bars"] == 16 and m["horizon_hours"] == pytest.approx(4.0)
+    assert m["best_params"]["entry_bps"] >= 16.0
+    assert set(m["signal_coefs"].keys()) == set(sp.keys())
+    assert "maker_net_pnl_usd" in m and "gross_price_pnl_usd" in m
 
 
 # ---------------------------------------------------------------- Regression tests: rails, WS grace, recorder 429
@@ -611,3 +619,50 @@ def test_recorder_binance_429_bybit_fallback_and_skip_existing(tmp_path, monkeyp
     with orig_client(transport=httpx.MockTransport(weight_handler)) as cli:
         bars = recorder._fetch_binance_klines_1m(cli, "BTC", now_ms - 1500 * 60_000, now_ms)
     assert len(bars) == 1500 and 15.0 in sleeps
+
+
+def test_replay_4h_funding_turnover_bps_and_maker_adverse_selection():
+    # 4h bar replay MUST settle 4 hours of funding per bar (not 1!) and charge adv_sel_bps when use_maker=True
+    idx_1h = pd.date_range("2026-01-01", periods=25, freq="1h", tz="UTC")
+    idx_4h = pd.date_range("2026-01-01", periods=7, freq="4h", tz="UTC")
+    r_1h = replay_portfolio(
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 100.0)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 1e8)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 0.0005)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 0.5)}, index=idx_1h),
+        capital_usd=1000.0,
+    )
+    r_4h = replay_portfolio(
+        pd.DataFrame({"BTC": np.full(len(idx_4h), 100.0)}, index=idx_4h),
+        pd.DataFrame({"BTC": np.full(len(idx_4h), 1e8)}, index=idx_4h),
+        pd.DataFrame({"BTC": np.full(len(idx_4h), 0.0005)}, index=idx_4h),
+        pd.DataFrame({"BTC": np.full(len(idx_4h), 0.5)}, index=idx_4h),
+        capital_usd=1000.0,
+    )
+    # 1h settles 23h (bars 2..24); 4h settles 20h (bars 2..6 = 5 * 4h) -> ratio ~ 20/23
+    assert r_4h.funding_usd < -4.0 and abs(r_4h.funding_usd / r_1h.funding_usd - 20.0 / 23.0) < 0.05
+    r_mk_free = replay_portfolio(
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 100.0)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 1e8)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.zeros(len(idx_1h))}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 0.5)}, index=idx_1h),
+        capital_usd=1000.0, use_maker=True, adv_sel_bps=0.0,
+    )
+    r_mk_adv = replay_portfolio(
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 100.0)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 1e8)}, index=idx_1h),
+        pd.DataFrame({"BTC": np.zeros(len(idx_1h))}, index=idx_1h),
+        pd.DataFrame({"BTC": np.full(len(idx_1h), 0.5)}, index=idx_1h),
+        capital_usd=1000.0, use_maker=True, adv_sel_bps=2.0,
+    )
+    assert r_mk_adv.net_pnl_usd < r_mk_free.net_pnl_usd
+    assert r_mk_adv.is_bps > r_mk_free.is_bps
+    # Sample-size-invariant Ridge shrinkage actually shrinks coefficients as ridge_lambda grows
+    from fly_trader.hl.alpha import _fit_orthogonal_ridge
+    rng = np.random.default_rng(42)
+    X = rng.normal(0, 1, (5000, 6))
+    y = X @ np.array([1e-3, -1e-3, 5e-4, 0.0, 0.0, 0.0]) + rng.normal(0, 2e-3, 5000)
+    _, c_lo, b0_lo = _fit_orthogonal_ridge(X, y, ridge_lambda=0.1)
+    _, c_hi, b0_hi = _fit_orthogonal_ridge(X, y, ridge_lambda=5.0)
+    assert b0_lo == 0.0 and b0_hi == 0.0
+    assert np.linalg.norm(c_hi) < 0.35 * np.linalg.norm(c_lo)

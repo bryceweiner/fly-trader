@@ -1,14 +1,18 @@
 """Stage 2 Hyperliquid v2.0 Alpha Core, Orthogonal Combination & Triple-Barrier Meta-Labeling.
 
-Replaces the failed 3-track proxy stack with 3 honest, mid-frequency perp-native candidates testable on real
-180d+ multi-asset Hyperliquid funding + 1m/15m OHLCV (zero fake L2/OFI proxies):
-  1. ``stat_arb_pca``     Cross-sectional PCA factor-neutral residual mean reversion (dollar- & beta-neutral)
-  2. ``funding_basis_rv`` Cross-sectional funding & basis dispersion squeeze reversal across top-N liquid HL perps
-  3. ``jump_exhaustion``  Causal bipower-jump exhaustion mean reversion
+Perp-native, strictly causal feature set using ONLY inputs available identically in 180d history Parquets and live
+``hl_bars`` (zero backtest-vs-live divergence, zero hardcoded sign flips — Ridge learns weights strictly in-fold):
+  1. ``stat_arb_pca``     Cross-sectional PCA factor-neutral residual (mean reversion or continuation learned in-fold)
+  2. ``ts_momentum``      Causal volatility-normalized time-series return momentum
+  3. ``xsec_momentum``    Dollar-neutral cross-sectional relative-strength momentum
+  4. ``funding_basis_rv`` Cross-sectional EMA funding & mark-oracle premium dispersion
+  5. ``vol_adj_carry``    Volatility-normalized hourly funding carry (negative funding favors long, positive short)
+  6. ``jump_exhaustion``  Causal bipower-variation jump signed score
 
-Combines signals via fold-locked Ridge + Ledoit-Wolf ``Σ_x`` producing strictly PRICE-only ``μ̂_price`` (separate from
-``F̂_carry``!), applies rolling-OOS-IC + prior crowding haircut ``h_t``, filters entries with a triple-barrier
-regularized meta-labeler (``p_t >= p_min``), and stamps ``deployable=True`` ONLY when every Go/No-Go gate clears.
+Combines signals via fold-locked, sample-size-scaled Ridge + Ledoit-Wolf ``Σ_x`` predicting cross-sectionally demeaned
+pure-PRICE forward returns (kept strictly separate from ``F̂_carry`` so Stage 3 never double-counts funding), evaluates
+every ``(split, config)`` in purged CPCV using the exact thresholded, hysteresis-banded, funding-aware ``replay_portfolio``
+net Sharpe (never an unthresholded ``sign(pred)`` proxy), and stamps ``deployable=True`` ONLY when every Go/No-Go gate clears.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import json
 import logging
 import math
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -48,13 +53,37 @@ from .validation import (
 
 log = logging.getLogger(__name__)
 MODEL_DIR = config.BRAIN_DIR / "hl_v2"
-SIGNAL_NAMES = ("stat_arb_pca", "funding_basis_rv", "jump_exhaustion")
+SIGNAL_NAMES: tuple[str, ...] = (
+    "stat_arb_pca",
+    "ts_momentum",
+    "xsec_momentum",
+    "funding_basis_rv",
+    "vol_adj_carry",
+    "jump_exhaustion",
+)
 MIN_DAYS_PROMOTE = 30
 MIN_TRADES_PROMOTE = 30
 PBO_MAX = 0.50
 DSR_MIN = 0.90
 SPA_P_MAX = 0.05
 PRIOR_HAIRCUT = 0.74  # McLean & Pontiff (2016) ~26% conservative OOS anomaly decay prior
+
+
+def bar_minutes_from_rule(rule: str) -> int:
+    try:
+        secs = pd.Timedelta(str(rule)).total_seconds()
+        return max(1, int(round(secs / 60.0)))
+    except Exception:
+        return 15
+
+
+def default_horizon_bars(resample_rule: str) -> int:
+    bm = bar_minutes_from_rule(resample_rule)
+    if bm <= 15:
+        return 16   # 4 hours
+    if bm <= 60:
+        return 8    # 8 hours
+    return 6        # 24 hours on 4h bars
 
 
 # ---------------------------------------------------------------- Panel preparation & causal signal matrix
@@ -66,7 +95,6 @@ def prepare_matrices(panel: pd.DataFrame) -> dict[str, pd.DataFrame]:
     vol = panel.pivot_table(index="ts", columns="asset", values="vol_usd", aggfunc="sum").reindex_like(close).fillna(0.0)
     fund = panel.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
     prem = panel.pivot_table(index="ts", columns="asset", values="premium_bps", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
-    # Require >= 80% coverage across assets
     ok_cols = close.columns[close.notna().mean() >= 0.60]
     close = close[ok_cols].ffill(limit=4)
     return {
@@ -77,44 +105,71 @@ def prepare_matrices(panel: pd.DataFrame) -> dict[str, pd.DataFrame]:
     }
 
 
-def compute_signal_panels(mats: dict[str, pd.DataFrame], *, pca_window: int = 96, pca_factors: int = 2,
-                          rev_window: int = 8, jump_window: int = 32) -> dict[str, pd.DataFrame]:
-    """Compute strictly causal cross-sectional signal panels (positive favors LONG, negative favors SHORT)."""
+def compute_signal_panels(
+    mats: dict[str, pd.DataFrame],
+    *,
+    pca_window: int = 96,
+    pca_factors: int = 2,
+    rev_window: int = 8,
+    jump_window: int = 32,
+    bar_minutes: int = 15,
+) -> dict[str, pd.DataFrame]:
+    """Compute strictly causal signal panels matching BOTH history Parquets and live ``hl_bars``."""
     close = mats["close"]
     fund = mats["funding"]
     prem = mats["premium"]
     rets = close.pct_change().replace([np.inf, -np.inf], np.nan)
+    jw = max(12, min(jump_window, max(12, pca_window // 2)))
 
-    # 1. Cross-sectional PCA residual mean reversion: fade extreme residual move over last `rev_window` bars
+    # 1. Cross-sectional PCA factor-neutral residual (cumulative over rev_window, z-scored causally)
     pca_res = rolling_pca_residuals(rets, window=pca_window, n_factors=pca_factors)
     cum_res = pca_res.rolling(rev_window, min_periods=max(2, rev_window // 2)).sum()
-    res_std = cum_res.rolling(pca_window, min_periods=24).std().replace(0.0, np.nan)
+    res_std = cum_res.rolling(pca_window, min_periods=max(12, pca_window // 4)).std().replace(0.0, np.nan)
     sig_pca = (-cum_res / res_std).clip(-4.0, 4.0)
-    # Subtract cross-sectional mean to stay dollar-neutral
     sig_pca = sig_pca.sub(sig_pca.mean(axis=1), axis=0)
 
-    # 2. Cross-sectional funding & basis dispersion reversal (fade crowded side paying high funding relative to peers)
-    f_ema = fund.ewm(span=96, min_periods=12).mean()
+    # 2 & 3. Time-series & cross-sectional volatility-normalized momentum (strictly causal)
+    mom_w = max(8, rev_window * 4)
+    mom_ret = close.pct_change(mom_w).replace([np.inf, -np.inf], np.nan)
+    bar_sd = rets.rolling(pca_window, min_periods=max(12, pca_window // 4)).std().replace(0.0, np.nan)
+    mom_z = (mom_ret / (bar_sd * math.sqrt(mom_w))).clip(-4.0, 4.0)
+    sig_ts_mom = mom_z
+    sig_xs_mom = mom_z.sub(mom_z.mean(axis=1), axis=0).clip(-4.0, 4.0)
+
+    # 4. Cross-sectional funding & mark-oracle premium dispersion (contrarian crowded positioning)
+    f_span = max(12, min(96, int(round(24 * 60 / max(bar_minutes, 1)))))
+    stat_w = max(24, pca_window * 2)
+    f_ema = fund.ewm(span=f_span, min_periods=max(6, f_span // 4)).mean()
     f_cs = f_ema.sub(f_ema.mean(axis=1), axis=0)
-    f_sd = f_cs.rolling(pca_window * 2, min_periods=24).std().replace(0.0, np.nan)
+    f_sd = f_cs.rolling(stat_w, min_periods=max(12, pca_window // 4)).std().replace(0.0, np.nan)
     p_cs = prem.sub(prem.mean(axis=1), axis=0)
-    p_sd = p_cs.rolling(pca_window * 2, min_periods=24).std().replace(0.0, np.nan)
+    p_sd = p_cs.rolling(stat_w, min_periods=max(12, pca_window // 4)).std().replace(0.0, np.nan)
     sig_fund = (-0.65 * (f_cs / f_sd).fillna(0.0) - 0.35 * (p_cs / p_sd).fillna(0.0)).clip(-4.0, 4.0)
 
-    # 3. Bipower-jump exhaustion mean reversion (fade sharp discontinuous spikes likely to revert)
+    # 5. Volatility-normalized absolute carry (negative funding favors long, positive favors short)
+    hr_sd = (bar_sd * math.sqrt(60.0 / max(bar_minutes, 1))).clip(lower=1e-4)
+    raw_carry = -f_ema / hr_sd
+    c_mu = raw_carry.rolling(stat_w, min_periods=max(12, pca_window // 4)).mean()
+    c_sd = raw_carry.rolling(stat_w, min_periods=max(12, pca_window // 4)).std().replace(0.0, np.nan)
+    sig_carry = ((raw_carry - c_mu) / c_sd).clip(-4.0, 4.0)
+
+    # 6. Causal bipower-jump signed spike score (sign learned in-fold: reversion vs continuation)
     vals = rets.to_numpy(dtype=np.float64)
     jump_arr = np.zeros_like(vals)
     for j in range(vals.shape[1]):
         col = vals[:, j]
-        for i in range(jump_window, len(col)):
-            jr = bipower_jump_ratio(col[i - jump_window:i + 1])
+        for i in range(jw, len(col)):
+            jr = bipower_jump_ratio(col[i - jw:i + 1])
             if jr > 0.35 and math.isfinite(col[i]):
                 jump_arr[i, j] = -math.copysign(jr, col[i]) * min(abs(col[i]) * 200.0, 3.0)
     sig_jump = pd.DataFrame(jump_arr, index=close.index, columns=close.columns)
 
     return {
         "stat_arb_pca": sig_pca.fillna(0.0),
+        "ts_momentum": sig_ts_mom.fillna(0.0),
+        "xsec_momentum": sig_xs_mom.fillna(0.0),
         "funding_basis_rv": sig_fund.fillna(0.0),
+        "vol_adj_carry": sig_carry.fillna(0.0),
         "jump_exhaustion": sig_jump.fillna(0.0),
     }
 
@@ -132,13 +187,13 @@ def triple_barrier_labels(
     n_t, n_a = px.shape
     rets = np.zeros_like(px)
     rets[1:] = np.where((px[:-1] > 0) & np.isfinite(px[:-1]) & np.isfinite(px[1:]), (px[1:] - px[:-1]) / np.maximum(px[:-1], 1e-12), 0.0)
-    sig = np.full_like(px, 0.005)
-    for j in range(n_a):
-        for i in range(16, n_t):
-            s = float(np.std(rets[max(0, i - 64):i, j]))
-            if math.isfinite(s) and s > 1e-5:
-                sig[i, j] = s
+    rets_df = pd.DataFrame(rets)
+    sig_df = rets_df.rolling(64, min_periods=16).std(ddof=0).shift(1)
+    sig_raw = sig_df.to_numpy(dtype=np.float64)
+    sig = np.where(np.isfinite(sig_raw) & (sig_raw > 1e-5), sig_raw, 0.005)
+    sig[:16, :] = 0.005
 
+    scale_h = math.sqrt(max(horizon_bars, 1.0))
     hit_tp = np.full((n_t, n_a), np.nan, dtype=np.float64)
     real_ret = np.full((n_t, n_a), np.nan, dtype=np.float64)
     end_idx = np.full((n_t, n_a), n_t - 1, dtype=np.int64)
@@ -148,8 +203,8 @@ def triple_barrier_labels(
             en = px[i + 1, j]  # next-bar entry (zero signal-close fill hindsight)
             if not (s != 0 and math.isfinite(en) and en > 0):
                 continue
-            tp = tp_mult * sig[i, j] * math.sqrt(max(horizon_bars / 4.0, 1.0))
-            sl = -sl_mult * sig[i, j] * math.sqrt(max(horizon_bars / 4.0, 1.0))
+            tp = tp_mult * sig[i, j] * scale_h
+            sl = -sl_mult * sig[i, j] * scale_h
             outcome = 0.0
             final_r = 0.0
             ei = i + 1 + horizon_bars
@@ -191,7 +246,7 @@ class HLV2AlphaModel:
     metrics: dict = field(default_factory=dict)
 
     def predict_asset_scores(self, sig_row: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Given ``(n_assets, n_signals)`` causal signals, return ``(mu_price_bps, side, p_meta)``."""
+        """Given ``(n_assets, n_signals)`` causal signals, return pure-PRICE ``(mu_price_bps, side, p_meta)``."""
         Z = self.scaler.transform(sig_row)
         raw_ret = Z @ self.ridge_coef + self.ridge_intercept
         mu_bps = raw_ret * self.haircut * 1e4
@@ -205,46 +260,126 @@ class HLV2AlphaModel:
         return mu_bps, side, p_meta
 
 
-def _fit_orthogonal_ridge(X_tr: np.ndarray, y_tr: np.ndarray, alpha: float = 10.0) -> tuple[RobustZScaler, np.ndarray, float]:
-    """Fit fold-locked Ledoit-Wolf whitened Ridge regressor predicting strictly price-only forward returns."""
+def _fit_orthogonal_ridge(X_tr: np.ndarray, y_tr: np.ndarray, ridge_lambda: float = 1.0) -> tuple[RobustZScaler, np.ndarray, float]:
+    """Fit fold-locked Ledoit-Wolf whitened Ridge with sample-size-invariant ``alpha = ridge_lambda * N``.
+
+    Predicting cross-sectionally demeaned returns with ``fit_intercept=False`` eliminates directional drift bias.
+    """
     sc = RobustZScaler(clip=4.0)
     Z = sc.fit_transform(X_tr)
+    alpha = max(1.0, float(ridge_lambda) * float(len(y_tr)))
     try:
         lw = LedoitWolf().fit(Z)
         cov = lw.covariance_
         eigvals, eigvecs = np.linalg.eigh(cov)
         inv_sqrt = eigvecs @ np.diag(1.0 / np.sqrt(np.maximum(eigvals, 1e-4))) @ eigvecs.T
         Z_w = Z @ inv_sqrt
-        reg = Ridge(alpha=alpha, fit_intercept=True).fit(Z_w, y_tr)
+        reg = Ridge(alpha=alpha, fit_intercept=False).fit(Z_w, y_tr)
         coef = inv_sqrt @ reg.coef_
-        return sc, coef, float(reg.intercept_)
+        return sc, coef, 0.0
     except Exception:
-        reg = Ridge(alpha=alpha, fit_intercept=True).fit(Z, y_tr)
-        return sc, reg.coef_, float(reg.intercept_)
+        reg = Ridge(alpha=alpha, fit_intercept=False).fit(Z, y_tr)
+        return sc, reg.coef_, 0.0
 
 
-def _build_target_weights(sig_panels: dict[str, pd.DataFrame], coef: np.ndarray, intercept: float,
-                          scaler: RobustZScaler, *, haircut: float = PRIOR_HAIRCUT,
-                          gross_cap: float = 1.0, entry_z_bps: float = 8.0) -> pd.DataFrame:
-    """Convert combined signals into dollar-neutral target weight matrix (clipped to ``gross_cap``)."""
-    base = sig_panels[SIGNAL_NAMES[0]]
-    idx, cols = base.index, base.columns
-    n_t, n_a = base.shape
+def _build_target_weights(
+    stacked: np.ndarray,
+    idx: pd.DatetimeIndex,
+    cols: pd.Index,
+    fund_arr: np.ndarray,
+    coef: np.ndarray,
+    intercept: float,
+    scaler: RobustZScaler,
+    *,
+    horizon_hours: float = 4.0,
+    haircut: float = PRIOR_HAIRCUT,
+    gross_cap: float = 1.0,
+    entry_bps: float = 16.0,
+    exit_ratio: float = 0.25,
+    rebal_band: float = 0.05,
+) -> pd.DataFrame:
+    """Convert pure-price forecasts + funding carry into hysteresis-banded target weights (curbs micro-churn).
+
+    Score sign check: positive ``funding_1h`` charges longs and credits shorts, so net long score is
+    ``demeaned(mu_price_bps) - funding_1h * horizon_hours * 1e4``.
+    """
+    n_t, n_a, n_k = stacked.shape
     W = np.zeros((n_t, n_a), dtype=np.float64)
-    stacked = np.stack([sig_panels[nm].to_numpy(dtype=np.float64) for nm in SIGNAL_NAMES], axis=2)  # (T, A, K)
-    flat_Z = scaler.transform(stacked.reshape(-1, len(SIGNAL_NAMES)))
-    mu_bps = (flat_Z @ coef + intercept).reshape(n_t, n_a) * haircut * 1e4
+    flat_Z = scaler.transform(stacked.reshape(-1, n_k))
+    mu_price_bps = (flat_Z @ coef + intercept).reshape(n_t, n_a) * haircut * 1e4
+    mu_price_cs = mu_price_bps - np.mean(mu_price_bps, axis=1, keepdims=True)
+    fund_carry_bps = np.nan_to_num(fund_arr, nan=0.0) * horizon_hours * 1e4
+    score_bps = mu_price_cs - fund_carry_bps
+    exit_bps = entry_bps * exit_ratio
+    prev_w = np.zeros(n_a, dtype=np.float64)
+
     for i in range(n_t):
-        row = mu_bps[i]
-        row = row - np.mean(row)  # dollar-neutral
-        active = np.abs(row) >= entry_z_bps
+        sc_row = score_bps[i]
+        keep = (prev_w != 0.0) & (np.sign(sc_row) == np.sign(prev_w)) & (np.abs(sc_row) >= exit_bps)
+        enter = np.abs(sc_row) >= entry_bps
+        active = keep | enter
         if not np.any(active):
+            prev_w = np.zeros(n_a, dtype=np.float64)
             continue
-        raw = np.where(active, row, 0.0)
+        raw = np.where(active, sc_row, 0.0)
         l1 = float(np.sum(np.abs(raw)))
-        if l1 > 1e-9:
-            W[i] = np.clip((raw / l1) * gross_cap, -0.25, 0.25)
+        cand = np.clip((raw / l1) * gross_cap, -0.25, 0.25) if l1 > 1e-9 else np.zeros(n_a, dtype=np.float64)
+        # Rebalance band: hold prior weight when sign matches and delta is below band to avoid fee burn
+        same_sign = (prev_w != 0.0) & (np.sign(cand) == np.sign(prev_w))
+        hold_mask = same_sign & (np.abs(cand - prev_w) < rebal_band)
+        new_w = np.where(hold_mask, prev_w, cand)
+        W[i] = new_w
+        prev_w = new_w
     return pd.DataFrame(W, index=idx, columns=cols)
+
+
+def _contiguous_segments(indices: np.ndarray) -> list[np.ndarray]:
+    if len(indices) == 0:
+        return []
+    sorted_idx = np.sort(indices)
+    breaks = np.where(np.diff(sorted_idx) > 1)[0] + 1
+    return [seg for seg in np.split(sorted_idx, breaks) if len(seg) >= 4]
+
+
+def _score_segments_sharpe(
+    close: pd.DataFrame,
+    vol: pd.DataFrame,
+    fund: pd.DataFrame,
+    stacked: np.ndarray,
+    fund_arr: np.ndarray,
+    indices: np.ndarray,
+    sc: RobustZScaler,
+    coef: np.ndarray,
+    b0: float,
+    *,
+    horizon_hours: float,
+    entry_bps: float,
+    maker_fee: float,
+    taker_fee: float,
+) -> float:
+    """Compute exact risk-adjusted net Sharpe across contiguous CPCV segments using ``replay_portfolio``."""
+    segs = _contiguous_segments(indices)
+    if not segs:
+        return -10.0
+    d_rets: list[float] = []
+    for seg in segs:
+        w_seg = _build_target_weights(
+            stacked[seg], close.index[seg], close.columns, fund_arr[seg], coef, b0, sc,
+            horizon_hours=horizon_hours, haircut=PRIOR_HAIRCUT, gross_cap=1.0, entry_bps=entry_bps,
+        )
+        rep = replay_portfolio(
+            close.iloc[seg], vol.iloc[seg], fund.iloc[seg], w_seg,
+            capital_usd=config.HL_CAPITAL_USD, maker_fee=maker_fee, taker_fee=taker_fee,
+            latency_bars=1, friction_mult=1.0,
+        )
+        d_rets.extend(rep.daily_returns)
+    if len(d_rets) < 3:
+        return 0.0
+    r_arr = np.asarray(d_rets, dtype=np.float64)
+    sd = float(r_arr.std(ddof=1))
+    if sd <= 1e-12:
+        return 0.0
+    return float((r_arr.mean() / sd) * math.sqrt(365.0))
 
 
 def train_and_validate(
@@ -252,7 +387,7 @@ def train_and_validate(
     days: int = 180,
     assets: list[str] | None = None,
     resample_rule: str = "15min",
-    horizon_bars: int = 16,
+    horizon_bars: int | None = None,
     maker_fee: float = 0.00015,
     taker_fee: float = 0.00045,
     save_artifact: bool = True,
@@ -263,80 +398,98 @@ def train_and_validate(
     df = load_history_panel(days=days, assets=assets, resample_rule=resample_rule) if panel is None else panel
     mats = prepare_matrices(df)
     close, vol, fund = mats["close"], mats["vol"], mats["funding"]
+    bar_minutes = bar_minutes_from_rule(resample_rule)
+    if horizon_bars is None:
+        horizon_bars = default_horizon_bars(resample_rule)
+    horizon_hours = float(horizon_bars * bar_minutes) / 60.0
     if len(close) < 200 or close.shape[1] < 3:
         raise RuntimeError(f"insufficient panel ({len(close)} bars, {close.shape[1]} assets) for cross-sectional CPCV")
 
-    # Small principled hyperparameter grid (every config logged in trial matrix for N_eff & PBO!)
+    # Scale rolling windows cleanly to available bar depth so 4h bars never starve on window warm-up
+    pca_windows = (32, 64) if len(close) < 1500 else (64, 128)
+    # Taker round-trip (~9 bps fee + ~2 bps half-spread + impact) is ~12-14 bps; never test below-cost hurdles!
     grid = [
-        {"pca_window": pw, "rev_window": rw, "ridge_alpha": ra, "entry_bps": eb}
-        for pw in (64, 96)
-        for rw in (4, 8, 12)
-        for ra in (10.0, 50.0)
-        for eb in (6.0, 12.0)
+        {
+            "pca_window": pw,
+            "rev_window": rw,
+            "ridge_lambda": rl,
+            "entry_bps": eb,
+            "resample_rule": resample_rule,
+            "horizon_bars": horizon_bars,
+        }
+        for pw in pca_windows
+        for rw in (4, 12)
+        for rl in (0.25, 1.5)
+        for eb in (16.0, 28.0, 45.0)
     ]
 
+    bar_s = float(bar_minutes * 60)
     ts_s = np.array([t.timestamp() for t in close.index], dtype=np.float64)
-    label_end_s = ts_s + (horizon_bars + 2) * (ts_s[1] - ts_s[0] if len(ts_s) > 1 else 900.0)
-    embargo_s = max(3600.0, horizon_bars * (ts_s[1] - ts_s[0] if len(ts_s) > 1 else 900.0))
+    label_end_s = ts_s + (horizon_bars + 2) * bar_s
+    embargo_s = max(3600.0, horizon_bars * bar_s)
     splits = purged_cpcv_splits(ts_s, label_end_s, n_groups=6, n_test_groups=2, embargo_s=embargo_s)
     if not splits:
         raise RuntimeError("failed to form purged CPCV splits")
 
-    # Forward pure-price returns (next bar open/close proxy -> strictly price-only, funding applied inside replay!)
-    fwd_ret = (close.shift(-horizon_bars - 1) / close.shift(-1) - 1.0).to_numpy(dtype=np.float64)
-    fwd_ret = np.where(np.isfinite(fwd_ret), np.clip(fwd_ret, -0.5, 0.5), np.nan)
+    # Forward pure-price returns, cross-sectionally demeaned so market drift cannot bias dollar-neutral weights
+    raw_fwd = (close.shift(-horizon_bars - 1) / close.shift(-1) - 1.0).to_numpy(dtype=np.float64)
+    raw_fwd = np.where(np.isfinite(raw_fwd), np.clip(raw_fwd, -0.5, 0.5), np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        row_mu = np.nanmean(raw_fwd, axis=1, keepdims=True)
+    fwd_ret_cs = raw_fwd - np.where(np.isfinite(row_mu), row_mu, 0.0)
+    fund_arr = fund.to_numpy(dtype=np.float64)
 
-    # Precompute signal panels by (pca_window, rev_window)
-    sig_cache: dict[tuple[int, int], dict[str, pd.DataFrame]] = {}
+    sig_cache: dict[tuple[int, int], tuple[dict[str, pd.DataFrame], np.ndarray]] = {}
     for p in grid:
         key = (p["pca_window"], p["rev_window"])
         if key not in sig_cache:
-            sig_cache[key] = compute_signal_panels(mats, pca_window=p["pca_window"], rev_window=p["rev_window"])
+            sp = compute_signal_panels(mats, pca_window=p["pca_window"], rev_window=p["rev_window"], bar_minutes=bar_minutes)
+            arr = np.stack([sp[nm].to_numpy(dtype=np.float64) for nm in SIGNAL_NAMES], axis=2)
+            sig_cache[key] = (sp, arr)
 
     is_scores = np.zeros((len(splits), len(grid)), dtype=np.float64)
     oos_scores = np.zeros((len(splits), len(grid)), dtype=np.float64)
     trial_daily_rets: list[list[float]] = []
     trial_replays: list = []
 
+    half = max(120, len(close) // 2)
+    cut = min(len(close) - 1, half + horizon_bars + 2)
     for j, p in enumerate(grid):
-        sp = sig_cache[(p["pca_window"], p["rev_window"])]
-        stacked = np.stack([sp[nm].to_numpy(dtype=np.float64) for nm in SIGNAL_NAMES], axis=2)
+        _sp, stacked = sig_cache[(p["pca_window"], p["rev_window"])]
         for s_idx, (tr_t, va_t) in enumerate(splits):
             X_tr = stacked[tr_t].reshape(-1, len(SIGNAL_NAMES))
-            y_tr = fwd_ret[tr_t].reshape(-1)
+            y_tr = fwd_ret_cs[tr_t].reshape(-1)
             ok = np.isfinite(y_tr) & np.all(np.isfinite(X_tr), axis=1)
             if ok.sum() < 50:
                 continue
-            sc, coef, b0 = _fit_orthogonal_ridge(X_tr[ok], y_tr[ok], alpha=p["ridge_alpha"])
-            # Score IS and OOS with simple mean net bps proxy (exact replay runs for final + full daily series)
-            Z_is = sc.transform(X_tr[ok])
-            p_is = Z_is @ coef + b0
-            is_scores[s_idx, j] = float(np.mean(np.sign(p_is) * y_tr[ok]) - 2.0 * taker_fee) * 1e4
-            X_va = stacked[va_t].reshape(-1, len(SIGNAL_NAMES))
-            y_va = fwd_ret[va_t].reshape(-1)
-            ok_v = np.isfinite(y_va) & np.all(np.isfinite(X_va), axis=1)
-            if ok_v.sum() >= 10:
-                p_va = sc.transform(X_va[ok_v]) @ coef + b0
-                oos_scores[s_idx, j] = float(np.mean(np.sign(p_va) * y_va[ok_v]) - 2.0 * taker_fee) * 1e4
+            sc, coef, b0 = _fit_orthogonal_ridge(X_tr[ok], y_tr[ok], ridge_lambda=p["ridge_lambda"])
+            is_scores[s_idx, j] = _score_segments_sharpe(
+                close, vol, fund, stacked, fund_arr, tr_t, sc, coef, b0,
+                horizon_hours=horizon_hours, entry_bps=p["entry_bps"], maker_fee=maker_fee, taker_fee=taker_fee,
+            )
+            oos_scores[s_idx, j] = _score_segments_sharpe(
+                close, vol, fund, stacked, fund_arr, va_t, sc, coef, b0,
+                horizon_hours=horizon_hours, entry_bps=p["entry_bps"], maker_fee=maker_fee, taker_fee=taker_fee,
+            )
 
-        # Full chronological walk-forward replay for trial registry & N_eff
-        half = max(120, len(close) // 2)
+        # Chronological purged walk-forward replay for trial registry, N_eff & 2x-friction check
         X_f = stacked[:half].reshape(-1, len(SIGNAL_NAMES))
-        y_f = fwd_ret[:half].reshape(-1)
+        y_f = fwd_ret_cs[:half].reshape(-1)
         ok_f = np.isfinite(y_f) & np.all(np.isfinite(X_f), axis=1)
-        sc_f, coef_f, b0_f = _fit_orthogonal_ridge(X_f[ok_f], y_f[ok_f], alpha=p["ridge_alpha"])
-        w_df = _build_target_weights(sp, coef_f, b0_f, sc_f, haircut=PRIOR_HAIRCUT, gross_cap=1.0, entry_z_bps=p["entry_bps"])
-        # Score strictly on OOS second half (purged by horizon_bars + 2)
-        cut = min(len(close) - 1, half + horizon_bars + 2)
+        sc_f, coef_f, b0_f = _fit_orthogonal_ridge(X_f[ok_f], y_f[ok_f], ridge_lambda=p["ridge_lambda"])
+        w_oos = _build_target_weights(
+            stacked[cut:], close.index[cut:], close.columns, fund_arr[cut:], coef_f, b0_f, sc_f,
+            horizon_hours=horizon_hours, haircut=PRIOR_HAIRCUT, gross_cap=1.0, entry_bps=p["entry_bps"],
+        )
         rep = replay_portfolio(
-            close.iloc[cut:], vol.iloc[cut:], fund.iloc[cut:], w_df.iloc[cut:],
+            close.iloc[cut:], vol.iloc[cut:], fund.iloc[cut:], w_oos,
             capital_usd=config.HL_CAPITAL_USD, maker_fee=maker_fee, taker_fee=taker_fee,
             latency_bars=1, friction_mult=1.0,
         )
-        trial_replays.append((rep, sc_f, coef_f, b0_f, w_df.iloc[cut:]))
+        trial_replays.append((rep, sc_f, coef_f, b0_f, w_oos))
         trial_daily_rets.append(rep.daily_returns)
 
-    # Align daily return matrix across trials for N_eff, SPA, RW, MCS
     min_d = min((len(r) for r in trial_daily_rets), default=0)
     R_mat = np.column_stack([np.asarray(r[-min_d:], dtype=np.float64) for r in trial_daily_rets]) if min_d >= 5 else np.zeros((0, len(grid)))
     neff = effective_trial_count(R_mat) if R_mat.size else float(len(grid))
@@ -345,17 +498,24 @@ def train_and_validate(
     rw_pass = romano_wolf_stepdown(R_mat) if R_mat.size else []
     mcs = model_confidence_set(R_mat) if R_mat.size else []
 
-    # Pick winner strictly inside the Model Confidence Set / highest median OOS CPCV score
-    best_j = int(np.argmax(np.median(oos_scores, axis=0)))
+    # Rank strictly by median OOS CPCV net Sharpe, tie-breaking toward higher entry hurdle (lower turnover)
+    med_oos = np.median(oos_scores, axis=0)
+    best_j = max(range(len(grid)), key=lambda idx_j: (round(float(med_oos[idx_j]), 6), float(grid[idx_j]["entry_bps"])))
     best_p = grid[best_j]
-    best_rep, best_sc, best_coef, best_b0, best_w_oos = trial_replays[best_j]
+    best_rep, _best_sc, _best_coef, _best_b0, best_w_oos = trial_replays[best_j]
     cut_oos = best_w_oos.index[0]
 
-    # Double-friction (2x slippage/impact/fees) + 2-bar latency lag stress replay
+    # Double-friction (2x taker fees/spread/impact) + 2-bar latency stress replay
     rep_2x = replay_portfolio(
         close.loc[cut_oos:], vol.loc[cut_oos:], fund.loc[cut_oos:], best_w_oos,
         capital_usd=config.HL_CAPITAL_USD, maker_fee=maker_fee, taker_fee=taker_fee,
         latency_bars=2, friction_mult=2.0,
+    )
+    # Informational maker-adjusted replay (includes explicit adverse selection; NEVER replaces taker promotion gate!)
+    rep_maker = replay_portfolio(
+        close.loc[cut_oos:], vol.loc[cut_oos:], fund.loc[cut_oos:], best_w_oos,
+        capital_usd=config.HL_CAPITAL_USD, maker_fee=maker_fee, taker_fee=taker_fee,
+        adv_sel_bps=1.5, latency_bars=1, friction_mult=1.0, use_maker=True,
     )
     cap_curve = capacity_curve(
         close.loc[cut_oos:], vol.loc[cut_oos:], fund.loc[cut_oos:], best_w_oos,
@@ -365,7 +525,6 @@ def train_and_validate(
     nw_t, nw_p = newey_west_tstat(np.asarray(best_rep.daily_returns, dtype=np.float64))
     boot_mu, boot_lo, boot_hi = stationary_bootstrap_ci(np.asarray(best_rep.daily_returns, dtype=np.float64))
 
-    # Strict Go/No-Go gate (never relaxed to force promotion!)
     fails = []
     if best_rep.n_days < MIN_DAYS_PROMOTE:
         fails.append(f"n_days {best_rep.n_days} < {MIN_DAYS_PROMOTE}")
@@ -390,12 +549,11 @@ def train_and_validate(
     reason = "passed all Hyperliquid v2 CPCV/PBO/DSR/SPA/bootstrap/2x-friction gates" if deployable else "; ".join(fails)
 
     # Fit final model + triple-barrier meta-labeler on full panel for shadow/live inference
-    sp_best = sig_cache[(best_p["pca_window"], best_p["rev_window"])]
-    stacked_b = np.stack([sp_best[nm].to_numpy(dtype=np.float64) for nm in SIGNAL_NAMES], axis=2)
+    _sp_best, stacked_b = sig_cache[(best_p["pca_window"], best_p["rev_window"])]
     X_all = stacked_b.reshape(-1, len(SIGNAL_NAMES))
-    y_all = fwd_ret.reshape(-1)
+    y_all = fwd_ret_cs.reshape(-1)
     ok_all = np.isfinite(y_all) & np.all(np.isfinite(X_all), axis=1)
-    final_sc, final_coef, final_b0 = _fit_orthogonal_ridge(X_all[ok_all], y_all[ok_all], alpha=best_p["ridge_alpha"])
+    final_sc, final_coef, final_b0 = _fit_orthogonal_ridge(X_all[ok_all], y_all[ok_all], ridge_lambda=best_p["ridge_lambda"])
     pred_all = (final_sc.transform(X_all) @ final_coef + final_b0).reshape(len(close), close.shape[1])
     side_all = np.sign(pred_all)
     hit_tp, _rr, _ei = triple_barrier_labels(close, side_all, horizon_bars=horizon_bars)
@@ -409,10 +567,16 @@ def train_and_validate(
         probs = meta_model.predict_proba(ctx_m)[:, 1]
         p_min = float(np.clip(np.quantile(probs, 0.45), 0.50, 0.65))
 
+    gross_price_pnl = best_rep.net_pnl_usd + best_rep.fee_usd + best_rep.impact_usd - best_rep.funding_usd
     metrics = {
         "assets": list(close.columns),
         "n_bars": len(close),
+        "resample_rule": resample_rule,
+        "bar_minutes": bar_minutes,
+        "horizon_bars": horizon_bars,
+        "horizon_hours": round(horizon_hours, 2),
         "best_params": best_p,
+        "signal_coefs": {nm: round(float(final_coef[k]) * 1e4, 4) for k, nm in enumerate(SIGNAL_NAMES)},
         "neff": round(neff, 2),
         "n_trials": len(grid),
         "pbo": round(pbo_res["pbo"], 4),
@@ -424,8 +588,13 @@ def train_and_validate(
         "max_dd_pct": round(best_rep.max_dd_pct, 2),
         "cvar_99_pct": round(best_rep.cvar_99_pct, 2),
         "net_pnl_usd": round(best_rep.net_pnl_usd, 2),
+        "gross_price_pnl_usd": round(gross_price_pnl, 2),
+        "mean_bps": round(best_rep.mean_bps, 2),
         "double_fric_pnl_usd": round(rep_2x.net_pnl_usd, 2),
         "double_fric_bps": round(rep_2x.mean_bps, 2),
+        "maker_net_pnl_usd": round(rep_maker.net_pnl_usd, 2),
+        "maker_sharpe": round(rep_maker.sharpe, 3),
+        "maker_mean_bps": round(rep_maker.mean_bps, 2),
         "fee_usd": round(best_rep.fee_usd, 2),
         "funding_usd": round(best_rep.funding_usd, 2),
         "impact_usd": round(best_rep.impact_usd, 2),
@@ -454,7 +623,7 @@ def train_and_validate(
                 sr_j = psr_dsr(np.asarray(r_j.daily_returns, dtype=np.float64), n_eff=neff)
                 _, lo_j, _ = stationary_bootstrap_ci(np.asarray(r_j.daily_returns, dtype=np.float64), n_boot=200)
                 record_trial(
-                    conn, family="hl_v2_combo", params=p, res=r_j,
+                    conn, family=f"hl_v2_{resample_rule}", params=p, res=r_j,
                     psr=sr_j["psr"], dsr=sr_j["dsr"], pbo=pbo_res["pbo"], spa_p=spa_p,
                     boot_ci_lo=lo_j, double_fric_bps=rep_2x.mean_bps if j == best_j else 0.0,
                     neff=neff, promoted=(j == best_j and deployable),
@@ -472,14 +641,14 @@ def train_and_validate(
     path = None
     if save_artifact:
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        path = MODEL_DIR / f"hl_v2_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.joblib"
+        path = MODEL_DIR / f"hl_v2_{resample_rule}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.joblib"
         joblib.dump(model, path)
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         with transaction() as conn:
             row = conn.execute(
                 """INSERT INTO hl_models (family, artifact_path, sha256, data_version, gate_fingerprint, deployable, reason, metrics)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                ("hl_v2_combo", str(path), sha, DATA_VERSION, GATE_FINGERPRINT, deployable, reason, json.dumps(metrics)),
+                (f"hl_v2_{resample_rule}", str(path), sha, DATA_VERSION, GATE_FINGERPRINT, deployable, reason, json.dumps(metrics)),
             ).fetchone()
             model_id = int(row["id"])
     return {"model_id": model_id, "path": str(path) if path else None, "deployable": deployable, "reason": reason, "metrics": metrics}
