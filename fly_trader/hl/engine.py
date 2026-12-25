@@ -473,14 +473,14 @@ class HyperliquidV2Engine:
                 }
 
     def _evaluate_ensemble_step(self, now: datetime, mids: dict[str, float], daily_loss_pct: float) -> None:
-        """Rebalance ``e5050_tranche_15x`` on completed 4h bar boundaries with 4.5% deadband & Stages 3-5 gates."""
+        """Rebalance ``adapt_full3s_2x`` on completed 4h bar boundaries with 6% deadband & Stages 3-5 gates."""
         assert isinstance(self.model, HLV3EnsembleModel) and self.state is not None and self.ws is not None
         key_4h = int(now.timestamp()) // 14_400
         if self._last_4h_key == key_4h:
             return
         self._last_4h_key = key_4h
         with transaction() as conn:
-            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=180)
+            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=210)
         if panel.empty:
             return
         eq = max(self._equity(mids), 1.0)
@@ -775,6 +775,11 @@ class HyperliquidV2Engine:
             "quota_util": round(self.quota.utilization(), 3),
             "schedule_cancel": bool(self.state.schedule_cancel_supported) if self.state else False,
             "schedule_cancel_reason": self.state.schedule_cancel_reason if self.state else "",
+            "adaptive_alloc": (
+                dict(self.model.last_alloc_snapshot)
+                if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None)
+                else None
+            ),
             "updated_at": now.isoformat(),
         }
         with transaction() as conn:

@@ -668,18 +668,19 @@ def test_replay_4h_funding_turnover_bps_and_maker_adverse_selection():
     assert np.linalg.norm(c_hi) < 0.35 * np.linalg.norm(c_lo)
 
 
-# ---------------------------------------------------------------- hl-v2-6 e5050_tranche_15x tests
+# ---------------------------------------------------------------- hl-v2-7 adapt_full3s_2x tests
 def test_ensemble_expanding_panel_deadband_and_fail_closed():
     from fly_trader.hl.ensemble import (
         ALPHA_NAMES,
-        BSC_TARGET_VOL,
         CTX_NAMES,
         DEADBAND,
         ENSEMBLE_FAMILY,
         GROSS_MULT,
+        HLV3EnsembleModel,
         MAX_ASSET_W,
         _epoch_bar_idx,
         apply_deadband,
+        apply_ood_fear_damp,
         build_expanding_matrices,
         train_and_validate_ensemble,
     )
@@ -688,28 +689,34 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     # Schema DDL includes idempotent buy_vol_usd / sell_vol_usd columns for live CVD/VPIN parity
     ddl_txt = "\n".join(HL_DDL)
     assert "buy_vol_usd" in ddl_txt and "sell_vol_usd" in ddl_txt
-    assert ENSEMBLE_FAMILY == "e5050_tranche_15x"
-    assert BSC_TARGET_VOL is None and GROSS_MULT == pytest.approx(1.5)
-    assert DEADBAND == pytest.approx(0.045) and MAX_ASSET_W == pytest.approx(0.75)
+    assert ENSEMBLE_FAMILY == "adapt_full3s_2x"
+    assert GROSS_MULT == pytest.approx(2.0) and DEADBAND == pytest.approx(0.06) and MAX_ASSET_W == pytest.approx(1.0)
     assert len(ALPHA_NAMES) == 10 and len(CTX_NAMES) == 12
 
     # Epoch-based 4h bar index MUST be invariant to slicing (prevents live-window phase drift!)
     ts_full = pd.date_range("2025-01-01", periods=100, freq="4h", tz="UTC")
     assert np.array_equal(_epoch_bar_idx(ts_full)[25:], _epoch_bar_idx(ts_full[25:]))
 
-    # Deadband holds weights within ±4.5% same-sign and always executes sign flips / zero exits
-    w_in = np.array([[0.20, -0.15, 0.20], [0.23, -0.12, -0.10], [0.0, 0.15, -0.14]])
+    # OOD & corr-stress smooth damp throttles M2_rw cleanly and respects lower floors (no binary cliff!)
+    a_norm, cm2_n, cg_n = apply_ood_fear_damp(np.array([0.4, 0.3, 0.3]), ood_q=0.50, corr_q=0.50, disp_q=0.50)
+    assert cm2_n == pytest.approx(1.0) and cg_n == pytest.approx(1.0) and np.allclose(a_norm, [0.4, 0.3, 0.3])
+    a_fear, cm2_f, cg_f = apply_ood_fear_damp(np.array([0.4, 0.3, 0.3]), ood_q=1.0, corr_q=1.0, disp_q=0.0)
+    assert cm2_f == pytest.approx(0.30) and cg_f == pytest.approx(0.50)
+    assert a_fear[0] == pytest.approx(0.4 * 0.30 * 0.50) and a_fear[1] == pytest.approx(0.3 * 0.50)
+
+    # Deadband holds weights within ±6% same-sign and always executes sign flips / zero exits
+    w_in = np.array([[0.40, -0.30, 0.20], [0.44, -0.25, -0.10], [0.0, 0.15, -0.15]])
     w_db = apply_deadband(w_in, band=DEADBAND)
-    assert w_db[1, 0] == pytest.approx(0.20)   # held (+0.03 < 0.045)
-    assert w_db[1, 1] == pytest.approx(-0.15)  # held (+0.03 < 0.045)
+    assert w_db[1, 0] == pytest.approx(0.40)   # held (+0.04 < 0.06)
+    assert w_db[1, 1] == pytest.approx(-0.30)  # held (+0.05 < 0.06)
     assert w_db[1, 2] == pytest.approx(-0.10)  # sign flip ALWAYS executed
     assert w_db[2, 0] == pytest.approx(0.0)    # exit to zero ALWAYS executed
     assert w_db[2, 1] == pytest.approx(0.15)   # sign flip ALWAYS executed
-    assert w_db[2, 2] == pytest.approx(-0.10)  # held at -0.10 (|-0.14 - -0.10| = 0.04 < 0.045)
+    assert w_db[2, 2] == pytest.approx(-0.10)  # held at -0.10 (|-0.15 - -0.10| = 0.05 < 0.06)
 
     # Synthetic 4h expanding panel: LATE coin joins halfway through and MUST be preserved (never dropped!)
     rng = np.random.default_rng(7)
-    ts = pd.date_range("2025-01-01", periods=480, freq="4h", tz="UTC")
+    ts = pd.date_range("2025-01-01", periods=600, freq="4h", tz="UTC")
     parts = []
     for idx_a, a in enumerate(("BTC", "ETH", "SOL", "XRP", "DOGE", "AAVE", "NEAR", "LATE")):
         t_use = ts[200:] if a == "LATE" else ts
@@ -727,12 +734,21 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     assert "LATE" in mats["close"].columns
     assert bool(hw["LATE"].iloc[0]) is False and bool(hw["LATE"].iloc[-1]) is True
 
-    # End-to-end phase-invariant validation runs cleanly on synthetic random walk and MUST fail-closed!
+    # End-to-end adaptive rolling walk-forward runs cleanly on synthetic random walk and MUST fail-closed!
     res = train_and_validate_ensemble(panel=panel, holdout_days=15, save_artifact=False, persist_trials=False)
     assert res["deployable"] is False
     mt = res["metrics"]
-    assert mt["family"] == ENSEMBLE_FAMILY and mt["deadband"] == pytest.approx(0.045)
-    assert mt["gross_mult"] == pytest.approx(1.5) and mt["bsc_target_vol"] is None
+    assert mt["family"] == ENSEMBLE_FAMILY and mt["gross_mult"] == pytest.approx(2.0) and mt["deadband"] == pytest.approx(0.06)
     assert set(mt["signal_coefs"].keys()) == set(ALPHA_NAMES)
-    assert "components_blind_pnl_usd" in mt
-    assert "blind_holdout" in mt and "pbo" in mt and "dsr" in mt and "spa_p" in mt
+    assert "monthly_blind" in mt and "blind_holdout" in mt and "pbo" in mt and "dsr" in mt and "spa_p" in mt
+
+    # Pure/idempotent live inference check (using live_m2_state via direct fit_m2_recency)
+    from fly_trader.hl.ensemble import build_feature_bundle, fit_m2_recency
+    fb = build_feature_bundle(mats, hw, 0.4)
+    raw_fwd = np.clip((mats["close"].shift(-20) / mats["close"].shift(-1) - 1.0).to_numpy(float), -0.4, 0.4)
+    y_cs = raw_fwd - np.nanmean(raw_fwd, axis=1, keepdims=True)
+    ms = fit_m2_recency(fb, y_cs, raw_fwd, len(mats["close"]))
+    m = HLV3EnsembleModel(assets=list(mats["close"].columns), d_star=0.4, m2_state=ms)
+    w1, _ = m.predict_target_weights(panel)
+    w2, _ = m.predict_target_weights(panel)
+    assert w1 == w2 and set(m.last_alloc_snapshot.keys()) >= {"M2_rw", "M4", "M3", "CASH", "ood_q", "corr_q", "disp_q"}
