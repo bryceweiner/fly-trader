@@ -15,7 +15,7 @@ from ...train.fly_governance import DRIFT_MAX
 from ...train.selector import SELECTOR_VERSIONS, chain_ok, is_current, is_deployable, universe_version
 from .. import runtime
 from ..hub import ActionError, action, topic
-from ..state import backtest_line, jv, latest_snapshot, loaded_model, market_param, parse_note, pct, runs_elsewhere, setting, until
+from ..state import backtest_line, external_workers, jv, latest_snapshot, loaded_model, market_param, parse_note, pct, runs_elsewhere, setting, until
 
 FLY_COMMANDS = ("pause", "resume", "rollback")
 
@@ -162,10 +162,17 @@ def loaded(params: dict) -> dict:
 
 
 # ---------------------------------------------------------------- Automatic retraining
+def _train_alive() -> tuple[bool, bool]:
+    """(alive_anywhere, external_systemd_or_cli)."""
+    in_sup = runtime.sup().alive("train")
+    ext = "train" in external_workers()
+    return (in_sup or ext), (ext and not in_sup)
+
+
 @topic("model.retraining", every=3)
 def retraining(params: dict) -> dict:
     mk = market_param(params)
-    alive = runtime.sup().alive("train"); ps = _pipeline(); tr, _ = setting("training_status"); ho, _ = setting(mk.handover_key)
+    alive, _external = _train_alive(); ps = _pipeline(); tr, _ = setting("training_status"); ho, _ = setting(mk.handover_key)
     stage = ps.get("stage"); running = _training(alive, ps); sel = latest_snapshot("selector", chain=mk.chain); nxt = ps.get("next_run_at")
     progress = None
     if running and tr.get("step") is not None and tr.get("total"):
@@ -183,10 +190,11 @@ def retraining(params: dict) -> dict:
 
 
 def _start_trainer() -> bool:
-    """Start the train worker unless it runs; True when this call started it. A refusal (another process hosts it) is shown as is."""
-    s = runtime.sup()
-    if s.alive("train"):
+    """Start the train worker unless it runs (in-console or external fly-trader-train.service); True when this call started it."""
+    alive, _external = _train_alive()
+    if alive:
         return False
+    s = runtime.sup()
     try:
         s.start("train", started_by="console")
     except runtime.ObserverMode:
@@ -199,17 +207,23 @@ def _start_trainer() -> bool:
 @action("model.retrain")
 def retrain(body: dict) -> dict:
     """Retrain now: the whole pipeline runs at once (the 7-day schedule restarts from this run); starts the Trainer when it is off."""
-    if _training(runtime.sup().alive("train"), _pipeline()):
+    alive, external = _train_alive()
+    if _training(alive, _pipeline()):
         raise ActionError("A training run is already in progress.")
     pipeline.request_run()
     started = _start_trainer()
+    if external:
+        return {"message": "Retraining requested: fly-trader-train.service picks it up shortly."}
     return {"message": "Retraining requested" + (": the Trainer was off and has been started." if started else ": the Trainer runs it now.")}
 
 
 @action("model.train_stop")
 def train_stop(body: dict) -> dict:
-    if not _training(runtime.sup().alive("train"), _pipeline()):
+    alive, external = _train_alive()
+    if not _training(alive, _pipeline()):
         raise ActionError("No training run is in progress.")
+    if external:
+        raise ActionError("Trainer runs in its own systemd service (fly-trader-train.service); stop it with systemctl stop fly-trader-train.service.")
     runtime.sup().request_stop("train")
     return {"message": "Stopping the current run; the schedule resumes when the Trainer is started again."}
 

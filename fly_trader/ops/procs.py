@@ -20,7 +20,7 @@ from ..db.connection import connect, transaction
 WORKERS: dict[str, list[str]] = {
     "discover": ["discover"],
     "runner": ["run"],
-    "train": ["train-selector"],
+    "train": ["train-worker"],
     "replay": ["replay-pull"],
     "pumpstream": ["pumpstream"],
     "rh_stream": ["rh-backfill"],
@@ -37,7 +37,8 @@ def _is_ours(pid: int, name: str) -> bool:
     try:
         p = psutil.Process(pid)
         cl = " ".join(p.cmdline())
-        return "fly_trader" in cl and WORKERS[name][0] in cl and p.status() != psutil.STATUS_ZOMBIE
+        needles = ("train-worker", "train-selector") if name == "train" else (WORKERS[name][0],)
+        return ("fly_trader" in cl or "fly-trader" in cl) and any(n in cl for n in needles) and p.status() != psutil.STATUS_ZOMBIE
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return False
 

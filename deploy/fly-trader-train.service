@@ -1,0 +1,29 @@
+[Unit]
+Description=fly-trader training pipeline (isolated cgroup)
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=fly
+Group=fly
+WorkingDirectory=/opt/fly-trader
+Environment=PYTHONUNBUFFERED=1
+Environment=DEVICE_MEMORY_GB=8
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+ExecStart=/opt/fly-trader/.venv/bin/fly-trader train-worker
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=30
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=300%
+MemoryHigh=56G
+MemoryMax=68G
+MemorySwapMax=4G
+StandardOutput=append:/opt/fly-trader/logs/train-systemd.log
+StandardError=append:/opt/fly-trader/logs/train-systemd.log
+
+[Install]
+WantedBy=multi-user.target

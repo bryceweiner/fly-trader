@@ -437,3 +437,40 @@ def test_minute_engine_and_pipeline_survive_transient_db_timeout(monkeypatch):
     assert pcalls["n"] == 2
 
 
+def test_training_cgroup_guard_and_systemd_external_isolation(monkeypatch):
+    from fly_trader.ops import procs
+    from fly_trader.train import pipeline
+    from fly_trader.ui.api import processes as proc_api
+
+    monkeypatch.delenv("TRAIN_ALLOW_TIGHT_CGROUP", raising=False)
+    monkeypatch.setattr(pipeline, "_cgroup_memory_max_bytes", lambda: 48 * 1024 ** 3)
+    with pytest.raises(RuntimeError, match="fly-trader-train.service"):
+        pipeline.check_training_cgroup("sol selector")
+    monkeypatch.setattr(pipeline, "_cgroup_memory_max_bytes", lambda: 68 * 1024 ** 3)
+    pipeline.check_training_cgroup("sol selector")
+    monkeypatch.setattr(pipeline, "_cgroup_memory_max_bytes", lambda: None)
+    pipeline.check_training_cgroup("sol selector")
+
+    class _Sup:
+        pid = 123
+        def external(self):
+            return {"train": {"pid": 999, "started_by": "systemd"}}
+
+    monkeypatch.setattr(proc_api.runtime, "sup", lambda: _Sup())
+    with pytest.raises(proc_api.ActionError, match="fly-trader-train.service"):
+        proc_api.stop_external({"name": "train"})
+
+    class _FakeProc:
+        def __init__(self, cl): self._cl = cl
+        def cmdline(self): return self._cl
+        def status(self): return "running"
+
+    for cl in (
+        ["/opt/fly-trader/.venv/bin/python", "/opt/fly-trader/.venv/bin/fly-trader", "train-worker"],
+        ["/opt/fly-trader/.venv/bin/python", "-m", "fly_trader", "train-worker"],
+    ):
+        monkeypatch.setattr(procs.psutil, "Process", lambda _pid, _cl=cl: _FakeProc(_cl))
+        assert procs._is_ours(1234, "train") is True
+
+
+

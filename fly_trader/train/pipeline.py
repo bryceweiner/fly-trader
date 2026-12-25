@@ -29,18 +29,21 @@ import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import psycopg
 
 from .. import config
 from ..db.apilog import record_event
-from ..db.connection import transaction
+from ..db.connection import connect, transaction
 from ..logging_setup import setup
 
 log = logging.getLogger(__name__)
 INTERVAL_DAYS = config.TRAIN_INTERVAL_DAYS
 RETRY_S = 3600
 KEY = "training_pipeline"
+TRAIN_LOCK_KEY = 0x666C795F7472616E  # "fly_tran": one training pipeline worker per database
+MIN_TRAINING_CGROUP_BYTES = 60 * 1024 ** 3  # train-selector peaks ~52 GB (train/decisions.py); refuse inside tight live-service cgroups
 SUBPROCESS = True            # isolate slow-loop training in a nice'd child OS process (no GIL/memory contention with live runner)
 
 
@@ -200,8 +203,59 @@ def _external_training_pids(chain: str) -> list[int]:
     return found
 
 
+def _cgroup_memory_max_bytes() -> int | None:
+    """Finite memory.max (bytes) of this process's cgroup v2, or None if unlimited/unavailable."""
+    try:
+        cg_text = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return None
+    rel = None
+    for line in cg_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel = parts[2].strip().lstrip("/")
+            break
+    if rel is not None:
+        p = Path("/sys/fs/cgroup") / rel / "memory.max"
+        try:
+            raw = p.read_text().strip()
+            return None if raw == "max" else int(raw)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def check_training_cgroup(step: str) -> None:
+    """Refuse to run heavy selector/fly training inside a tight cgroup shared with live trading."""
+    if config.env_bool("TRAIN_ALLOW_TIGHT_CGROUP", False):
+        return
+    limit = _cgroup_memory_max_bytes()
+    if limit is not None and limit < MIN_TRAINING_CGROUP_BYTES:
+        raise RuntimeError(
+            f"refusing to run {step} inside cgroup with memory.max={limit / 1024 ** 3:.1f} GiB "
+            f"(< {MIN_TRAINING_CGROUP_BYTES / 1024 ** 3:.0f} GiB); run it in fly-trader-train.service "
+            f"(fly-trader train-worker) or disable autostart on the in-console train worker"
+        )
+
+
+def acquire_train_lock():
+    """Session advisory lock on a dedicated autocommit connection so console + systemd never double-train."""
+    conn = connect(autocommit=True)
+    try:
+        ok = conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (TRAIN_LOCK_KEY,)).fetchone()["ok"]
+    except Exception:
+        conn.close()
+        raise
+    if not ok:
+        conn.close()
+        raise RuntimeError("another training pipeline worker holds the train lock; refusing to start a second one")
+    return conn
+
+
 def _spawn_child(cmd: list[str], stop_event: threading.Event | None, *, chain: str, step: str) -> int:
     """Run one slow-loop training step in an isolated nice'd child process so live trading never contends on the GIL."""
+    if any(t in ("train-selector", "train-fly-selector") for t in cmd):
+        check_training_cgroup(f"{chain} {step}")
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = config.LOG_DIR / f"train_slow_{chain}.log"
     nice_val = int(config.TRAIN_SUBPROCESS_NICE)
@@ -356,6 +410,22 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
 
 def main(stop_event: threading.Event | None = None) -> None:
     setup("train")
+    try:
+        lock_conn = acquire_train_lock()
+    except RuntimeError as e:
+        log.error("%s", e)
+        record_event("error", "pipeline", str(e))
+        raise
+    try:
+        _main_loop(stop_event)
+    finally:
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
+
+
+def _main_loop(stop_event: threading.Event | None = None) -> None:
     record_event("info", "pipeline", "training pipeline worker started", {"interval_days": INTERVAL_DAYS, "subprocess": SUBPROCESS, "nice": config.TRAIN_SUBPROCESS_NICE})
     while not (stop_event is not None and stop_event.is_set()):
         try:

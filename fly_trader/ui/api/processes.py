@@ -191,6 +191,8 @@ def stop_external(body: dict) -> dict:
     a = sup.external().get(name)
     if not a:
         raise ActionError(f"No external {name} process is running.")
+    if a.get("started_by") == "systemd":
+        raise ActionError(f"{_title(name)} runs in its own systemd service (fly-trader-{name}.service); stop it with systemctl.")
     from ...ops import procs
     if not procs.stop(name):
         return {"message": f"The external {name} process had already exited"}

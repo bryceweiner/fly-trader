@@ -569,6 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("kalshi-pause-entries").set_defaults(fn=_cmd_kalshi_pause)
     sub.add_parser("kalshi-resume-entries").set_defaults(fn=_cmd_kalshi_resume)
     kr = sub.add_parser("kalshi-reset-circuit"); kr.add_argument("--kill", action="store_true"); kr.set_defaults(fn=_cmd_kalshi_reset_circuit)
+    sub.add_parser("train-worker", help="run the training pipeline worker standalone (for fly-trader-train.service outside the console cgroup)").set_defaults(fn=_cmd_train_worker)
     return p
 
 
@@ -631,6 +632,44 @@ def _cmd_ready(args) -> None:
     from .ops import release
     ok, why = release.ready_for_restart(); print(why)
     raise SystemExit(0 if ok else 1)
+
+
+def _cmd_train_worker(args) -> int:
+    """Standalone training pipeline daemon for its own systemd cgroup (never shares fly-trader.service's MemoryMax)."""
+    import os
+    import signal
+    import threading
+    from .db.connection import transaction
+    from .logging_setup import setup
+    from .train import pipeline
+
+    setup("train")
+    stop_event = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda _s, _f: stop_event.set())
+
+    cmd = [sys.executable, "-m", "fly_trader", "train-worker"]
+    row_id = None
+    code = 0
+    try:
+        with transaction() as conn:
+            row = conn.execute(
+                "INSERT INTO processes (name, pid, cmd, log_path, started_by) VALUES ('train', %s, %s, 'logs/train.log', 'systemd') RETURNING id",
+                (os.getpid(), cmd),
+            ).fetchone()
+            row_id = int(row["id"])
+        pipeline.main(stop_event=stop_event)
+    except Exception:
+        code = 1
+        raise
+    finally:
+        if row_id is not None:
+            try:
+                with transaction() as conn:
+                    conn.execute("UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s", (code, row_id))
+            except Exception:
+                pass
+    return code
 
 
 def main(argv=None) -> int:
