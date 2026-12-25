@@ -1,0 +1,440 @@
+"""Comprehensive unit & integration tests for Hyperliquid Perpetuals v2.0 (``fly_trader/hl``)."""
+from __future__ import annotations
+
+import math
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import numpy as np
+import pandas as pd
+import pytest
+
+from fly_trader import config
+from fly_trader.agent import rails
+from fly_trader.db.connection import transaction
+from fly_trader.hl import LIVE_BOOK, SHADOW_BOOK
+from fly_trader.hl.alpha import compute_signal_panels, prepare_matrices, train_and_validate, triple_barrier_labels
+from fly_trader.hl.edge import evaluate_edge
+from fly_trader.hl.features import (
+    KalmanPairFilter,
+    RobustZScaler,
+    adf_tstat,
+    amihud_illiquidity,
+    bipower_jump_ratio,
+    build_dollar_bars,
+    compute_multi_level_ofi,
+    frac_diff,
+    hayashi_yoshida_corr,
+    is_macro_window,
+    kyle_lambda,
+    refresh_time_align,
+    roll_spread,
+    rolling_pca_residuals,
+    select_min_d_adf,
+    soft_vpin_quantile,
+)
+from fly_trader.hl.monitor import (
+    CUSUMDetector,
+    EValueMonitor,
+    PageHinkleyDetector,
+    TieredKillSwitch,
+    record_markout_fill,
+    update_due_markouts,
+)
+from fly_trader.hl.reconciler import reconcile_live_account
+from fly_trader.hl.risk import (
+    almgren_chriss_schedule,
+    avellaneda_stoikov_quote,
+    blended_covariance,
+    check_order_risk,
+    fractional_kelly_weights,
+)
+from fly_trader.hl.router import OrderIntent, OrderRouter
+from fly_trader.hl.signing import (
+    address_from_key,
+    build_order_action,
+    float_to_wire,
+    is_valid_cloid,
+    make_cloid,
+    pack_msgpack,
+    recover_l1_signer,
+    sign_l1_action,
+)
+from fly_trader.hl.validation import (
+    compute_pbo,
+    diebold_mariano,
+    effective_trial_count,
+    hansen_spa_pvalue,
+    model_confidence_set,
+    newey_west_tstat,
+    psr_dsr,
+    purged_cpcv_splits,
+    replay_portfolio,
+    romano_wolf_stepdown,
+    stationary_bootstrap_ci,
+)
+from fly_trader.hl.venue import (
+    AccountState,
+    AssetSpec,
+    QuotaTracker,
+    VenueState,
+    format_price,
+    format_size,
+    lob_metrics,
+    probe_schedule_cancel,
+    select_liquid_universe,
+)
+from fly_trader.hl.ws_feed import AssetBookState
+
+SYNTH_KEY = "0x" + "11" * 32  # synthetic test key only (never a real wallet!)
+
+
+# ---------------------------------------------------------------- signing & canonical msgpack
+def test_msgpack_and_eip712_roundtrip():
+    assert pack_msgpack(None) == b"\xc0"
+    assert pack_msgpack(True) == b"\xc3" and pack_msgpack(False) == b"\xc2"
+    assert pack_msgpack({"a": 1, "b": "hi"})[0] == 0x82
+    assert float_to_wire("50000.000") == "50000"
+    assert float_to_wire(-0.0) == "0"
+    assert float_to_wire("0.001200") == "0.0012"
+
+    cloid = make_cloid("run1", "stat_arb", 0, 1700000000000, leg_idx=0, seq=1)
+    assert is_valid_cloid(cloid) and len(cloid) == 34
+    assert cloid == make_cloid("run1", "stat_arb", 0, 1700000000000, leg_idx=0, seq=1)
+    assert not is_valid_cloid("0x1234")
+
+    action = build_order_action(0, True, "50000", "0.01", False, "Alo", cloid)
+    assert list(action["orders"][0].keys()) == ["a", "b", "p", "s", "r", "t", "c"]
+    nonce = 1700000000123
+    expected_addr = address_from_key(SYNTH_KEY)
+    for is_main in (True, False):
+        sig = sign_l1_action(SYNTH_KEY, action, nonce, is_mainnet=is_main)
+        assert sig["v"] in (27, 28)
+        assert recover_l1_signer(action, nonce, sig, is_mainnet=is_main) == expected_addr
+        # Mainnet vs testnet source ("a" vs "b") MUST produce different recovered addresses
+        assert recover_l1_signer(action, nonce, sig, is_mainnet=not is_main) != expected_addr
+    # Vault marker changes digest
+    v_addr = "0x" + "22" * 20
+    sig_v = sign_l1_action(SYNTH_KEY, action, nonce, vault_address=v_addr, expires_after=nonce + 60_000)
+    assert recover_l1_signer(action, nonce, sig_v, vault_address=v_addr, expires_after=nonce + 60_000) == expected_addr
+    assert recover_l1_signer(action, nonce, sig_v) != expected_addr
+
+
+# ---------------------------------------------------------------- venue formatting, universe, quota
+def test_venue_precision_universe_and_quota():
+    # Perp BTC (szDecimals=5 -> maxDec=1): 5 sig figs + integer exception >= 100k
+    assert format_price(123456.7, 5) == 123457.0
+    assert format_price(99999.9, 5, rounding="up") == 100000.0
+    assert format_price(50123.45, 5, rounding="down") == 50123.0
+    assert format_price(1.234567, 2, rounding="down") == 1.2345
+    assert format_price(1.234567, 2, is_spot=True, rounding="down") == 1.2345
+    assert format_size(0.123459, 4) == 0.1234
+
+    m = lob_metrics([(100.0, 20.0), (99.0, 50.0)], [(100.2, 20.0), (101.0, 50.0)], sar_notional_usd=1000.0)
+    assert math.isfinite(m["mid"]) and m["sar_bps"] < 20.0
+    assert math.isinf(lob_metrics([(100.0, 1.0)], [(99.0, 1.0)])["spread_bps"])  # crossed
+
+    assets = {
+        "BTC": AssetSpec("BTC", 0, 5, 40.0, 50000.0, 50000.0, 50000.0, 0.00001, 0.5, 10000.0, 1e9, 5e5, 0.5, 2.0),
+        "THIN": AssetSpec("THIN", 1, 2, 10.0, 1.0, 1.0, 1.0, 0.0002, 5.0, 10000.0, 1e5, 1000.0, 50.0, 99.0),
+        "ALT": AssetSpec("ALT", 2, 1, 20.0, 10.0, 10.0, 10.0, 0.0001, 2.0, 1e6, 5e7, 2e5, 2.0, 5.0),
+    }
+    elig = select_liquid_universe(assets, min_day_vol_usd=5e6, min_oi_usd=1e6, max_assets=10)
+    assert elig == ["ALT", "BTC"] and not assets["THIN"].eligible
+
+    ok, msg = probe_schedule_cancel(50_000.0)
+    assert not ok and "watchdog" in msg
+    assert probe_schedule_cancel(2_000_000.0)[0] is True
+
+    qt = QuotaTracker(ip_limit_per_min=10, addr_base_budget=10, q_high=0.7)
+    qt.record_ip(8)
+    assert qt.should_throttle()
+    qt.record_action(is_cancel=True)
+    qt.record_action(filled_usd=500.0)
+    assert qt.cancel_to_fill_ratio() == 1.0
+
+
+# ---------------------------------------------------------------- WS state machine
+def test_ws_book_state_seq_gap_and_cex_median():
+    st = AssetBookState("BTC")
+    assert st.update_l2([(100.0, 1.0)], [(100.5, 1.0)], 1000.0, 1050.0)
+    assert not st.update_l2([(100.0, 1.0)], [(100.5, 1.0)], 900.0, 1100.0)  # regression!
+    assert st.degraded and st.seq_gaps == 1
+    assert st.update_l2([(100.0, 1.0)], [(100.5, 1.0)], 1200.0, 1250.0, is_rest_rebuild=True)
+    assert not st.degraded
+    assert not st.update_bbo(101.0, 1.0, 100.0, 1.0, 1300.0, 1350.0)  # crossed!
+    assert st.degraded
+
+    # Outlier (>150 bps) CEX venue dropped from median
+    now_ms = 5000.0
+    st.update_cex("binance", 99.9, 100.1, 4900.0, 4950.0)
+    st.update_cex("bybit", 99.95, 100.15, 4910.0, 4960.0)
+    st.update_cex("bad", 120.0, 120.5, 4920.0, 4970.0)  # >150bps outlier
+    st.update_cex("stale", 80.0, 80.5, 100.0, 100.0)    # stale
+    med, lag, n = st.cex_median_mid(now_ms, stale_ms=1000.0)
+    assert n == 2 and 99.9 <= med <= 100.2 and lag == pytest.approx(50.0)
+
+
+# ---------------------------------------------------------------- Causal features
+def test_causal_features():
+    ts = pd.date_range("2026-01-01", periods=120, freq="1min", tz="UTC")
+    rng = np.random.default_rng(0)
+    px = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.002, len(ts))))
+    df = pd.DataFrame({
+        "ts": ts, "open": px, "high": px * 1.001, "low": px * 0.999, "close": px,
+        "vol_usd": np.full(len(ts), 500.0), "buy_vol_usd": np.full(len(ts), 300.0),
+        "sell_vol_usd": np.full(len(ts), 200.0), "funding_1h": np.full(len(ts), 0.0001),
+    })
+    bars = build_dollar_bars(df, 2000.0)
+    assert 20 <= len(bars) <= 35
+    assert math.isnan(compute_multi_level_ofi([], [], [(100.0, 1.0)], [(101.0, 1.0)]))
+    ofi = compute_multi_level_ofi([(100.0, 1.0)], [(101.0, 2.0)], [(100.0, 3.0)], [(101.0, 1.0)])
+    assert ofi > 0  # bid added, ask pulled -> positive OFI
+
+    fd = frac_diff(np.log(px), 0.4, max_len=20)
+    assert np.isfinite(fd[25:]).all()
+    assert adf_tstat(rng.normal(0, 1, 200)) < -2.86
+    assert 0.1 <= select_min_d_adf(np.cumsum(rng.normal(0, 1, 200))) <= 1.0
+
+    t1 = np.array([1.0, 3.0, 6.0, 9.0])
+    t2 = np.array([2.0, 4.0, 7.0, 10.0])
+    p1 = np.array([100.0, 101.0, 102.0, 103.0])
+    p2 = np.array([200.0, 202.0, 204.0, 206.0])
+    rt, a1, a2 = refresh_time_align(t1, p1, t2, p2)
+    assert len(rt) >= 2 and hayashi_yoshida_corr(t1, p1, t2, p2) > 0.5
+    assert roll_spread(np.array([100.0, 101.0, 100.0, 101.0, 100.0, 101.0])) > 0
+    assert kyle_lambda(rng.normal(0, 0.001, 50), rng.normal(0, 1e5, 50)) is not None
+    assert amihud_illiquidity(rng.normal(0, 0.002, 20), np.full(20, 1e5)) > 0
+    jump_r = np.zeros(30); jump_r[15] = 0.15
+    assert bipower_jump_ratio(jump_r) > 0.9
+    vq = soft_vpin_quantile(np.full(200, 300.0), np.full(200, 200.0), window=10)
+    assert np.isfinite(vq[-1]) and 0.0 <= vq[-1] <= 1.0
+
+    kf = KalmanPairFilter()
+    for i in range(40):
+        res, beta, _a = kf.step(2.0 * (i + 1) + 0.1, float(i + 1))
+    assert abs(beta - 2.0) < 0.2
+
+    idx = pd.date_range("2026-01-01", periods=150, freq="15min", tz="UTC")
+    rm = pd.DataFrame(rng.normal(0, 0.005, (150, 5)), index=idx, columns=list("ABCDE"))
+    pca_r = rolling_pca_residuals(rm, window=60, n_factors=2)
+    assert np.isfinite(pca_r.iloc[-1].to_numpy()).all()
+    assert is_macro_window(pd.Timestamp("2026-05-06T18:10:00Z"), ("2026-05-06T18:00:00Z",), pre_min=30, post_min=30)
+    assert not is_macro_window(pd.Timestamp("2026-05-06T19:00:00Z"), ("2026-05-06T18:00:00Z",), pre_min=30, post_min=30)
+    assert np.abs(RobustZScaler(clip=3.0).fit_transform(np.array([[0.0], [1.0], [1000.0]]))).max() <= 3.0
+
+
+# ---------------------------------------------------------------- Validation & double-friction replay
+def test_validation_suite_and_funding_replay():
+    rng = np.random.default_rng(7)
+    indep = rng.normal(0, 0.01, (200, 6))
+    dups = np.column_stack([indep[:, 0]] * 6)
+    assert effective_trial_count(dups) < 1.1
+    assert effective_trial_count(indep) > 4.5
+
+    ts = np.arange(120, dtype=np.float64) * 900.0
+    le = ts + 4 * 900.0
+    splits = purged_cpcv_splits(ts, le, n_groups=6, n_test_groups=2, embargo_s=1800.0)
+    assert len(splits) == 15
+    for tr, va in splits:
+        assert len(set(tr) & set(va)) == 0
+        # No training row overlaps any test row's [ts, le + embargo]
+        for i in tr:
+            assert not np.any((ts[va] <= le[i]) & (le[va] + 1800.0 >= ts[i]))
+
+    pos = rng.normal(0.004, 0.01, 200)
+    r1 = psr_dsr(pos, n_eff=1.0)
+    r20 = psr_dsr(pos, n_eff=20.0)
+    assert r1["dsr"] > r20["dsr"] and r1["psr"] > 0.9
+
+    pbo = compute_pbo(np.array([[2.0, 1.0], [2.0, 1.0], [2.0, 1.0]]), np.array([[0.1, 2.0], [0.2, 2.0], [0.3, 2.0]]))
+    assert pbo["pbo"] == 1.0  # IS winner always worst OOS
+
+    t_stat, p_val = newey_west_tstat(pos)
+    assert t_stat > 3.0 and p_val < 0.01
+    mu, lo, hi = stationary_bootstrap_ci(pos, n_boot=300)
+    assert lo < mu < hi and lo > 0
+    assert hansen_spa_pvalue(np.column_stack([pos, rng.normal(-0.005, 0.01, 200)]), n_boot=200) < 0.05
+    assert 0 in romano_wolf_stepdown(np.column_stack([pos, rng.normal(-0.005, 0.01, 200)]), n_boot=200)
+    assert 0 in model_confidence_set(np.column_stack([pos, rng.normal(-0.01, 0.01, 200)]), n_boot=200)
+    assert diebold_mariano(np.full(50, 2.0), np.full(50, 1.0))[0] > 0
+
+    # Replay: long pays positive funding, short receives; 2x friction strictly worse than 1x
+    idx = pd.date_range("2026-01-01", periods=20, freq="1h", tz="UTC")
+    px = pd.DataFrame({"BTC": np.full(20, 100.0)}, index=idx)
+    vol = pd.DataFrame({"BTC": np.full(20, 1e7)}, index=idx)
+    fr = pd.DataFrame({"BTC": np.full(20, 0.001)}, index=idx)  # 10bps/hr positive funding
+    r_long = replay_portfolio(px, vol, fr, pd.DataFrame({"BTC": np.full(20, 0.5)}, index=idx), capital_usd=1000.0)
+    r_short = replay_portfolio(px, vol, fr, pd.DataFrame({"BTC": np.full(20, -0.5)}, index=idx), capital_usd=1000.0)
+    r_2x = replay_portfolio(px, vol, fr, pd.DataFrame({"BTC": np.full(20, -0.5)}, index=idx), capital_usd=1000.0, friction_mult=2.0)
+    assert r_long.funding_usd < 0 and r_short.funding_usd > 0
+    assert r_2x.net_pnl_usd < r_short.net_pnl_usd
+
+
+# ---------------------------------------------------------------- Corrected Edge Gate (Objection 2)
+def test_edge_gate_short_symmetry_and_no_double_count():
+    # Long and short with symmetric price return & funding sign MUST produce identical modes & net edges
+    e_long = evaluate_edge(mu_price_bps=12.0, funding_carry_bps=2.0, sigma_bps=20.0, q_usd=500.0, bar_vol_usd=1e6,
+                           half_spread_bps=1.0, fee_maker=0.00015, fee_taker=0.00045, p_fill=0.80, adv_sel_bps=0.5, theta_margin_bps=2.0)
+    e_short = evaluate_edge(mu_price_bps=-12.0, funding_carry_bps=-2.0, sigma_bps=20.0, q_usd=500.0, bar_vol_usd=1e6,
+                            half_spread_bps=1.0, fee_maker=0.00015, fee_taker=0.00045, p_fill=0.80, adv_sel_bps=0.5, theta_margin_bps=2.0)
+    assert e_long.mode == "Alo" and e_short.mode == "Alo"
+    assert e_long.side == 1 and e_short.side == -1
+    assert e_long.e_make_bps == pytest.approx(e_short.e_make_bps)
+    assert e_long.e_take_bps == pytest.approx(e_short.e_take_bps)
+    # Positive funding credits shorts (lower funding_cost_bps) and charges longs
+    e_s_cred = evaluate_edge(mu_price_bps=-12.0, funding_carry_bps=3.0, sigma_bps=20.0, q_usd=500.0, bar_vol_usd=1e6,
+                             half_spread_bps=1.0, fee_maker=0.00015, fee_taker=0.00045)
+    assert e_s_cred.funding_cost_bps == pytest.approx(-3.0)
+    # Stress gate blocks entry but allows reduceOnly exit
+    blk = evaluate_edge(mu_price_bps=20.0, funding_carry_bps=0.0, sigma_bps=20.0, q_usd=500.0, bar_vol_usd=1e6,
+                        half_spread_bps=1.0, fee_maker=0.00015, fee_taker=0.00045, sar_bps=90.0, max_sar_bps=35.0)
+    assert blk.mode == "skip"
+    ok_red = evaluate_edge(mu_price_bps=20.0, funding_carry_bps=0.0, sigma_bps=20.0, q_usd=500.0, bar_vol_usd=1e6,
+                           half_spread_bps=1.0, fee_maker=0.00015, fee_taker=0.00045, sar_bps=90.0, max_sar_bps=35.0, reduce_only=True)
+    assert ok_red.mode != "skip"
+
+
+# ---------------------------------------------------------------- Independent Risk & Execution Math
+def test_risk_kelly_no_martingale_and_quotes():
+    rng = np.random.default_rng(1)
+    # Strongly collinear altcoins: blended covariance stays PSD and invertible
+    base = rng.normal(0, 0.01, (100, 1))
+    rets = base + rng.normal(0, 0.001, (100, 4))
+    cov = blended_covariance(rets)
+    assert np.all(np.linalg.eigvalsh(cov) > 0)
+    w = fractional_kelly_weights(np.array([0.01, 0.01, 0.01, -0.01]), cov, kelly_frac=0.15, max_asset_frac=0.25, max_gross_lev=0.8)
+    assert np.sum(np.abs(w)) <= 0.8 + 1e-9 and np.max(np.abs(w)) <= 0.25 + 1e-9
+
+    # No martingale / averaging down into a loser
+    rv = check_order_risk(asset="BTC", target_weight=0.2, cur_signed_qty=0.1, entry_px=50000.0, mark_px=49000.0,
+                          liq_px=40000.0, sigma_jump=0.02, daily_pnl_pct=-0.005)
+    assert not rv.allowed and "no martingale" in rv.reason
+    # Liq buffer too tight
+    rv_l = check_order_risk(asset="BTC", target_weight=0.2, cur_signed_qty=0.0, entry_px=50000.0, mark_px=50000.0,
+                            liq_px=49000.0, sigma_jump=0.02, daily_pnl_pct=0.0, k_liq=4.0)
+    assert not rv_l.allowed and "liq buffer" in rv_l.reason
+    assert sum(almgren_chriss_schedule(10.0, 5, 0.02, 1e-3)) == pytest.approx(10.0)
+    b, a = avellaneda_stoikov_quote(100.0, 0.5, best_bid=99.9, best_ask=100.1, sz_decimals=2)
+    assert b < 100.1 and a > 99.9 and b < a
+
+
+# ---------------------------------------------------------------- WAL Router, Orphan SLA, Monitor, Reconciler
+def test_wal_router_idempotency_stp_and_orphan_unwind(monkeypatch):
+    monkeypatch.setattr(config, "HL_LIVE_ENABLED", False)
+    run_id = f"test-{uuid.uuid4().hex[:8]}"
+    router = OrderRouter(book=SHADOW_BOOK)
+    leg = OrderIntent(SHADOW_BOOK, run_id, "BTC", 0, 5, 1, 0.01, 49900.0, "Alo", False, "test", 1700000000000, seq=1)
+    try:
+        # Crossed Alo rejected cleanly
+        bad = router.submit(OrderIntent(SHADOW_BOOK, run_id, "BTC", 0, 5, 1, 0.01, 50100.0, "Alo", False, "test", 1700000000001, seq=2),
+                            best_bid=49990.0, best_ask=50000.0)
+        assert bad["state"] == "rejected"
+        # Resting Alo accepted
+        ok = router.submit(leg, best_bid=49900.0, best_ask=50000.0)
+        assert ok["ok"] and ok["state"] == "acked"
+        # Idempotent replay returns same cloid without double-submitting
+        rep = router.submit(leg, best_bid=49900.0, best_ask=50000.0)
+        assert rep.get("idempotent_replay") is True and rep["cloid"] == ok["cloid"]
+        # Internal STP blocks self-cross
+        stp = router.submit(OrderIntent(SHADOW_BOOK, run_id, "BTC", 0, 5, -1, 0.01, 49800.0, "Ioc", False, "test", 1700000000002, seq=3),
+                            best_bid=49900.0, best_ask=50000.0)
+        assert stp["state"] == "rejected" and "STP" in stp["reason"]
+        # Atomic pair: Leg A (Ioc) fills, Leg B (Alo crossed) rejects -> Leg A unwound reduceOnly!
+        leg_a = OrderIntent(SHADOW_BOOK, run_id, "ETH", 1, 4, 1, 0.1, 2005.0, "Ioc", False, "pair", 1700000000003, seq=4)
+        leg_b = OrderIntent(SHADOW_BOOK, run_id, "SOL", 2, 2, -1, 1.0, 99.0, "Alo", False, "pair", 1700000000003, leg_idx=1, seq=5)
+        pair = router.execute_pair_atomic(leg_a, leg_b, best_bid=100.0, best_ask=2000.0)
+        assert not pair["ok"] and pair["orphan_unwound"] is True and pair["unwind"]["state"] == "filled"
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM hl_order_intents WHERE run_id = %s", (run_id,))
+
+
+def test_monitor_drift_and_reconciler():
+    ks = TieredKillSwitch()
+    for _ in range(30):
+        ks.evaluate(markout_resid_bps=-3.0)
+    assert ks.tier >= 1
+    e_hit = False
+    for _ in range(30):
+        e_hit, _ = ks.e_mon.update(-0.04)
+    assert e_hit
+    ks.evaluate(daily_loss_pct=-0.05, daily_loss_limit_pct=0.04)
+    assert ks.tier == 3
+
+    cloid = make_cloid(f"mk-{uuid.uuid4().hex[:6]}", "t", 0, int(time.time() * 1000))
+    t0 = datetime.now(timezone.utc) - timedelta(hours=2)
+    try:
+        with transaction() as conn:
+            record_markout_fill(conn, cloid=cloid, book=SHADOW_BOOK, asset="BTC", side=1, qty=0.01,
+                                fill_px=50000.0, decision_mid=49990.0, fee_usd=0.225, modeled_cost_bps=5.0, strategy="t", fill_ts=t0)
+            n = update_due_markouts(conn, SHADOW_BOOK, {"BTC": 50500.0}, now=datetime.now(timezone.utc))
+            row = conn.execute("SELECT m_1s, m_10s, m_1m, m_5m, m_1h, is_bps FROM hl_markouts WHERE cloid = %s", (cloid,)).fetchone()
+        assert n == 1 and row["m_1h"] == pytest.approx(100.0) and row["is_bps"] > 0
+
+        # Reconciler detects unexpected exchange position & orphan order
+        vs = VenueState(
+            ts=datetime.now(timezone.utc),
+            assets={},
+            account=AccountState(
+                wallet="0x" + "aa" * 20, equity_usd=1000.0,
+                positions={"BTC": {"szi": 0.5, "entry_px": 50000.0}},
+                open_orders=[{"cloid": "0x" + "ff" * 16}],
+            ),
+        )
+        res = reconcile_live_account(vs, book=LIVE_BOOK, pause_on_drift=False)
+        assert not res["ok"] and "BTC" in res["pos_drift"] and res["orphan_orders"] == 1
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM hl_markouts WHERE cloid = %s", (cloid,))
+            conn.execute("DELETE FROM hl_reconcile_events WHERE book = %s", (LIVE_BOOK,))
+
+
+# ---------------------------------------------------------------- Console API (hl_v2.py)
+def test_hl_v2_console_topics_and_dormant(console, monkeypatch):
+    monkeypatch.setattr(config, "HL_ENABLED", False)
+    assert console.topic("hl.overview").json() == {"dormant": True}
+    assert console.topic("hl.validation").json() == {"dormant": True}
+    assert console.topic("hl.trades").json() == {"dormant": True}
+    assert console.act("hl.pause").status_code == 409
+
+    monkeypatch.setattr(config, "HL_ENABLED", True)
+    m = console.topic("meta").json()
+    assert m["hyperliquid"] is True and set(m["hl_books"]) == {SHADOW_BOOK, LIVE_BOOK}
+    ov = console.topic("hl.overview").json()
+    assert ov["book"] == SHADOW_BOOK and "universe" in ov and "reconcile" in ov
+    val = console.topic("hl.validation").json()
+    assert "trials" in val and "n_trials_total" in val
+    tr = console.topic("hl.trades").json()
+    assert "open_positions" in tr and "intents" in tr and "markouts" in tr
+
+
+# ---------------------------------------------------------------- End-to-end alpha.train_and_validate
+def test_alpha_train_and_validate_end_to_end():
+    rng = np.random.default_rng(123)
+    ts = pd.date_range("2026-01-01", periods=320, freq="15min", tz="UTC")
+    parts = []
+    for a in ("BTC", "ETH", "SOL", "ARB"):
+        px = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.004, len(ts))))
+        parts.append(pd.DataFrame({
+            "ts": ts, "asset": a, "open": px, "high": px * 1.002, "low": px * 0.998, "close": px,
+            "vol_usd": np.full(len(ts), 5e6), "buy_vol_usd": np.full(len(ts), 2.5e6), "sell_vol_usd": np.full(len(ts), 2.5e6),
+            "n_trades": np.full(len(ts), 100.0), "funding_1h": rng.normal(0.00005, 0.0001, len(ts)),
+            "premium_bps": rng.normal(0.5, 2.0, len(ts)),
+        }))
+    panel = pd.concat(parts, ignore_index=True)
+    res = train_and_validate(panel=panel, save_artifact=False, persist_trials=False)
+    assert isinstance(res["deployable"], bool) and "metrics" in res
+    m = res["metrics"]
+    assert m["n_trials"] == 24 and m["neff"] >= 1.0 and 0.0 <= m["pbo"] <= 1.0 and 0.0 <= m["dsr"] <= 1.0
+    # Short synthetic random walk (~3.3 days) MUST fail-closed (never falsely promote!)
+    assert res["deployable"] is False and "n_days" in res["reason"]
+    # Triple-barrier labels strictly binary & bounded
+    mats = prepare_matrices(panel)
+    sp = compute_signal_panels(mats, pca_window=64, rev_window=4)
+    assert set(sp.keys()) == {"stat_arb_pca", "funding_basis_rv", "jump_exhaustion"}
+    ht, rr, _ei = triple_barrier_labels(mats["close"], np.sign(sp["stat_arb_pca"].to_numpy()), horizon_bars=8)
+    fin = ht[np.isfinite(ht)]
+    assert set(np.unique(fin)).issubset({0.0, 1.0}) and np.all(np.isfinite(rr[np.isfinite(ht)]))

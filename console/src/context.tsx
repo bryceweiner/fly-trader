@@ -11,6 +11,8 @@ export type Meta = {
   kalshi: boolean
   rh: boolean
   ely?: boolean
+  hyperliquid?: boolean
+  hl_books?: Record<string, string>
   markets: Market[]
   kalshi_books: Record<string, string>
   version: string

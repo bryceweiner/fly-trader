@@ -22,6 +22,9 @@ export const NAV: NavGroup[] = [
     { to: '/rh', label: 'Robinhood Chain', icon: 'link' },
     { to: '/ely', label: 'Elysium', icon: 'link' },
   ] },
+  { label: 'Hyperliquid', icon: 'bx-line-chart', when: (m) => !!m.hyperliquid, items: [
+    { to: '/hyperliquid', label: 'Contract deck v2', icon: 'bx-line-chart' },
+  ] },
   { label: 'System', icon: 'bx-cog', items: [
     { to: '/processes', label: 'Processes', icon: 'settings' },
     { to: '/safety', label: 'Safety & wallet', icon: 'shield' },

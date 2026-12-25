@@ -98,6 +98,8 @@ def model_versions() -> list[dict]:
 
 @topic("meta", every=30)
 def meta(params: dict) -> dict:
+    from ...hl import HL_BOOKS
     return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": False, "rh": bool(config.RH_ENABLED),
-            "ely": bool(config.ELY_ENABLED), "markets": [market_info(m) for m in markets.enabled()],
+            "ely": bool(config.ELY_ENABLED), "hyperliquid": bool(config.HL_ENABLED), "hl_books": HL_BOOKS,
+            "markets": [market_info(m) for m in markets.enabled()],
             "kalshi_books": {}, "version": _version(), "versions": {"code": CODE, "models": model_versions()}}

@@ -19,14 +19,15 @@ from .. import runtime
 from ..hub import ActionError, TopicError, action, topic
 from ..state import ROLE_LABEL, WORKER_INFO, WORKER_TYPE, jv, worker_order
 
-GROUPS = ("memecoins", "system")      # the menu's section order
+GROUPS = ("memecoins", "hyperliquid", "system")      # the menu's section order
 LEVELS = ("info", "warning", "error")
-ENGINES = ("runner",)                                      # a Safety reset must never run under them (safety.no_reset)
+ENGINES = ("runner", "hl_engine")                          # a Safety reset must never run under them (safety.no_reset)
 STOP_NOTE = {   # what stopping costs, beyond "it finishes its current step first"
     "runner": "While it is stopped nothing is bought or sold: open positions stay open until it runs again.",
     "pumpstream": "Without it the Solana feed goes stale within 3 minutes and the trading engine holds: no Solana entries or exits until it runs again.",
     "rh_stream": "Without it the Robinhood Chain feed goes stale within 3 minutes and the engine's Robinhood books hold: no entries or exits there until it runs again.",
     "ely_stream": "Without it the Elysium feed goes stale within 3 minutes and the engine's Elysium books hold: no entries or exits there until it runs again.",
+    "hl_engine": "Stopping cancels resting Hyperliquid v2 orders and pauses the WS feed, Parquet recorder, drift monitor, and reconciler; open exchange positions stay open.",
 }
 _AUTOSTART = threading.Lock()                              # the autostart map is read-modify-written: one writer at a time
 
@@ -60,6 +61,8 @@ def _start_note(name: str) -> str | None:
             notes.append("ELY_LIVE_ENABLED=1: trades the Elysium wallet with real HYPE on the seat holder (the Elysium selector by default until the Elysium fly wins handover)."
                          if config.LIVE_WITHOUT_HANDOVER else
                          "ELY_LIVE_ENABLED=1: once the Elysium fly holds the seat it also trades the Elysium wallet with real HYPE.")
+    elif name == "hl_engine" and config.HL_ENABLED and config.HL_LIVE_ENABLED:
+        notes.append("HL_LIVE_ENABLED=1: trades the Hyperliquid API/agent wallet with real USDC when a deployable v2 model is loaded.")
     return " ".join(notes) or None
 
 

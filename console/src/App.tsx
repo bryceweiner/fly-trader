@@ -4,6 +4,7 @@ import { AppProvider } from './context'
 import { FeedbackProvider } from './components/feedback'
 import { Layout } from './components/Layout'
 import Data from './pages/Data'
+import Hyperliquid from './pages/Hyperliquid'
 import Logs from './pages/Logs'
 import Model from './pages/Model'
 import NotFound from './pages/NotFound'
@@ -26,6 +27,7 @@ export function App() {
               <Route path="/data" element={<Data />} />
               <Route path="/rh" element={<RH />} />
               <Route path="/ely" element={<Elysium />} />
+              <Route path="/hyperliquid" element={<Hyperliquid />} />
               <Route path="/processes" element={<Processes />} />
               <Route path="/safety" element={<Safety />} />
               <Route path="/logs" element={<Logs />} />

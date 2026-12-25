@@ -409,11 +409,12 @@ def ensure_database(url: str | None = None) -> bool:
 
 
 def ddl_fingerprint() -> str:
-    """sha256 of every statement apply_schema runs (the ladder, the idempotent RH/ELY DDL) and SCHEMA_VERSION."""
+    """sha256 of every statement apply_schema runs (the ladder, the idempotent RH/ELY/HL DDL) and SCHEMA_VERSION."""
     from ..ely import ELY_DDL
+    from ..hl.schema import HL_DDL
     from ..rh.schema import RH_DDL
     h = hashlib.sha256()
-    for stmt in [str(SCHEMA_VERSION), *BASE_DDL, *(x for v in sorted(MIGRATIONS) for x in MIGRATIONS[v]), *RH_DDL, *ELY_DDL]:
+    for stmt in [str(SCHEMA_VERSION), *BASE_DDL, *(x for v in sorted(MIGRATIONS) for x in MIGRATIONS[v]), *RH_DDL, *ELY_DDL, *HL_DDL]:
         h.update(stmt.encode()); h.update(b"\0")
     return h.hexdigest()
 
@@ -450,6 +451,9 @@ def _apply_all(conn, fp: str) -> int:
             cur.execute(stmt)
         from ..ely import ELY_DDL                # idempotent, outside the ladder: the Elysium L2 market (fly_trader/ely)
         for stmt in ELY_DDL:
+            cur.execute(stmt)
+        from ..hl.schema import HL_DDL           # idempotent, outside the ladder: Hyperliquid v2.0 contract (fly_trader/hl)
+        for stmt in HL_DDL:
             cur.execute(stmt)
         target = max(current, SCHEMA_VERSION)
         cur.execute(

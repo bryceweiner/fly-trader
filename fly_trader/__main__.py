@@ -570,6 +570,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("kalshi-resume-entries").set_defaults(fn=_cmd_kalshi_resume)
     kr = sub.add_parser("kalshi-reset-circuit"); kr.add_argument("--kill", action="store_true"); kr.set_defaults(fn=_cmd_kalshi_reset_circuit)
     sub.add_parser("train-worker", help="run the training pipeline worker standalone (for fly-trader-train.service outside the console cgroup)").set_defaults(fn=_cmd_train_worker)
+    hp = sub.add_parser("hl-probe", help="measure warm WS latency across Hyperliquid + Binance/Bybit/OKX/Coinbase and clock skew")
+    hp.add_argument("--asset", default="BTC"); hp.add_argument("--seconds", type=float, default=15.0); hp.set_defaults(fn=_cmd_hl_probe)
+    hu = sub.add_parser("hl-sync-universe", help="sync Hyperliquid /info universe, fees, OI, L2 depth, and scheduleCancel probe")
+    hu.add_argument("--max-assets", type=int, default=None); hu.set_defaults(fn=_cmd_hl_sync_universe)
+    hb = sub.add_parser("hl-backfill", help="backfill real Hyperliquid fundingHistory + 1m perp OHLCV for top-N liquid perps")
+    hb.add_argument("--days", type=int, default=180); hb.add_argument("--max-assets", type=int, default=None)
+    hb.add_argument("--assets", default=None, help="comma-separated asset override"); hb.set_defaults(fn=_cmd_hl_backfill)
+    ht = sub.add_parser("hl-train", help="run Hyperliquid v2 purged CPCV + PBO/DSR/SPA/bootstrap/2x-friction validation")
+    ht.add_argument("--days", type=int, default=180); ht.add_argument("--resample", default="15min"); ht.set_defaults(fn=_cmd_hl_train)
+    sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
+    sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
+    hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
+    hf.add_argument("--yes", action="store_true"); hf.set_defaults(fn=_cmd_hl_flatten)
     return p
 
 
@@ -670,6 +683,72 @@ def _cmd_train_worker(args) -> int:
             except Exception:
                 pass
     return code
+
+
+def _cmd_hl_probe(args) -> None:
+    import json as _json
+    from .hl.venue import measure_ws_latency
+    print(_json.dumps(measure_ws_latency(asset=args.asset, duration_s=args.seconds), indent=2))
+
+
+def _cmd_hl_sync_universe(args) -> None:
+    import json as _json
+    from .db.connection import transaction
+    from .hl.venue import persist_universe, sync_venue_state
+    st = sync_venue_state(max_assets=args.max_assets, fetch_l2=True)
+    with transaction() as conn:
+        n = persist_universe(conn, st)
+    print(_json.dumps({
+        "synced": n, "eligible": st.eligible_assets,
+        "maker_fee_bps": round(st.account.maker_fee * 1e4, 2),
+        "taker_fee_bps": round(st.account.taker_fee * 1e4, 2),
+        "schedule_cancel_supported": st.schedule_cancel_supported,
+        "schedule_cancel_reason": st.schedule_cancel_reason,
+    }, indent=2))
+
+
+def _cmd_hl_backfill(args) -> None:
+    import json as _json
+    from .hl.recorder import backfill_universe
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets), indent=2))
+
+
+def _cmd_hl_train(args) -> None:
+    import json as _json
+    from .hl.alpha import train_and_validate
+    print(_json.dumps(train_and_validate(days=args.days, resample_rule=args.resample), indent=2, default=str))
+
+
+def _cmd_hl_run(args) -> None:
+    from .hl import engine
+    engine.main()
+
+
+def _cmd_hl_reconcile(args) -> None:
+    import json as _json
+    from .hl.reconciler import reconcile_live_account
+    from .hl.venue import sync_venue_state
+    print(_json.dumps(reconcile_live_account(sync_venue_state(fetch_l2=False)), indent=2))
+
+
+def _cmd_hl_flatten(args) -> None:
+    import json as _json
+    import math as _math
+    from .agent import rails
+    from .db.connection import transaction
+    from .hl.engine import HyperliquidV2Engine
+    from .hl.venue import sync_venue_state
+    if not args.yes:
+        raise SystemExit("Refusing to flatten without --yes")
+    with transaction() as conn:
+        rails.pause_entries(conn, "CLI hl-flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
+    eng = HyperliquidV2Engine()
+    eng.state = sync_venue_state(fetch_l2=False)
+    with transaction() as conn:
+        eng.restore(conn)
+    mids = {a: s.mid_px for a, s in eng.state.assets.items() if _math.isfinite(s.mid_px) and s.mid_px > 0}
+    print(_json.dumps({"book": eng.book, "flattened": eng.flatten_all(mids, reason="cli_flatten")}))
 
 
 def main(argv=None) -> int:

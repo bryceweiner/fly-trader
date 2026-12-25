@@ -23,11 +23,16 @@ WORKER_INFO = {   # name → (title, icon, what it does, role)
     "discover": ("Token stats", "query_stats", "Records Jupiter stats (holders, organic score, top-holder share) every 10 minutes for every token the selector can trade: history for future model inputs.", "optional"),
     "rh_stream": ("Robinhood Chain feed", "sensors", "Indexes Pons launches, graduations and Uniswap v4 swaps from Robinhood Chain into 1-minute rows in ETH (backfill from Pons V2, then live). The engine's Robinhood books read these.", "trade"),
     "ely_stream": ("Elysium feed", "sensors", "Indexes Montra launches, graduations and Uniswap v4 swaps from Elysium L2 into 1-minute rows in HYPE (backfill from Montra launch, then live). The engine's Elysium books read these.", "trade"),
+    "hl_engine": ("Hyperliquid v2", "bx-line-chart", "Unified Hyperliquid Perpetuals v2.0 contract engine (WS feed, Parquet recorder, alpha/edge/risk, WAL cloid router, markouts, drift monitor & reconciler).", "trade"),
 }
-WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins"}
+WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins", "hl_engine": "hyperliquid"}
 ROLE_LABEL = {"trade": "needed to trade", "train": "needed to train", "optional": "optional"}
 KALSHI_WORKERS = ("kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
 KALSHI_BOOKS = {"paper_kalshi_taker": "Taker · paper", "paper_kalshi_maker": "Maker · paper", "live_kalshi_taker": "Taker · live", "live_kalshi_maker": "Maker · live"}
+
+
+def hl_enabled() -> bool:
+    return bool(config.HL_ENABLED)
 
 
 def kalshi_enabled() -> bool:
@@ -37,7 +42,7 @@ def kalshi_enabled() -> bool:
 
 def worker_order() -> list[str]:
     from ..ops.supervisor import WORKERS
-    names = ("runner", "pumpstream", "rh_stream", "ely_stream", "train", "replay", "discover")
+    names = ("runner", "pumpstream", "rh_stream", "ely_stream", *(["hl_engine"] if hl_enabled() else []), "train", "replay", "discover")
     return [n for n in names if n in WORKERS]
 
 

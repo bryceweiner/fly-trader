@@ -41,10 +41,13 @@ def _entry(name: str):
     if name == "ely_stream":                   # Elysium L2: Montra / Uniswap v4 index, marks and minutes (ely/__init__.py)
         from .. import ely
         return ely.run_stream
+    if name == "hl_engine":                    # Hyperliquid v2.0 execution contract engine (hl/engine.py)
+        from ..hl import engine as hl_engine
+        return hl_engine.main
     raise KeyError(name)
 
 
-WORKERS = ("discover", "runner", "train", "replay", "pumpstream", "rh_stream", "ely_stream")
+WORKERS = ("discover", "runner", "train", "replay", "pumpstream", "rh_stream", "ely_stream", "hl_engine")
 REPLACE_WAIT_S = 20.0        # how long a new console waits for the one it replaces to finish winding down (its workers flush on stop)
 
 
@@ -191,6 +194,8 @@ class Supervisor:
             val["rh_stream"] = True          # an install whose autostart predates Robinhood Chain starts its feed with the others
         if "ely_stream" not in val and config.ELY_ENABLED:
             val["ely_stream"] = True         # an install whose autostart predates Elysium starts its feed with the others
+        if "hl_engine" not in val and config.HL_ENABLED:
+            val["hl_engine"] = True          # Hyperliquid v2.0 unified engine starts when HL_ENABLED=1
         for n in WORKERS:
             if val.get(n) and not self.alive(n):
                 try:

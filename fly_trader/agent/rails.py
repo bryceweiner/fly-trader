@@ -22,9 +22,10 @@ from ..db.apilog import record_event
 from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
-SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT = 1, 2, 3, 4
+SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT, HYPERLIQUID_CIRCUIT = 1, 2, 3, 4, 5
 HALF_OPEN = (SOLANA_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT)
-DRAWDOWN_KEY = {SOLANA_CIRCUIT: "drawdown_sol", KALSHI_CIRCUIT: "drawdown_kalshi", RH_CIRCUIT: "drawdown_rh", ELY_CIRCUIT: "drawdown_ely"}
+DRAWDOWN_KEY = {SOLANA_CIRCUIT: "drawdown_sol", KALSHI_CIRCUIT: "drawdown_kalshi", RH_CIRCUIT: "drawdown_rh",
+                ELY_CIRCUIT: "drawdown_ely", HYPERLIQUID_CIRCUIT: "drawdown_hl"}
 DRAWDOWN_MIN, DRAWDOWN_MAX = 0.01, 0.99
 _UNSET = object()
 
@@ -37,13 +38,17 @@ def default_drawdown_limit(circuit_id: int = SOLANA_CIRCUIT) -> float:
         return float(config.ELY_KILL_SWITCH_DRAWDOWN)
     if circuit_id == KALSHI_CIRCUIT:
         return float(config.KALSHI_KILL_SWITCH_DRAWDOWN)
+    if circuit_id == HYPERLIQUID_CIRCUIT:
+        return float(config.HL_DAILY_LOSS_PCT)
     return float(config.KILL_SWITCH_DRAWDOWN)
 
 
 def circuit_for_book(book: str) -> int:
-    """Which circuit owns ``book``: Kalshi books on 2, RH books on 3, Elysium books on 4, every other book on 1."""
+    """Which circuit owns ``book``: Kalshi on 2, RH on 3, Elysium on 4, Hyperliquid v2 on 5, every other book on 1."""
     if "kalshi" in book:
         return KALSHI_CIRCUIT
+    if "hl_v2" in book or "perp" in book:
+        return HYPERLIQUID_CIRCUIT
     from .. import markets
     for m in markets.MARKETS.values():
         if m.circuit_id != SOLANA_CIRCUIT and (book in m.books or book.startswith(f"paper_{m.chain}_") or book == f"live_{m.chain}"):
