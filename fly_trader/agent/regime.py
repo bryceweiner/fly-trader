@@ -15,8 +15,10 @@ own trigger. With under ``MIN_LONG_D`` days of history, or a failed read, the ma
 Live money first (CLAUDE.md): the rate is read in the paper phase, at most every ``REFRESH_S`` (one indexed query, ~0.35 s),
 after the wallet's orders; ``MinuteEngine.eligible`` reads the cached flag.
 
-The take-profit its recent trades favour (Robinhood Chain): ``ExitChoice``, below. Which chain has which rule: markets.RULES
-('quiet_bar', 'take_profit_choice'; agent/minute_engine builds them).
+The take-profit its recent trades favour (Robinhood Chain & Solana): ``ExitChoice``, below.
+The adaptive per-strategy stake rotator (Robinhood Chain): ``StrategyRotator``, below (paper books on by default;
+``live_rh`` gated off behind ``config.RH_ROTATOR_LIVE``). Which chain has which rule: markets.RULES
+('quiet_bar', 'take_profit_choice', 'strategy_rotator'; agent/minute_engine builds them).
 """
 from __future__ import annotations
 
@@ -276,3 +278,204 @@ class ExitChoice:
         if self.base_max is not None:
             out["base_max"] = self.base_max
         return out
+
+
+# ---------------------------------------------------------------- Adaptive strategy rotator (Robinhood Chain)
+# Scales each strategy's stake smoothly from its own book's strictly causal closed trades (closed_at < now), weighted
+# with a 14-day exponential half-life. Winning strategies scale smoothly up to 1.5x (hard risk caps still apply in
+# agent/sizing.size_position); losing strategies throttle down smoothly to 0.0 (hard pause). Cold-start (fewer than
+# ``ROTATOR_MIN_N`` closed trades), DB errors, and non-finite inputs all fail neutral at 1.0.
+ROTATOR_HALF_LIFE_D = 14.0
+ROTATOR_MIN_N = 10
+ROTATOR_RET_MIN, ROTATOR_RET_MAX = -1.0, 20.0
+ROTATOR_VAR_FLOOR = 1e-6
+ROTATOR_SE_FLOOR = 1e-6
+ROTATOR_POS_T_SCALE = 1.5
+ROTATOR_MAX_MULT = 1.5
+
+
+def rotator_stats(rows, now: float, *, half_life_days: float = ROTATOR_HALF_LIFE_D, min_n: int = ROTATOR_MIN_N) -> dict[str, dict]:
+    """Per-strategy exponentially-weighted causal sizing stats from ``rows`` of
+    ``(strategy, closed_s, cost_sol, realized_sol)`` strictly before ``now`` (``closed_s < now``).
+
+    Returns ``{strategy: {n, n_eff, mu, var, se, t, mult, paused}}``. Cold-start (``n < min_n``) or non-finite values
+    fail neutral (``mult = 1.0``, ``paused = False``).
+    """
+    if not (math.isfinite(now) and math.isfinite(half_life_days) and half_life_days > 0.0):
+        return {}
+    by: dict[str, list[tuple[float, float]]] = {}
+    decay = math.log(2.0) / (half_life_days * 86400.0)
+    for strat, closed_s, cost, realized in rows:
+        if not strat or closed_s is None or cost is None or realized is None:
+            continue
+        try:
+            cs = float(closed_s); c = float(cost); rz = float(realized)
+        except (TypeError, ValueError):
+            continue
+        # Reject Postgres NaN/Inf (note: 'NaN'::float8 > 0 is TRUE in PostgreSQL) and future/same-instant closes.
+        if not (math.isfinite(cs) and math.isfinite(c) and math.isfinite(rz)):
+            continue
+        if cs >= now or c <= 0.0:
+            continue
+        raw_r = rz / c
+        if not math.isfinite(raw_r):
+            continue
+        r = max(ROTATOR_RET_MIN, min(ROTATOR_RET_MAX, raw_r))
+        w = math.exp(-decay * max(0.0, now - cs))
+        if not math.isfinite(w):
+            continue
+        by.setdefault(str(strat), []).append((w, r))
+    out: dict[str, dict] = {}
+    for strat, pts in sorted(by.items()):
+        n = len(pts)
+        neutral = {"n": n, "n_eff": None, "mu": None, "var": None, "se": None, "t": None, "mult": 1.0, "paused": False}
+        if n < min_n:
+            out[strat] = neutral
+            continue
+        sw = sum(w for w, _ in pts)
+        sw2 = sum(w * w for w, _ in pts)
+        if not (math.isfinite(sw) and math.isfinite(sw2) and sw > 0.0 and sw2 > 0.0):
+            out[strat] = neutral
+            continue
+        n_eff = (sw * sw) / sw2
+        mu = sum(w * r for w, r in pts) / sw
+        var = sum(w * (r - mu) ** 2 for w, r in pts) / sw
+        if not (math.isfinite(n_eff) and math.isfinite(mu) and math.isfinite(var)):
+            out[strat] = neutral
+            continue
+        se = math.sqrt(max(var, ROTATOR_VAR_FLOOR) / max(1.0, n_eff))
+        t = mu / max(se, ROTATOR_SE_FLOOR)
+        if not (math.isfinite(se) and math.isfinite(t)):
+            out[strat] = neutral
+            continue
+        if mu >= 0.0:
+            mult = max(0.0, min(ROTATOR_MAX_MULT, 1.0 + 0.5 * (t / ROTATOR_POS_T_SCALE)))
+        else:
+            mult = max(0.0, min(1.0, 1.0 + t))
+        if not math.isfinite(mult):
+            out[strat] = neutral
+            continue
+        out[strat] = {"n": n, "n_eff": n_eff, "mu": mu, "var": var, "se": se, "t": t, "mult": mult, "paused": mult <= 0.0}
+    return out
+
+
+class StrategyRotator:
+    """Per-book causal strategy stake multiplier, refreshed at most every ``REFRESH_S`` in warm-up / paper phase.
+
+    Enabled on paper books of chains with ``markets.RULES['strategy_rotator']`` (Robinhood Chain), and on the chain's
+    live book only when ``config.RH_ROTATOR_LIVE`` is True. Each book reads strictly its own closed positions.
+    """
+    __slots__ = ("market", "chain", "book", "is_live_book", "half_life_days", "min_n", "stats", "_paused", "at")
+
+    def __init__(self, market, book: str, *, half_life_days: float = ROTATOR_HALF_LIFE_D, min_n: int = ROTATOR_MIN_N):
+        self.market = market
+        self.chain = market.chain
+        self.book = book
+        self.is_live_book = (book == market.live_book)
+        self.half_life_days = float(half_life_days)
+        self.min_n = int(min_n)
+        self.stats: dict[str, dict] = {}
+        self._paused: dict[str, bool] = {}
+        self.at = -math.inf
+
+    def enabled(self) -> bool:
+        if not self.market.has("strategy_rotator"):
+            return False
+        if self.is_live_book:
+            return self.chain == "rh" and bool(config.RH_ROTATOR_LIVE)
+        return True
+
+    def refresh(self, conn, now: float) -> None:
+        self.at = now
+        if not self.market.has("strategy_rotator"):
+            self.stats = {}
+            self._paused = {}
+            return
+        try:
+            with conn.transaction():                     # a savepoint: a failed read never aborts the minute's transaction
+                rows = conn.execute(
+                    """SELECT strategy, extract(epoch from closed_at)::float8 AS closed_s, cost_sol, realized_sol
+                       FROM positions
+                       WHERE book = %s AND status = 'closed' AND closed_at IS NOT NULL AND closed_at < to_timestamp(%s)
+                         AND cost_sol > 0 AND realized_sol IS NOT NULL AND strategy IS NOT NULL""",
+                    (self.book, now),
+                ).fetchall()
+            stats = rotator_stats(
+                [(r["strategy"], r["closed_s"], r["cost_sol"], r["realized_sol"]) for r in rows],
+                now,
+                half_life_days=self.half_life_days,
+                min_n=self.min_n,
+            )
+        except Exception:
+            log.exception("%s rotator (%s): read failed; multipliers fail neutral (1.0)", self.chain, self.book)
+            stats = {}
+        self.stats = stats
+        if not self.enabled():
+            return
+        for strat in sorted(set(self._paused) | set(stats)):
+            was = self._paused.get(strat, False)
+            st = stats.get(strat)
+            now_paused = bool(st and st["paused"])
+            if now_paused != was:
+                mu = st["mu"] if st and st.get("mu") is not None else float("nan")
+                t = st["t"] if st and st.get("t") is not None else float("nan")
+                n = st["n"] if st else 0
+                mult = st["mult"] if st else 1.0
+                msg = (f"{self.market.name} strategy rotator ({self.book}): {strat} "
+                       f"{'paused (mult 0.00)' if now_paused else f'active (mult {mult:.2f})'}; "
+                       f"n={n}, weighted mean {mu:+.3f}, t={t:+.2f}")
+                log.info(msg)
+                record_event("info", "regime", msg, {
+                    "chain": self.chain, "book": self.book, "strategy": strat,
+                    "n": n, "mu": None if not math.isfinite(mu) else mu,
+                    "t": None if not math.isfinite(t) else t, "mult": mult, "paused": now_paused,
+                })
+            self._paused[strat] = now_paused
+
+    def maybe_refresh(self, conn, now: float) -> None:
+        if now - self.at >= REFRESH_S:
+            self.refresh(conn, now)
+
+    def multiplier(self, strategy: str | None) -> float:
+        if not strategy or not self.enabled():
+            return 1.0
+        st = self.stats.get(strategy)
+        if not st:
+            return 1.0
+        m = st.get("mult", 1.0)
+        return float(m) if (m is not None and math.isfinite(float(m))) else 1.0
+
+    def is_paused(self, strategy: str | None) -> bool:
+        return self.multiplier(strategy) <= 0.0
+
+    def pause_reason(self, strategy: str | None) -> str:
+        st = self.stats.get(strategy or "") if strategy else None
+        if not st:
+            return f"strategy {strategy or '?'} paused by rotator"
+        mu = st.get("mu"); t = st.get("t")
+        mu_s = f"{mu:+.3f}" if mu is not None and math.isfinite(mu) else "n/a"
+        t_s = f"{t:+.2f}" if t is not None and math.isfinite(t) else "n/a"
+        return f"strategy {strategy} paused by rotator (n={st.get('n', 0)}, mu={mu_s}, t={t_s}, mult=0.00)"
+
+    def status(self) -> dict:
+        return {
+            "chain": self.chain,
+            "book": self.book,
+            "enabled": self.enabled(),
+            "half_life_days": self.half_life_days,
+            "min_n": self.min_n,
+            "strategies": {
+                s: {k: st[k] for k in ("n", "n_eff", "mu", "t", "mult", "paused")}
+                for s, st in sorted(self.stats.items())
+            },
+        }
+
+
+def rotator_for(ctx, book: str) -> StrategyRotator | None:
+    """The enabled StrategyRotator for ``book`` on ``ctx.engine``, else None."""
+    eng = getattr(ctx, "engine", None)
+    if eng is None:
+        return None
+    rots = getattr(eng, "rotators", None)
+    rot = rots.get(book) if isinstance(rots, dict) else None
+    return rot if rot is not None and rot.enabled() else None

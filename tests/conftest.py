@@ -8,7 +8,7 @@ for _name in ("BOT_PRIVATE_KEY", "BOT_PRIVATE_KEY_FILE", "RH_BOT_PRIVATE_KEY", "
     os.environ[_name] = ""                                                         # (or signer) never load (empty = unset; .env never overrides)
 for _name in ("RH_RPC_URL_TX", "ELY_RPC_URL_TX", "ALCHEMY_API_KEY", "QUICKNODE_RH_API_URL", "QUICKNODE_RH_API_KEY"):   # no test reaches the real transaction endpoint
     os.environ[_name] = ""
-for _name in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "ELY_LIVE_ENABLED", "KALSHI_LIVE_ENABLED", "LIVE_WITHOUT_HANDOVER"):   # nor runs with the operator's
+for _name in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "ELY_LIVE_ENABLED", "KALSHI_LIVE_ENABLED", "LIVE_WITHOUT_HANDOVER", "RH_ROTATOR_LIVE"):   # nor runs with the operator's
     os.environ[_name] = "0"                                                                   # live switches from .env
 os.environ["RH_CAPITAL_ETH"] = ""      # empty = the code's pinned default, not the operator's wallet balance (load_dotenv never overrides)
 os.environ["ELY_CAPITAL_HYPE"] = ""

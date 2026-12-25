@@ -262,10 +262,12 @@ class SelectorBook:
             plan = live = None
             if ctx.trade and ctx.fresh:
                 self.beat_no += 1
+                trades_live = self._trades_live(conn)
                 plan = paper_trading.plan_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND,
                                                  mints=ctx.mints, infos=ctx.infos, scores=scores, threshold=thr, table=getattr(self.model, "sizing", None),
-                                                 horizon_s=self.horizon_s, rows=paper_trading.Rows.of(d, marks=self._marks(ctx)))
-                if self._trades_live(conn):
+                                                 horizon_s=self.horizon_s, rows=paper_trading.Rows.of(d, marks=self._marks(ctx)),
+                                                 live_bypass_rotator=bool(trades_live and self.market.has("strategy_rotator")))
+                if trades_live:
                     failed = self._double(ctx, plan["entries"]) if self._rising_live and plan["entries"] else None
                     live = self._go_live(ctx, plan["beat_id"], plan["entries"], plan["rebuy"])
                     if failed:

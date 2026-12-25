@@ -407,6 +407,7 @@ RH_V4_QUOTES = tuple(a.strip().lower() for a in env_str("RH_V4_QUOTES", RH_USDG)
 RH_V4_HOOKS = tuple(a.strip().lower() for a in env_str("RH_V4_HOOKS", "").split(",") if a.strip())          # hooks allowed besides none (fees outside the Swap event)
 RH_V4_CHECKS_PER_SLOT = env_int("RH_V4_CHECKS_PER_SLOT", 1)          # contract checks a minute (each ~10 reads of the public RPC)
 RH_V4_WALLET = env_bool("RH_V4_WALLET", False)                       # the wallet buys plain v4 coins (0: the paper books trade them, the wallet waits for the operator; markets.RULES 'v4_wallet')
+RH_ROTATOR_LIVE = env_bool("RH_ROTATOR_LIVE", False)                # live_rh applies StrategyRotator multipliers (0: paper_rh_selector & paper_rh_fly only; markets.RULES 'strategy_rotator')
 RH_V4_BACKFILL_RPM = env_float("RH_V4_BACKFILL_RPM", 30)             # fly-trader rh-v4-backfill's own HyperSync pace (the console keeps its share)
 KYBER_API = env_str("KYBER_API", "https://aggregator-api.kyberswap.com/robinhood/api/v1")
 KYBER_ROUTER = env_str("KYBER_ROUTER", "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5")  # MetaAggregationRouterV2: the only router a built Kyber tx may call

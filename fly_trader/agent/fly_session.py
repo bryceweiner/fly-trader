@@ -589,10 +589,12 @@ class FlyBook:
             # - When FlyBook is the live owner (after handover, or fallback without SelectorBook):
             #   teacher-gated pre-handover lifts the learned veto for live; autonomous post-handover drives live directly.
             live_allow = d["allow"] | vetoed if is_live_owner and vetoed is not None and vetoed.any() and not self.has_seat else None
+            trades_live = bool(is_live_owner and self.trades_live(conn))
             plan = paper_trading.plan_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND, mints=ctx.mints,
                                              infos=ctx.infos, scores=d["score"], threshold=d["threshold"], table=None, horizon_s=self.holds[self.names[0]],
-                                             flat=config.FLY_SIZING == "flat", rows=paper_trading.Rows.of(d, live_allow=live_allow))
-            if is_live_owner and self.trades_live(conn):
+                                             flat=config.FLY_SIZING == "flat", rows=paper_trading.Rows.of(d, live_allow=live_allow),
+                                             live_bypass_rotator=bool(trades_live and self.market.has("strategy_rotator")))
+            if trades_live:
                 live_entries, live_rebuy = plan["entries"], plan["rebuy"]
                 if not self.has_seat and not config.FLY_TEACHER_GATE and hasattr(self, "teacher_live"):
                     td_seat = self._teacher_decision(ctx) if self.teacher_live is not None and len(ctx.mints) else None
@@ -603,7 +605,8 @@ class FlyBook:
                                                               broker=PaperBroker(self.market.selector_book), kind="selector", mints=ctx.mints, infos=ctx.infos,
                                                               scores=td_seat["score"], threshold=td_seat["threshold"], table=None,
                                                               horizon_s=self.holds[self.names[0]], flat=config.FLY_SIZING == "flat",
-                                                              rows=paper_trading.Rows.of(td_seat))
+                                                              rows=paper_trading.Rows.of(td_seat),
+                                                              live_bypass_rotator=bool(self.market.has("strategy_rotator")))
                         live_entries, live_rebuy = live_plan["entries"], live_plan["rebuy"]
                 failed = self._double(ctx, live_entries) if self.rising_live and plan and live_entries else None
                 live = self._go_live(ctx, plan["beat_id"], live_entries, live_rebuy)

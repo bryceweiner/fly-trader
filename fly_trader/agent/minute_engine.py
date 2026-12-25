@@ -164,7 +164,14 @@ class MinuteEngine:
         self.breadth = BreadthWindow()               # the share of coins rising (agent/rising_clean.py), warm-up included
         self.quiet = regime.QuietBar() if self.spec.has("quiet_bar") else None          # few young coins pass the bar: old coins are not bought (agent/regime.py)
         self.exits = regime.ExitChoice(self.spec) if self.spec.has("take_profit_choice") else None   # the take-profit each chain's recent trades favour (agent/regime.py)
+        self.rotators: dict[str, regime.StrategyRotator] = (
+            {b: regime.StrategyRotator(self.spec, b) for b in self.spec.books}
+            if self.spec.has("strategy_rotator") else {}
+        )                                                                               # per-book adaptive strategy stake rotator (RH only; live_rh gated by RH_ROTATOR_LIVE)
         self.refused: set[str] = set(); self.refused_at = -math.inf   # RH: plain v4 coins refused after they went live (rh/token_check)
+
+    def rotator(self, book: str) -> regime.StrategyRotator | None:
+        return self.rotators.get(book)
 
     def has_book(self, name: str) -> bool:
         return any(b.name == name for b in self.books)
@@ -420,6 +427,8 @@ class MinuteEngine:
                 self.quiet.refresh(conn, m1_epoch)
             if self.exits is not None:
                 self.exits.refresh(conn, m1_epoch)
+            for rot in self.rotators.values():
+                rot.refresh(conn, m1_epoch)
             self._refresh_refused(conn, m1_epoch)
         log.info("warm-up: %d token-minutes over the last %d minutes (%d tokens)", n, minutes, len(self.states))
         return n
@@ -504,6 +513,10 @@ class MinuteEngine:
                 self.quiet.maybe_refresh(conn, ctx.m1_epoch); out["quiet_bar"] = self.quiet.status()
             if self.exits is not None:                   # the next buys' take-profit, chosen after every order of this one
                 self.exits.maybe_refresh(conn, ctx.m1_epoch); out["take_profit"] = self.exits.status()
+            if self.rotators:                            # per-book adaptive strategy stake multipliers (RH paper; live_rh when RH_ROTATOR_LIVE)
+                for rot in self.rotators.values():
+                    rot.maybe_refresh(conn, ctx.m1_epoch)
+                out["strategy_rotator"] = {b: rot.status() for b, rot in self.rotators.items()}
             self._refresh_refused(conn, ctx.m1_epoch)
             # Re-sync live ownership after paper_phase so any seat change (_handover_check or operator handover edit)
             # takes effect atomically before the next minute's live_phase.

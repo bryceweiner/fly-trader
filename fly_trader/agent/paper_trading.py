@@ -39,7 +39,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import crash_exit, rails, sizing
+from . import crash_exit, rails, regime, sizing
 from .. import config
 from ..execution import ledger
 from ..market.exit_cost import exit_cost_fraction
@@ -253,6 +253,11 @@ def _denied(mn, pk):
     return str(mn.rows.reasons[pk.k]) if mn.rows.reasons is not None else "filtered"
 
 
+def _rotator_paused(mn, pk):
+    """Strategy paused by the adaptive rotator (agent/regime.StrategyRotator: multiplier hit 0.0)."""
+    return "rotator_paused" if pk.rot_mult <= 0.0 else None
+
+
 def _sizing(mn, pk):
     """Sized to nothing (agent/sizing.size_position): the decision's reason is the sizing's."""
     return "sizing" if pk.size <= 0 else None
@@ -261,7 +266,7 @@ def _sizing(mn, pk):
 MINUTE_BLOCKS = (Rule("block", _caller_block), Rule("stale_minute", _stale_minute), Rule("kill_switch", _kill_switch), Rule("paused", _entries_paused),
                  Rule("book_halted", _book_halted))
 PICK_BLOCKS = (Rule("held", _held), Rule("took_profit", _took_profit, "take_profit"), Rule("crashed", _crashed, "crash_rebuy_cooldown"),
-               Rule("denied", _denied), Rule("sizing", _sizing))
+               Rule("denied", _denied), Rule("rotator_paused", _rotator_paused, "strategy_rotator"), Rule("sizing", _sizing))
 ENTRY_BLOCKS = MINUTE_BLOCKS + PICK_BLOCKS
 
 
@@ -278,6 +283,7 @@ class _Pick:
     margin: float | None     # where correctness sizes it, the margin its bands are read at
     cx: dict                 # what its decisions, entry and rebuy carry: correctness, size margin, the caller's marks
     denied: bool             # by the caller's ``allow``
+    rot_mult: float = 1.0    # adaptive strategy rotator stake multiplier (agent/regime.StrategyRotator)
     size: float = 0.0
     why: str = ""            # the sizing's reason (an add the caps left no room for: the add's)
 
@@ -287,11 +293,13 @@ class _Minute:
     the minute's block, and what the plan collects. Two reads wait until a pick needs them, so the minute's queries stay
     one each: the cooldowns at its first pick (``cool``), the positions already added to at its first add."""
 
-    def __init__(self, ctx, *, book, run_id, beat_no, broker, kind, n_rows, table, horizon_s, block, flat, rows):
+    def __init__(self, ctx, *, book, run_id, beat_no, broker, kind, n_rows, table, horizon_s, block, flat, rows, live_bypass_rotator=False):
         from ..markets import for_book
         conn = self.conn = ctx.conn; m1 = self.m1 = ctx.m1; self.ctx = ctx
         self.book, self.run_id, self.broker, self.kind, self.table, self.horizon_s, self.block, self.flat, self.rows = \
             book, run_id, broker, kind, table, horizon_s, block, flat, rows
+        self.live_bypass_rotator = bool(live_bypass_rotator)
+        self.rotator = regime.rotator_for(ctx, book)
         self.beat = conn.execute("INSERT INTO beats (run_id, ts, beat_no, n_slots_active, notes) VALUES (%s,%s,%s,%s,%s) RETURNING id",
                                  (run_id, m1, beat_no, n_rows, json.dumps({"minute": m1.isoformat(), "mints_traded": len(ctx.agg), "book": book}))).fetchone()["id"]
         opens = ledger.open_positions(conn, book)
@@ -324,13 +332,20 @@ class _Minute:
         cx = {key: v for key, v in (("correctness", pc), ("size_margin", mg)) if v is not None}      # only where correctness sizes or scores the row
         if rows.marks is not None:
             cx.update(rows.marks[k])
-        pk = _Pick(k, m, i, float(sc), thr, strat, tab, mg, cx, rows.allow is not None and not bool(rows.allow[k]))
+        rot_mult = self.rotator.multiplier(strat) if self.rotator is not None else 1.0
+        if self.rotator is not None:
+            cx["rotator_mult"] = rot_mult
+        pk = _Pick(k, m, i, float(sc), thr, strat, tab, mg, cx, rows.allow is not None and not bool(rows.allow[k]), rot_mult=rot_mult)
         pk.size, pk.why = self._size(pk)
+        if rot_mult <= 0.0 and self.rotator is not None:
+            pk.why = self.rotator.pause_reason(strat)
         return pk
 
-    def _size(self, pk: _Pick, held_cost: float = 0.0) -> tuple[float, str]:
+    def _size(self, pk: _Pick, held_cost: float = 0.0, rotator_mult: float | None = None) -> tuple[float, str]:
+        rm = pk.rot_mult if rotator_mult is None else rotator_mult
         return sizing.size_position(pk.score, pk.line, pk.table or [], self.bankroll, self.cash, pk.info["resq"], flat=self.flat, market=self.market,
-                                    margin=pk.margin, creator_heavy=bool(pk.info.get("creator_heavy")), stake_x=pk.cx.get("stake_x", 1.0), held_cost=held_cost)
+                                    margin=pk.margin, creator_heavy=bool(pk.info.get("creator_heavy")), stake_x=pk.cx.get("stake_x", 1.0),
+                                    held_cost=held_cost, rotator_mult=rm)
 
     def _args(self, pk: _Pick, size: float) -> dict:
         """A paper buy of ``size`` of the pick's token at this minute's price: ``PaperBroker.quote_buy`` / ``buy``'s arguments."""
@@ -355,7 +370,7 @@ class _Minute:
         with the position's cost against the caps, carrying ``add_to``, ``of_entry`` and ``hold_s`` (the position's new hold,
         from its entry decision's minute). True when it is one; one the caps leave no room for goes on to the blocks."""
         p = self.open_by_mint.get(pk.mint)
-        if self.blocked or pk.denied or not add_due(self.market, p, self.m1, pk.info["price"]):
+        if self.blocked or pk.denied or pk.rot_mult <= 0.0 or not add_due(self.market, p, self.m1, pk.info["price"]):
             return False
         if self.added is None:
             self.added = added_to(self.conn, f"{self.kind}_add", [int(q["id"]) for q in self.opens])
@@ -401,16 +416,28 @@ class _Minute:
 
     def blocked_pick(self, pk: _Pick, rule: Rule | None, rail: str) -> None:
         """A pick not taken: its 'blocked' decision; a token the book keeps gets this minute's verdict on buying it again; a
-        pick only the caller's ``allow`` stops, sized, that ``live_allow`` lets the wallet buy goes to the live mirror alone."""
+        pick only the caller's ``allow`` stops, sized, that ``live_allow`` lets the wallet buy goes to the live mirror alone.
+        When ``live_bypass_rotator`` is set (so live uses its own rotator gate), a pick paused or sized below minimum solely
+        by this paper book's rotator still emits a ``live_only`` entry at ``rotator_mult=1.0``."""
         m, i = pk.mint, pk.info
         self.conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, rail, reason, detail) VALUES (%s,%s,%s,%s,%s,'blocked',%s,%s,false,%s,%s,%s)",
-                          (self.beat, self.run_id, self.m1, m, i["pool"], pk.score, pk.size, rail, pk.why if rail == "sizing" else f"{self.kind} pick not taken",
+                          (self.beat, self.run_id, self.m1, m, i["pool"], pk.score, pk.size, rail, pk.why if rail in ("sizing", "rotator_paused") else f"{self.kind} pick not taken",
                            json.dumps({"book": self.book, "score": pk.score, "threshold": pk.line, "sizing": pk.why, **pk.cx, "strategy": pk.strategy})))
         if m in self.paid:                   # it keeps the token: would this minute buy it again, and paper's fill now for what it paid
             self.verdict(pk, quote=not (self.blocked or pk.denied))
         la = self.rows.live_allow
-        if rule is not None and rule.name == "denied" and pk.size > 0 and la is not None and bool(la[pk.k]):
-            self.enter(pk, live_rail=rail)   # the wallet's buy alone: this book stays as it is
+        rot_blocked = self.live_bypass_rotator and rule is not None and (rule.name == "rotator_paused" or (rule.name == "sizing" and pk.rot_mult < 1.0))
+        if rule is not None and rule.name == "denied" and la is not None and bool(la[pk.k]):
+            if self.live_bypass_rotator and pk.rot_mult < 1.0:
+                live_size, live_why = self._size(pk, rotator_mult=1.0)
+                if live_size > 0:
+                    self.enter(pk, live_rail=rail, size=live_size, why=live_why, rotator_mult=1.0)
+            elif pk.size > 0:
+                self.enter(pk, live_rail=rail)   # the wallet's buy alone: this book stays as it is
+        elif rot_blocked:
+            live_size, live_why = self._size(pk, rotator_mult=1.0)
+            if live_size > 0:
+                self.enter(pk, live_rail=rail, size=live_size, why=live_why, rotator_mult=1.0)
 
     def verdict(self, pk: _Pick, quote: bool) -> None:
         """``rebuy`` of a token the book keeps: its score and line, and where this minute would buy it again (``quote``:
@@ -433,33 +460,43 @@ class _Minute:
             self.rebuy[m] = {"score": pk.score, "threshold": pk.line, **pk.cx,
                              "why": self.blocked or (q.reason if q is not None else _denied(self, pk))}
 
-    def enter(self, pk: _Pick, live_rail: str | None = None) -> None:
-        """The pick's entry decision, quoted at its size: this book's buy, or with ``live_rail`` (the caller's denial that
-        binds this book, ``Rows.live_allow``) the wallet's alone (``live_only``), never booked here."""
+    def enter(self, pk: _Pick, live_rail: str | None = None, *, size: float | None = None, why: str | None = None,
+              rotator_mult: float | None = None) -> None:
+        """The pick's entry decision, quoted at its size: this book's buy, or with ``live_rail`` (the caller's denial or
+        rotator pause that binds this book, ``Rows.live_allow`` / ``live_bypass_rotator``) the wallet's alone (``live_only``),
+        never booked here."""
         m, i, ctx, live = pk.mint, pk.info, self.ctx, live_rail is not None
+        use_size = pk.size if size is None else size
+        use_why = pk.why if why is None else why
+        cx = dict(pk.cx)
+        if rotator_mult is not None:
+            if self.rotator is not None:
+                cx["rotator_mult"] = rotator_mult
+            else:
+                cx.pop("rotator_mult", None)
         pre = f"live only ({live_rail} binds {self.book}): " if live else ""
         hold_k = float(self.rows.holds[pk.k]) if self.rows.holds is not None else None
         tp_k = take_profit_x(ctx, self.market, m, i["price"])
         did = self.conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,%s,%s,%s) RETURNING id",
-                                (self.beat, self.run_id, self.m1, m, i["pool"], f"{self.kind}_enter", pk.score, pk.size,
-                                 f"{pre}{pk.strategy + ': ' if pk.strategy else ''}score {pk.score:.3f} ≥ {pk.line:.3f}; {pk.why}",
+                                (self.beat, self.run_id, self.m1, m, i["pool"], f"{self.kind}_enter", pk.score, use_size,
+                                 f"{pre}{pk.strategy + ': ' if pk.strategy else ''}score {pk.score:.3f} ≥ {pk.line:.3f}; {use_why}",
                                  None if live else [self.book],
-                                 json.dumps({"book": self.book, **({"live_only": True} if live else {}), "score": pk.score, "threshold": pk.line, "size_sol": pk.size,
-                                             "sizing": pk.why, "resq": i["resq"], "age_h": i["age_h"], "price": i["price"], "strategy": pk.strategy, "hold_s": hold_k,
-                                             "take_profit_x": tp_k, "tp_base_x": take_profit_base(ctx, self.market, m, i["price"]), **pk.cx}))).fetchone()["id"]
-        args = self._args(pk, pk.size)
+                                 json.dumps({"book": self.book, **({"live_only": True} if live else {}), "score": pk.score, "threshold": pk.line, "size_sol": use_size,
+                                             "sizing": use_why, "resq": i["resq"], "age_h": i["age_h"], "price": i["price"], "strategy": pk.strategy, "hold_s": hold_k,
+                                             "take_profit_x": tp_k, "tp_base_x": take_profit_base(ctx, self.market, m, i["price"]), **cx}))).fetchone()["id"]
+        args = self._args(pk, use_size)
         q = self.broker.quote_buy(**args)
         if not q.ok:
             self.conn.execute("UPDATE decisions SET rail = %s, reason = %s WHERE id = %s", ("paper_fill", q.reason, did))
             return
-        ref = pk.size / (q.token_delta / 10 ** int(i["decimals"]))
+        ref = use_size / (q.token_delta / 10 ** int(i["decimals"]))
         if live:
-            self.entries.append({"mint": m, "decision_id": did, "score": pk.score, "size_sol": pk.size, "info": i, "threshold": pk.line, "table": pk.table, "hold_s": hold_k,
-                                 "take_profit_x": tp_k, "strategy": pk.strategy, "live_only": True, **pk.cx, "ref_price": ref})
+            self.entries.append({"mint": m, "decision_id": did, "score": pk.score, "size_sol": use_size, "info": i, "threshold": pk.line, "table": pk.table, "hold_s": hold_k,
+                                 "take_profit_x": tp_k, "strategy": pk.strategy, "live_only": True, **cx, "ref_price": ref})
             return
-        self.n_enter += 1; self.open_mints.add(m); self.cash -= pk.size; self.buys.append((did, m, i, args, hold_k, pk.strategy, False))
-        self.entries.append({"mint": m, "decision_id": did, "score": pk.score, "size_sol": pk.size, "info": i, "threshold": pk.line, "table": pk.table, "hold_s": hold_k,
-                             "strategy": pk.strategy, "take_profit_x": tp_k, **pk.cx, "ref_price": ref})
+        self.n_enter += 1; self.open_mints.add(m); self.cash -= use_size; self.buys.append((did, m, i, args, hold_k, pk.strategy, False))
+        self.entries.append({"mint": m, "decision_id": did, "score": pk.score, "size_sol": use_size, "info": i, "threshold": pk.line, "table": pk.table, "hold_s": hold_k,
+                             "strategy": pk.strategy, "take_profit_x": tp_k, **cx, "ref_price": ref})
 
     def plan(self) -> dict:
         return {"book": self.book, "run_id": self.run_id, "kind": self.kind, "broker": self.broker, "beat_id": self.beat, "exits": self.exits, "buys": self.buys,
@@ -468,7 +505,8 @@ class _Minute:
 
 
 def plan_minute(ctx, *, book: str, run_id: str, beat_no: int, broker, kind: str, mints: list, infos: list, scores, threshold,
-                table: list | None, horizon_s: float, block: str | None = None, flat: bool = False, rows: Rows | None = None) -> dict:
+                table: list | None, horizon_s: float, block: str | None = None, flat: bool = False, rows: Rows | None = None,
+                live_bypass_rotator: bool = False) -> dict:
     """The minute's beat, exits and entries, decided and quoted but not booked: every entry and blocked pick is already a
     ``decisions`` row (the live mirror buys under the entry's id); ``book_minute`` books the rest.
 
@@ -481,7 +519,7 @@ def plan_minute(ctx, *, book: str, run_id: str, beat_no: int, broker, kind: str,
     (``_Minute.verdict``). A live mirror tries a failed entry again only on such a buy, at that price (agent/fly_live.py,
     rh/live.py)."""
     mn = _Minute(ctx, book=book, run_id=run_id, beat_no=beat_no, broker=broker, kind=kind, n_rows=len(mints), table=table, horizon_s=horizon_s,
-                 block=block, flat=flat, rows=rows or Rows())
+                 block=block, flat=flat, rows=rows or Rows(), live_bypass_rotator=live_bypass_rotator)
     thr_v = np.broadcast_to(np.asarray(threshold, dtype=np.float64), (len(mints),)) if len(mints) else np.array([])
     for k, (m, i, sc) in enumerate(zip(mints, infos, scores)):
         pk = mn.pick(k, m, i, sc, float(thr_v[k]))

@@ -51,6 +51,7 @@ RULES: dict[str, dict[str, bool | str]] = {
     "plain_v4":             {"sol": False,                 "rh": True,                  "ely": True},                  # plain v4 coins (evm/v4_universe: contract check, templates,
                                                                                                                        # creator probe; minute_engine's refused list)
     "v4_wallet":            {"sol": False,                 "rh": "RH_V4_WALLET",        "ely": "ELY_V4_WALLET"},       # live: the wallet buys plain v4 coins
+    "strategy_rotator":     {"sol": False,                 "rh": True,                  "ely": False},                 # agent/regime.StrategyRotator, built by agent/minute_engine (live_rh also requires config.RH_ROTATOR_LIVE)
 }
 
 

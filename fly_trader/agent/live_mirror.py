@@ -40,7 +40,7 @@ from .. import config
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..execution import ledger
-from . import live_first, rails, sizing
+from . import live_first, rails, regime, sizing
 from .paper_trading import at_take_profit, cooling
 
 DEAD_BAG_S, OVERDUE_S, SWEEP_S = 3 * 3600.0, 600.0, 3600.0
@@ -236,7 +236,7 @@ class LiveMirrorBase:
         detail = {"book": self.book, "live_only": True, "catchup_of": paper_did, "score": sc, "threshold": thr, "size_sol": float(size),
                   "sizing": why, "resq": info.get("resq"), "age_h": info.get("age_h"), "price": info.get("price"), "strategy": strat,
                   "hold_s": e.get("hold_s"), "take_profit_x": e.get("take_profit_x"), "tp_base_x": e.get("tp_base_x"),
-                  **{k: e[k] for k in ("correctness", "size_margin", "stake_x") if k in e}}
+                  **{k: e[k] for k in ("correctness", "size_margin", "stake_x", "rotator_mult") if k in e}}
         return int(conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) "
                                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,%s,%s,%s) RETURNING id",
                                 (beat_id, run_id, m1, e["mint"], info.get("pool"), self._enter_kind(), sc, float(size), reason, [self.book],
@@ -401,6 +401,7 @@ class LiveMirrorBase:
         if catchups:
             catchups = self._eligible_catchups(conn, m1, catchups)
         if self.failed or entries or catchups:
+            rot = regime.rotator_for(ctx, self.book)
             bankroll, cash = self._funds(conn, ctx, opens, m1)
             for did, f in list(self.failed.items()):     # failed entries first (older decisions), each against every rail again
                 e = f["e"]; mint = self._key(e["mint"]); over = self._retry_over(conn, ctx, did, f)
@@ -409,33 +410,39 @@ class LiveMirrorBase:
                     self._blocked(conn, ctx, run_id, beat_id, e, "retries exhausted", f"{over}; last error: {(f.get('error') or '')[:200]}", tries=f["tries"]); continue
                 v = (rebuy or {}).get(e["mint"]) or {"why": "not scored this minute"}       # this minute's verdict on buying it again
                 e = {**e, **{k: v[k] for k in ("score", "threshold", "table", "ref_price", "size_margin", "correctness") if k in v}}   # its score and price now, not its decision's
+                rot_mult = rot.multiplier(e.get("strategy")) if rot is not None else 1.0
+                rot_rail = "rotator_paused" if rot_mult <= 0.0 else None
+                rot_detail = {"rotator_mult": rot_mult} if rot is not None else {}
                 route = self._route(conn, e)
                 rail = (blocked or ("stale minute" if stale else None) or ("held" if mint in held_mints else None) or (None if "ref_price" in v else "no longer a buy")
-                        or ("base mark stale" if self._base_stale(conn, route) else None))
-                size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, ctx.resqs.get(e["mint"]) or e["info"]["resq"])
+                        or ("base mark stale" if self._base_stale(conn, route) else None) or rot_rail)
+                size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, ctx.resqs.get(e["mint"]) or e["info"]["resq"], rotator_mult=rot_mult)
                 if rail or size <= 0:
-                    why = v["why"] if rail == "no longer a buy" else rail or why
-                    skipped.append((mint, why)); self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", f"retry not sent: {why}", size, retry=True); continue
+                    why = rot.pause_reason(e.get("strategy")) if rail == "rotator_paused" else (v["why"] if rail == "no longer a buy" else rail or why)
+                    skipped.append((mint, why)); self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", f"retry not sent: {why}", size, retry=True, **rot_detail); continue
                 if self._buy(e, size, route, retry=f["tries"]):
                     self.failed.pop(did); self.sent[did] = {**f, "e": e, "tries": f["tries"] + 1}
                     n_enter += 1; n_retry += 1; cash -= size; held_mints.add(mint)
             for e in entries:
                 mint = self._key(e["mint"])
+                rot_mult = rot.multiplier(e.get("strategy")) if rot is not None else 1.0
+                rot_rail = "rotator_paused" if rot_mult <= 0.0 else None
+                rot_detail = {"rotator_mult": rot_mult} if rot is not None else {}
                 if e.get("of_entry") is not None:            # a paper re-pick add: into the wallet's position of the same entry decision
                     p = next((q for q in opens if self._key(q["mint"]) == mint), None)
                     route = self._route(conn, e)
                     rail = blocked or ("add: no such position" if p is None or p.get("entry_decision_id") != e["of_entry"] else None) \
                         or ("held" if mint in inflight else None) or ("v4 paper only" if self._v4_refused(e) else None) \
-                        or ("base mark stale" if self._base_stale(conn, route) else None)
-                    size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, e["info"]["resq"], **self._stake(e), held_cost=float(p["cost_sol"]))
+                        or ("base mark stale" if self._base_stale(conn, route) else None) or rot_rail
+                    size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, e["info"]["resq"], **self._stake(e), held_cost=float(p["cost_sol"]), rotator_mult=rot_mult)
                     if rail or size <= 0:
-                        why = self._stale_why(route) if rail == "base mark stale" else ADD_WHY.get(rail, rail or why)
-                        skipped.append((mint, rail or why)); self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", why, size, add=True); continue
+                        why = rot.pause_reason(e.get("strategy")) if rail == "rotator_paused" else (self._stale_why(route) if rail == "base mark stale" else ADD_WHY.get(rail, rail or why))
+                        skipped.append((mint, rail or why)); self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", why, size, add=True, **rot_detail); continue
                     if self._buy(e, size, route):
                         n_add += 1; cash -= size; self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1}
                         self._targeted(conn, e)
                     else:
-                        skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size, add=True)
+                        skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size, add=True, **rot_detail)
                     continue
                 if mint in held_mints:
                     skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", "the wallet holds this token or has an order of it queued"); continue
@@ -444,17 +451,23 @@ class LiveMirrorBase:
                 route = self._route(conn, e)
                 if self._base_stale(conn, route):
                     skipped.append((mint, "base mark stale")); self._blocked(conn, ctx, run_id, beat_id, e, "base mark stale", self._stale_why(route)); continue
-                size, why = self._size(e, line, table, bankroll, cash, e["info"]["resq"], **self._stake(e))
+                if rot_rail and not blocked:
+                    why = rot.pause_reason(e.get("strategy"))
+                    skipped.append((mint, why)); self._blocked(conn, ctx, run_id, beat_id, e, rot_rail, why, 0.0, **rot_detail); continue
+                size, why = self._size(e, line, table, bankroll, cash, e["info"]["resq"], **self._stake(e), rotator_mult=rot_mult)
                 if blocked or size <= 0:
-                    skipped.append((mint, blocked or why)); self._blocked(conn, ctx, run_id, beat_id, e, blocked or "sizing", why, size); continue
+                    skipped.append((mint, blocked or why)); self._blocked(conn, ctx, run_id, beat_id, e, blocked or "sizing", why, size, **rot_detail); continue
                 if self._buy(e, size, route):
                     n_enter += 1; cash -= size; held_mints.add(mint); self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1}
                     self._targeted(conn, e)
                 else:
-                    skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size)
+                    skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size, **rot_detail)
             for m, v in catchups:                        # missed-entry catch-up: fresh buy on a paper position the wallet never filled
                 mint = self._key(m)
                 if mint in held_mints:
+                    continue
+                rot_mult = rot.multiplier(v.get("strategy")) if rot is not None else 1.0
+                if rot_mult <= 0.0:
                     continue
                 info = v["info"]; paper_did = int(v["paper_entry_id"]); hold_s = v.get("hold_s")
                 if hold_s is None and self.H is not None:
@@ -463,13 +476,14 @@ class LiveMirrorBase:
                      "info": info, "ref_price": v["ref_price"], "hold_s": hold_s, "strategy": v.get("strategy"),
                      "take_profit_x": v.get("take_profit_x"), "tp_base_x": v.get("tp_base_x"),
                      "catchup_of": paper_did, "live_only": True,
-                     **{k: v[k] for k in ("size_margin", "correctness", "stake_x") if k in v}}
+                     **{k: v[k] for k in ("size_margin", "correctness", "stake_x") if k in v},
+                     **({"rotator_mult": rot_mult} if rot is not None else {})}
                 if self._v4_refused(e):
                     continue
                 route = self._route(conn, e)
                 if self._base_stale(conn, route):
                     continue
-                size, why = self._size(e, line, table, bankroll, cash, ctx.resqs.get(m) or info["resq"], **self._stake(e))
+                size, why = self._size(e, line, table, bankroll, cash, ctx.resqs.get(m) or info["resq"], **self._stake(e), rotator_mult=rot_mult)
                 if size <= 0:
                     continue
                 did_cu = self._catchup_decision(conn, m1, run_id, beat_id, e, size, why)

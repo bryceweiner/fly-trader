@@ -65,7 +65,7 @@ def band_for(table: list[dict], margin: float) -> dict | None:
 
 def size_position(score: float, threshold: float, table: list[dict] | None, bankroll_sol: float, cash_sol: float,
                   res_quote_sol: float | None, flat: bool = False, market=None, margin: float | None = None,
-                  creator_heavy: bool = False, stake_x: float = 1.0, held_cost: float = 0.0) -> tuple[float, str]:
+                  creator_heavy: bool = False, stake_x: float = 1.0, held_cost: float = 0.0, rotator_mult: float = 1.0) -> tuple[float, str]:
     """(size in the book's unit, why). Size 0 means skip the buy. ``flat``: ``MAX_POSITION_FRACTION`` of the deployable
     bankroll on every buy that cleared the line (the fly); otherwise the Kelly band of ``table``. ``market``
     (fly_trader/markets; default Solana): the gas reserve, minimum position and label size of the book's own market.
@@ -73,7 +73,13 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
     correctness bands are read at, P(clean) − the bands' p0, instead of score − threshold. ``creator_heavy``: the coin's
     creator bought most of its supply at launch (train/selector.creator_heavy) -- at most ``CREATOR_HEAVY_CAP_FRACTION`` of
     the bankroll. ``stake_x``: a multiple of the stake, under the same caps. ``held_cost``: what the position this buy adds
-    to already cost; the bankroll cap, the label size and the creator-heavy cap bound the position, so they shrink by it."""
+    to already cost; the bankroll cap, the label size and the creator-heavy cap bound the position, so they shrink by it.
+    ``rotator_mult``: adaptive strategy rotator stake multiplier (agent/regime.StrategyRotator); non-finite fails neutral
+    at 1.0, <= 0.0 skips the buy, positive values scale the stake before the hard caps."""
+    if not np.isfinite(rotator_mult):
+        rotator_mult = 1.0
+    if rotator_mult <= 0.0:
+        return 0.0, "strategy paused by rotator"
     mk = market or markets.SOL
     rh = mk.chain != "sol"; unit = mk.unit if rh else "SOL"
     kf = mk.kelly_fraction()                             # the chain's own (fly_trader/markets: KELLY_FRACTION, RH_KELLY_FRACTION)
@@ -94,6 +100,8 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
         why = (f"correctness band from +{b['lo']:.3f}" if by_c else f"band from +{b['lo']:.3f} over the line") + f": Kelly {b['kelly']:.2f} × {kf:g} of {deployable:.2f} {unit}"
     if stake_x != 1.0:
         size *= stake_x; why += f" × {stake_x:g}"
+    if rotator_mult != 1.0:
+        size *= rotator_mult; why += f" × rotator {rotator_mult:.2f}"
     # the label size is the largest buy any backtest measured: past it the edge is an extrapolation that impact eats
     caps = {"bankroll cap": max_frac * deployable - held_cost, "free cash": free,
             "label size": label_size(res_quote_sol, mk if rh else None) - held_cost}

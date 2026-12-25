@@ -21,6 +21,7 @@ TABLE = {                    # rule: (Solana, Robinhood Chain, Elysium), at the 
     "own_selector":         (True,  True,  True),
     "plain_v4":             (False, True,  True),
     "v4_wallet":            (False, False, False),      # RH_V4_WALLET / ELY_V4_WALLET
+    "strategy_rotator":     (False, True,  False),
 }
 KELLY = (0.25, 0.25, 0.25)   # KELLY_FRACTION, RH_KELLY_FRACTION, ELY_KELLY_FRACTION
 MAX_POS = (0.05, 0.10, 0.10) # SOL 5%, RH 10%, ELY 10%
@@ -87,7 +88,7 @@ def test_a_paper_minutes_rules_are_listed_in_precedence_order_each_with_its_chai
     assert [(r.name, r.scope) for r in pt.EXIT_RULES] == [("hold", None), ("crash", "crash_exit"), ("take_profit", "take_profit")]
     assert [(r.name, r.scope) for r in pt.ENTRY_BLOCKS] == [("block", None), ("stale_minute", None), ("kill_switch", None), ("paused", None), ("book_halted", None),
                                                            ("held", None), ("took_profit", "take_profit"), ("crashed", "crash_rebuy_cooldown"), ("denied", None),
-                                                           ("sizing", None)]
+                                                           ("rotator_paused", "strategy_rotator"), ("sizing", None)]
     assert all(r.scope in markets.RULES for r in pt.EXIT_RULES + pt.ENTRY_BLOCKS if r.scope)
     tp = {r.name: r for r in pt.EXIT_RULES}["take_profit"]
     p = {"mint": "X", "take_profit_x": 2.0, "entry_price": 1.0, "opened_at": datetime(2026, 11, 26, tzinfo=timezone.utc)}
