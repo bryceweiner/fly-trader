@@ -46,6 +46,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 import numpy as np
+import psycopg
 
 from .. import config, evm, markets
 from ..db.apilog import record_event
@@ -675,7 +676,7 @@ def run_ready(engines: list, m1: float) -> list:
     return ran
 
 
-def main(stop_event: threading.Event | None = None, live: bool = False) -> None:
+def main(stop_event: threading.Event | None = None, live: bool = False, check_lock=None) -> None:
     """One engine per enabled chain (markets.enabled()), all sharing one list of books: each engine feeds its minutes, as
     its own stream writes them, to its chain's books only — a lagging chain never holds another chain's minutes back."""
     engines = [MinuteEngine(live=live, market=m) for m in markets.enabled()]
@@ -699,24 +700,42 @@ def main(stop_event: threading.Event | None = None, live: bool = False) -> None:
             e.warm_up(m_start); e.last_minute = m_start - 60
         last_check = time.time(); n_min = 0
         last_release, last_stamp_check = release_stamp(), 0.0
+        db_backoff_s = 2.0
         while not (stop_event is not None and stop_event.is_set()):
             now = time.time(); m1 = math.floor(now / 60) * 60
             if now - last_stamp_check >= 15.0:
                 last_stamp_check, stamp = now, release_stamp()
                 if stamp != last_release:              # a release was applied (ops/release.py): reload at once
                     last_release, last_check = stamp, 0.0
-            if now - last_check >= MODEL_CHECK_S and live_first.mid_minute(now):   # a reload takes seconds: never in front of a minute's orders
-                last_check = now
-                for b in books:
+            try:
+                if now - last_check >= MODEL_CHECK_S and live_first.mid_minute(now):   # a reload takes seconds: never in front of a minute's orders
+                    last_check = now
+                    for b in books:
+                        try:
+                            b.maybe_reload()
+                        except Exception:
+                            log.exception("%s: model reload check failed", b.name)
                     try:
-                        b.maybe_reload()
+                        books += admit_books(lead, live)
                     except Exception:
-                        log.exception("%s: model reload check failed", b.name)
-                try:
-                    books += admit_books(lead, live)
-                except Exception:
-                    log.exception("book admission failed")
-            ran = run_ready(engines, m1)
+                        log.exception("book admission failed")
+                ran = run_ready(engines, m1)
+                if db_backoff_s > 2.0:
+                    if check_lock is not None:
+                        check_lock()
+                    log.info("database connection recovered; trading engine loop resumed")
+                    db_backoff_s = 2.0
+            except psycopg.OperationalError as e:
+                log.warning("transient database error in trading engine (%s: %s); retrying in %.1fs",
+                            type(e).__name__, e, db_backoff_s)
+                (stop_event or threading.Event()).wait(db_backoff_s)
+                db_backoff_s = min(db_backoff_s * 2.0, 15.0)
+                if check_lock is not None:
+                    try:
+                        check_lock()
+                    except psycopg.OperationalError:
+                        pass
+                continue
             for engine, minute, st in ran:
                 n_min += 1
                 if st is not None and engine.tradeable(minute, m1) and n_min % 10 == 0:

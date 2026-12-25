@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -70,7 +71,15 @@ CLOSE_GUARD_S = 5.0           # no wait on a token-account close comes this clos
 RECONCILE_S = 600.0           # every 10 min, mid-minute and non-blocking, compare on-chain wallet vs live ledger
 RECONCILE_SOL_TOL = 0.001     # SOL gap between wallet and latest wealth_mark that triggers a visible reconcile warning
 RECONCILE_KEY = "sol_reconcile"
-INFRA_SELL_STATUSES = frozenset({"sign_refused", "sign_error", "unsent"})
+INFRA_SELL_STATUSES = frozenset({"sign_refused", "sign_error", "unsent", "execute_error", "ordered"})
+_NON_FAIL_SELL_STATUSES = frozenset({"confirmed", "unknown", "pending"})
+_INFRA_ORDER_ERR_RE = re.compile(
+    r"connecterror|connecttimeout|readtimeout|writetimeout|pooltimeout|"
+    r"name resolution|temporary failure|network is unreachable|"
+    r"http\s*(?:429|50[0234])|service unavailable|bad gateway|gateway timeout|"
+    r"too many requests|rate limit",
+    re.IGNORECASE,
+)
 
 
 class LiveMirror(LiveMirrorBase):
@@ -149,18 +158,28 @@ class LiveMirror(LiveMirrorBase):
         return {"position": int(p["id"]), "cost_sol": float(p["cost_sol"])}
 
     def _is_unsellable(self, conn, p: dict) -> bool:
-        """Do not write off a healthy position as -100% ``dead_bag`` when its sells only failed due to signer/RPC outages."""
+        """Do not write off a healthy position as -100% ``dead_bag`` when no sell was ever attempted
+        (e.g. runner was down past ``DEAD_BAG_S``) or its sells only failed due to signer/RPC/network outages."""
         rows = conn.execute(
-            "SELECT status, count(*) AS n FROM orders WHERE book = %s AND side = 'sell' AND input_mint = %s AND ts >= %s GROUP BY status",
+            "SELECT status, error FROM orders WHERE book = %s AND side = 'sell' AND input_mint = %s AND ts >= %s",
             (BOOK, p["mint"], p["opened_at"]),
         ).fetchall()
-        statuses = {str(r["status"]) for r in rows if r["status"]}
-        if statuses and statuses <= INFRA_SELL_STATUSES:
+        statuses = {str(r["status"]) for r in rows if r.get("status")}
+        real_fail = [
+            r for r in rows
+            if (st := str(r.get("status") or ""))
+            and st not in INFRA_SELL_STATUSES
+            and st not in _NON_FAIL_SELL_STATUSES
+            and not (st == "order_error" and _INFRA_ORDER_ERR_RE.search(str(r.get("error") or "")))
+        ]
+        if not real_fail:
             pid = int(p["id"]); now = time.time()
             if now - self._infra_warn_at.get(pid, 0.0) >= 3600.0:
                 self._infra_warn_at[pid] = now
+                why = (f"sells only failed with {sorted(statuses)}" if statuses
+                       else "no sell attempt recorded yet")
                 record_event("warning", self.SOURCE,
-                             f"keeping position #{pid} ({p['mint'][:10]}) open past dead-bag cutoff: sells only failed with {sorted(statuses)}",
+                             f"keeping position #{pid} ({p['mint'][:10]}) open past dead-bag cutoff: {why}",
                              {"position": pid, "mint": p["mint"], "statuses": sorted(statuses)})
             return False
         return True

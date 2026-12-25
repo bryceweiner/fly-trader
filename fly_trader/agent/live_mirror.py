@@ -302,8 +302,8 @@ class LiveMirrorBase:
 
     def exits(self, conn, *, m1: datetime, run_id: str, beat_id: int | None = None) -> dict:
         """The sales due at minute ``m1``, sent once per minute: by the live clock at the boundary (agent/live_first.py),
-        or by ``minute`` when the clock has not. A position past ``DEAD_BAG_S`` is left to ``after`` (written off), one in
-        flight to the queue."""
+        or by ``minute`` when the clock has not. A position past ``DEAD_BAG_S`` is left to ``after`` only once it is
+        genuinely unsellable (``_is_unsellable``); otherwise it keeps retrying at forced slippage."""
         n_exit = n_liq = 0
         with self.exit_lock:
             if self.exits_through is not None and m1 <= self.exits_through:
@@ -314,7 +314,7 @@ class LiveMirrorBase:
                 if self._key(p["mint"]) in inflight:
                     continue
                 held, H = self._held(p, m1)
-                if H <= held < H + DEAD_BAG_S:
+                if held >= H and (held < H + DEAD_BAG_S or not self._is_unsellable(conn, p)):
                     overdue = held >= H + OVERDUE_S
                     did = self._decision(conn, m1, run_id, beat_id, p, f"held {held / 60:.0f} min" + (" (retrying)" if overdue else ""), False)
                     n_exit += self._sell(conn, p, did, config.SLIPPAGE_FORCED_BPS if overdue else config.SLIPPAGE_EXIT_BPS)

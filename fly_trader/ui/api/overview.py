@@ -217,9 +217,14 @@ def book(params: dict) -> dict:
                         "exits_in_min": max(0.0, (float(r["hold_s"]) / 60 if r["hold_s"] else hold) - held), "cost": float(r["cost_sol"]),
                         "correctness": float(r["correctness"]) if r["correctness"] is not None else None,
                         "ret": (float(r["last_mark_price"]) / float(r["entry_price"]) - 1) * 100 if r["entry_price"] and r["last_mark_price"] else None})
+    can_sell = bool(s["runner"] and s.get("signing", True))
+    sell_why = (None if can_sell
+                else "The trading engine is stopped: start it on Processes to sell." if not s["runner"]
+                else "Live signing is disabled (LIVE_ENABLED=0).")
     return {"unit": u, "history": hist[0]["data"] if hist else [], "positions": out, "live": live, "book": BOOK,
             "title": "Live wealth" if live else "Paper wealth", "sub": "the bot wallet since it started trading" if live else ("the fly's paper book since it started" if BOOK == mk.fly_book else "the selector book since it started"),
-            "observer": isinstance(runtime.sup(), runtime.Observer), "sell": {"from_pct": config.SLIPPAGE_EXIT_BPS / 100, "to_pct": config.SLIPPAGE_FORCED_BPS / 100}}
+            "observer": isinstance(runtime.sup(), runtime.Observer), "can_sell": can_sell, "sell_disabled_why": sell_why,
+            "sell": {"from_pct": config.SLIPPAGE_EXIT_BPS / 100, "to_pct": config.SLIPPAGE_FORCED_BPS / 100}}
 
 
 @action("overview.sell_now")

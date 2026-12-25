@@ -282,13 +282,13 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
     live_money = bool(seat and runner and signing and (
         (bool(ho) and fly.get("stage") == "trading") or selector_live or (not sel and fly.get("stage") == "trading")
     ))     # actively placing live entries
-    # A funded live wallet stays visible on Overview & Trades even while neither book is placing new live entries
-    # or signing is temporarily disabled (e.g. waiting for a model/replay, paused, or LIVE_ENABLED=0 during an RPC fix),
-    # so real wallet balances and open live positions are never hidden behind a paper book.
-    live_open = int((q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (m.live_book,)) or {}).get("n") or 0) if (seat and runner) else 0
-    live_wallet = bool(live_money or (seat and runner and (
-        live_open > 0 or q1("SELECT 1 FROM wealth_marks WHERE book = %s LIMIT 1", (m.live_book,))
-    )))
+    # A funded live wallet stays visible on Overview & Trades even while neither book is placing new live entries,
+    # signing is temporarily disabled, or the trading engine is stopped/crashed, so real wallet balances and open live
+    # positions (and their status / Sell Now state) are never hidden behind a paper book.
+    live_open = int((q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (m.live_book,)) or {}).get("n") or 0)
+    live_wallet = bool(live_money or live_open > 0 or (
+        seat and q1("SELECT 1 FROM wealth_marks WHERE book = %s LIMIT 1", (m.live_book,))
+    ))
     reconcile, _ = setting("sol_reconcile") if m.chain == "sol" else ({}, None)
     # the book whose money the pages show: the wallet's while live money trades or the wallet is funded, else the paper
     # book that holds the seat -- the fly's after its handover (the selector book stops then).
@@ -370,7 +370,11 @@ def memecoin_widgets() -> list[dict]:
         out.append(widget("money", "Money", "Live", "red", "payments", via, "Trades spend real SOL from the bot wallet."))
     elif s.get("live_wallet"):
         n_open = int(s.get("live_open") or 0)
-        if not s.get("signing", True):
+        if not s["runner"]:
+            sub = f"{n_open} open · start Trading engine" if n_open > 0 else "wallet funded · engine stopped"
+            out.append(widget("money", "Money", "Live · engine down", "red", "payments", sub,
+                              "The trading engine is stopped: open live positions are NOT monitored or exited automatically until it is started again."))
+        elif not s.get("signing", True):
             sub = f"{n_open} open · signing disabled" if n_open > 0 else "wallet funded · signing disabled"
             out.append(widget("money", "Money", "Live · read-only", "orange", "payments", sub,
                               "Live signing is disabled (LIVE_ENABLED=0); the funded wallet and any open live positions remain visible here."))
@@ -454,7 +458,11 @@ def _evm_widgets(market: markets.MarketSpec) -> list[dict]:
                           f"Trades spend real {market.unit} from the {market.name} bot wallet."))
     elif s.get("live_wallet"):
         n_open = int(s.get("live_open") or 0)
-        if not s.get("signing", True):
+        if not s["runner"]:
+            sub = f"{n_open} open · start Trading engine" if n_open > 0 else "wallet funded · engine stopped"
+            out.append(widget("money", "Money", "Live · engine down", "red", "payments", sub,
+                              f"The trading engine is stopped: open {market.name} live positions are NOT monitored or exited automatically until it is started again."))
+        elif not s.get("signing", True):
             sub = f"{n_open} open · signing disabled" if n_open > 0 else "wallet funded · signing disabled"
             out.append(widget("money", "Money", "Live · read-only", "orange", "payments", sub,
                               "Live signing is disabled (LIVE_ENABLED=0); the funded wallet and any open live positions remain visible here."))

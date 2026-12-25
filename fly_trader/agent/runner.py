@@ -3,6 +3,9 @@ the market feed. One runner per database (a Postgres advisory lock). ``LIVE_ENAB
 from __future__ import annotations
 
 import logging
+import threading
+
+import psycopg
 
 from .. import config
 from ..db.apilog import record_event
@@ -13,6 +16,7 @@ log = logging.getLogger(__name__)
 
 
 RUNNER_LOCK_KEY = 0x666C795F72756E  # "fly_run": one runner per database, held for the runner's lifetime
+_LOCK_TLS = threading.local()
 
 
 def acquire_runner_lock():
@@ -38,10 +42,30 @@ def main(stop_event=None) -> None:
         log.error("%s", e)
         record_event("error", "runner", str(e))
         raise
+    holder = [lock_conn]
+
+    def check_lock() -> None:
+        conn = holder[0]
+        try:
+            if not conn.closed:
+                conn.execute("SELECT 1")
+                return
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        holder[0] = acquire_runner_lock()
+
+    _LOCK_TLS.check_lock = check_lock
     try:
         _main(stop_event)
     finally:
-        lock_conn.close()
+        _LOCK_TLS.check_lock = None
+        try:
+            holder[0].close()
+        except Exception:
+            pass
 
 
 def _main(stop_event=None) -> None:
@@ -60,4 +84,4 @@ def _main(stop_event=None) -> None:
         reset_training_state(reason="runner start")
     from . import minute_engine
     record_event("info", "runner", "runner started", {"live": live})
-    minute_engine.main(stop_event=stop_event, live=live)
+    minute_engine.main(stop_event=stop_event, live=live, check_lock=getattr(_LOCK_TLS, "check_lock", None))

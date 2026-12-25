@@ -86,6 +86,9 @@ def test_entries_are_sized_from_the_wallet_and_exits_retry_then_dead_bag(db_conn
         for mint, age in (("LIVE_X", 7200 + 60), ("LIVE_D", 7200 + fly_live.DEAD_BAG_S + 60), ("LIVE_Y", 600)):
             conn.execute("INSERT INTO positions (book, mint, pool, opened_at, qty, cost_sol, entry_price, status) VALUES ('live', %s, 'P', %s, 1000000, 0.2, 0.0000002, 'open')",
                          (mint, m1 - timedelta(seconds=age)))
+        # DEAD_BAG write-off requires at least one genuine non-infra failed sell attempt
+        conn.execute("INSERT INTO orders (book, ts, side, input_mint, output_mint, status, error) VALUES ('live', %s, 'sell', 'LIVE_D', %s, 'order_error', 'no route')",
+                     (m1 - timedelta(minutes=30), config.WSOL_MINT))
         beat = conn.execute("INSERT INTO beats (beat_no) VALUES (1) RETURNING id").fetchone()["id"]; run = str(uuid.uuid4())
         out = mirror.minute(_ctx(conn, m1), run_id=run, beat_id=beat, line=0.01, table=table,
                             entries=[{"mint": "LIVE_A", "decision_id": d, "score": 0.03, "info": {"resq": 1000.0, "pool": "PA", "decimals": 6},
@@ -372,6 +375,9 @@ def test_the_sales_due_go_out_at_the_boundary_once(db_conn, clean):
         for mint, age in (("LIVE_C1", 7200), ("LIVE_C2", 600), ("LIVE_C3", 7200 + fly_live.DEAD_BAG_S + 60)):
             conn.execute("INSERT INTO positions (book, mint, pool, opened_at, qty, cost_sol, entry_price, status) VALUES ('live', %s, 'P', %s, 1000000, 0.2, 0.0000002, 'open')",
                          (mint, m1 - timedelta(seconds=age)))
+        # DEAD_BAG write-off requires at least one genuine non-infra failed sell attempt
+        conn.execute("INSERT INTO orders (book, ts, side, input_mint, output_mint, status, error) VALUES ('live', %s, 'sell', 'LIVE_C3', %s, 'order_error', 'no route')",
+                     (m1 - timedelta(minutes=30), config.WSOL_MINT))
         first = mirror.exits(conn, m1=m1, run_id=run)
         w.inflight.clear()                                                         # its sale failed and left the queue
         beat = conn.execute("INSERT INTO beats (beat_no) VALUES (1) RETURNING id").fetchone()["id"]

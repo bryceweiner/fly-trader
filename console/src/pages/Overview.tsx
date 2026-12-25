@@ -64,7 +64,7 @@ type Rising = { hidden: boolean; running?: boolean; observer?: boolean; days?: n
 type Position = { id: number; mint: string; token: string; strategy: string; held_min: number; exits_in_min: number; cost: number; ret: number | null
   correctness?: number | null }
 type Book = { unit: string; history: [string, number][]; positions: Position[]; live?: boolean; book?: string; title?: string; sub?: string; observer?: boolean
-  sell?: { from_pct: number; to_pct: number } }
+  can_sell?: boolean; sell_disabled_why?: string | null; sell?: { from_pct: number; to_pct: number } }
 
 /** Python's %g: significant digits, trailing zeros dropped, an exponent outside 1e-4..1e±digits. */
 function g(x: number | null | undefined, digits = 6): string {
@@ -269,8 +269,9 @@ function BookPanel() {
   const sellCol = (d: Book): Col<Position> => ({
     key: 'sell', label: '', value: () => '',
     render: (r) => (
-      <ActionButton label="Sell now" icon="payments" name="overview.sell_now" body={{ chain, position_id: r.id }} variant="outline-danger" disabled={d.observer}
-        help={d.observer ? 'This console only observes: sell from the console that hosts the workers.' : undefined}
+      <ActionButton label="Sell now" icon="payments" name="overview.sell_now" body={{ chain, position_id: r.id }} variant="outline-danger" disabled={d.observer || d.can_sell === false}
+        help={d.observer ? 'This console only observes: sell from the console that hosts the workers.'
+          : d.can_sell === false ? (d.sell_disabled_why ?? 'Selling is unavailable right now.') : undefined}
         confirm={{
           title: `Sell ${r.token} now?`, confirmLabel: 'Sell now', danger: true,
           body: <>Sells all of it from the {market?.name ?? chain} wallet now, at market: slippage from {d.sell?.from_pct}% stepping up to at most {d.sell?.to_pct}%.

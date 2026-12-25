@@ -299,3 +299,141 @@ def test_funded_live_wallet_stays_visible_readonly_when_signing_disabled(monkeyp
     assert ws["money"]["value"] == "Live · read-only"
     assert ws["reconcile"]["value"] == "Drift detected"
 
+
+def test_fly_live_never_writes_off_position_without_real_sell_failure(db_conn):
+    mint = f"M{uuid.uuid4().hex[:10]}"
+    m1 = datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)
+    submitted = []
+
+    class _W:
+        on_done = None
+        emptied: set[str] = set()
+        def pending(self): return set()
+        def submit(self, req): submitted.append(req); return True
+        def stop(self): pass
+
+    mirror = fly_live.LiveMirror(7200.0, broker=SimpleNamespace(rpc=None, pubkey="PK"), worker=_W())
+    with transaction() as conn:
+        pid = ledger.open_position(conn, book="live", mint=mint, pool="P", qty_raw=1000, cost_sol=0.1,
+                                   entry_price=1e-4, decision_id=None, fees_sol=0.0, ts=m1 - timedelta(hours=9))
+        p = ledger.open_positions(conn, "live")[-1]
+        # Zero sell attempts (e.g. runner was down past DEAD_BAG_S): must NOT write off, and exits() must still try selling
+        assert mirror._is_unsellable(conn, p) is False
+        out = mirror.exits(conn, m1=m1, run_id=str(uuid.uuid4()))
+        assert out["exited"] == 1 and submitted[-1].mint == mint and submitted[-1].slippage_bps == config.SLIPPAGE_FORCED_BPS
+        # Transient network / DNS / 503 / 429 / execute_error / ordered attempts must NOT trigger dead-bag write-off
+        for st, err in (
+            ("order_error", "ConnectError: [Errno -3] Temporary failure in name resolution"),
+            ("order_error", "HTTP 503: Service Unavailable"),
+            ("order_error", "HTTP 429: Too many requests"),
+            ("execute_error", "ReadTimeout"),
+            ("ordered", None),
+            ("confirmed", None),
+            ("unknown", "tx unreadable"),
+        ):
+            conn.execute("INSERT INTO orders (book, ts, side, input_mint, output_mint, status, error) VALUES ('live', %s, 'sell', %s, %s, %s, %s)",
+                         (m1 - timedelta(minutes=20), mint, config.WSOL_MINT, st, err))
+        assert mirror._is_unsellable(conn, p) is False
+        # Genuine market failure unlocks dead-bag write-off
+        conn.execute("INSERT INTO orders (book, ts, side, input_mint, output_mint, status, error) VALUES ('live', %s, 'sell', %s, %s, 'order_error', 'No route found')",
+                     (m1 - timedelta(minutes=10), mint, config.WSOL_MINT))
+        assert mirror._is_unsellable(conn, p) is True
+        conn.execute("DELETE FROM decisions WHERE mint = %s", (mint,))
+        conn.execute("DELETE FROM events WHERE source = 'fly_live' AND detail->>'mint' = %s", (mint,))
+        conn.execute("DELETE FROM orders WHERE input_mint = %s", (mint,))
+        conn.execute("DELETE FROM positions WHERE id = %s", (pid,))
+
+
+def test_funded_live_wallet_stays_visible_when_runner_crashed(monkeypatch):
+    from fly_trader.chain import cluster_guard
+    from fly_trader.ui import runtime
+    from fly_trader.ui.api import overview
+
+    class _Sup:
+        def status(self):
+            return {"runner": {"alive": False, "error": "ConnectionTimeout"}, "pumpstream": {"alive": True}, "train": {"alive": False}}
+
+    monkeypatch.setattr(runtime, "sup", lambda: _Sup())
+    monkeypatch.setattr(config, "LIVE_WITHOUT_HANDOVER", True)
+    monkeypatch.setattr(cluster_guard, "signing_allowed", lambda: True)
+    monkeypatch.setattr(ui_state, "setting", lambda key: ({}, None))
+    monkeypatch.setattr(ui_state, "q1", lambda sql, params=None: ({"n": 4} if "count(*)" in sql else None))
+    monkeypatch.setattr(ui_state, "external_workers", lambda: frozenset())
+    monkeypatch.setattr(ui_state, "loaded_model", lambda _m: None)
+    monkeypatch.setattr(ui_state, "latest_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(overview, "system_state", ui_state.system_state)
+    monkeypatch.setattr(overview, "marks", lambda *a, **k: [])
+    monkeypatch.setattr(overview, "q", lambda *a, **k: [])
+
+    st = ui_state.system_state(markets.SOL)
+    assert st["runner"] is False and st["live_money"] is False
+    assert st["live_wallet"] is True and st["live_open"] == 4 and st["money_book"] == "live"
+    ws = {w["key"]: w for w in ui_state.memecoin_widgets()}
+    assert ws["money"]["value"] == "Live · engine down" and ws["money"]["color"] == "red"
+    assert "4 open" in ws["money"]["sub"]
+    bk = overview.book({"chain": "sol"})
+    assert bk["live"] is True and bk["book"] == "live" and bk["can_sell"] is False
+    assert "stopped" in (bk["sell_disabled_why"] or "").lower()
+
+
+def test_minute_engine_and_pipeline_survive_transient_db_timeout(monkeypatch):
+    import threading
+    import psycopg
+    from fly_trader.agent import minute_engine
+    from fly_trader.train import pipeline
+
+    stop = threading.Event()
+    calls = {"n": 0, "locks": 0}
+
+    class _Eng:
+        def __init__(self):
+            self.books = []
+            self.last_minute = 0
+        def warm_up(self, _m): pass
+        def my_books(self): return []
+
+    class _Clock:
+        def start(self): return self
+        def close(self): pass
+
+    def flaky_run_ready(_engines, _m1):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise psycopg.OperationalError("connection timeout expired")
+        stop.set()
+        return []
+
+    monkeypatch.setattr(minute_engine.markets, "enabled", lambda: [markets.SOL])
+    monkeypatch.setattr(minute_engine, "MinuteEngine", lambda **kw: _Eng())
+    monkeypatch.setattr(minute_engine, "admit_books", lambda *_a, **_kw: [SimpleNamespace(name="b", maybe_reload=lambda: None, finish=lambda: None)])
+    monkeypatch.setattr(minute_engine, "run_ready", flaky_run_ready)
+    monkeypatch.setattr(minute_engine.live_first, "LiveClock", lambda *_a, **_kw: _Clock())
+    monkeypatch.setattr(minute_engine.live_first, "idle_mirrors", lambda: None)
+    monkeypatch.setattr(minute_engine.live_first, "wait_published", lambda _s: None)
+    monkeypatch.setattr(minute_engine.live_first, "mid_minute", lambda _now: False)
+    orig_wait = threading.Event.wait
+    monkeypatch.setattr(stop, "wait", lambda _s=None: orig_wait(stop, 0.0))
+
+    minute_engine.main(stop_event=stop, live=False, check_lock=lambda: calls.__setitem__("locks", calls["locks"] + 1))
+    assert calls["n"] == 2 and calls["locks"] >= 2
+
+    stop2 = threading.Event()
+    pcalls = {"n": 0}
+
+    def flaky_state():
+        pcalls["n"] += 1
+        if pcalls["n"] == 1:
+            raise psycopg.OperationalError("timeout")
+        stop2.set()
+        return {}
+
+    monkeypatch.setattr(pipeline, "record_event", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline, "_handed_over", lambda: False)
+    monkeypatch.setattr(pipeline, "state", flaky_state)
+    monkeypatch.setattr(pipeline, "due", lambda *_a, **_kw: False)
+    orig_wait2 = stop2.wait
+    monkeypatch.setattr(stop2, "wait", lambda _s=None: orig_wait2(0.0))
+    pipeline.main(stop_event=stop2)
+    assert pcalls["n"] == 2
+
+

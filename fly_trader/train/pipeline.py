@@ -30,6 +30,8 @@ import sys
 import threading
 from datetime import datetime, timedelta, timezone
 
+import psycopg
+
 from .. import config
 from ..db.apilog import record_event
 from ..db.connection import transaction
@@ -356,12 +358,20 @@ def main(stop_event: threading.Event | None = None) -> None:
     setup("train")
     record_event("info", "pipeline", "training pipeline worker started", {"interval_days": INTERVAL_DAYS, "subprocess": SUBPROCESS, "nice": config.TRAIN_SUBPROCESS_NICE})
     while not (stop_event is not None and stop_event.is_set()):
-        if due(state(), handed_over=_handed_over()):
+        try:
+            is_due = due(state(), handed_over=_handed_over())
+        except psycopg.OperationalError as e:
+            log.warning("training pipeline transient database error checking schedule (%s: %s); retrying in 30s", type(e).__name__, e)
+            (stop_event or threading.Event()).wait(30.0)
+            continue
+        if is_due:
             try:
                 run(stop_event)
             except NotReady as e:
                 log.info("training waits for data: %s", e)
                 _save(stage="waiting for data", waiting=str(e), retry_after=(_now() + timedelta(seconds=RETRY_S)).isoformat())
+            except psycopg.OperationalError as e:
+                log.warning("training pipeline transient database error (%s: %s); retrying in 30s", type(e).__name__, e)
             except Exception as e:
                 log.exception("training pipeline failed")
                 record_event("error", "pipeline", f"training pipeline failed: {type(e).__name__}: {e}")
