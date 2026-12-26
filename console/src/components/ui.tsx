@@ -108,6 +108,7 @@ export function SectionTitle({ children }: { children: ReactNode }) {
 export type WidgetColor = 'success' | 'danger' | 'warning' | 'info' | 'violet' | 'magenta' | 'teal' | 'dark'
 /** The server's semantic colours (status) → colour-widget colours. */
 export const STATE_COLOR: Record<string, WidgetColor> = { green: 'success', red: 'danger', orange: 'warning', blue: 'info', violet: 'violet', magenta: 'magenta', gray: 'dark', teal: 'teal' }
+const WIDGET_SPARK: Record<WidgetColor, string> = { success: '#b6ff3b', danger: '#ff4d6d', warning: '#ffb020', info: '#3d9bff', violet: '#8b5cf6', magenta: '#ff2fb9', teal: '#14b8a6', dark: '#ff2fb9' }
 
 function deltaClass(delta: ReactNode, tone: 'normal' | 'off' | 'inverse'): '' | 'up' | 'down' {
   if (delta === null || delta === undefined || delta === '' || tone === 'off') return ''
@@ -121,7 +122,8 @@ type WidgetProps = {
   icon?: string | null; spark?: number[] | null; sparkType?: 'area' | 'bar'; progress?: number | null; color?: WidgetColor | null; compact?: boolean
 }
 
-function WidgetInner({ label, value, delta, tone = 'normal', help, icon, spark, sparkType = 'area', progress }: WidgetProps) {
+function WidgetInner(p: WidgetProps) {
+  const { label, value, delta, tone = 'normal', help, icon, spark, sparkType = 'area', progress } = p
   const dc = deltaClass(delta, tone)
   return (
     <>
@@ -136,7 +138,7 @@ function WidgetInner({ label, value, delta, tone = 'normal', help, icon, spark, 
         </div>
         {icon && <div className="w-icon"><Icon name={icon} /></div>}
       </div>
-      {spark && spark.length > 1 && <Sparkline data={spark} type={sparkType} />}
+      {spark && spark.length > 1 && <Sparkline data={spark} type={sparkType} color={p.color ? WIDGET_SPARK[p.color] : undefined} />}
       {progress !== null && progress !== undefined && (
         <div className="w-progress"><div className="progress"><div className="progress-bar" style={{ width: `${Math.max(0, Math.min(1, progress)) * 100}%` }} /></div></div>
       )}
@@ -167,7 +169,7 @@ export function Metrics({ children, min = 160 }: { children: ReactNode; min?: nu
 }
 
 /** A smooth white sparkline (Dashtreme's data widgets): an area with a fading fill, or bars. */
-export function Sparkline({ data, height = 52, type = 'area', color = '#fff' }: { data: number[]; height?: number; type?: 'area' | 'bar'; color?: string }) {
+export function Sparkline({ data, height = 52, type = 'area', color = '#ff2fb9' }: { data: number[]; height?: number; type?: 'area' | 'bar'; color?: string }) {
   const id = useId().replace(/:/g, '')
   const w = 300, pad = 4, vals = data.filter((v) => Number.isFinite(v))
   if (vals.length < 2) return null
@@ -183,7 +185,7 @@ export function Sparkline({ data, height = 52, type = 'area', color = '#fff' }: 
         {data.map((v, i) => {
           const h = Number.isFinite(v) ? Math.abs(by(v) - base) : 0
           return <rect key={i} x={i * bw + bw * 0.22} width={bw * 0.56} y={h < dash ? base - dash / 2 : Math.min(by(v), base)} height={Math.max(h, dash)}
-                       rx={Math.min(3, bw * 0.2)} fill={color} opacity={v < 0 ? 0.6 : 0.9} />
+                       rx={0} fill={color} opacity={v < 0 ? 0.55 : 0.9} />
         })}
       </svg>
     )
@@ -268,7 +270,7 @@ export function Toggle({ label, checked, onChange, help, disabled }: { label: Re
   return (
     <label className="form-check form-switch d-inline-flex align-items-center gap-2 mb-0" style={{ cursor: disabled ? 'default' : 'pointer' }}>
       <input className="form-check-input" type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
-      <span className="form-check-label" style={{ fontSize: 14, color: '#fff' }}>{label}</span>
+      <span className="form-check-label" style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>{label}</span>
       <Help text={help} />
     </label>
   )

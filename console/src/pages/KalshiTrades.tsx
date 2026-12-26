@@ -120,7 +120,7 @@ function Results({ book, label }: { book: string; label?: string }) {
                   <>
                     <DonutChart labels={d.by_strategy.map((x) => x.strategy)} values={d.by_strategy.map((x) => x.n)} center={int(d.n)} centerLabel="settled" height={220} />
                     <KVList items={d.by_strategy.map((x, i) => ({
-                      label: x.strategy, dot: ['#ffffff', 'rgba(255,255,255,0.6)', 'rgba(255,255,255,0.35)', 'rgba(255,255,255,0.18)', '#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff'][i % 8],
+                      label: x.strategy, dot: ['#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff', '#ffb020', '#14b8a6', '#d9c8f5', '#ff4d6d'][i % 8],
                       value: <>{int(x.n)} · <span className={`text-${tone(x.pnl) || 'muted2'}`}>{usd(x.pnl, 2, true)}</span> · {x.n ? `${((x.wins / x.n) * 100).toFixed(0)}% won` : '—'}</>,
                     }))} />
                   </>

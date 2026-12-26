@@ -335,7 +335,7 @@ function SetupsPanel() {
               return (
                 <div key={c.chain} className={`col-12 ${d.chains.length > 1 ? 'col-xl-6' : ''}`}>
                   <div className="d-flex align-items-baseline gap-2 mb-1">
-                    <h6 className="m-0" style={{ color: '#fff' }}>{c.name}</h6>
+                    <h6 className="m-0" style={{ color: 'var(--text-primary)' }}>{c.name}</h6>
                     <span className="caption m-0">{int(c.setups)} setups · {int(c.trades)} {who} trades · {int(c.live)} live</span>
                   </div>
                   <BarChart categories={c.days.map((x, i) => (i === last ? 'today' : dayLabel(x.day)))} height={260}
@@ -395,7 +395,7 @@ function HoursPanel() {
               return (
                 <div key={c.chain} className={`col-12 ${d.chains.length > 1 ? 'col-xl-6' : ''}`}>
                   <div className="d-flex align-items-baseline gap-2 mb-1">
-                    <h6 className="m-0" style={{ color: '#fff' }}>{c.name}</h6>
+                    <h6 className="m-0" style={{ color: 'var(--text-primary)' }}>{c.name}</h6>
                     <span className="caption m-0">{int(total)} trades{scope === 'live' ? ' with real money' : ''}</span>
                   </div>
                   {total ? (
@@ -403,7 +403,7 @@ function HoursPanel() {
                       <HourWheel buckets={b} unit={c.unit} shift={shift} />
                       <div className="d-flex flex-wrap gap-2 justify-content-center mt-1">
                         {ranked.slice(0, 3).map((x, i) => (
-                          <span key={x.hour} className="fbadge" style={{ background: hourColor(x.hour), color: '#120a18' }}>
+                          <span key={x.hour} className="fbadge" style={{ background: hourColor(x.hour), borderColor: hourColor(x.hour), color: '#0b0a10' }}>
                             #{i + 1} {pad2(x.hour)}:00 · {int(x.trades)} ({((x.trades / total) * 100).toFixed(1)}%)
                           </span>
                         ))}

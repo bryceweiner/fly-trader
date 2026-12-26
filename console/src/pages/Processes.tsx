@@ -33,7 +33,7 @@ const STATE: Record<WorkerState, { color: WidgetColor; label: string; icon: stri
 }
 const LEVELS = ['info', 'warning', 'error'] as const
 const LEVEL_PILL: Record<string, string> = { info: 'gray', warning: 'orange', error: 'red', INFO: 'gray', WARNING: 'orange', ERROR: 'red', CRITICAL: 'red', DEBUG: 'gray' }
-const LEVEL_DOT: Record<string, string> = { info: 'rgba(255,255,255,0.35)', warning: '#ffc107', error: '#f0435a' }
+const LEVEL_DOT: Record<string, string> = { info: '#8c7fa8', warning: '#ffb020', error: '#ff4d6d' }
 
 export default function Processes() {
   const s = useTopic<Workers>('processes.workers')
@@ -120,10 +120,10 @@ function StopExternal({ name, title, pid, observer }: { name: string; title: str
   )
 }
 
-/** A pill on a colour widget (role, autostart, thread). */
+/** A badge on a colour widget (role, autostart, thread). */
 function WPill({ children, title }: { children: ReactNode; title?: string }) {
   return (
-    <span title={title} style={{ background: 'rgb(255 255 255 / 16%)', border: '1px solid rgb(255 255 255 / 22%)', borderRadius: 999, padding: '0.12rem 0.6rem', fontSize: 12, whiteSpace: 'nowrap' }}>
+    <span title={title} style={{ background: 'var(--bg-base)', border: '1px solid var(--border-bright)', borderRadius: 0, padding: '0.16rem 0.5rem', fontSize: 11, fontFamily: 'var(--fly-mono)', letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
       {children}
     </span>
   )
@@ -135,7 +135,6 @@ function WorkerCard({ w, observer }: { w: Worker; observer: boolean }) {
   const [activity, setActivity] = useState(false)
   const [busy, setBusy] = useState(false)
   const st = STATE[w.state]
-  const ink = st.color === 'warning' ? '#241a00' : '#fff'
   const since = w.alive && w.started_at ? `running since ${ago(w.started_at, now)}` : w.stopped_at ? `stopped ${ago(w.stopped_at, now)}` : 'not started'
   const sub = w.state === 'external' ? `pid ${w.ext_pid ?? '?'} · started ${ago(w.ext_started_at, now)}` : since
   const setAutostart = async (on: boolean) => {
@@ -156,7 +155,7 @@ function WorkerCard({ w, observer }: { w: Worker; observer: boolean }) {
     }
   }
   return (
-    <div className={`card radius-10 widget cw cw-${st.color} h-100 mb-0`} style={{ color: ink }}>
+    <div className={`card widget cw cw-${st.color} h-100 mb-0`}>
       <div className="w-body">
         <div className="w-text">
           <p className="w-label">{w.title}</p>
@@ -169,11 +168,11 @@ function WorkerCard({ w, observer }: { w: Worker; observer: boolean }) {
         <div className="d-flex gap-2 flex-wrap align-items-center">
           <WPill>{w.role_label}</WPill>
           <WPill title="Starts whenever the console starts">{w.autostart ? 'autostart on' : 'autostart off'}</WPill>
-          <WPill title="The thread's name (logs/<name>.log)">thread <code style={{ color: 'inherit' }}>{w.name}</code></WPill>
+          <WPill title="The thread's name (logs/<name>.log)">thread <code style={{ color: 'inherit', background: 'transparent', padding: 0 }}>{w.name}</code></WPill>
         </div>
         <div style={{ fontSize: 13, lineHeight: 1.45, opacity: 0.88 }}>{w.desc}</div>
         {w.error && (
-          <div style={{ background: 'rgb(0 0 0 / 28%)', borderRadius: 8, padding: '0.45rem 0.65rem', fontFamily: 'var(--fly-mono)', fontSize: 12.5, wordBreak: 'break-word' }}>
+          <div style={{ background: 'var(--bg-base)', border: '1px solid var(--red)', borderRadius: 0, padding: '0.45rem 0.65rem', fontFamily: 'var(--fly-mono)', fontSize: 12.5, wordBreak: 'break-word', color: 'var(--red)' }}>
             <i className="bx bx-error-circle me-1" />{w.error}
           </div>
         )}

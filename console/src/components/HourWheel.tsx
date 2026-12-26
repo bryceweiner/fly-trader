@@ -29,12 +29,12 @@ export function HourWheel({ buckets, unit, shift = 0, height = 440 }: { buckets:
   useEffect(() => {
     if (!el.current) return
     const c = Highcharts.chart(el.current, {
-      chart: { type: 'variablepie', backgroundColor: 'transparent', height, style: { fontFamily: 'Inter Variable, Inter, Roboto, system-ui, sans-serif' } },
+      chart: { type: 'variablepie', backgroundColor: 'transparent', height, style: { fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' } },
       title: { text: undefined },
       credits: { enabled: false },
       accessibility: { enabled: false },
       tooltip: {
-        useHTML: true, backgroundColor: 'rgba(28,16,38,0.96)', borderColor: 'rgba(255,255,255,0.18)', style: { color: '#fff', fontSize: '12.5px' }, headerFormat: '',
+        useHTML: true, backgroundColor: '#1b1825', borderColor: '#4a3f6b', borderWidth: 2, borderRadius: 0, style: { color: '#f3eefc', fontSize: '12px', fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' }, headerFormat: '',
         pointFormatter: function (this: Highcharts.Point) {
           const x = (this.options as { custom?: Record<string, number> }).custom ?? {}
           const win = x.closed ? `${Math.round((x.wins / x.closed) * 100)}% winners of ${x.closed} closed` : 'none closed yet'
@@ -44,10 +44,10 @@ export function HourWheel({ buckets, unit, shift = 0, height = 440 }: { buckets:
       },
       plotOptions: {
         variablepie: {
-          startAngle: 0, size: '96%', center: ['50%', '50%'], borderColor: 'rgba(10,6,16,0.55)', borderWidth: 1,
+          startAngle: 0, size: '96%', center: ['50%', '50%'], borderColor: '#0b0a10', borderWidth: 1,
           dataLabels: {
-            enabled: true, distance: 12, format: '{point.name}', connectorColor: 'rgba(255,255,255,0.35)',
-            style: { color: '#fff', textOutline: 'none', fontSize: '10.5px', fontWeight: '500' },
+            enabled: true, distance: 12, format: '{point.name}', connectorColor: '#4a3f6b',
+            style: { color: '#f3eefc', textOutline: 'none', fontSize: '10.5px', fontWeight: '500', fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' },
             filter: { property: 'z', operator: '>', value: 0 },
           },
         },

@@ -59,7 +59,7 @@ function Copy({ value, show }: { value: string; show?: ReactNode }) {
   const fb = useFeedback()
   return (
     <span className="d-inline-flex align-items-center gap-1">
-      <code className="mono" title={value} style={{ color: '#fff' }}>{show ?? value}</code>
+      <code className="mono" title={value} style={{ color: 'var(--text-primary)' }}>{show ?? value}</code>
       <button type="button" className="btn btn-sm btn-light py-0 px-1" title="Copy" aria-label="Copy"
         onClick={() => { void navigator.clipboard?.writeText(value); fb.toast('Copied', 'info', 1500) }}><Icon name="copy" /></button>
     </span>
@@ -77,7 +77,7 @@ function ScoreChart({ rows, teacherName, scoreName, labels, yLabel }: { rows: Sc
     if (labels) s.push({ name: 'Realized label', data: rows.filter((r) => r.label !== null).map((r) => [r.ts, r.label]) })
     return s
   }, [rows, teacherName, scoreName, labels])
-  return <LineChart series={series} height={270} yLabel={yLabel} area={false} colors={['#ffffff', 'rgba(255,255,255,0.45)', '#ff2fb9', '#b6ff3b']}
+  return <LineChart series={series} height={270} yLabel={yLabel} area={false} colors={['#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff']}
     yFormat={(v) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) : '')} />
 }
 
@@ -115,8 +115,8 @@ function ClearedCard({ t, title = 'Cleared its line' }: { t: Stat | null; title?
         <>
           <DonutChart labels={['At or above the line', 'Below the line']} values={[c, n - c]} height={220} center={`${((100 * c) / n).toFixed(1)}%`} centerLabel="cleared" />
           <KVList items={[
-            { dot: '#ffffff', label: `Cleared · ${int(c)} minutes`, value: <span className={tone(t?.label_cleared)}>{pct(t?.label_cleared)} <span className="text-muted2">({int(t?.n_label_cleared)})</span></span> },
-            { dot: 'rgba(255,255,255,0.6)', label: `Below · ${int(n - c)} minutes`, value: <span className={tone(t?.label_not)}>{pct(t?.label_not)} <span className="text-muted2">({int(t?.n_label_not)})</span></span> },
+            { dot: '#ff2fb9', label: `Cleared · ${int(c)} minutes`, value: <span className={tone(t?.label_cleared)}>{pct(t?.label_cleared)} <span className="text-muted2">({int(t?.n_label_cleared)})</span></span> },
+            { dot: '#8b5cf6', label: `Below · ${int(n - c)} minutes`, value: <span className={tone(t?.label_not)}>{pct(t?.label_not)} <span className="text-muted2">({int(t?.n_label_not)})</span></span> },
           ]} />
           <Caption>Mean realized label of each side, (resolved rows) in brackets.</Caption>
         </>
@@ -241,7 +241,7 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
           <>
             <div className="d-flex flex-wrap gap-2 align-items-center mb-3">
               <Pill color="violet">{d.chain_name}</Pill>
-              {d.name && <span style={{ color: '#fff' }}>{d.name}</span>}
+              {d.name && <span style={{ color: 'var(--text-primary)' }}>{d.name}</span>}
               {d.graduated_at && <span className="caption m-0">· graduated {ago(d.graduated_at)}</span>}
               <span className="ms-auto d-flex gap-2 align-items-center">
                 <Copy value={d.mint} show={shortAddr(d.mint, 8, 6)} />
@@ -426,7 +426,7 @@ function MarketBody({ ticker }: { ticker: string }) {
             {m ? (
               <div className="d-flex flex-wrap gap-2 align-items-center mb-3">
                 {m.category && <Pill color="violet">{m.category}</Pill>}
-                <span style={{ color: '#fff' }}>{m.event_title}{m.yes_sub_title ? ` — ${m.yes_sub_title}` : ''}</span>
+                <span style={{ color: 'var(--text-primary)' }}>{m.event_title}{m.yes_sub_title ? ` — ${m.yes_sub_title}` : ''}</span>
                 {m.series_title && <span className="caption m-0">· series {m.series_title}</span>}
                 <span className="ms-auto"><Copy value={d.ticker} /></span>
               </div>
@@ -524,13 +524,15 @@ export function InspectorDrawer({ target, onClose }: { target: InspectTarget; on
       <div className="drawer-backdrop" onClick={onClose} />
       <aside className="drawer" role="dialog" aria-modal="true" aria-label="Fly decision inspector">
         <div className="head">
-          <div style={{ width: 44, height: 44, borderRadius: 10, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 23, color: '#fff',
-            background: target.kind === 'token' ? 'linear-gradient(135deg, #ff49c4, #d4168f)' : 'linear-gradient(135deg, #2f8fff, #1559d6)' }}>
+          <div style={{ width: 44, height: 44, borderRadius: 0, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22,
+            color: target.kind === 'token' ? 'var(--magenta)' : 'var(--fly-blue)',
+            background: target.kind === 'token' ? 'var(--magenta-glow)' : 'rgba(61, 155, 255, 0.1)',
+            border: `2px solid ${target.kind === 'token' ? 'var(--magenta)' : 'var(--fly-blue)'}` }}>
             <Icon name={target.kind === 'token' ? 'fly' : 'visibility'} />
           </div>
           <div className="d-flex flex-column" style={{ minWidth: 0 }}>
-            <span className="fly-head" style={{ fontWeight: 600, fontSize: 17, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</span>
-            <span style={{ fontSize: 12.5, color: 'rgb(255 255 255 / 65%)' }}>Fly decision inspector · {chainName}{target.kind === 'market' ? ` · ${target.ticker}` : ''}</span>
+            <span className="fly-head" style={{ fontWeight: 700, fontSize: 17, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</span>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontFamily: 'var(--fly-mono)' }}>Fly decision inspector · {chainName}{target.kind === 'market' ? ` · ${target.ticker}` : ''}</span>
           </div>
           <button type="button" className="close" aria-label="Close" onClick={onClose}>×</button>
         </div>

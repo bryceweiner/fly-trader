@@ -24,11 +24,15 @@ export function targetOf(it: { chain: string; mint?: string | null; ticker?: str
   return null
 }
 
-const KIND_LOOK: Record<string, { icon: string; bg: string }> = {
-  bought: { icon: 'bx-cart', bg: 'linear-gradient(135deg, #1fa34a, #127a35)' }, sold: { icon: 'bx-dollar-circle', bg: 'linear-gradient(135deg, #ff49c4, #d4168f)' },
-  'already held': { icon: 'bx-check-shield', bg: 'rgb(47 143 255 / 26%)' }, 'not taken': { icon: 'bx-block', bg: 'rgb(255 255 255 / 14%)' },
-  fill: { icon: 'bx-receipt', bg: 'linear-gradient(135deg, #9a6bff, #6d3be0)' }, posted: { icon: 'bx-time-five', bg: 'linear-gradient(135deg, #2f8fff, #1559d6)' },
-  filled: { icon: 'bx-check-double', bg: 'linear-gradient(135deg, #1fa34a, #127a35)' }, settled: { icon: 'bx-flag', bg: 'linear-gradient(135deg, #9a6bff, #6d3be0)' },
+const KIND_LOOK: Record<string, { icon: string; bg: string; color: string }> = {
+  bought: { icon: 'bx-cart', bg: 'rgba(182, 255, 59, 0.1)', color: '#b6ff3b' },
+  sold: { icon: 'bx-dollar-circle', bg: 'rgba(255, 47, 185, 0.12)', color: '#ff2fb9' },
+  'already held': { icon: 'bx-check-shield', bg: 'rgba(61, 155, 255, 0.1)', color: '#3d9bff' },
+  'not taken': { icon: 'bx-block', bg: 'var(--bg-elevated)', color: '#a99cc7' },
+  fill: { icon: 'bx-receipt', bg: 'rgba(139, 92, 246, 0.12)', color: '#a78bfa' },
+  posted: { icon: 'bx-time-five', bg: 'rgba(61, 155, 255, 0.1)', color: '#3d9bff' },
+  filled: { icon: 'bx-check-double', bg: 'rgba(182, 255, 59, 0.1)', color: '#b6ff3b' },
+  settled: { icon: 'bx-flag', bg: 'rgba(139, 92, 246, 0.12)', color: '#a78bfa' },
 }
 
 function sizeText(it: TickerItem): string {
@@ -45,9 +49,9 @@ function Row({ it, now }: { it: TickerItem; now: number }) {
   const highlight = it.live && !quiet
   return (
     <div className="d-flex align-items-center gap-3 p-2" style={{
-      borderRadius: 10, border: '1px solid rgb(255 255 255 / 12%)', borderLeft: highlight ? '4px solid var(--fly-magenta)' : '1px solid rgb(255 255 255 / 12%)',
-      background: highlight ? 'linear-gradient(90deg, rgb(255 47 185 / 24%), rgb(255 47 185 / 5%))' : 'rgb(255 255 255 / 4%)' }}>
-      <div title={verb} style={{ width: 46, height: 46, borderRadius: 10, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22, color: '#fff', background: look.bg }}>
+      borderRadius: 0, border: '2px solid var(--border)', borderLeft: highlight ? '4px solid var(--magenta)' : '2px solid var(--border)',
+      background: highlight ? '#1f1020' : 'var(--bg-base)' }}>
+      <div title={verb} style={{ width: 44, height: 44, borderRadius: 0, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 21, color: look.color, background: look.bg, border: `2px solid ${look.color}` }}>
         <Icon name={look.icon} />
       </div>
       <div style={{ minWidth: 0, flex: 1 }}>
@@ -55,15 +59,15 @@ function Row({ it, now }: { it: TickerItem; now: number }) {
           {t ? <button type="button" className="link-btn" style={{ fontWeight: 600, textDecoration: 'none' }} onClick={() => openInspector(t)} title="Open the fly decision inspector">{it.token}</button>
             : <strong>{it.token}</strong>}
           {it.live ? <span className="fbadge magenta" style={{ padding: '0.2rem 0.5rem', fontSize: 11 }}><Icon name="payments" />LIVE</span>
-            : <span className="fbadge gray" style={{ padding: '0.2rem 0.5rem', fontSize: 11, color: 'rgb(255 255 255 / 72%)' }} title={it.book ?? 'paper'}>PAPER</span>}
+            : <span className="fbadge gray" style={{ padding: '0.2rem 0.5rem', fontSize: 11 }} title={it.book ?? 'paper'}>PAPER</span>}
         </h6>
-        <p className="mb-0" style={{ fontSize: 12.5, color: 'rgb(255 255 255 / 62%)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={it.text}>
-          <span style={{ color: '#fff' }}>{CHAIN_NAME[it.chain] ?? it.chain} · {verb}</span>{it.strategy ? ` · ${it.strategy}` : ''} — {it.detail}
+        <p className="mb-0" style={{ fontSize: 12.5, color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={it.text}>
+          <span style={{ color: 'var(--text-primary)' }}>{CHAIN_NAME[it.chain] ?? it.chain} · {verb}</span>{it.strategy ? ` · ${it.strategy}` : ''} — {it.detail}
         </p>
       </div>
       <div className="text-end" style={{ flexShrink: 0 }}>
         <h6 className="mb-0 mono" style={{ fontSize: 13.5 }}>{sizeText(it) || '—'}</h6>
-        <Tip text={`${new Date(it.ts).toUTCString()} · ${it.book ?? ''}`}><p className="mb-0" style={{ fontSize: 12, color: 'rgb(255 255 255 / 62%)' }}>{hm(it.ts)} · {ago(it.ts, now)}</p></Tip>
+        <Tip text={`${new Date(it.ts).toUTCString()} · ${it.book ?? ''}`}><p className="mb-0 mono" style={{ fontSize: 11.5, color: 'var(--text-muted-ui)' }}>{hm(it.ts)} · {ago(it.ts, now)}</p></Tip>
       </div>
     </div>
   )

@@ -16,7 +16,7 @@ const SHOW = ['Bought', 'Sold', 'Not taken', 'Already held'] as const
 type Show = (typeof SHOW)[number]
 const DEFAULT_SHOW: Show[] = ['Bought', 'Sold', 'Not taken']    // keep minute-by-minute duplicate-hold skips opt-in so they don't fill LIMIT 300
 const ACTION_COLOR: Record<string, string> = { Bought: 'green', Sold: 'violet', 'Not taken': 'orange', 'Already held': 'blue' }
-const DONUT = ['#ffffff', 'rgba(255,255,255,0.6)', 'rgba(255,255,255,0.35)', 'rgba(255,255,255,0.18)', '#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff']
+const DONUT = ['#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff', '#ffb020', '#14b8a6', '#d9c8f5', '#ff4d6d']
 
 type Books = { chain: string; unit: string; books: string[]; default: string; help: string; live?: boolean }
 type Summary = {
@@ -165,12 +165,12 @@ function Dashboard({ d }: { d: Summary }) {
 
 function DailyBars({ daily, unit }: { daily: Summary['daily']; unit: string }) {
   const options: ApexOptions = {
-    chart: { type: 'bar', height: 260, background: 'transparent', foreColor: 'rgba(255,255,255,0.75)', toolbar: { show: false }, zoom: { enabled: false }, animations: { enabled: false },
-      parentHeightOffset: 0, fontFamily: 'Inter Variable, Inter, Roboto, system-ui, sans-serif' },
+    chart: { type: 'bar', height: 260, background: 'transparent', foreColor: '#a99cc7', toolbar: { show: false }, zoom: { enabled: false }, animations: { enabled: false },
+      parentHeightOffset: 0, fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' },
     theme: { mode: 'dark' },
-    plotOptions: { bar: { columnWidth: '55%', borderRadius: 3, colors: { ranges: [{ from: -1e12, to: -1e-12, color: '#ff4d6d' }, { from: 0, to: 1e12, color: '#ffffff' }] } } },
+    plotOptions: { bar: { columnWidth: '55%', borderRadius: 0, colors: { ranges: [{ from: -1e12, to: -1e-12, color: '#ff4d6d' }, { from: 0, to: 1e12, color: '#b6ff3b' }] } } },
     dataLabels: { enabled: false },
-    grid: { borderColor: 'rgba(221,221,221,0.08)', padding: { left: 8, right: 12, top: 0 } },
+    grid: { borderColor: '#2b2540', padding: { left: 8, right: 12, top: 0 } },
     xaxis: { categories: daily.map((x) => x.day.slice(5)), labels: { rotate: -45, hideOverlappingLabels: true, style: { fontSize: '10.5px' } }, axisBorder: { show: false }, axisTicks: { show: false } },
     yaxis: { labels: { formatter: (v: number) => fmtAxis(v) } },
     tooltip: { theme: 'dark', y: { formatter: (v: number, o?: { dataPointIndex: number }) => {

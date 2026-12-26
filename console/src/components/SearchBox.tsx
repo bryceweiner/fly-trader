@@ -13,7 +13,7 @@ type Answer = { q: string; results: Result[]; note: string | null }
 
 const KIND_ICON: Record<string, string> = { token: 'bx-coin', market: 'bx-target-lock', tx: 'bx-receipt', note: 'bx-info-circle' }
 const KIND_LOOK: Record<string, [string, string]> = {
-  token: ['rgb(255 47 185 / 24%)', '#ff8fd8'], market: ['rgb(13 202 240 / 18%)', '#7ad8f5'], tx: ['rgb(139 92 246 / 26%)', '#c4b1ff'], note: ['rgb(255 255 255 / 12%)', '#fff'],
+  token: ['rgba(255, 47, 185, 0.12)', '#ff2fb9'], market: ['rgba(61, 155, 255, 0.1)', '#3d9bff'], tx: ['rgba(139, 92, 246, 0.12)', '#a78bfa'], note: ['var(--bg-elevated)', '#a99cc7'],
 }
 const DEBOUNCE_MS = 300
 
@@ -86,11 +86,11 @@ export function SearchBox() {
         onChange={(e) => { setText(e.target.value); setOpen(true) }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
       {open && q.length > 0 && (
         <div className="dropdown-menu show" id="search-results" role="listbox"
-          style={{ position: 'absolute', left: 0, top: 'calc(100% + 12px)', width: 'min(600px, 94vw)', background: '#24152f', border: '1px solid rgb(255 255 255 / 14%)', padding: 0 }}>
-          <div className="msg-header" style={{ background: '#2b1938' }}>
+          style={{ position: 'absolute', left: 0, top: 'calc(100% + 12px)', width: 'min(600px, 94vw)', background: 'var(--bg-surface)', border: '2px solid var(--border-bright)', padding: 0 }}>
+          <div className="msg-header" style={{ background: 'var(--bg-elevated)' }}>
             <p className="msg-header-title">Search</p>
             {results.length > 0 && <p className="msg-header-badge">{results.length} result{results.length === 1 ? '' : 's'}</p>}
-            {busy && <span className="spinner-border spinner-border-sm" style={{ color: 'rgb(255 255 255 / 60%)' }} />}
+            {busy && <span className="spinner-border spinner-border-sm" style={{ color: 'var(--text-secondary)' }} />}
           </div>
           <div style={{ maxHeight: 420, overflowY: 'auto' }}>
             {status && <div className="dropdown-item" style={{ color: 'var(--fly-muted)', whiteSpace: 'normal' }}>{status}</div>}
@@ -98,14 +98,14 @@ export function SearchBox() {
               const [bg, color] = KIND_LOOK[r.kind] ?? KIND_LOOK.note
               return (
                 <div key={`${r.kind}:${r.label}:${i}`} role="option" aria-selected={i === active} className="dropdown-item"
-                  style={{ cursor: 'pointer', whiteSpace: 'normal', background: i === active ? 'rgb(255 255 255 / 12%)' : undefined }}
+                  style={{ cursor: 'pointer', whiteSpace: 'normal', background: i === active ? 'var(--bg-overlay)' : undefined }}
                   onMouseEnter={() => setActive(i)} onMouseDown={(e) => { e.preventDefault(); choose(r) }}>
                   <div className="d-flex align-items-center">
-                    <div className="notify" style={{ background: bg, color, flexShrink: 0 }}><Icon name={KIND_ICON[r.kind] ?? 'bx-circle'} /></div>
+                    <div className="notify" style={{ background: bg, color, borderColor: color, flexShrink: 0 }}><Icon name={KIND_ICON[r.kind] ?? 'bx-circle'} /></div>
                     <div className="flex-grow-1" style={{ minWidth: 0 }}>
                       <h6 className={`msg-name ${r.kind === 'market' || r.kind === 'tx' ? 'mono' : ''}`}>{r.label}
                         <span className="msg-time float-end">{kindName(r.kind)} · {r.target?.kind === 'route' ? `→ ${r.target.to}` : 'inspect'}</span></h6>
-                      <p className="msg-info" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'rgb(255 255 255 / 65%)' }}>{r.sub}</p>
+                      <p className="msg-info" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--text-secondary)' }}>{r.sub}</p>
                     </div>
                   </div>
                 </div>
@@ -113,7 +113,7 @@ export function SearchBox() {
             })}
             {notes.map((r, i) => <div key={`n${i}`} className="dropdown-item" style={{ whiteSpace: 'normal', color: 'var(--fly-muted)' }}><Icon name="info" /> {r.label}: {r.sub}</div>)}
           </div>
-          <div className="msg-footer" style={{ fontSize: 12.5, fontWeight: 400, color: 'rgb(255 255 255 / 60%)' }}>↑ ↓ to move · Enter to open · Esc to close</div>
+          <div className="msg-footer" style={{ fontSize: 12, fontWeight: 400, color: 'var(--text-muted-ui)', fontFamily: 'var(--fly-mono)' }}>↑ ↓ to move · Enter to open · Esc to close</div>
         </div>
       )}
     </div>

@@ -12,8 +12,8 @@ type Note = { id: string; ts: string; level: 'info' | 'warning' | 'error' | 'liv
 
 // level → (icon, Dashtreme's light background, icon colour)
 const LEVEL_LOOK: Record<string, [string, string, string]> = {
-  error: ['bx-error-circle', 'rgb(244 17 39 / 22%)', '#ff7d90'], warning: ['bx-error', 'rgb(255 193 7 / 20%)', '#ffd65c'],
-  live: ['bx-money', 'rgb(255 47 185 / 26%)', '#ff8fd8'], info: ['bx-info-circle', 'rgb(13 202 240 / 18%)', '#7ad8f5'],
+  error: ['bx-error-circle', 'rgba(255, 77, 109, 0.1)', '#ff4d6d'], warning: ['bx-error', 'rgba(255, 176, 32, 0.1)', '#ffb020'],
+  live: ['bx-money', 'rgba(255, 47, 185, 0.12)', '#ff2fb9'], info: ['bx-info-circle', 'rgba(61, 155, 255, 0.1)', '#3d9bff'],
 }
 const LEVEL_TITLE: Record<string, string> = { error: 'Error', warning: 'Warning', live: 'Live money', info: 'Rails' }
 const FILTERS = ['all', 'error', 'warning', 'live', 'info'] as const
@@ -54,15 +54,15 @@ export function Notifications() {
       </a>
       {open && (
         <div className="dropdown-menu dropdown-menu-end show" role="dialog" aria-label="Notifications"
-          style={{ position: 'absolute', right: 0, top: 'calc(100% + 14px)', width: 'min(400px, 94vw)', background: '#24152f', border: '1px solid rgb(255 255 255 / 14%)' }}>
-          <div className="msg-header" style={{ background: '#2b1938' }}>
+          style={{ position: 'absolute', right: 0, top: 'calc(100% + 14px)', width: 'min(400px, 94vw)', background: 'var(--bg-surface)', border: '2px solid var(--border-bright)' }}>
+          <div className="msg-header" style={{ background: 'var(--bg-elevated)' }}>
             <p className="msg-header-title">Notifications</p>
             <div className="d-flex align-items-center gap-2">
               {unread > 0 && <p className="msg-header-badge">{unread} New</p>}
               <button type="button" className="link-btn msg-header-clear" style={{ fontSize: 12.5 }} onClick={markRead} disabled={!unread}>Mark all read</button>
             </div>
           </div>
-          <div className="px-3 py-2" style={{ borderBottom: '1px solid rgb(255 255 255 / 12%)' }}>
+          <div className="px-3 py-2" style={{ borderBottom: '1px solid var(--border)' }}>
             <Segmented options={FILTERS} value={filter} onChange={setFilter} labels={{ all: 'All', error: 'Errors', warning: 'Warnings', live: 'Live', info: 'Info' }} />
           </div>
           <div className="header-notifications-list" style={{ height: 'auto', maxHeight: 380, overflowY: 'auto' }}>
@@ -73,14 +73,14 @@ export function Notifications() {
               const isNew = Date.parse(x.ts) > readTs
               return (
                 <div key={x.id} className="dropdown-item" role={clickable ? 'button' : undefined} onClick={clickable ? () => go(x) : undefined}
-                  style={{ cursor: clickable ? 'pointer' : 'default', whiteSpace: 'normal', background: isNew ? 'rgb(255 255 255 / 6%)' : undefined,
-                    borderLeft: isNew ? '3px solid var(--fly-magenta)' : '3px solid transparent' }}>
+                  style={{ cursor: clickable ? 'pointer' : 'default', whiteSpace: 'normal', background: isNew ? 'var(--bg-elevated)' : undefined,
+                    borderLeft: isNew ? '3px solid var(--magenta)' : '3px solid transparent' }}>
                   <div className="d-flex align-items-center">
-                    <div className="notify" style={{ background: bg, color, flexShrink: 0 }}><Icon name={icon} /></div>
+                    <div className="notify" style={{ background: bg, color, borderColor: color, flexShrink: 0 }}><Icon name={icon} /></div>
                     <div className="flex-grow-1" style={{ minWidth: 0 }}>
                       <h6 className="msg-name">{LEVEL_TITLE[x.level] ?? x.level} · {x.source}
                         <span className="msg-time float-end" title={`${dt(x.ts, true)} UTC`}>{ago(x.ts, now)}</span></h6>
-                      <p className="msg-info" style={{ whiteSpace: 'normal', wordBreak: 'break-word', color: 'rgb(255 255 255 / 72%)' }}>{x.text}</p>
+                      <p className="msg-info" style={{ whiteSpace: 'normal', wordBreak: 'break-word', color: 'var(--text-secondary)' }}>{x.text}</p>
                     </div>
                   </div>
                 </div>
@@ -88,8 +88,8 @@ export function Notifications() {
             })}
           </div>
           <div className="msg-footer d-flex justify-content-center gap-4">
-            <NavLink to="/logs" onClick={() => setOpen(false)} style={{ color: '#fff' }}><Icon name="logs" /> Logs</NavLink>
-            <NavLink to="/processes" onClick={() => setOpen(false)} style={{ color: '#fff' }}><Icon name="settings" /> Processes &amp; event log</NavLink>
+            <NavLink to="/logs" onClick={() => setOpen(false)} style={{ color: 'var(--text-primary)' }}><Icon name="logs" /> Logs</NavLink>
+            <NavLink to="/processes" onClick={() => setOpen(false)} style={{ color: 'var(--text-primary)' }}><Icon name="settings" /> Processes &amp; event log</NavLink>
           </div>
         </div>
       )}

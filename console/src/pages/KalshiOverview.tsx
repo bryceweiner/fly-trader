@@ -123,7 +123,7 @@ function WinGauges({ arms }: { arms: Arm[] }) {
         ))}
       </div>
       <KVList items={arms.map((a, i) => ({ label: a.label, value: a.settled ? `${int(a.wins)} of ${int(a.settled)} settled` : 'none settled yet',
-        dot: i === 0 ? '#ffffff' : 'rgba(255,255,255,0.5)' }))} />
+        dot: i === 0 ? '#ff2fb9' : '#8b5cf6' }))} />
     </>
   )
 }

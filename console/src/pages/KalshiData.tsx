@@ -28,7 +28,7 @@ type Pipelines = {
 }
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
-const DONUT = ['#ffffff', 'rgba(255,255,255,0.6)', 'rgba(255,255,255,0.35)', 'rgba(255,255,255,0.18)', '#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff']
+const DONUT = ['#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff', '#ffb020', '#14b8a6', '#d9c8f5', '#ff4d6d']
 
 export default function KalshiData() {
   const { meta } = useApp()

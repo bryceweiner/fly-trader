@@ -60,16 +60,16 @@ function PrettyLine({ l, name }: { l: Line; name: string }) {
   if (l.level === undefined) return <div className="mono" style={{ color: 'var(--fly-muted)', padding: '0.2rem 0' }}>{l.raw}</div>
   const short = (l.logger ?? '').replace(/^fly_trader\./, '')
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '148px 84px minmax(0, 1fr)', gap: '0.65rem', padding: '0.32rem 0', borderBottom: '1px solid rgb(255 255 255 / 6%)', alignItems: 'start' }}>
-      <span className="mono" style={{ color: 'rgb(255 255 255 / 60%)', whiteSpace: 'nowrap' }}>{(l.ts ?? '').replace('T', ' ')}</span>
+    <div style={{ display: 'grid', gridTemplateColumns: '148px 84px minmax(0, 1fr)', gap: '0.65rem', padding: '0.32rem 0', borderBottom: '1px solid var(--border)', alignItems: 'start' }}>
+      <span className="mono" style={{ color: 'var(--text-muted-ui)', whiteSpace: 'nowrap' }}>{(l.ts ?? '').replace('T', ' ')}</span>
       <span><span className={`fbadge ${LEVEL_COLOR[l.level] ?? 'gray'}`} style={{ padding: '0.2rem 0.5rem', fontSize: 11, minWidth: 70, justifyContent: 'center' }}>{l.level}</span></span>
       <div style={{ minWidth: 0 }}>
-        <span style={{ color: '#d6c6ff' }}>{short}</span>
+        <span style={{ color: 'var(--violet-text)' }}>{short}</span>
         {l.thread && l.thread !== name && <span style={{ color: 'var(--fly-muted)' }}> [{l.thread}]</span>}
-        <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#fff' }}> {l.msg}</span>
+        <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--text-primary)' }}> {l.msg}</span>
         {l.exc && (
           <details className="mt-1">
-            <summary style={{ cursor: 'pointer', color: '#ff8da1' }}>traceback</summary>
+            <summary style={{ cursor: 'pointer', color: 'var(--red)' }}>traceback</summary>
             <pre className="log" style={{ maxHeight: 320, marginTop: 4 }}>{l.exc}</pre>
           </details>
         )}
@@ -196,7 +196,7 @@ export default function Logs() {
                       {shown.length ? <pre className="log" style={{ maxHeight: 'none', overflow: 'visible' }}>{shown.map((l) => l.raw).join('\n')}</pre> : <Empty>No line matches.</Empty>}
                     </div>
                   ) : (
-                    <div ref={scroller} className="mono" style={{ maxHeight: 640, overflow: 'auto', fontSize: 12, background: 'rgb(0 0 0 / 28%)', borderRadius: 8, padding: '0.5rem 0.85rem' }}>
+                    <div ref={scroller} className="mono" style={{ maxHeight: 640, overflow: 'auto', fontSize: 12, background: 'var(--bg-base)', border: '2px solid var(--border)', borderRadius: 0, padding: '0.5rem 0.85rem' }}>
                       {shown.length ? shown.map((l) => <PrettyLine key={l.i} l={l} name={d.name} />) : <Empty>No line matches.</Empty>}
                     </div>
                   )}

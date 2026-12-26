@@ -356,7 +356,7 @@ function HowRetraining() {
         {STEPS.map((st, i) => (
           <li key={i} className="d-flex gap-3 align-items-start mb-3">
             <span className="d-inline-flex align-items-center justify-content-center flex-shrink-0"
-              style={{ width: 40, height: 40, borderRadius: 10, background: 'rgb(255 255 255 / 14%)', color: '#fff', fontSize: 20 }}>
+              style={{ width: 40, height: 40, borderRadius: 0, background: 'var(--bg-elevated)', border: '2px solid var(--border-bright)', color: 'var(--magenta)', fontSize: 19 }}>
               <i className={`bx ${st.icon}`} />
             </span>
             <span><strong className="me-1">{i + 1} ·</strong><span className="text-white-50">{st.text}</span></span>
@@ -510,7 +510,7 @@ function FlyLive({ f }: { f: FlyData }) {
         </div>
         <div className="col-12 col-xl-4">
           <RadialGauge value={share} label={`of the ${pct(l.drift_max, 0, false)} rollback limit`} display={pct(l.drift, 1, false)} height={250}
-            color={share > 0.8 ? '#ff4d6d' : share > 0.5 ? '#ffc107' : '#ffffff'} />
+            color={share > 0.8 ? '#ff4d6d' : share > 0.5 ? '#ffb020' : '#ff2fb9'} />
           <Caption>Drift: size of the learned KC→MBON change relative to the bootstrap weights; rolled back above 50 %.</Caption>
         </div>
       </div>
@@ -526,20 +526,20 @@ function FlyLive({ f }: { f: FlyData }) {
 /** fly_updates: drift (left axis, % of the bootstrap weights) and the hourly IC (right axis) — drift is 100x smaller than the IC, so one axis would flatten it. */
 function DriftIc({ updates }: { updates: FlyData['updates'] }) {
   const options: ApexOptions = {
-    chart: { type: 'area', height: 250, background: 'transparent', foreColor: 'rgba(255,255,255,0.75)', toolbar: { show: false }, zoom: { enabled: false },
-      animations: { enabled: false }, parentHeightOffset: 0, fontFamily: 'Inter Variable, Inter, Roboto, system-ui, sans-serif' },
+    chart: { type: 'area', height: 250, background: 'transparent', foreColor: '#a99cc7', toolbar: { show: false }, zoom: { enabled: false },
+      animations: { enabled: false }, parentHeightOffset: 0, fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' },
     theme: { mode: 'dark' },
-    colors: ['#ffffff', '#ff2fb9'],
+    colors: ['#ff2fb9', '#8b5cf6'],
     stroke: { width: [3, 2], curve: 'smooth' },
-    fill: { type: 'gradient', gradient: { shadeIntensity: 0, opacityFrom: 0.4, opacityTo: 0.02, stops: [0, 95] } },
+    fill: { type: 'gradient', gradient: { shadeIntensity: 0, opacityFrom: 0.35, opacityTo: 0.02, stops: [0, 95] } },
     dataLabels: { enabled: false },
-    grid: { borderColor: 'rgba(221,221,221,0.08)', padding: { left: 8, right: 12, top: 0 } },
+    grid: { borderColor: '#2b2540', padding: { left: 8, right: 12, top: 0 } },
     xaxis: { type: 'datetime', labels: { datetimeUTC: true, style: { fontSize: '11px' } }, axisBorder: { show: false }, axisTicks: { show: false } },
     yaxis: [
       { seriesName: 'drift', title: { text: 'drift', style: { fontWeight: 400 } }, labels: { formatter: (v: number) => pct(v, 2, false) } },
       { seriesName: 'ic', opposite: true, title: { text: 'IC', style: { fontWeight: 400 } }, labels: { formatter: (v: number) => (Number.isFinite(v) ? v.toFixed(2) : '') } },
     ],
-    legend: { position: 'top', horizontalAlign: 'right', labels: { colors: '#fff' } },
+    legend: { position: 'top', horizontalAlign: 'right', labels: { colors: '#f3eefc' }, markers: { size: 6, shape: 'square' } as never },
     tooltip: { theme: 'dark', shared: true, x: { format: 'MMM d HH:mm' } },
     markers: { size: 0, hover: { size: 4 } },
   }
@@ -581,7 +581,7 @@ function Replay({ f }: { f: FlyData }) {
       <div className="col-12 col-xl-4">
         <Card title="Replay vs random" icon="chart" sub="average net return per trade, evaluation half">
           <BarChart categories={bars.map((b) => b.k)} series={[{ name: '% per trade', data: bars.map((b) => (b.v == null ? null : b.v * 100)) }]} height={260}
-            yFormat={(v) => `${v.toFixed(1)}%`} colors={['#ffffff']} />
+            yFormat={(v) => `${v.toFixed(1)}%`} colors={['#ff2fb9']} />
           <KVList items={bars.map((b) => ({ label: b.k, value: signed(b.v, pct(b.v)) }))} />
         </Card>
       </div>

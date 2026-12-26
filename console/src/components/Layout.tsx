@@ -95,7 +95,7 @@ function OperatorBox() {
   return (
     <div className="user-box dropdown px-3 d-none d-md-flex" onMouseLeave={() => setOpen(false)}>
       <a className="d-flex align-items-center nav-link dropdown-toggle gap-3 dropdown-toggle-nocaret" role="button" onClick={() => setOpen(!open)}>
-        <img src="/favicon.svg" className="user-img" alt="" style={{ background: 'rgb(255 255 255 / 12%)', padding: 4 }} />
+        <img src="/favicon.svg" className="user-img" alt="" style={{ background: 'var(--bg-elevated)', padding: 4 }} />
         <div className="user-info">
           <p className="user-name mb-0">Operator</p>
           <p className="designattion mb-0">{meta ? (meta.hosts_workers ? `console · pid ${meta.pid}` : 'observer · read only') : '…'}</p>
@@ -133,7 +133,7 @@ function VersionStrip() {
       <span title={v.code.detail}>code <b className="font-monospace" style={{ color: v.code.changed ? 'var(--bs-warning)' : 'inherit' }}>{v.code.label}</b></span>
       {groups.map(({ label, m }) => (
         <span key={label || 'all'} className="d-flex align-items-center gap-2">
-          {label && <span className="fw-semibold" style={{ color: 'rgba(255,255,255,0.85)' }}>{label}</span>}
+          {label && <span className="fw-semibold" style={{ color: 'var(--text-primary)' }}>{label}</span>}
           <span title={modelTip('selector', m.selector)}>
             {multi ? 'sel' : 'selector'} <b className="font-monospace">{key(m.selector)}</b>
             {m.selector?.version && <span className="font-monospace ms-1" style={{ opacity: 0.7, fontSize: 11 }}>{m.selector.version}</span>}

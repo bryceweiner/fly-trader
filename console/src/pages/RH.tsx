@@ -201,7 +201,7 @@ function Wallet({ cfg, s }: { cfg: ChainCfg; s: TopicState<WalletData> }) {
                 <Metric compact label="Open positions" value={int(d.n_open)} icon="open" />
               </Metrics>
             </div>
-            <div className="mt-3 mb-2" style={{ color: '#fff' }}>Base lots (two-leg routes that stopped half way; sold back to {cfg.unit} hourly)</div>
+            <div className="mt-3 mb-2" style={{ color: 'var(--text-primary)' }}>Base lots (two-leg routes that stopped half way; sold back to {cfg.unit} hourly)</div>
             <DataTable rows={d.lots} cols={lotCols(cfg.unit)} filename={`${cfg.chain}-base-lots`} search={false} empty="No open base lots." />
           </>
         )}

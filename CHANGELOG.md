@@ -3,6 +3,16 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## 2026-12-26, release 30: Console UI re-skin
+
+### Upgrading
+
+- **Nothing to do on a Docker install:** its updater stages this release and holds it 24 h (code change) unless approved sooner (`sudo python3 /usr/local/lib/fly/fly_update.py approve 30`). No trading logic, models, or settings changed.
+
+### Changed
+
+- **Operator console re-skin (`console/`, `fly_trader/ui/static/console/`):** Updated the dashboard palette, flat surfaces (`#0b0a10` / `#131119` / `#1b1825` / `#241f33` with `2px` rules and faint violet grid), typography (`Space Grotesk`, `Inter`, `IBM Plex Mono` with tabular numerals), chart palettes, and uniform square `0px` corners across panels, widgets, badges, buttons, inputs, tables, modals, drawers, and bars to match the website. Layout, routes, and behavior are unchanged.
+
 ## 2026-12-26, release 29: Solana live farm veto, trainer low-RAM overhaul, Hyperliquid v2.0, RH StrategyRotator & reliability
 
 ### Upgrading

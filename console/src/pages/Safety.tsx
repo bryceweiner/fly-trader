@@ -400,7 +400,7 @@ function StateTile({ label, value, delta, icon, color, text, control }: {
   label: string; value: string; delta?: string | null; icon: string; color: WidgetColor; text: ReactNode; control: ReactNode
 }) {
   return (
-    <div className={`widget cw cw-${color} h-100 d-flex flex-column`} style={{ borderRadius: 10, color: color === 'warning' ? '#241a00' : '#fff' }}>
+    <div className={`widget cw cw-${color} h-100 d-flex flex-column`}>
       <div className="w-body">
         <div className="w-text">
           <p className="w-label">{label}</p>
@@ -431,7 +431,7 @@ function NetworkControls({ circuits, observer, onStop }: { circuits: Circuit[]; 
           return (
             <div key={c.id} className="col-12 col-md-6 col-xl-3">
               <div className="p-3 h-100 d-flex flex-column justify-content-between gap-2"
-                style={{ borderRadius: 10, background: 'rgb(255 255 255 / 5%)', border: `1px solid ${stopped || autoBlocked ? 'rgba(255,77,109,0.45)' : 'rgba(255,255,255,0.12)'}` }}>
+                style={{ borderRadius: 0, background: 'var(--bg-elevated)', border: `2px solid ${stopped || autoBlocked ? 'var(--red)' : 'var(--border)'}` }}>
                 <div>
                   <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
                     <span className="fw-semibold" style={{ fontSize: 14 }}>{name}</span>
@@ -508,7 +508,7 @@ function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }
         Immediately pauses all new live and paper entries on <b>{name}</b>. Unless you choose immediate liquidation below, {settle}.
       </p>
       {canLiq && (
-        <div className="p-3" style={{ borderRadius: 8, background: 'rgba(255, 77, 109, 0.12)', border: '1px solid rgba(255, 77, 109, 0.35)' }}>
+        <div className="p-3" style={{ borderRadius: 0, background: '#1f1119', border: '2px solid var(--red)' }}>
           <label className="d-flex align-items-start gap-2 mb-0" style={{ cursor: 'pointer' }}>
             <input type="checkbox" className="form-check-input mt-1" checked={liquidate} disabled={busy} onChange={(e) => setLiquidate(e.target.checked)} />
             <span>
@@ -718,7 +718,7 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
             <RadialGauge value={b.drawdown === null ? 0 : frac}
               label={c.drawdown_ignored ? 'drawdown halt ignored' : `of the ${fmtPct(effLimit)} halt limit`}
               display={b.drawdown === null ? '—' : pct(Math.max(0, b.drawdown), 1, false)}
-              color={c.drawdown_ignored ? '#9aa4b2' : frac >= 0.8 ? '#f0435a' : frac >= 0.5 ? '#ffc107' : '#ffffff'} height={200} />
+              color={c.drawdown_ignored ? '#5e5478' : frac >= 0.8 ? '#ff4d6d' : frac >= 0.5 ? '#ffb020' : '#ff2fb9'} height={200} />
             {b.drawdown === null
               ? <Empty>No live wealth marks yet: the live book ({b.book}) is marked every minute once the fly trades it.</Empty>
               : (
@@ -738,10 +738,10 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
       <div className="d-flex flex-column gap-3">
         <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap">
           <div style={{ minWidth: 140 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: '#fff' }}>Drawdown status</div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>Drawdown status</div>
             <div className="caption m-0">
               {hasDrawdownHalt
-                ? <span style={{ color: '#ff8a9b' }}>Halted: {haltedParts.join(', ')}</span>
+                ? <span style={{ color: 'var(--red)' }}>Halted: {haltedParts.join(', ')}</span>
                 : c.drawdown_ignored
                   ? 'Ignored (drawdown halts off)'
                   : 'Running (no drawdown halt)'}
@@ -778,7 +778,7 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
           <div className="d-flex align-items-center justify-content-between mt-1">
             <span className="caption m-0">Default: {fmtPct(c.drawdown_default)}</span>
             {c.drawdown_custom !== null && (
-              <button type="button" className="btn btn-link btn-sm p-0" style={{ fontSize: 12, color: 'rgba(255,255,255,0.75)' }}
+              <button type="button" className="btn btn-link btn-sm p-0" style={{ fontSize: 12, color: 'var(--text-secondary)' }}
                 disabled={observer || busy} onClick={() => void resetDefault()}>Reset default</button>
             )}
           </div>
@@ -787,7 +787,7 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
           <label className="form-check d-flex align-items-center gap-2 mb-0" style={{ cursor: observer || busy ? 'default' : 'pointer' }}>
             <input className="form-check-input mt-0" type="checkbox" checked={c.drawdown_ignored} disabled={observer || busy}
               onChange={(e) => void toggleIgnore(e.target.checked)} />
-            <span className="form-check-label" style={{ fontSize: 13.5, color: '#fff' }}>Ignore drawdown halt</span>
+            <span className="form-check-label" style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>Ignore drawdown halt</span>
             <Help text={`Completely disables drawdown halts on ${c.scope} (live kill switch on drawdown and paper book drawdown halts). Execution circuit breakers and manual pause still apply.`} />
           </label>
           {c.drawdown_ignored && (
@@ -836,9 +836,9 @@ const ERR_COLS: Col<ApiErr>[] = [
 
 function DangerRow({ title, text, control }: { title: string; text: ReactNode; control: ReactNode }) {
   return (
-    <div className="d-flex align-items-center gap-3 flex-wrap py-3" style={{ borderBottom: '1px solid rgb(255 255 255 / 10%)' }}>
+    <div className="d-flex align-items-center gap-3 flex-wrap py-3" style={{ borderBottom: '1px solid var(--border)' }}>
       <div className="flex-grow-1" style={{ flexBasis: 260 }}>
-        <div style={{ color: '#fff', fontWeight: 600 }}>{title}</div>
+        <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{title}</div>
         <div className="caption m-0">{text}</div>
       </div>
       {control}
@@ -858,8 +858,8 @@ function Maintenance() {
   return (
     <div className="row g-4">
       <div className="col-12 col-xl-5">
-        <div className="h-100" style={{ borderRadius: 12, boxShadow: '0 0 0 1px rgb(240 67 90 / 65%), 0 0 24px rgb(240 67 90 / 12%)' }}>
-        <Card title="Danger zone" icon="bx-error-alt" className="h-100 mb-0">
+        <div className="h-100" style={{ borderRadius: 0, border: '2px solid var(--red)', boxShadow: '6px 6px 0 0 rgba(255, 77, 109, 0.25)' }}>
+        <Card title="Danger zone" icon="bx-error-alt" className="h-100 mb-0 border-0">
           <Loaded state={m}>
             {(d) => (
               <>
