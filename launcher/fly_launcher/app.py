@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from . import docker_ctl, env_file, theme
 from .tray import TrayController, make_app_icon
-from .widgets import PrerequisitesDialog, RepoSetupDialog
+from .widgets import PrerequisitesDialog, RepoSetupDialog, WelcomeGuideDialog
 from .window import ConfigWindow
 from .wizard import SetupWizard
 
@@ -88,7 +88,8 @@ def run(argv: list[str] | None = None) -> int:
         repo_dir = rdlg.selected_repo
     settings.setValue("repo_dir", str(repo_dir))
 
-    if force_wizard or needs_wizard(repo_dir):
+    ran_first_setup = needs_wizard(repo_dir)
+    if force_wizard or ran_first_setup:
         wiz = SetupWizard(repo_dir)
         wiz.raise_()
         wiz.activateWindow()
@@ -109,5 +110,13 @@ def run(argv: list[str] | None = None) -> int:
         win.raise_()
         win.activateWindow()
         tray_ctl.poll(check_remote=True)
+
+    # First time after API keys are entered: explain App Console vs Dashboard once.
+    if ran_first_setup and not needs_wizard(repo_dir) and not settings.value("welcome_shown", False, type=bool):
+        settings.setValue("welcome_shown", True)
+        guide = WelcomeGuideDialog(dashboard_url=docker_ctl.dashboard_url(repo_dir), parent=win)
+        guide.raise_()
+        guide.activateWindow()
+        guide.exec()
 
     return app.exec()

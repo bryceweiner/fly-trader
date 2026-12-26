@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from . import docker_ctl, env_file, probes, theme, updates
 from .qr import QrWidget
-from .widgets import DiagnosticsDialog, DiffConfirmDialog, PrerequisitesDialog, RestartSafetyDialog, SecretLineEdit, StatusPill, WorkerThread, wrap_with_help
+from .widgets import DiagnosticsDialog, DiffConfirmDialog, PrerequisitesDialog, RestartSafetyDialog, SecretLineEdit, StatusPill, WelcomeGuideDialog, WorkerThread, wrap_with_help
 
 _CLOUD_HINTS = ("onedrive", "icloud", "dropbox", "google drive", "googledrive", "mobile documents")
 
@@ -47,7 +47,7 @@ class ConfigWindow(QMainWindow):
         self._last_status: docker_ctl.ContainerStatus | None = None
         self._fields: dict[str, QWidget] = {}
 
-        self.setWindowTitle("fly-trader Launcher & Settings")
+        self.setWindowTitle("fly-trader App Console")
         self.resize(880, 680)
 
         root = QWidget(self)
@@ -182,12 +182,15 @@ class ConfigWindow(QMainWindow):
         doc_b.clicked.connect(self._run_doctor)
         req_b = QPushButton("Check Prerequisites")
         req_b.clicked.connect(self._show_prerequisites)
+        guide_b = QPushButton("Quick Guide")
+        guide_b.clicked.connect(lambda: WelcomeGuideDialog(dashboard_url=docker_ctl.dashboard_url(self.repo_dir), parent=self).exec())
         upd_b = QPushButton("Check for Updates")
         upd_b.clicked.connect(lambda: self.refresh_requested.emit(True))
         trow.addWidget(pause_b)
         trow.addWidget(resume_b)
         trow.addWidget(doc_b)
         trow.addWidget(req_b)
+        trow.addWidget(guide_b)
         trow.addWidget(upd_b)
         trow.addStretch(1)
         lay.addWidget(trade_grp)

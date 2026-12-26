@@ -351,7 +351,7 @@ class _LaunchPage(QWizardPage):
         super().__init__(wiz)
         self.wiz = wiz
         self.setTitle("5. Build, Start & Create Bot Wallet")
-        self.setSubTitle("Builds Docker containers, creates missing wallet(s), recreates the trader, and opens your browser.")
+        self.setSubTitle("Builds Docker containers, creates missing wallet(s), recreates the trader, and opens the Dashboard.")
         lay = QVBoxLayout(self)
 
         btn_row = QHBoxLayout()

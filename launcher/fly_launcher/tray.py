@@ -89,7 +89,7 @@ class TrayController(QObject):
 
         act_open = QAction("Open Dashboard", self.menu)
         act_open.triggered.connect(self.window.open_dashboard)
-        act_cfg = QAction("Configure Settings && Keys…", self.menu)
+        act_cfg = QAction("Open App Console…", self.menu)
         act_cfg.triggered.connect(self.show_window)
         self.menu.addAction(act_open)
         self.menu.addAction(act_cfg)

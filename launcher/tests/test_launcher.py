@@ -476,3 +476,29 @@ def test_brand_icon_assets_and_tray_icon(monkeypatch):
     assert not tray.make_app_icon().isNull()
     assert not tray.make_tray_icon("green").isNull()
 
+
+def test_welcome_guide_dialog_and_naming(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from fly_launcher import tray, widgets, window
+
+    _app = QApplication.instance() or QApplication([])
+    opened: list[str] = []
+    gd = widgets.WelcomeGuideDialog(dashboard_url="http://127.0.0.1:8501", open_url_fn=opened.append)
+    assert gd.close_btn.text() == "Close"
+    assert "App Console" in gd.windowTitle() and "Dashboard" in gd.windowTitle()
+    open_btns = [b for b in gd.findChildren(QPushButton) if b.text() == "Open Dashboard"]
+    assert len(open_btns) == 1
+    open_btns[0].click()
+    assert opened == ["http://127.0.0.1:8501"]
+
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    (tmp_path / ".env").write_text("HELIUS_API_KEY=demo_h_123456\nJUPITER_API_KEY=demo_j_123456\n")
+    win = window.ConfigWindow(tmp_path)
+    assert win.windowTitle() == "fly-trader App Console"
+    ctl = tray.TrayController(tmp_path, win)
+    labels = [a.text() for a in ctl.menu.actions() if a.text()]
+    assert "Open Dashboard" in labels and "Open App Console…" in labels
+

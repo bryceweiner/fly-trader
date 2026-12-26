@@ -699,3 +699,82 @@ class RepoSetupDialog(QDialog):
             self.quit_btn.setEnabled(True)
             self._set_status(f"Clone failed: {msg}", theme.RED)
 
+
+class WelcomeGuideDialog(QDialog):
+    """One-time guide shown after first-run API key setup explaining App Console vs Dashboard."""
+
+    def __init__(self, dashboard_url: str = "http://127.0.0.1:8501", open_url_fn: Callable[[str], None] | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._dashboard_url = dashboard_url
+        self._open_url_fn = open_url_fn or (lambda u: QDesktopServices.openUrl(QUrl(u)))
+        self.setWindowTitle("Welcome — App Console vs Dashboard")
+        self.resize(650, 440)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(12)
+
+        heading = QLabel("You're set up — two windows to know", self)
+        heading.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {theme.PINK};")
+        lay.addWidget(heading)
+
+        intro = QLabel("fly-trader separates container controls from live trading charts so each stays simple and safe:", self)
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+        lay.addWidget(intro)
+
+        # Card 1: App Console
+        c1 = QFrame(self)
+        c1.setStyleSheet(f"QFrame {{ background: {theme.SURFACE}; border: 1px solid {theme.VIOLET}; padding: 10px; }}")
+        c1l = QVBoxLayout(c1)
+        c1t = QLabel("1. APP CONSOLE (this desktop window)", c1)
+        c1t.setStyleSheet(f"color: {theme.VIOLET}; font-weight: 800; border: none;")
+        c1b = QLabel(
+            "Accessible anytime from the FlyWire brain icon in your menu bar / system tray → <b>Open App Console…</b>.<br>"
+            "Use it to <b>Start, Stop, Restart, Recreate, or Rebuild</b> the trader, edit your API keys &amp; <code>.env</code> "
+            "settings, manage wallets and allowlists, run Doctor / Prerequisites checks, view container logs, and see "
+            "restart-required update alerts.<br><br>"
+            "<i>Closing the App Console only hides it to the tray — your trader keeps running in the background.</i>",
+            c1,
+        )
+        c1b.setTextFormat(Qt.TextFormat.RichText)
+        c1b.setWordWrap(True)
+        c1b.setStyleSheet("border: none;")
+        c1l.addWidget(c1t)
+        c1l.addWidget(c1b)
+        lay.addWidget(c1)
+
+        # Card 2: Dashboard
+        c2 = QFrame(self)
+        c2.setStyleSheet(f"QFrame {{ background: {theme.SURFACE}; border: 1px solid {theme.LIME}; padding: 10px; }}")
+        c2l = QVBoxLayout(c2)
+        c2t = QLabel("2. DASHBOARD (your web browser)", c2)
+        c2t.setStyleSheet(f"color: {theme.LIME}; font-weight: 800; border: none;")
+        c2b = QLabel(
+            f"Shows live trading activity, open positions, PnL, the 3D fly brain, Safety &amp; wallet controls, and worker status at "
+            f"<a style='color:{theme.PINK};' href='{dashboard_url}'>{dashboard_url}</a>.<br><br>"
+            "To open it anytime: click <b>Open Dashboard</b> in the top-right of the App Console, or click the FlyWire brain "
+            "icon in your menu bar / system tray → <b>Open Dashboard</b>.",
+            c2,
+        )
+        c2b.setTextFormat(Qt.TextFormat.RichText)
+        c2b.setOpenExternalLinks(True)
+        c2b.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        c2b.setWordWrap(True)
+        c2b.setStyleSheet("border: none;")
+        c2l.addWidget(c2t)
+        c2l.addWidget(c2b)
+        lay.addWidget(c2)
+
+        lay.addStretch(1)
+
+        btns = QHBoxLayout()
+        self.open_dash_btn = QPushButton("Open Dashboard", self)
+        self.open_dash_btn.setObjectName("accent")
+        self.open_dash_btn.clicked.connect(lambda: self._open_url_fn(self._dashboard_url))
+        self.close_btn = QPushButton("Close", self)
+        self.close_btn.setObjectName("primary")
+        self.close_btn.clicked.connect(self.accept)
+        btns.addWidget(self.open_dash_btn)
+        btns.addStretch(1)
+        btns.addWidget(self.close_btn)
+        lay.addLayout(btns)
+
