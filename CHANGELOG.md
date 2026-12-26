@@ -3,6 +3,35 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## 2026-12-27, release 31: OOTB App Console, EVM -32005 fix, Jupiter rate-limit pacing & doctor/autoupdate
+
+### Upgrading
+
+- **Docker installs (infra + code change):** This release updates `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `docker/entrypoint.sh`, and `docker/compose.volumes.yml`, so self-hosted updaters (`deploy/fly_update.py`) hold it until approved (`sudo python3 /usr/local/lib/fly/fly_update.py approve 31`) and rebuild the image. No models or seed rows changed. Running containers with the new `autoupdate.py` status feed report `RESTART REQUIRED` in the dashboard and desktop App Console when an infra change needs a rebuild/recreate.
+- **Jupiter tuning:** `JUPITER_TOKENS_RPS` now defaults to `1.0` for background `discover` refreshes (keeping live swap `JUPITER_RPS` at `8.0`). Add `JUPITER_TOKENS_RPS` / `STATS_REFRESH_S` to `.env` if you still hit `429`s on a free key, then run `docker compose up -d --force-recreate fly`.
+
+### Fixed
+
+- **EVM `-32005` / `max block range` infinite loop (`fly_trader/evm/index.py`, `fly_trader/evm/scan.py`, `fly_trader/rh/index.py`, GitHub #1):**
+  - Added shared `split_log_range()` recognizing `"-32005"`, `"max block range"`, `"block range"`, `"range too large"`, and `"exceeds max"` alongside existing log-count/timeout errors. When an RPC reports `max block range N` (`0 < N < span`), `_get_logs()` chunks directly to `N`-block spans instead of repeatedly failing while halving (and halves as an off-by-one fallback when `cap == span`).
+  - Converted `_get_logs()` to an iterative LIFO stack returning logs in ascending block order, and passed `max_span=scan.MAX_RANGE` (`10_000`) off HyperSync in `_backfill_curve()` and `apply_v4()`'s `Transfer` fetch to prevent guaranteed failing round-trips.
+  - Lowered non-HyperSync `evm/scan.MAX_RANGE` from `20_000` to `10_000` so adaptive `grow()` stops walking back past `rpc.montramarkets.xyz`'s cap (`MAX_RANGE_FAST` remains `200_000`). Reused `split_log_range()` in `rh/index.py`.
+- **Jupiter `token_stats` 429 burst & blind retry handling (`fly_trader/chain/jupiter_tokens.py`, `fly_trader/chain/jupiter_swap.py`, `fly_trader/ingest/discovery.py`, GitHub #2):**
+  - Added shared `retry_after_s()` parsing numeric/HTTP-date `Retry-After` and delta/epoch `x-ratelimit-reset` headers (clamped to `[0.5, 60.0]`s; `[0.5, 15.0]`s on swaps), falling back to exponential backoff (`2s, 4s, 8s, 16s`).
+  - Defaulted `JupiterTokens` to `burst=1` (spaces background chunks instead of firing 8 requests simultaneously), re-acquired the token bucket on every retry, bumped to `retries=4` without a wasted sleep after the final attempt, and scrubbed `err`.
+  - Logged scrubbed `type(e).__name__: message` in `discover`'s `log.exception` summary line so UI log tables show the actual HTTP status/reason. Kept `refresh_stats()` atomic per cycle.
+- **Windows App Console CI & runtime polish (`launcher/`):** Fixed hardcoded POSIX `:` in `test_ensure_cli_path_augments_minimal_gui_path` (`os.pathsep`), parsed the actual `VERSION` column of `wsl -l -v` (preventing `Ubuntu-24.04` on WSL 1 from falsely passing), added standard Windows Docker Desktop / Git paths to `ensure_cli_path()`, and passed `CREATE_NO_WINDOW` to `icacls` in `harden_permissions()`.
+
+### Added & improved
+
+- **EVM public-RPC startup warning (`fly_trader/evm/stream.py`):** Logs one clear warning on startup when running without `ENVIO_API_TOKEN` or `*_RPC_URL_LOGS` explaining that indexing chunks at `<=10000` blocks and backfills slowly, and noting `ELY_ENABLED=0` or `ENVIO_API_TOKEN`.
+- **Dedicated `JUPITER_TOKENS_RPS` config (`fly_trader/config.py`, `.env.example`):** Defaults to `1.0` for background token stats refreshes without slowing down live swaps (`JUPITER_RPS=8.0`). Documented `JUPITER_TOKENS_RPS`, `JUPITER_RPS`, and `STATS_REFRESH_S` in `.env.example` (comments on their own lines for Docker Compose).
+- **Out-of-the-box onboarding, doctor CLI & update banner (`fly_trader/ops/doctor.py`, `fly_trader/ops/autoupdate.py`, `docker/`, `install.sh`, `docs/SETUP_GUIDE.md`):**
+  - Added `fly-trader doctor` and `check-restart-safety` (covering open live/paper positions and in-flight orders/txs across Solana, RH, Elysium, and Hyperliquid) plus `0600` key file permissions in `rh/smoke.py` and `evm/smoke.py`.
+  - Added container `infra_digest` tracking (`/etc/fly-image-infra-digest`, `data/autoupdate_status.json`, `/api/topic/meta["update"]`), `docker/entrypoint.sh`, `docker/compose.volumes.yml`, and opt-in `RH_ENABLED`/`ELY_ENABLED` defaults (`0`) in `docker-compose.yml` and `install.sh`.
+- **Native desktop tray App Console (`launcher/`, PySide6-Essentials, no Chromium):**
+  - Added prerequisite gate with clickable download links, `RepoSetupDialog` with live monotonic `git clone --progress` percentage, per-key `Help` guides, FlyWire brain app/tray icon, one-time `WelcomeGuideDialog` (App Console vs. Dashboard), inode-safe `.env` editor (`0600` POSIX / `icacls` Windows), 60-minute open-position restart guard, and GitHub Actions release workflow (`.github/workflows/launcher-build.yml`, macOS signing/notarization support, `v0.1.0` assets).
+
 ## 2026-12-26, release 30: Console UI re-skin
 
 ### Upgrading
