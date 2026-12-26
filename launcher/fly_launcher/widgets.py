@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -409,4 +410,164 @@ class PrerequisitesDialog(QDialog):
         self.recheck_btn.setEnabled(True)
         self.recheck_btn.setText("Re-check Now")
         self.set_items(items)
+
+
+_REPO_CLOUD_HINTS = ("onedrive", "icloud", "dropbox", "google drive", "googledrive", "mobile documents")
+
+
+class RepoSetupDialog(QDialog):
+    """Clear first-run dialog to locate an existing distribution checkout or clone one directly."""
+
+    def __init__(self, initial_dir=None, clone_fn=None, parent: QWidget | None = None) -> None:
+        from pathlib import Path
+        from . import docker_ctl
+
+        super().__init__(parent)
+        self._clone_fn = clone_fn or docker_ctl.clone_repository
+        self._workers: list[WorkerThread] = []
+        self.selected_repo: Path | None = None
+        default_dir = Path(initial_dir) if initial_dir is not None else (Path.home() / "fly-trader")
+
+        self.setWindowTitle("Set up fly-trader Folder")
+        self.resize(660, 320)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(12)
+
+        heading = QLabel("Where should fly-trader live?")
+        heading.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {theme.PINK};")
+        lay.addWidget(heading)
+
+        desc = QLabel(
+            "This launcher manages your local fly-trader installation — the folder containing "
+            "<b>Dockerfile</b> and <b>docker-compose.yml</b> (the <b>distribution</b> branch).<br><br>"
+            "• New user? Click <b>Clone fly-trader Here</b> to download it automatically.<br>"
+            "• Already cloned it? Pick your existing folder and click <b>Use Selected Folder</b>."
+        )
+        desc.setTextFormat(Qt.TextFormat.RichText)
+        desc.setWordWrap(True)
+        desc.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+        lay.addWidget(desc)
+
+        row = QHBoxLayout()
+        self.path_edit = QLineEdit(str(default_dir), self)
+        self.path_edit.setObjectName("mono")
+        browse_btn = QPushButton("Browse…", self)
+        browse_btn.clicked.connect(self._browse)
+        row.addWidget(QLabel("Folder:"))
+        row.addWidget(self.path_edit, 1)
+        row.addWidget(browse_btn)
+        lay.addLayout(row)
+
+        tip = QLabel(
+            "Avoid cloud-synced folders (OneDrive, iCloud, Dropbox, Google Drive) — .env inside this folder stores your bot wallet private key(s)."
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color: {theme.AMBER}; font-size: 12px;")
+        lay.addWidget(tip)
+
+        self.status_lbl = QLabel("", self)
+        self.status_lbl.setWordWrap(True)
+        lay.addWidget(self.status_lbl)
+
+        lay.addStretch(1)
+
+        btns = QHBoxLayout()
+        self.quit_btn = QPushButton("Quit", self)
+        self.quit_btn.clicked.connect(self.reject)
+        self.use_btn = QPushButton("Use Selected Folder", self)
+        self.use_btn.clicked.connect(self._use_existing)
+        self.clone_btn = QPushButton("Clone fly-trader Here (Recommended)", self)
+        self.clone_btn.setObjectName("primary")
+        self.clone_btn.clicked.connect(self._start_clone)
+        btns.addWidget(self.quit_btn)
+        btns.addStretch(1)
+        btns.addWidget(self.use_btn)
+        btns.addWidget(self.clone_btn)
+        lay.addLayout(btns)
+
+    def _browse(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select your fly-trader folder", self.path_edit.text().strip())
+        if chosen:
+            self.path_edit.setText(chosen)
+            self.status_lbl.setText("")
+
+    def _set_status(self, text: str, color: str) -> None:
+        self.status_lbl.setText(text)
+        self.status_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
+
+    def _confirm_cloud_path(self, dest_str: str) -> bool:
+        low = dest_str.lower()
+        if any(h in low for h in _REPO_CLOUD_HINTS):
+            ans = QMessageBox.warning(
+                self,
+                "Cloud-synced folder warning",
+                "This path looks like a cloud-synced folder (OneDrive / iCloud / Dropbox / Google Drive). "
+                "Your bot wallet private key(s) will live in .env inside this folder.\n\nUse it anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            return ans == QMessageBox.StandardButton.Yes
+        return True
+
+    def _use_existing(self) -> None:
+        from pathlib import Path
+        from . import docker_ctl
+
+        raw = self.path_edit.text().strip()
+        if not raw:
+            self._set_status("Enter or browse to a folder first.", theme.RED)
+            return
+        dest = Path(raw).expanduser()
+        if docker_ctl.is_valid_repo(dest):
+            if not self._confirm_cloud_path(str(dest)):
+                return
+            self.selected_repo = dest
+            self.accept()
+            return
+        if (dest / ".git").exists():
+            self._set_status(
+                f"{dest} is a git repo, but lacks Dockerfile / docker-compose.yml. "
+                "The launcher needs the 'distribution' branch (not 'master'). Click 'Clone fly-trader Here' into ~/fly-trader instead.",
+                theme.RED,
+            )
+        else:
+            self._set_status(
+                f"{dest} does not contain Dockerfile and docker-compose.yml. "
+                "Pick your existing 'distribution' checkout, or click 'Clone fly-trader Here'.",
+                theme.RED,
+            )
+
+    def _start_clone(self) -> None:
+        from pathlib import Path
+
+        raw = self.path_edit.text().strip()
+        if not raw:
+            self._set_status("Enter a destination folder first (for example, ~/fly-trader).", theme.RED)
+            return
+        dest = Path(raw).expanduser()
+        if not self._confirm_cloud_path(str(dest)):
+            return
+        self.clone_btn.setEnabled(False)
+        self.use_btn.setEnabled(False)
+        self.quit_btn.setEnabled(False)
+        self._set_status(f"Cloning distribution branch into {dest}...", theme.TEXT_MUTED)
+
+        w = WorkerThread(lambda: self._clone_fn(dest), self)
+        w.finished_ok.connect(lambda res: self._on_cloned(dest, res))
+        w.failed.connect(lambda err: self._on_cloned(dest, (False, err)))
+        self._workers.append(w)
+        w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        w.start()
+
+    def _on_cloned(self, dest, res: tuple[bool, str]) -> None:
+        self.clone_btn.setEnabled(True)
+        self.use_btn.setEnabled(True)
+        self.quit_btn.setEnabled(True)
+        ok, msg = res
+        if ok:
+            self.selected_repo = dest
+            self._set_status(msg, theme.LIME)
+            self.accept()
+        else:
+            self._set_status(f"Clone failed: {msg}", theme.RED)
 

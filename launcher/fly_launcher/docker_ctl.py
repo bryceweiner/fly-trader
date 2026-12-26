@@ -14,6 +14,8 @@ from typing import Callable
 from .env_file import EnvDocument, scrub_text
 
 Runner = Callable[..., subprocess.CompletedProcess]
+DEFAULT_REPO_URL = "https://github.com/bryceweiner/fly-trader.git"
+DEFAULT_REPO_BRANCH = "distribution"
 
 
 @dataclass(frozen=True)
@@ -433,6 +435,44 @@ def restart_fly(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
 
 def stop_stack(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
     return _exec_compose(repo_dir, ("stop",), run=run, timeout=180)
+
+
+def is_valid_repo(path: Path) -> bool:
+    return (path / "docker-compose.yml").is_file() and (path / "Dockerfile").is_file()
+
+
+def clone_repository(
+    dest_dir: Path,
+    branch: str = DEFAULT_REPO_BRANCH,
+    repo_url: str = DEFAULT_REPO_URL,
+    run: Runner = _default_run,
+) -> tuple[bool, str]:
+    """Clone the ``distribution`` branch into ``dest_dir`` (never overwrites non-empty folders)."""
+    dest = Path(dest_dir).expanduser()
+    if is_valid_repo(dest):
+        return True, f"Repository already exists at {dest}."
+    if dest.exists():
+        if not dest.is_dir():
+            return False, f"{dest} exists and is not a folder."
+        try:
+            if any(dest.iterdir()):
+                return False, f"{dest} already exists and is not empty. Choose an empty folder or a new path."
+        except OSError as e:
+            return False, f"Cannot inspect {dest}: {e}"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return False, f"Cannot create parent folder {dest.parent}: {e}"
+    try:
+        r = run(["git", "clone", "-b", branch, repo_url, str(dest)], timeout=600)
+        out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
+        if r.returncode != 0:
+            return False, out or f"git clone exited with status {r.returncode}."
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    if not is_valid_repo(dest):
+        return False, f"Cloned {dest}, but Dockerfile or docker-compose.yml was not found (branch: {branch})."
+    return True, f"Cloned {branch} branch to {dest}."
 
 
 def wait_healthy(repo_dir: Path, timeout_s: float = 600.0, poll_s: float = 5.0, run: Runner = _default_run) -> tuple[bool, str]:

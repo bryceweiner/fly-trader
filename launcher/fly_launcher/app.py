@@ -6,17 +6,17 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QDir, QLockFile, QSettings
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from . import docker_ctl, env_file, theme
 from .tray import TrayController
-from .widgets import PrerequisitesDialog
+from .widgets import PrerequisitesDialog, RepoSetupDialog
 from .window import ConfigWindow
 from .wizard import SetupWizard
 
 
 def _is_repo(path: Path) -> bool:
-    return (path / "docker-compose.yml").is_file() and (path / "Dockerfile").is_file()
+    return docker_ctl.is_valid_repo(path)
 
 
 def discover_repo_dir(settings: QSettings) -> Path | None:
@@ -79,18 +79,12 @@ def run(argv: list[str] | None = None) -> int:
             return 1
 
     if repo_dir is None:
-        chosen = QFileDialog.getExistingDirectory(None, "Locate your fly-trader repository folder")
-        if not chosen:
+        rdlg = RepoSetupDialog(initial_dir=Path.home() / "fly-trader")
+        rdlg.raise_()
+        rdlg.activateWindow()
+        if rdlg.exec() != RepoSetupDialog.DialogCode.Accepted or rdlg.selected_repo is None:
             return 1
-        repo_dir = Path(chosen)
-        if not _is_repo(repo_dir):
-            repo_prereqs = docker_ctl.check_prerequisites(repo_dir=repo_dir)
-            PrerequisitesDialog(
-                repo_prereqs,
-                recheck_fn=lambda: docker_ctl.check_prerequisites(repo_dir=repo_dir),
-            ).exec()
-            if not _is_repo(repo_dir):
-                return 1
+        repo_dir = rdlg.selected_repo
     settings.setValue("repo_dir", str(repo_dir))
 
     if force_wizard or needs_wizard(repo_dir):

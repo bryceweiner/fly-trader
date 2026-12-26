@@ -328,3 +328,64 @@ def test_entry_point_has_no_relative_import_crash():
     main_spec.loader.exec_module(main_mod)
     assert callable(main_mod.main)
 
+
+def test_clone_repository_guards_and_command(tmp_path):
+    # Non-empty non-repo folder refused
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    (busy / "file.txt").write_text("hi")
+    ok, msg = docker_ctl.clone_repository(busy, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not clone")))
+    assert ok is False and "not empty" in msg
+
+    # Existing valid repo accepted without calling git
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    (existing / "Dockerfile").write_text("FROM scratch\n")
+    (existing / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    ok2, msg2 = docker_ctl.clone_repository(existing, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not clone")))
+    assert ok2 is True and "already exists" in msg2
+
+    # Fresh target invokes git clone -b distribution
+    target = tmp_path / "fresh"
+    seen: list[list[str]] = []
+
+    def fake_clone(cmd, **kw):
+        seen.append(cmd)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "Dockerfile").write_text("FROM scratch\n")
+        (target / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    ok3, msg3 = docker_ctl.clone_repository(target, run=fake_clone)
+    assert ok3 is True and "distribution" in msg3
+    assert seen == [["git", "clone", "-b", "distribution", docker_ctl.DEFAULT_REPO_URL, str(target)]]
+
+
+def test_repo_setup_dialog_messages(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from fly_launcher import widgets
+
+    _app = QApplication.instance() or QApplication([])
+    dlg = widgets.RepoSetupDialog(initial_dir=tmp_path / "missing")
+    # Invalid empty path keeps dialog open with clear inline message
+    dlg._use_existing()
+    assert "Dockerfile" in dlg.status_lbl.text() and dlg.selected_repo is None
+
+    # master-like git repo (no Dockerfile) specifically mentions distribution branch
+    master_dir = tmp_path / "master_like"
+    (master_dir / ".git").mkdir(parents=True)
+    dlg.path_edit.setText(str(master_dir))
+    dlg._use_existing()
+    assert "distribution" in dlg.status_lbl.text() and dlg.selected_repo is None
+
+    # Valid distribution checkout accepted
+    valid_dir = tmp_path / "dist_like"
+    valid_dir.mkdir()
+    (valid_dir / "Dockerfile").write_text("FROM scratch\n")
+    (valid_dir / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    dlg.path_edit.setText(str(valid_dir))
+    dlg._use_existing()
+    assert dlg.selected_repo == valid_dir
+
