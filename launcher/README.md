@@ -38,10 +38,16 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 Set `FLY_TRADER_REPO=/path/to/fly-trader` if launching from outside the repository directory.
 
-## Building unsigned packages
+## Building packages
 
-- **macOS:** `./build_macos.sh` → `dist/fly-trader Launcher.app` (Apple Developer ID signing/notarization is applied at
-  distribution time)
+- **macOS (unsigned dev build):** `./build_macos.sh` → `dist/fly-trader Launcher.app` + `dist/fly-trader-Launcher-macOS.dmg`
+- **macOS (signed + notarized + stapled):**
+  ```bash
+  MACOS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+  APPLE_NOTARY_PROFILE="fly-trader-notary" \
+  ./build_macos.sh
+  ```
+  (Or pass `APPLE_NOTARY_KEY_PATH`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID` instead of `APPLE_NOTARY_PROFILE`.)
 - **Windows:** `.\build_windows.ps1` → `dist\fly-trader-launcher.exe` (Windows code signing is applied at distribution
   time)
 
