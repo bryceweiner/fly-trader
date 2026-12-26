@@ -3,6 +3,29 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## 2026-12-26, release 29: Solana live farm veto, trainer low-RAM overhaul, Hyperliquid v2.0, RH StrategyRotator & reliability
+
+### Upgrading
+
+- **Nothing to do on a Docker install:** its updater stages this release and holds it 24 h (code change) unless approved sooner (`sudo python3 /usr/local/lib/fly/fly_update.py approve 29`). All new trading switches (`SOL_FARM_VETO_LIVE`, `SOL_FARM_GUARD`, `RH_ROTATOR_LIVE`, `HL_LIVE_ENABLED`) default to `false`.
+
+### Added & improved
+
+- **Decoupled live-only Solana farm veto (`SOL_FARM_VETO_LIVE`, default `false`):** Blocks causal `train/flow.is_pump_farm` entries in `MinuteEngine.eligible` (with WSOL-filtered `corpus_meta.rq0` fallback when `pump_minutes` has no positive bar) without altering `data_version("sol")`, `in_universe`, or trained selectors.
+  - **Total farm-filter coverage (`creator_heavy` + `in_universe` + `SOL_FARM_VETO_LIVE`):** across the 180-day blind OOS Solana holdout (`2026-06-29..2026-12-25`, `40.5M` raw eligible rows, `12.5M` / `30.85%` farm-flagged), `creator_heavy` blocks `98.06%` of farm rows (Aug–Sep chunk: `3.09M / 3.15M`), `in_universe` leaves `1.13%` surviving, and `SOL_FARM_VETO_LIVE` removes an additional `144,050` rows (`0.97%` of `in_universe`), catching `7/7` remaining `self_pump_young` trades (`-99.8%`, `-55.4%`, net `-0.70u`, `PF 0.67`; overall blind OOS `954` trades, PF `1.546`, `+69.12u`, `58` r50 / `11` r80, `t = +4.21`; `500–1k SOL` bucket `+1.40%` PF `1.07` → `+9.19%` PF `1.66`).
+  - Opt-in `SOL_FARM_GUARD` (`train + live`, default `false`) stays off by default after 180d blind retraining showed greedy walk-forward branch instability (`PF 1.402`, `+56.81u`, fixed-5% max DD `40.6%` vs `20.1%`).
+- **On-chain USD base pricing (`rh_base_prices` / `ely_base_prices`):** Shared `usd_from_native()` and `stable_native_px()` helpers populate `price_usd` from each chain's live stablecoin mark (`NULL` when stale or unavailable).
+- **Two-pass `decisions.build()` cuts 239-day Solana peak RAM from `76.0 GiB` (+`23 GiB` swap) to `27.6 GiB` (`0 GiB` swap):** Pass 1 loads only the 7 label/eligibility columns with `int32` mint codes (`~5 GB` for `101M` raw rows) and drops ineligible rows before Pass 2 streams each day's features straight into preallocated `float32` `X` (`282.8s` for `51.1M` eligible rows, `0.000e+00` bit-identical to prior build).
+- **Robinhood Chain causal `StrategyRotator` (paper-first):** Added RH-only adaptive strategy stake rotator (`RH_ROTATOR_LIVE=false` default for live wallet; `sol`/`ely` disabled).
+- **Hyperliquid perpetuals v2.0 execution contract (`HL_LIVE_ENABLED=false` default):** Replaced the 3-track perp system with the unified v2.0 execution contract (`fly_trader/hl`), CPCV/Ridge/4h-funding replay and live parity, `hl-v2-3` through `hl-v2-7` (`adapt_full3s_2x` causal adaptive 3-sleeve portfolio), and live-gated shadow model loading.
+- **RPC failover, dead-bag write-off & UI clarity:** Added slot-coherent RPC failover, transient 429 handling, confirmed tx-delta fill fallback, premature dead-bag write-off guards, live positions remaining visible when runner stops, transient DB timeout survival, standalone `train-worker` isolation with cgroup guard and advisory lock, and clearer "already held" vs blocked/not-taken UI badges.
+
+### Fixed
+
+- `strategies._cache_path` now includes `dv.get("farm_guard")` so toggling `SOL_FARM_GUARD` cannot reuse stale walk-forward `.npy` caches.
+- `flow.mature_farm_flags_for_rows` now tracks `rq_first` strictly causally per minute (no intra-day forward peek) and keeps a full 3h `WINDOW_S` tail across midnight and sparse days, matching `FlowWindow`.
+- Removed hardcoded worktree path assertion from `tests/test_rh_strategy_rotator.py`.
+
 ## 2026-12-21, release 28: Kalshi prediction markets retired
 
 ### Upgrading
