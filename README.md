@@ -10,9 +10,10 @@
 > Nothing here is a claim of profit or financial advice. Run it only with money you can lose entirely, on a dedicated
 > wallet used for nothing else. MIT licence — no warranty of any kind. See [LICENSE](LICENSE).
 
-Links: [fly-trader.app](https://fly-trader.app) · [X Community](https://x.com/i/communities/2038854012578173030) ·
+Links: [fly-trader.app](https://fly-trader.app) · [Downloads & Step-by-Step Install](https://fly-trader.app/downloads.html) ·
+[X Community](https://x.com/i/communities/2038854012578173030) ·
 [Complete Setup & Account Guide](docs/SETUP_GUIDE.md) · [Windows WSL 2 Guide](INSTALL.md) ·
-[Desktop Tray Launcher](launcher/README.md)
+[App Console (`launcher/`)](launcher/README.md)
 
 This is the ready-to-run branch: the trading engine, its browser console, trained models, the connectome, and an
 optional native desktop tray launcher.
@@ -51,12 +52,16 @@ optional native desktop tray launcher.
 
 ## Start trading
 
-### Option A — Desktop Tray Launcher (Windows & macOS)
+### Option A — App Console (macOS signed & notarized DMG, Windows EXE)
 
-See [launcher/README.md](launcher/README.md). A native Qt tray app (no embedded Chromium) walks you through setup,
-validates API keys live, manages `.env` safely in place, creates wallets with QR deposit codes, checks open positions
-before restarting, shows a status bar banner when an update needs a restart/rebuild, and opens the dashboard in your
-system browser.
+Follow the guided [Downloads & Step-by-Step Install](https://fly-trader.app/downloads.html) page or grab the latest
+release from [GitHub Releases](https://github.com/bryceweiner/fly-trader/releases/latest) (see
+[`launcher/README.md`](launcher/README.md)). It checks prerequisites with direct download links, offers one-click
+`distribution` cloning with live `Downloading x%` progress, includes per-key **Help** buttons, checks open positions
+before restarting, shows restart-required update banners, and introduces the two windows:
+
+- **App Console** (menu bar / system tray icon): Start/Stop/Restart/Rebuild, API keys, `.env`, wallets, logs.
+- **Dashboard** (your browser at `http://127.0.0.1:8501`): live trades, PnL, 3D fly brain, Safety & wallet.
 
 ### Option B — One-command CLI (`./install.sh`)
 

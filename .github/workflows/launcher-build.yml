@@ -1,12 +1,22 @@
-name: Build Launcher
+name: Build & Release Launcher
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag (e.g. launcher-v0.1.0) to attach signed binaries & SHA256SUMS.txt"
+        required: false
+        type: string
   push:
     branches: [distribution]
+    tags:
+      - "launcher-v*"
     paths:
       - "launcher/**"
       - ".github/workflows/launcher-build.yml"
+
+permissions:
+  contents: read
 
 jobs:
   build-macos:
@@ -25,6 +35,24 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: pytest -q
+      - name: Require signing secrets on release tags
+        if: startsWith(github.ref, 'refs/tags/launcher-v')
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=""
+          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_SIGN_IDENTITY APPLE_NOTARY_KEY_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required macOS release signing/notarization secret(s):$missing"
+            exit 1
+          fi
       - name: Import Apple signing certificate (when secrets exist)
         id: cert
         env:
@@ -56,7 +84,7 @@ jobs:
             chmod 600 "$RUNNER_TEMP/AuthKey.p8"
             echo "notary_key=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_OUTPUT"
           fi
-      - name: Build macOS .app and .dmg
+      - name: Build, sign, notarize, and staple macOS .app and .dmg
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           MACOS_KEYCHAIN: ${{ steps.cert.outputs.keychain }}
@@ -75,6 +103,11 @@ jobs:
           path: |
             launcher/dist/fly-trader-Launcher-macOS.dmg
             launcher/dist/fly-trader Launcher.app
+      - name: Upload DMG only for release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-dmg
+          path: launcher/dist/fly-trader-Launcher-macOS.dmg
 
   build-windows:
     runs-on: windows-latest
@@ -98,3 +131,34 @@ jobs:
         with:
           name: fly-trader-launcher-windows
           path: launcher/dist/fly-trader-launcher.exe
+      - name: Upload EXE only for release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-exe
+          path: launcher/dist/fly-trader-launcher.exe
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/launcher-v') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum fly-trader-Launcher-macOS.dmg fly-trader-launcher.exe > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: fly-trader App Console ${{ inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/fly-trader-Launcher-macOS.dmg
+            release-assets/fly-trader-launcher.exe
+            release-assets/SHA256SUMS.txt

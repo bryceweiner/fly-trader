@@ -10,11 +10,18 @@ This guide covers every account, API key, system requirement, safety setting, an
 
 | Platform | Easiest path | Power-user / CLI path |
 |---|---|---|
-| **Windows** | Desktop Tray Launcher (`launcher/`) — native setup wizard, tray status, update alerts, opens dashboard in your browser | WSL 2 + Ubuntu + `./install.sh` (see [INSTALL.md](../INSTALL.md)) |
-| **macOS** | Desktop Tray Launcher (`launcher/`) | `./install.sh` in Terminal |
+| **macOS** | Signed & notarized **App Console** (`.dmg` from [GitHub Releases](https://github.com/bryceweiner/fly-trader/releases/latest)) | `./install.sh` in Terminal |
+| **Windows** | **App Console** (`fly-trader-launcher.exe` from [GitHub Releases](https://github.com/bryceweiner/fly-trader/releases/latest); signing pending) | WSL 2 + Ubuntu + `./install.sh` (see [INSTALL.md](../INSTALL.md)) |
 | **Linux** | `./install.sh` | Manual `cp .env.example .env && docker compose up -d --build` |
 
-The dashboard always runs in your regular web browser at <http://127.0.0.1:8501>.
+fly-trader uses two windows:
+- **App Console** (native desktop tray window from the FlyWire brain icon): Start/Stop/Restart/Rebuild, API keys with
+  per-key **Help** buttons, `.env` settings, wallets/QR codes, prerequisite checks, Doctor diagnostics, logs, and
+  restart-required update alerts. Closing it hides it to the tray while trading keeps running.
+- **Dashboard** (your regular web browser at <http://127.0.0.1:8501>): live trades, PnL, 3D fly brain visualization,
+  Safety & wallet controls, and worker status.
+
+For the guided visual walkthrough, visit <https://fly-trader.app/downloads.html>.
 
 ---
 

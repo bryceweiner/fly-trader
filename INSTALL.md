@@ -4,12 +4,14 @@
 > Run it only with money you can lose entirely, on a wallet used for nothing else. Read
 > [the distribution README](README.md) and the full [Setup & Account Guide](docs/SETUP_GUIDE.md) first.
 
-You end up with two containers in Docker Desktop (PostgreSQL and the trader) and the dashboard at
-<http://127.0.0.1:8501>.
+You end up with two containers in Docker Desktop (PostgreSQL and the trader), the **App Console** (system tray
+window for Start/Stop/Settings/Logs), and the **Dashboard** in your browser at <http://127.0.0.1:8501>.
 
-**Easiest option:** Download and run the **fly-trader Desktop Tray Launcher** (`launcher/README.md`) — it provides a
-native setup wizard, API key checks, wallet backup QR codes, live update/restart status bar messages, and opens the
-dashboard directly in your browser.
+**Easiest option:** Follow the step-by-step [Downloads & Setup](https://fly-trader.app/downloads.html) page to install
+Git, WSL 2, Docker Desktop, and save your API keys — then download the **fly-trader App Console** from
+[GitHub Releases](https://github.com/bryceweiner/fly-trader/releases/latest) (see [`launcher/README.md`](launcher/README.md)).
+It verifies prerequisites with direct links, clones `distribution` with live `Downloading x%` progress, includes per-key
+**Help** buttons, checks open positions before restarting, and shows a quick App Console vs Dashboard guide after setup.
 
 **CLI option:** Steps 1 and 2 install WSL 2 and Docker Desktop. After that, every command runs in an **Ubuntu
 terminal**, not in PowerShell, and `./install.sh` does the rest.
