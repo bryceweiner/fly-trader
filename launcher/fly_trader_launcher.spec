@@ -9,7 +9,7 @@ block_cipher = None
 hidden = collect_submodules("fly_launcher") + ["qrcode"]
 
 a = Analysis(
-    ["fly_launcher/__main__.py"],
+    ["launcher_entry.py"],
     pathex=["."],
     binaries=[],
     datas=[],

@@ -62,7 +62,38 @@ class ContainerStatus:
     error: str | None = None
 
 
+def ensure_cli_path() -> str:
+    """Ensure GUI-launched apps (Finder / LaunchAgent) see Docker, Homebrew, OrbStack, and Git bins."""
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    if sys.platform == "darwin":
+        extra = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/Docker.app/Contents/Resources/bin",
+            str(Path.home() / ".orbstack" / "bin"),
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+    elif os.name == "posix":
+        extra = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    else:
+        extra = []
+    changed = False
+    for d in extra:
+        if d not in parts and Path(d).is_dir():
+            parts.append(d)
+            changed = True
+    new_path = os.pathsep.join(parts)
+    if changed:
+        os.environ["PATH"] = new_path
+    return new_path
+
+
 def _default_run(cmd: list[str], cwd: Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
+    ensure_cli_path()
     kwargs: dict = {"capture_output": True, "text": True, "errors": "replace", "timeout": timeout}
     if cwd is not None:
         kwargs["cwd"] = str(cwd)
@@ -124,6 +155,8 @@ def check_prerequisites(
     os_name: str | None = None,
 ) -> list[PrerequisiteItem]:
     """Check every required software dependency and return direct download links for anything missing."""
+    if which is shutil.which:
+        ensure_cli_path()
     plat = platform_name if platform_name is not None else sys.platform
     osn = os_name if os_name is not None else os.name
     in_wsl = _is_wsl() if osn == "posix" else False

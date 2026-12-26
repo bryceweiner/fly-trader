@@ -296,3 +296,35 @@ def test_check_prerequisites_cross_platform(tmp_path):
         )
     }
     assert docker_ctl.missing_required(list(lin_items.values())) == []
+
+
+def test_ensure_cli_path_augments_minimal_gui_path(monkeypatch):
+    import sys
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    new_path = docker_ctl.ensure_cli_path()
+    parts = new_path.split(os.pathsep)
+    assert "/usr/bin" in parts and "/bin" in parts
+    if sys.platform == "darwin":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/Applications/Docker.app/Contents/Resources/bin"):
+            if Path(cand).is_dir():
+                assert cand in parts
+    # Idempotent: no duplicates on repeat calls
+    assert len(docker_ctl.ensure_cli_path().split(os.pathsep)) == len(parts)
+
+
+def test_entry_point_has_no_relative_import_crash():
+    import importlib.util
+    launcher_dir = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("launcher_entry_test", launcher_dir / "launcher_entry.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert callable(mod.main)
+
+    # Simulate executing __main__.py directly (what caused PyInstaller ImportError previously)
+    main_spec = importlib.util.spec_from_file_location("pkg_main_direct", launcher_dir / "fly_launcher" / "__main__.py")
+    assert main_spec and main_spec.loader
+    main_mod = importlib.util.module_from_spec(main_spec)
+    main_spec.loader.exec_module(main_mod)
+    assert callable(main_mod.main)
+

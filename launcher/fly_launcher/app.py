@@ -28,7 +28,10 @@ def discover_repo_dir(settings: QSettings) -> Path | None:
         return Path(saved)
     # Source checkout layout: <repo>/launcher/fly_launcher/app.py
     here = Path(__file__).resolve()
-    for parent in (here.parents[2], Path.cwd()):
+    candidates = [Path.cwd()]
+    if not getattr(sys, "frozen", False) and len(here.parents) > 2:
+        candidates.insert(0, here.parents[2])
+    for parent in candidates:
         if _is_repo(parent):
             return parent
     return None
@@ -46,6 +49,7 @@ def run(argv: list[str] | None = None) -> int:
     args = list(argv or [])
     tray_only = "--tray-only" in args
     force_wizard = "--wizard" in args
+    docker_ctl.ensure_cli_path()
 
     app = QApplication([sys.argv[0], *args])
     app.setApplicationName("fly-trader Launcher")
@@ -69,6 +73,8 @@ def run(argv: list[str] | None = None) -> int:
             prereqs,
             recheck_fn=lambda: docker_ctl.check_prerequisites(repo_dir=repo_dir),
         )
+        dlg.raise_()
+        dlg.activateWindow()
         if dlg.exec() != PrerequisitesDialog.DialogCode.Accepted:
             return 1
 
@@ -89,6 +95,8 @@ def run(argv: list[str] | None = None) -> int:
 
     if force_wizard or needs_wizard(repo_dir):
         wiz = SetupWizard(repo_dir)
+        wiz.raise_()
+        wiz.activateWindow()
         wiz.exec()
         repo_dir = wiz.repo_dir
         settings.setValue("repo_dir", str(repo_dir))
@@ -99,8 +107,12 @@ def run(argv: list[str] | None = None) -> int:
         tray_ctl.show()
         if not tray_only:
             win.show()
+            win.raise_()
+            win.activateWindow()
     else:
         win.show()
+        win.raise_()
+        win.activateWindow()
         tray_ctl.poll(check_remote=True)
 
     return app.exec()
