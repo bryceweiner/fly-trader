@@ -178,3 +178,76 @@ def test_the_image_runs_the_start_script_through_sh():
     """A newly built image does not need the executable bit at all."""
     entry = [l for l in (ROOT / "Dockerfile").read_text().splitlines() if l.startswith("ENTRYPOINT")]
     assert entry == ['ENTRYPOINT ["/bin/sh", "/app/docker/entrypoint.sh"]']
+
+
+def test_infra_digest_detects_rebuild_vs_recreate_changes(tmp_path):
+    app = tmp_path / "app"
+    (app / "docker").mkdir(parents=True)
+    for rel in au.INFRA_DIGEST_FILES:
+        p = app / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"orig {rel}\n")
+    img_file = tmp_path / "image_infra_digest"
+    au.write_image_infra_manifest(app, img_file)
+    assert au.compare_infra(app, img_file)["changed"] is False
+
+    # Entrypoint only -> recreate
+    (app / "docker" / "entrypoint.sh").write_text("changed entrypoint\n")
+    cmp_ep = au.compare_infra(app, img_file)
+    assert cmp_ep["changed"] is True and cmp_ep["action"] == "recreate" and cmp_ep["changed_files"] == ["docker/entrypoint.sh"]
+
+    # Dockerfile -> rebuild
+    (app / "Dockerfile").write_text("FROM python:3.14\n")
+    cmp_df = au.compare_infra(app, img_file)
+    assert cmp_df["changed"] is True and cmp_df["action"] == "rebuild" and "Dockerfile" in cmp_df["changed_files"]
+
+
+def test_update_status_precedence_and_restart_required(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    (app / "data").mkdir(parents=True)
+    (app / "docker").mkdir(parents=True)
+    (app / "release").mkdir(parents=True)
+    (app / "release" / "allowed_signers").write_text('bryce namespaces="fly-trader-release" ssh-ed25519 AAAA\n')
+    for rel in au.INFRA_DIGEST_FILES:
+        p = app / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"v1 {rel}\n")
+    img_file = tmp_path / "img_digest"
+    au.write_image_infra_manifest(app, img_file)
+    raw = json.dumps({"seq": 30}).encode()
+    (app / "release.json").write_bytes(raw)
+    (app / "data" / "hf_release.json").write_text(json.dumps({"seq": 30, "manifest_sha256": hashlib.sha256(raw).hexdigest()}))
+    monkeypatch.setattr(au, "APP", app)
+    monkeypatch.setattr(au, "RELEASE_FILE", app / "data" / "hf_release.json")
+    monkeypatch.setattr(au, "REV_FILE", app / "data" / "hf_revision")
+    monkeypatch.setattr(au, "BAD_FILE", app / "data" / "hf_bad_revisions")
+    monkeypatch.setattr(au, "STATUS_FILE", app / "data" / "autoupdate_status.json")
+    monkeypatch.setattr(au, "IMAGE_INFRA_FILE", img_file)
+
+    assert au.update_status(check_remote=False, auto_update=True)["state"] == "up_to_date"
+    assert au.update_status(check_remote=False, auto_update=False)["state"] == "disabled"
+
+    # Remote newer release when AUTO_UPDATE=0 vs 1
+    monkeypatch.setattr(au, "fetch_upstream_release", lambda repo, timeout_s=8.0: {"seq": 31, "git_commit": "abc1234"})
+    st_off = au.update_status(check_remote=True, auto_update=False)
+    assert st_off["state"] == "update_available" and st_off["action"] == "rebuild"
+    st_on = au.update_status(check_remote=True, auto_update=True)
+    assert st_on["state"] == "update_available" and st_on["action"] == "restart"
+
+    # Infra change takes highest precedence -> restart_required
+    (app / "Dockerfile").write_text("changed\n")
+    st_rr = au.update_status(check_remote=True, auto_update=True)
+    assert st_rr["state"] == "restart_required" and st_rr["restart_required"] is True and st_rr["action"] == "rebuild"
+
+    # write_status writes valid JSON atomically
+    au.write_status("restart_required", "Rebuild needed", action="rebuild")
+    disk = json.loads((app / "data" / "autoupdate_status.json").read_text())
+    assert disk["state"] == "restart_required" and disk["infra_changed"] is True
+
+
+def test_meta_topic_exposes_update_state(console):
+    r = console.topic("meta")
+    assert r.status_code == 200
+    upd = r.json()["update"]
+    assert "state" in upd and "restart_required" in upd and "message" in upd
+

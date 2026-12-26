@@ -1,0 +1,523 @@
+"""Docker / Docker Compose controller and redacted diagnostics builder."""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from .env_file import EnvDocument, scrub_text
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+@dataclass(frozen=True)
+class PrerequisiteItem:
+    id: str
+    name: str
+    ok: bool
+    required: bool
+    summary: str
+    download_url: str | None = None
+    download_label: str = "Open Download Page"
+    alt_url: str | None = None
+    alt_label: str = ""
+    install_cmd: str | None = None
+
+
+@dataclass
+class SystemCheck:
+    repo_valid: bool
+    docker_installed: bool
+    compose_v2: bool
+    docker_running: bool
+    git_installed: bool = True
+    wsl: bool = False
+    wsl_windows_drive: bool = False
+    nvidia_gpu: bool = False
+    ram_gb: float | None = None
+    disk_free_gb: float | None = None
+    prerequisites: list[PrerequisiteItem] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
+
+    @property
+    def ready(self) -> bool:
+        return all(p.ok for p in self.prerequisites if p.required) if self.prerequisites else (
+            self.repo_valid and self.docker_installed and self.compose_v2 and self.docker_running and not self.wsl_windows_drive
+        )
+
+
+@dataclass
+class ContainerStatus:
+    exists: bool
+    running: bool
+    status: str       # "running" | "exited" | "stopped" | "unknown"
+    health: str       # "healthy" | "starting" | "unhealthy" | "none" | "unknown"
+    restarts: int = 0
+    error: str | None = None
+
+
+def _default_run(cmd: list[str], cwd: Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
+    kwargs: dict = {"capture_output": True, "text": True, "errors": "replace", "timeout": timeout}
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(cmd, **kwargs)
+
+
+def _detect_ram_gb() -> float | None:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) / (1024 * 1024), 1)
+        if sys.platform == "darwin":
+            r = _default_run(["sysctl", "-n", "hw.memsize"], timeout=5)
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                return round(int(r.stdout.strip()) / (1024 ** 3), 1)
+        if os.name == "nt":
+            r = _default_run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"], timeout=10)
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                return round(int(r.stdout.strip()) / (1024 ** 3), 1)
+    except Exception:
+        pass
+    return None
+
+
+def _is_wsl() -> bool:
+    try:
+        p = Path("/proc/sys/kernel/osrelease")
+        return p.is_file() and "microsoft" in p.read_text(encoding="utf-8").lower()
+    except OSError:
+        return False
+
+
+def _check_windows_wsl(which=shutil.which, run: Runner = _default_run) -> tuple[bool, str]:
+    """Return ``(ok, detail)`` for Windows WSL 2 readiness."""
+    if not which("wsl"):
+        return False, "WSL 2 is not installed. Run 'wsl --install' in PowerShell (Admin), restart Windows, then install Ubuntu."
+    try:
+        r = run(["wsl", "--status"], timeout=10)
+        if r.returncode != 0:
+            return False, "WSL 2 is installed but not configured yet. Run 'wsl --install' in PowerShell (Admin) and restart Windows."
+        lv = run(["wsl", "-l", "-v"], timeout=10)
+        out = ((lv.stdout or "") + (lv.stderr or "")).replace("\x00", "")
+        if lv.returncode == 0 and "2" not in out:
+            return False, "No WSL 2 Linux distro found. Run 'wsl --update && wsl --install -d Ubuntu' in PowerShell (Admin)."
+        return True, "WSL 2 is ready."
+    except Exception:
+        return False, "Could not verify WSL 2 status. Run 'wsl --status' in PowerShell."
+
+
+def check_prerequisites(
+    repo_dir: Path | None = None,
+    run: Runner = _default_run,
+    which=shutil.which,
+    platform_name: str | None = None,
+    os_name: str | None = None,
+) -> list[PrerequisiteItem]:
+    """Check every required software dependency and return direct download links for anything missing."""
+    plat = platform_name if platform_name is not None else sys.platform
+    osn = os_name if os_name is not None else os.name
+    in_wsl = _is_wsl() if osn == "posix" else False
+    items: list[PrerequisiteItem] = []
+
+    if osn == "nt":
+        wsl_ok, wsl_msg = _check_windows_wsl(which=which, run=run)
+        items.append(PrerequisiteItem(
+            id="wsl2",
+            name="Windows WSL 2 + Ubuntu",
+            ok=wsl_ok,
+            required=True,
+            summary=wsl_msg,
+            download_url="https://learn.microsoft.com/en-us/windows/wsl/install",
+            download_label="Open WSL 2 Install Guide",
+            install_cmd="wsl --install",
+        ))
+        docker_url = "https://www.docker.com/products/docker-desktop/"
+        docker_label = "Download Docker Desktop"
+        docker_alt_url, docker_alt_label = None, ""
+        docker_cmd = "winget install -e --id Docker.DockerDesktop"
+        daemon_url = "https://docs.docker.com/desktop/setup/install/windows-install/"
+        git_url = "https://git-scm.com/download/win"
+        git_cmd = "winget install -e --id Git.Git"
+    elif plat == "darwin":
+        docker_url = "https://www.docker.com/products/docker-desktop/"
+        docker_label = "Download Docker Desktop"
+        docker_alt_url, docker_alt_label = "https://orbstack.dev", "OrbStack (macOS alt.)"
+        docker_cmd = None
+        daemon_url = "https://docs.docker.com/desktop/setup/install/mac-install/"
+        git_url = "https://git-scm.com/download/mac"
+        git_cmd = "xcode-select --install"
+    else:
+        docker_url = "https://www.docker.com/products/docker-desktop/" if in_wsl else "https://docs.docker.com/engine/install/"
+        docker_label = "Download Docker Desktop" if in_wsl else "Install Docker Engine"
+        docker_alt_url, docker_alt_label = None, ""
+        docker_cmd = None
+        daemon_url = "https://docs.docker.com/desktop/setup/install/windows-install/" if in_wsl else "https://docs.docker.com/engine/install/linux-postinstall/"
+        git_url = "https://git-scm.com/download/linux"
+        git_cmd = "sudo apt-get update && sudo apt-get install -y git"
+
+    docker_installed = bool(which("docker"))
+    items.append(PrerequisiteItem(
+        id="docker",
+        name="Docker Desktop" if (osn == "nt" or plat == "darwin" or in_wsl) else "Docker Engine",
+        ok=docker_installed,
+        required=True,
+        summary="Docker CLI is installed." if docker_installed else (
+            "Docker is required to run PostgreSQL and the trading engine cleanly."
+            + (" Enable Settings > Resources > WSL integration > Ubuntu after installing." if in_wsl else "")
+        ),
+        download_url=docker_url,
+        download_label=docker_label,
+        alt_url=docker_alt_url,
+        alt_label=docker_alt_label,
+        install_cmd=docker_cmd,
+    ))
+
+    compose_v2 = False
+    docker_running = False
+    if docker_installed:
+        try:
+            compose_v2 = run(["docker", "compose", "version"], timeout=10).returncode == 0
+        except Exception:
+            compose_v2 = False
+        try:
+            docker_running = run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=15).returncode == 0
+        except Exception:
+            docker_running = False
+
+    items.append(PrerequisiteItem(
+        id="compose_v2",
+        name="Docker Compose v2",
+        ok=compose_v2,
+        required=True,
+        summary="Docker Compose v2 is available." if compose_v2 else (
+            "Install Docker first to enable Compose v2." if not docker_installed else "Docker Compose v2 plugin is missing or outdated."
+        ),
+        download_url="https://docs.docker.com/compose/install/",
+        download_label="Open Compose v2 Download",
+    ))
+
+    items.append(PrerequisiteItem(
+        id="docker_daemon",
+        name="Docker Running",
+        ok=docker_running,
+        required=True,
+        summary="Docker daemon is running and reachable." if docker_running else (
+            "Install Docker first, then start it." if not docker_installed else (
+                "Start Docker Desktop (or the docker service) so fly-trader can launch."
+                + (" In Docker Desktop, also enable WSL integration for Ubuntu." if in_wsl else "")
+            )
+        ),
+        download_url=daemon_url,
+        download_label="Docker Startup Help",
+        alt_url=docker_alt_url,
+        alt_label=docker_alt_label,
+    ))
+
+    git_installed = bool(which("git"))
+    items.append(PrerequisiteItem(
+        id="git",
+        name="Git",
+        ok=git_installed,
+        required=True,
+        summary="Git is installed." if git_installed else "Git is required to download and update the fly-trader repository.",
+        download_url=git_url,
+        download_label="Download Git",
+        install_cmd=git_cmd,
+    ))
+
+    if repo_dir is not None:
+        if in_wsl and str(repo_dir).startswith("/mnt/"):
+            items.append(PrerequisiteItem(
+                id="wsl_path",
+                name="WSL Linux Filesystem",
+                ok=False,
+                required=True,
+                summary=f"Folder {repo_dir} is on a Windows /mnt/ drive. Move/clone it into ~/fly-trader for reliable Docker speed.",
+                download_url="https://learn.microsoft.com/en-us/windows/wsl/filesystems",
+                download_label="WSL Filesystem Guide",
+                install_cmd="cd ~ && git clone -b distribution https://github.com/bryceweiner/fly-trader.git",
+            ))
+        repo_ok = (repo_dir / "docker-compose.yml").is_file() and (repo_dir / "Dockerfile").is_file()
+        items.append(PrerequisiteItem(
+            id="repo",
+            name="fly-trader Repository",
+            ok=repo_ok,
+            required=True,
+            summary=f"Found repository at {repo_dir}." if repo_ok else f"Missing Dockerfile or docker-compose.yml in {repo_dir}.",
+            download_url="https://github.com/bryceweiner/fly-trader/tree/distribution",
+            download_label="Open Repository on GitHub",
+            install_cmd="git clone -b distribution https://github.com/bryceweiner/fly-trader.git",
+        ))
+
+    ram_gb = _detect_ram_gb()
+    if ram_gb is not None:
+        items.append(PrerequisiteItem(
+            id="ram",
+            name="Memory (RAM)",
+            ok=ram_gb >= 12.0,
+            required=False,
+            summary=f"{ram_gb:.1f} GB RAM detected." + ("" if ram_gb >= 12.0 else " 16 GB+ is recommended (especially with extra chains)."),
+            download_url="https://docs.docker.com/desktop/features/wsl/#advanced-settings" if (osn == "nt" or in_wsl) else None,
+            download_label="WSL Memory Guide",
+        ))
+    try:
+        target = repo_dir if (repo_dir is not None and repo_dir.exists()) else Path.home()
+        disk_free = round(shutil.disk_usage(target).free / (1024 ** 3), 1)
+        items.append(PrerequisiteItem(
+            id="disk",
+            name="Free Disk Space",
+            ok=disk_free >= 5.0,
+            required=False,
+            summary=f"{disk_free:.1f} GB free." + ("" if disk_free >= 5.0 else " Recommend >= 5 GB (>= 40 GB with Robinhood Chain)."),
+        ))
+    except OSError:
+        pass
+    return items
+
+
+def missing_required(items: list[PrerequisiteItem]) -> list[PrerequisiteItem]:
+    return [i for i in items if i.required and not i.ok]
+
+
+def detect_environment(repo_dir: Path, run: Runner = _default_run) -> SystemCheck:
+    items = check_prerequisites(repo_dir=repo_dir, run=run)
+    by_id = {i.id: i for i in items}
+    wsl = _is_wsl()
+    wsl_win = wsl and str(repo_dir).startswith("/mnt/")
+    msgs = [i.summary for i in items if not i.ok]
+    nvidia = bool(shutil.which("nvidia-smi")) or Path("/usr/lib/wsl/lib/nvidia-smi").exists()
+    ram_gb = _detect_ram_gb()
+    disk_free = None
+    try:
+        usage = shutil.disk_usage(repo_dir if repo_dir.exists() else Path.home())
+        disk_free = round(usage.free / (1024 ** 3), 1)
+    except OSError:
+        pass
+    if os.name == "nt" and not wsl and by_id["repo"].ok:
+        msgs.append("Windows tip: if running outside WSL 2, consider adding docker/compose.volumes.yml to COMPOSE_FILE.")
+    return SystemCheck(
+        repo_valid=by_id["repo"].ok,
+        docker_installed=by_id["docker"].ok,
+        compose_v2=by_id["compose_v2"].ok,
+        docker_running=by_id["docker_daemon"].ok,
+        git_installed=by_id["git"].ok,
+        wsl=wsl,
+        wsl_windows_drive=wsl_win,
+        nvidia_gpu=nvidia,
+        ram_gb=ram_gb,
+        disk_free_gb=disk_free,
+        prerequisites=items,
+        messages=msgs,
+    )
+
+
+def compose_files(repo_dir: Path) -> list[str]:
+    env_path = repo_dir / ".env"
+    if not env_path.is_file():
+        return ["docker-compose.yml"]
+    doc = EnvDocument.load(env_path)
+    cf = doc.get("COMPOSE_FILE", "").strip()
+    if not cf:
+        return ["docker-compose.yml"]
+    sep = ";" if (";" in cf and os.name == "nt") else ":"
+    files = [p.strip() for p in cf.split(sep) if p.strip()]
+    return files or ["docker-compose.yml"]
+
+
+def compose_cmd(repo_dir: Path, *args: str) -> list[str]:
+    cmd = ["docker", "compose"]
+    for f in compose_files(repo_dir):
+        cmd.extend(["-f", f])
+    cmd.extend(args)
+    return cmd
+
+
+def dashboard_url(repo_dir: Path, port: int = 8501) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+def container_status(repo_dir: Path, run: Runner = _default_run) -> ContainerStatus:
+    try:
+        r = run(compose_cmd(repo_dir, "ps", "-q", "fly"), cwd=repo_dir, timeout=15)
+    except Exception as e:
+        return ContainerStatus(False, False, "unknown", "unknown", error=type(e).__name__)
+    if r.returncode != 0:
+        return ContainerStatus(False, False, "unknown", "unknown", error=(r.stderr or r.stdout).strip()[:200])
+    cid = r.stdout.strip().splitlines()[0].strip() if r.stdout.strip() else ""
+    if not cid:
+        return ContainerStatus(False, False, "stopped", "none")
+    try:
+        ins = run(
+            ["docker", "inspect", "-f", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}}", cid],
+            timeout=15,
+        )
+    except Exception as e:
+        return ContainerStatus(True, False, "unknown", "unknown", error=type(e).__name__)
+    if ins.returncode != 0:
+        return ContainerStatus(False, False, "stopped", "none", error=(ins.stderr or ins.stdout).strip()[:200])
+    parts = ins.stdout.strip().split()
+    st = parts[0] if parts else "unknown"
+    health = parts[1] if len(parts) > 1 else "none"
+    restarts = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    return ContainerStatus(True, st == "running", st, health, restarts=restarts)
+
+
+def _exec_compose(repo_dir: Path, args: tuple[str, ...], run: Runner = _default_run, timeout: int = 600) -> tuple[bool, str]:
+    env_vals = EnvDocument.load(repo_dir / ".env").values if (repo_dir / ".env").is_file() else {}
+    try:
+        r = run(compose_cmd(repo_dir, *args), cwd=repo_dir, timeout=timeout)
+        out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
+        return r.returncode == 0, scrub_text(out, env_vals)
+    except Exception as e:
+        return False, scrub_text(f"{type(e).__name__}: {e}", env_vals)
+
+
+def build_and_start(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("up", "-d", "--build"), run=run, timeout=1800)
+
+
+def start_stack(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("up", "-d"), run=run, timeout=300)
+
+
+def recreate_fly(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("up", "-d", "--force-recreate", "fly"), run=run, timeout=300)
+
+
+def restart_fly(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("restart", "fly"), run=run, timeout=180)
+
+
+def stop_stack(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("stop",), run=run, timeout=180)
+
+
+def wait_healthy(repo_dir: Path, timeout_s: float = 600.0, poll_s: float = 5.0, run: Runner = _default_run) -> tuple[bool, str]:
+    """Wait until the ``fly`` container reports Docker health ``healthy`` (or exits/fails)."""
+    import time
+    deadline = time.monotonic() + timeout_s
+    last = ""
+    while time.monotonic() < deadline:
+        st = container_status(repo_dir, run=run)
+        if st.health == "healthy":
+            return True, "Container is healthy."
+        if st.status in ("exited", "dead"):
+            return False, f"Container stopped unexpectedly ({st.status})."
+        if st.restarts >= 3:
+            return False, f"Container restarted {st.restarts} times without becoming healthy."
+        last = f"status={st.status} health={st.health}"
+        time.sleep(poll_s)
+    return False, f"Timed out waiting for healthy container ({last})."
+
+
+def tail_logs(repo_dir: Path, lines: int = 200, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("logs", "--no-color", "--tail", str(lines), "fly"), run=run, timeout=30)
+
+
+def pause_entries(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("exec", "-T", "fly", "fly-trader", "pause-entries"), run=run, timeout=30)
+
+
+def resume_entries(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    return _exec_compose(repo_dir, ("exec", "-T", "fly", "fly-trader", "resume-entries"), run=run, timeout=30)
+
+
+def run_wallet_cli(repo_dir: Path, chain: str, action: str, run: Runner = _default_run) -> tuple[bool, str]:
+    subcmd = {"sol": "wallet", "rh": "rh-wallet", "ely": "ely-wallet"}[chain]
+    key_var = {"sol": "BOT_PRIVATE_KEY", "rh": "RH_BOT_PRIVATE_KEY", "ely": "ELY_BOT_PRIVATE_KEY"}[chain]
+    if action == "new":
+        doc = EnvDocument.load(repo_dir / ".env")
+        if doc.get(key_var, "").strip():
+            return False, f"{key_var} already exists in .env; refusing to overwrite an existing wallet."
+        if key_var in doc.raw_present_keys and not doc.get(key_var, "").strip():
+            return False, f".env has an empty {key_var}= line; remove that blank line first."
+    return _exec_compose(repo_dir, ("exec", "-T", "fly", "fly-trader", subcmd, action), run=run, timeout=45)
+
+
+def check_restart_safety(repo_dir: Path, window_min: int = 60, run: Runner = _default_run) -> dict:
+    """Ask the running container for open-position restart safety.
+
+    If the container is stopped, returns ``safe=True, not_running=True``.
+    If the container is running and the check fails or returns invalid JSON, returns
+    ``safe=False, unknown_state=True`` so callers require explicit user confirmation.
+    """
+    st = container_status(repo_dir, run=run)
+    if not st.running:
+        return {
+            "safe": True, "all_safe": True, "not_running": True, "unknown_state": False,
+            "window_min": window_min, "unsafe_live": [], "paper_within_window": [], "in_flight": [], "error": None,
+        }
+    try:
+        r = run(
+            compose_cmd(repo_dir, "exec", "-T", "fly", "fly-trader", "check-restart-safety", "--json", "--window-min", str(window_min)),
+            cwd=repo_dir, timeout=30,
+        )
+        raw = (r.stdout or "").strip()
+        parsed = json.loads(raw) if raw else None
+        if isinstance(parsed, dict) and "safe" in parsed:
+            return parsed
+        return {
+            "safe": False, "all_safe": False, "unknown_state": True, "window_min": window_min,
+            "unsafe_live": [], "paper_within_window": [], "in_flight": [],
+            "error": (r.stderr or raw or f"exit {r.returncode}")[:200],
+        }
+    except Exception as e:
+        return {
+            "safe": False, "all_safe": False, "unknown_state": True, "window_min": window_min,
+            "unsafe_live": [], "paper_within_window": [], "in_flight": [],
+            "error": f"{type(e).__name__}: could not verify open positions",
+        }
+
+
+def run_doctor(repo_dir: Path, offline: bool = False, run: Runner = _default_run) -> dict | None:
+    args = ["exec", "-T", "fly", "fly-trader", "doctor", "--json"]
+    if offline:
+        args.append("--offline")
+    try:
+        r = run(compose_cmd(repo_dir, *args), cwd=repo_dir, timeout=90)
+        parsed = json.loads((r.stdout or "").strip())
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def build_redacted_diagnostics(repo_dir: Path, update_info: dict | None = None, run: Runner = _default_run) -> str:
+    """Build a shareable diagnostic dump with all secrets, keys, and tokens scrubbed."""
+    env_vals = EnvDocument.load(repo_dir / ".env").values if (repo_dir / ".env").is_file() else {}
+    sys_check = detect_environment(repo_dir, run=run)
+    st = container_status(repo_dir, run=run)
+    doc_json = run_doctor(repo_dir, offline=True, run=run) if st.running else None
+    _, logs = tail_logs(repo_dir, lines=60, run=run) if st.exists else (False, "(container not created)")
+    payload = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "repo_dir": str(repo_dir),
+        "compose_files": compose_files(repo_dir),
+        "system": {
+            "docker_installed": sys_check.docker_installed,
+            "compose_v2": sys_check.compose_v2,
+            "docker_running": sys_check.docker_running,
+            "wsl": sys_check.wsl,
+            "nvidia_gpu": sys_check.nvidia_gpu,
+            "ram_gb": sys_check.ram_gb,
+            "disk_free_gb": sys_check.disk_free_gb,
+            "messages": sys_check.messages,
+        },
+        "container": {
+            "exists": st.exists, "running": st.running, "status": st.status, "health": st.health, "restarts": st.restarts,
+        },
+        "update": update_info,
+        "doctor": doc_json,
+        "recent_logs": logs,
+    }
+    return scrub_text(json.dumps(payload, indent=2, default=str), env_vals)

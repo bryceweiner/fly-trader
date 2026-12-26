@@ -40,7 +40,13 @@ def new_key(env_path: Path | None = None) -> str:
     if text and not text.endswith("\n"):
         text += "\n"
     text += f"# the Robinhood Chain bot wallet (fly-trader rh-wallet new); fund it with ETH on Robinhood Chain\nRH_BOT_PRIVATE_KEY=0x{key.hex()}\nRH_BOT_ADDRESS={addr}\n"
-    path.write_text(text); os.chmod(path, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.truncate(0)
+            f.write(text)
+    finally:
+        os.chmod(path, 0o600)
     return addr
 
 

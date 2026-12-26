@@ -28,8 +28,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 log = logging.getLogger("autoupdate")
@@ -47,10 +49,23 @@ TORCH_INDEX = os.environ.get("TORCH_INDEX", "cpu")
 REV_FILE = APP / "data" / "hf_revision"                      # the revision this install runs; on the data volume, survives recreates
 BAD_FILE = APP / "data" / "hf_bad_revisions"
 RELEASE_FILE = APP / "data" / "hf_release.json"              # {"seq", "manifest_sha256"} of the installed signed release
+STATUS_FILE: Path | None = None                              # None -> APP / "data" / "autoupdate_status.json"
+IMAGE_INFRA_FILE = Path(os.environ.get("IMAGE_INFRA_DIGEST_FILE", "/etc/fly-image-infra-digest"))
 STAGE = APP / "data" / "updates"                             # verified downloads, before they replace the tree
 KEEP_OUT = ("data", "logs", ".venv", ".cache", ".env")        # never part of a backup or a restore: the install's own state
 PRINCIPALS = ["bryce", "bryce-recovery"]
 NAMESPACE = "fly-trader-release"
+INFRA_REBUILD_FILES = (
+    "Dockerfile",
+    ".dockerignore",
+    "docker-compose.yml",
+    "docker-compose.cuda.yml",
+    "docker-compose.rocm.yml",
+    "docker/compose.volumes.yml",
+)
+INFRA_RESTART_FILES = ("docker/entrypoint.sh",)
+INFRA_DIGEST_FILES = INFRA_REBUILD_FILES + INFRA_RESTART_FILES
+UPDATING_STALE_S = 900.0
 
 
 class Refused(RuntimeError):
@@ -244,6 +259,334 @@ def install_tree(d: Path) -> None:
         (shutil.copytree if p.is_dir() else shutil.copy2)(p, APP / p.name)
 
 
+def status_path() -> Path:
+    return STATUS_FILE if STATUS_FILE is not None else (APP / "data" / "autoupdate_status.json")
+
+
+def _file_sha256(p: Path) -> str | None:
+    try:
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def infra_manifest(root: Path | None = None) -> dict:
+    """Digest of Docker build/compose/entrypoint files that an in-container self-update cannot rebuild or reload."""
+    base = Path(root) if root is not None else APP
+    files = {rel: _file_sha256(base / rel) for rel in sorted(INFRA_DIGEST_FILES)}
+    payload = "".join(f"{rel}:{h or '-'}\n" for rel, h in files.items()).encode("utf-8")
+    return {"schema": 1, "digest": hashlib.sha256(payload).hexdigest(), "files": files}
+
+
+def write_image_infra_manifest(root: Path | None = None, out_path: Path | None = None) -> Path:
+    """Write the image's build-time infra manifest (called by Dockerfile)."""
+    dst = Path(out_path) if out_path is not None else IMAGE_INFRA_FILE
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    data = infra_manifest(root)
+    dst.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+    return dst
+
+
+def read_image_infra_manifest(path: Path | None = None) -> dict | None:
+    p = Path(path) if path is not None else IMAGE_INFRA_FILE
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    return None
+
+
+def compare_infra(root: Path | None = None, image_manifest_path: Path | None = None) -> dict:
+    """Compare the running tree's infra files against the digest stamped into the container image at build time."""
+    built = read_image_infra_manifest(image_manifest_path)
+    if built is None:
+        return {"known": False, "changed": False, "changed_files": [], "rebuild_files": [], "restart_files": [], "action": None}
+    current_man = infra_manifest(root)
+    built_files = built.get("files") or {}
+    cur_files = current_man["files"]
+    changed = sorted(rel for rel in INFRA_DIGEST_FILES if built_files.get(rel) != cur_files.get(rel))
+    rebuild_files = [rel for rel in changed if rel in INFRA_REBUILD_FILES]
+    restart_files = [rel for rel in changed if rel in INFRA_RESTART_FILES]
+    action = "rebuild" if rebuild_files else ("recreate" if restart_files else None)
+    return {
+        "known": True,
+        "changed": bool(changed),
+        "image_digest": built.get("digest"),
+        "tree_digest": current_man["digest"],
+        "changed_files": changed,
+        "rebuild_files": rebuild_files,
+        "restart_files": restart_files,
+        "action": action,
+    }
+
+
+def _tree_release_info(app_dir: Path | None = None) -> dict:
+    base = Path(app_dir) if app_dir is not None else APP
+    rel_file = base / "release.json"
+    try:
+        raw = rel_file.read_bytes()
+        parsed = json.loads(raw.decode("utf-8"))
+        seq = int(parsed["seq"]) if isinstance(parsed.get("seq"), int) else None
+        commit = str(parsed.get("git_commit") or parsed.get("commit") or "") or None
+        return {"seq": seq, "commit": commit, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
+    except (FileNotFoundError, ValueError, OSError):
+        return {"seq": None, "commit": None, "manifest_sha256": None}
+
+
+def _read_status_file(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+
+
+def _auto_update_enabled() -> bool:
+    v = os.environ.get("AUTO_UPDATE", "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def _signers_present(app_dir: Path | None = None) -> bool:
+    base = Path(app_dir) if app_dir is not None else APP
+    p = base / "release" / "allowed_signers"
+    try:
+        return any(l.strip() and not l.lstrip().startswith("#") for l in p.read_text(encoding="utf-8").splitlines())
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def write_status(state: str, message: str = "", **extra) -> None:
+    """Atomically write ``data/autoupdate_status.json`` so the console API, doctor, and tray launcher agree on state."""
+    target = status_path()
+    if STATUS_FILE is None and APP == Path("/app") and not APP.exists():
+        return
+    try:
+        rec = installed_release()
+        tree = _tree_release_info(APP)
+        infra = compare_infra(APP, IMAGE_INFRA_FILE)
+        payload = {
+            "schema": 1,
+            "state": state,
+            "message": message,
+            "updated_at": _now_iso(),
+            "installed_seq": int(rec.get("seq") or tree.get("seq") or 0),
+            "installed_sha": installed(),
+            "tree_seq": tree.get("seq"),
+            "tree_commit": tree.get("commit"),
+            "tree_lags": tree_lags(),
+            "infra_changed": infra["changed"],
+            "changed_files": infra["changed_files"],
+            "action": extra.pop("action", infra["action"]),
+            "auto_update": _auto_update_enabled(),
+            "signers_present": _signers_present(APP),
+            "bad_revisions": sorted(bad()),
+            "repo": REPO,
+        }
+        payload.update(extra)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".autoupdate_status.", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, target)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    except OSError as e:
+        log.warning("could not write autoupdate status file %s: %s", target, e)
+
+
+def fetch_upstream_release(repo: str = REPO, timeout_s: float = 8.0) -> dict | None:
+    """Fetch ``release.json`` from Hugging Face main branch (read-only metadata check; never installs anything)."""
+    url = f"https://huggingface.co/{repo}/resolve/main/release.json"
+    req = urllib.request.Request(url, headers={"User-Agent": "fly-updater-status/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as r:
+            if r.status != 200:
+                return None
+            parsed = json.loads(r.read().decode("utf-8"))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("seq"), int):
+            return None
+        return {
+            "seq": int(parsed["seq"]),
+            "git_commit": str(parsed.get("git_commit") or parsed.get("commit") or "") or None,
+            "created_at": str(parsed.get("created_at") or "") or None,
+        }
+    except Exception:
+        return None
+
+
+def _infra_message(infra: dict) -> str:
+    files = ", ".join(infra["changed_files"])
+    if infra["action"] == "rebuild":
+        return f"Update changed Docker build/compose files ({files}). Rebuild & Restart to apply."
+    return f"Update changed container startup script ({files}). Restart / Recreate to apply."
+
+
+def _is_recent_iso(ts: str | None, max_age_s: float = UPDATING_STALE_S) -> bool:
+    if not ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() <= max_age_s
+    except ValueError:
+        return False
+
+
+def update_status(
+    check_remote: bool = False,
+    app_dir: Path | None = None,
+    image_infra_file: Path | None = None,
+    auto_update: bool | None = None,
+    repo: str | None = None,
+    timeout_s: float = 8.0,
+) -> dict:
+    """Authoritative update status combining persisted updater state, release metadata, image infra digest, and optional HF check."""
+    base = Path(app_dir) if app_dir is not None else APP
+    if app_dir is None:
+        rel_path, rev_path, bad_path, st_path = RELEASE_FILE, REV_FILE, BAD_FILE, status_path()
+        img_path = image_infra_file if image_infra_file is not None else IMAGE_INFRA_FILE
+    else:
+        rel_path = base / "data" / "hf_release.json"
+        rev_path = base / "data" / "hf_revision"
+        bad_path = base / "data" / "hf_bad_revisions"
+        st_path = base / "data" / "autoupdate_status.json"
+        img_path = image_infra_file
+
+    try:
+        rec = json.loads(rel_path.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            rec = {"seq": 0}
+    except (FileNotFoundError, ValueError, OSError):
+        rec = {"seq": 0}
+    try:
+        inst_sha = rev_path.read_text(encoding="utf-8").strip() or None
+    except (FileNotFoundError, OSError):
+        inst_sha = None
+    try:
+        bad_revs = sorted({s for s in bad_path.read_text(encoding="utf-8").split() if s})
+    except (FileNotFoundError, OSError):
+        bad_revs = []
+
+    saved = _read_status_file(st_path)
+    tree = _tree_release_info(base)
+    want_manifest = rec.get("manifest_sha256")
+    lags = bool(want_manifest) and tree.get("manifest_sha256") != want_manifest
+    installed_seq = int(rec.get("seq") or tree.get("seq") or 0)
+    au_enabled = _auto_update_enabled() if auto_update is None else bool(auto_update)
+    has_signers = _signers_present(base)
+    use_repo = repo or saved.get("repo") or REPO
+    infra = compare_infra(base, img_path) if img_path is not None else {
+        "known": False, "changed": bool(saved.get("infra_changed")), "changed_files": list(saved.get("changed_files") or []),
+        "rebuild_files": [], "restart_files": [], "action": saved.get("action") if saved.get("infra_changed") else None,
+    }
+    remote = fetch_upstream_release(use_repo, timeout_s=timeout_s) if check_remote else None
+    upstream_seq = remote["seq"] if remote else saved.get("upstream_seq")
+    if isinstance(upstream_seq, bool) or not isinstance(upstream_seq, int):
+        upstream_seq = None
+    upstream_commit = (remote.get("git_commit") if remote else saved.get("upstream_commit")) or None
+    upstream_sha = saved.get("upstream_sha") or None
+
+    saved_state = saved.get("state")
+    action = None
+    if infra["changed"]:
+        state = "restart_required"
+        action = infra["action"] or "rebuild"
+        msg = _infra_message({"changed_files": infra["changed_files"] or ["docker files"], "action": action})
+    elif lags:
+        state = "restart_required"
+        action = "recreate"
+        msg = f"Container code lags recorded release {installed_seq}. Restart / Recreate the trader to apply it."
+    elif saved_state == "updating" and _is_recent_iso(saved.get("updated_at")):
+        state = "updating"
+        msg = saved.get("message") or "Installing a signed update..."
+    elif upstream_seq is not None and upstream_seq > installed_seq:
+        state = "update_available"
+        if not au_enabled:
+            action = "rebuild"
+            msg = f"Release {upstream_seq} is available (installed: {installed_seq}). Auto-update is off — rebuild/update to install."
+        elif not has_signers:
+            action = "rebuild"
+            msg = f"Release {upstream_seq} is available (installed: {installed_seq}), but release/allowed_signers has no keys."
+        else:
+            action = "restart"
+            msg = f"Release {upstream_seq} is available (installed: {installed_seq}). Auto-update installs hourly; restart to apply sooner."
+    elif saved_state == "update_failed" and int(saved.get("failed_for_seq") or 0) >= installed_seq:
+        state = "update_failed"
+        action = "rebuild"
+        msg = saved.get("message") or "The last automatic update failed and was rolled back."
+    elif not au_enabled:
+        state = "disabled"
+        msg = "Automatic updates are disabled (AUTO_UPDATE=0)."
+    elif not has_signers:
+        state = "disabled"
+        msg = "Automatic updates are off: release/allowed_signers has no trusted keys."
+    else:
+        state = "up_to_date"
+        msg = f"Up to date (release {installed_seq})." if installed_seq else "Up to date."
+
+    return {
+        "state": state,
+        "message": msg,
+        "action": action,
+        "restart_required": state == "restart_required",
+        "installed_seq": installed_seq,
+        "installed_sha": inst_sha,
+        "tree_seq": tree.get("seq"),
+        "tree_commit": tree.get("commit"),
+        "upstream_seq": upstream_seq,
+        "upstream_commit": upstream_commit,
+        "upstream_sha": upstream_sha,
+        "tree_lags": lags,
+        "infra_changed": bool(infra["changed"]),
+        "changed_files": list(infra["changed_files"]),
+        "auto_update": au_enabled,
+        "signers_present": has_signers,
+        "bad_revisions": bad_revs,
+        "checked_at": _now_iso() if check_remote else saved.get("checked_at") or saved.get("updated_at"),
+        "updated_at": saved.get("updated_at"),
+        "last_error": saved.get("last_error"),
+        "repo": use_repo,
+    }
+
+
+def _write_settled_status(upstream_sha: str | None = None, upstream_seq: int | None = None) -> None:
+    infra = compare_infra(APP, IMAGE_INFRA_FILE)
+    rec = installed_release()
+    inst_seq = int(rec.get("seq") or 0)
+    extra = {"checked_at": _now_iso(), "upstream_sha": upstream_sha, "upstream_seq": upstream_seq}
+    if infra["changed"]:
+        write_status("restart_required", _infra_message(infra), action=infra["action"], **extra)
+    elif tree_lags():
+        write_status("restart_required", f"Container code lags recorded release {inst_seq}. Restart / Recreate the trader to apply it.", action="recreate", **extra)
+    elif not _auto_update_enabled():
+        write_status("disabled", "Automatic updates are disabled (AUTO_UPDATE=0).", **extra)
+    elif signers() is None:
+        write_status("disabled", "Automatic updates are off: release/allowed_signers has no trusted keys.", **extra)
+    else:
+        write_status("up_to_date", f"Up to date (release {inst_seq})." if inst_seq else "Up to date.", **extra)
+
+
 def update(sha: str, proc: subprocess.Popen | None) -> subprocess.Popen | None:
     """Verify, stop, replace, reinstall, bootstrap, start; on a failure after the swap put the previous tree back."""
     try:
@@ -251,26 +594,37 @@ def update(sha: str, proc: subprocess.Popen | None) -> subprocess.Popen | None:
     except Refused as e:
         log.error("Hugging Face %s @ %s refused: %s", REPO, sha[:12], e)
         mark_bad(sha)
+        write_status("update_failed", f"Update {sha[:12]} refused: {e}", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, last_error=str(e)[:300])
         return proc
-    except Exception:
+    except Exception as e:
         log.exception("could not fetch %s; will retry", sha[:12])
+        write_status("update_failed", f"Could not fetch update {sha[:12]}: {type(e).__name__}. Will retry.", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, last_error=f"{type(e).__name__}"[:300])
         return proc
-    log.info("release %s (Hugging Face %s), signed by %s: updating", m["seq"], sha[:12], who)
+    seq = int(m["seq"])
+    log.info("release %s (Hugging Face %s), signed by %s: updating", seq, sha[:12], who)
+    write_status("updating", f"Installing signed release {seq} ({sha[:12]})...", upstream_sha=sha, upstream_seq=seq)
     stop_console(proc); backup()
     try:
         install_tree(d); reinstall(); bootstrap()
         p = start_console()
         if healthy():
             record(sha)
-            RELEASE_FILE.write_text(json.dumps({"seq": int(m["seq"]), "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
+            RELEASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            RELEASE_FILE.write_text(json.dumps({"seq": seq, "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
             keep_only(d)
-            log.info("updated to release %s", m["seq"]); return p
+            log.info("updated to release %s", seq)
+            _write_settled_status(upstream_sha=sha, upstream_seq=seq)
+            return p
         log.error("the new console did not answer within %.0fs", HEALTH_WAIT_S); stop_console(p)
-    except Exception:
+        last_err = f"new console did not answer within {HEALTH_WAIT_S:.0f}s"
+    except Exception as e:
         log.exception("update to %s failed", sha[:12])
+        last_err = f"{type(e).__name__}"
     mark_bad(sha); log.error("restoring the previous install; %s will not be tried again", sha[:12])
     restore(); reinstall(); bootstrap()
-    return start_console()
+    p = start_console()
+    write_status("update_failed", f"Update to release {seq} failed ({last_err}); rolled back to previous install.", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, upstream_seq=seq, last_error=last_err[:300])
+    return p
 
 
 def boot() -> subprocess.Popen:
@@ -285,10 +639,23 @@ def boot() -> subprocess.Popen:
             if p is not None:
                 return p
     bootstrap()
-    return start_console()
+    p = start_console()
+    _write_settled_status()
+    return p
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if "--record-disabled" in args:
+        infra = compare_infra(APP, IMAGE_INFRA_FILE)
+        if infra["changed"]:
+            write_status("restart_required", _infra_message(infra), action=infra["action"], checked_at=_now_iso())
+        else:
+            write_status("disabled", "Automatic updates are disabled (AUTO_UPDATE=0).", checked_at=_now_iso())
+        return
+    if "--status" in args:
+        print(json.dumps(update_status(check_remote="--check-remote" in args), indent=2))
+        return
     proc = boot()
     if signers() is None:
         log.warning("release/allowed_signers holds no release key: automatic updates are off until it does")
@@ -307,6 +674,8 @@ def main() -> None:
         last = time.time(); head = head_sha()
         if wants_update(head, current(), bad()):
             proc = update(head, proc)
+        else:
+            _write_settled_status(upstream_sha=head)
     stop_console(proc)
 
 

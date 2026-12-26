@@ -517,6 +517,17 @@ def build_parser() -> argparse.ArgumentParser:
     ps.set_defaults(fn=_cmd_pin_selector)
     sub.add_parser("health", help="exit 0 when the database answers and workers run (container HEALTHCHECK)").set_defaults(fn=_cmd_health)
     sub.add_parser("ready-for-restart", help="exit 0 when no order is in flight").set_defaults(fn=_cmd_ready)
+    doc = sub.add_parser("doctor", help="check .env, providers, models, database, update state, and restart safety (never prints secrets)")
+    doc.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    doc.add_argument("--offline", action="store_true", help="skip remote provider and Hugging Face checks")
+    doc.add_argument("--env-file", default=None, help="path to .env (default: repo root .env)")
+    doc.add_argument("--window-min", type=int, default=60, help="restart-safety exit window in minutes (default: 60)")
+    doc.add_argument("--skip-table-hash", action="store_true", help="skip SHA-256 verification of the wallet-skill parquet")
+    doc.set_defaults(fn=_cmd_doctor)
+    crs = sub.add_parser("check-restart-safety", help="exit 0 only when no live open position is within WINDOW minutes of exit (or unknown) and no orders are in flight")
+    crs.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    crs.add_argument("--window-min", type=int, default=60, help="exit window in minutes (default: 60)")
+    crs.set_defaults(fn=_cmd_check_restart_safety)
     mc = sub.add_parser("models", help="convert: rewrite this machine's own .joblib selectors as .skops (pickles can run code)")
     mc.add_argument("action", choices=["convert"]); mc.set_defaults(fn=_cmd_models)
     wk = sub.add_parser("worker"); wk.add_argument("action", choices=["start", "stop", "status"]); wk.add_argument("name", nargs="?"); wk.set_defaults(fn=_cmd_worker)
@@ -657,6 +668,35 @@ def _cmd_ready(args) -> None:
     from .ops import release
     ok, why = release.ready_for_restart(); print(why)
     raise SystemExit(0 if ok else 1)
+
+
+def _cmd_doctor(args) -> None:
+    from pathlib import Path
+    from .ops import doctor
+    env_p = Path(args.env_file) if args.env_file else None
+    report = doctor.run_doctor(env_file=env_p, offline=args.offline, window_min=args.window_min, verify_table_hash=not args.skip_table_hash)
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(doctor.format_report(report))
+    raise SystemExit(0 if report["ok"] else 1)
+
+
+def _cmd_check_restart_safety(args) -> None:
+    from .ops import doctor
+    res = doctor.check_restart_safety(window_min=args.window_min)
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        if res["unknown_state"]:
+            print(f"UNSAFE (unknown state): {res['error']}")
+        elif not res["safe"]:
+            print(f"UNSAFE: {len(res['unsafe_live'])} live position(s) within {res['window_min']}m or unknown exit; {len(res['in_flight'])} in-flight group(s).")
+        else:
+            print(f"SAFE: no live positions within {res['window_min']}m and no in-flight orders.")
+            if res["paper_within_window"]:
+                print(f"NOTE: {len(res['paper_within_window'])} paper position(s) within {res['window_min']}m.")
+    raise SystemExit(0 if res["safe"] else 2)
 
 
 def _cmd_train_worker(args) -> int:

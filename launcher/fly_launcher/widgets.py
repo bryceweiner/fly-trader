@@ -1,0 +1,412 @@
+"""Reusable native Qt widgets and safety confirmation dialogs."""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import theme
+
+
+class WorkerThread(QThread):
+    """Runs a blocking function (HTTP probe or Docker command) off the Qt UI thread."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable[[], Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            self.finished_ok.emit(self._fn())
+        except Exception as e:
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class SecretLineEdit(QWidget):
+    """Masked secret field with explicit Reveal button and automatic 30-second re-mask timer."""
+
+    textChanged = Signal(str)
+
+    def __init__(self, placeholder: str = "", confirm_reveal: bool = False, read_only: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._confirm_reveal = confirm_reveal
+        self._revealed = False
+        self._remask_timer = QTimer(self)
+        self._remask_timer.setSingleShot(True)
+        self._remask_timer.timeout.connect(self._hide)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.edit = QLineEdit(self)
+        self.edit.setObjectName("mono")
+        self.edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit.setPlaceholderText(placeholder)
+        self.edit.setReadOnly(read_only)
+        self.edit.textChanged.connect(self.textChanged.emit)
+        self.toggle_btn = QPushButton("Show", self)
+        self.toggle_btn.setFixedWidth(64)
+        self.toggle_btn.clicked.connect(self._toggle)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.toggle_btn)
+
+    def text(self) -> str:
+        return self.edit.text()
+
+    def setText(self, val: str) -> None:  # noqa: N802
+        self.edit.setText(val)
+
+    def _toggle(self) -> None:
+        if self._revealed:
+            self._hide()
+            return
+        if self._confirm_reveal:
+            res = QMessageBox.warning(
+                self,
+                "Reveal private key?",
+                "This reveals a real wallet private key for 30 seconds.\n\n"
+                "Make sure nobody can view or record your screen, and never copy it into OneDrive, iCloud, Dropbox, or Google Drive.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if res != QMessageBox.StandardButton.Yes:
+                return
+        self._revealed = True
+        self.edit.setEchoMode(QLineEdit.EchoMode.Normal)
+        self.toggle_btn.setText("Hide")
+        self._remask_timer.start(30_000)
+
+    def _hide(self) -> None:
+        self._remask_timer.stop()
+        self._revealed = False
+        self.edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.toggle_btn.setText("Show")
+
+
+class StatusPill(QLabel):
+    """Flat, sharp 0px colored status badge."""
+
+    def __init__(self, text: str = "UNKNOWN", tone: str = "gray", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.set_state(text, tone)
+
+    def set_state(self, text: str, tone: str = "gray") -> None:
+        color = theme.STATUS_COLORS.get(tone, theme.GRAY)
+        self.setText(text)
+        self.setStyleSheet(
+            f"background-color: {theme.SURFACE_2}; color: {color}; border: 1px solid {color}; "
+            "padding: 3px 8px; font-weight: 700; font-size: 11px; border-radius: 0px;"
+        )
+
+
+class DiffConfirmDialog(QDialog):
+    """Shows a masked diff of pending .env changes before inode-safe write."""
+
+    def __init__(self, diffs: list[tuple[str, str, str]], recreate_note: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Confirm .env changes")
+        self.resize(680, 380)
+        lay = QVBoxLayout(self)
+
+        intro = QLabel(
+            f"Review the {len(diffs)} change(s) below. Secret values are masked. "
+            "The file is rewritten in place (preserving its Docker bind-mount inode) with LF endings and restricted permissions."
+        )
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        table = QTableWidget(len(diffs), 3, self)
+        table.setHorizontalHeaderLabels(["Variable", "Current", "New"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for row, (k, ov, nv) in enumerate(diffs):
+            table.setItem(row, 0, QTableWidgetItem(k))
+            table.setItem(row, 1, QTableWidgetItem(ov))
+            table.setItem(row, 2, QTableWidgetItem(nv))
+        table.horizontalHeader().setStretchLastSection(True)
+        table.resizeColumnsToContents()
+        lay.addWidget(table, 1)
+
+        if recreate_note:
+            note = QLabel(recreate_note)
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color: {theme.AMBER}; padding: 6px; border: 1px solid {theme.AMBER}; background: {theme.SURFACE_2};")
+            lay.addWidget(note)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save)
+        save_btn = btns.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setText("Write .env")
+            save_btn.setObjectName("primary")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+
+class RestartSafetyDialog(QDialog):
+    """Blocks casual restarts when live positions are within 60 minutes of exit or state is unknown."""
+
+    def __init__(self, action_label: str, safety: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Confirm {action_label} — open positions warning")
+        self.resize(620, 380)
+        lay = QVBoxLayout(self)
+
+        banner = QLabel(
+            f"Safety check flagged {action_label.lower()} right now. "
+            "Restarting while a live position is near exit (<= 60 min), overdue, unknown, or in flight can delay exits or cause slippage."
+        )
+        banner.setWordWrap(True)
+        banner.setStyleSheet(f"background: {theme.SURFACE_2}; border: 1px solid {theme.RED}; color: {theme.RED}; padding: 10px; font-weight: 600;")
+        lay.addWidget(banner)
+
+        lines: list[str] = []
+        if safety.get("unknown_state"):
+            lines.append(f"UNKNOWN STATE: could not verify open positions ({safety.get('error') or 'no response'}).")
+        for p in safety.get("unsafe_live") or []:
+            mt = p.get("minutes_to_exit")
+            mt_s = "UNKNOWN" if mt is None else f"{mt:.1f} min"
+            lines.append(f"LIVE [{p.get('chain')}] {p.get('book')} id={p.get('id')} reason={p.get('reason')} exit_in={mt_s}")
+        for inf in safety.get("in_flight") or []:
+            lines.append(f"IN-FLIGHT {inf.get('kind')} ({inf.get('table')}): {inf.get('count')}")
+        for p in safety.get("paper_within_window") or []:
+            mt = p.get("minutes_to_exit")
+            mt_s = "UNKNOWN" if mt is None else f"{mt:.1f} min"
+            lines.append(f"PAPER [{p.get('chain')}] {p.get('book')} id={p.get('id')} exit_in={mt_s}")
+        if not lines:
+            lines.append("Check returned unsafe without itemized rows; inspect logs before restarting.")
+
+        box = QPlainTextEdit("\n".join(lines), self)
+        box.setObjectName("mono")
+        box.setReadOnly(True)
+        lay.addWidget(box, 1)
+
+        self.confirm_cb = QCheckBox(f"I understand the risk to open positions/orders — proceed with {action_label}.")
+        lay.addWidget(self.confirm_cb)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn = btns.button(QDialogButtonBox.StandardButton.Ok)
+        if self.ok_btn:
+            self.ok_btn.setText(action_label)
+            self.ok_btn.setObjectName("danger")
+            self.ok_btn.setEnabled(False)
+        self.confirm_cb.toggled.connect(lambda checked: self.ok_btn and self.ok_btn.setEnabled(checked))
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+
+class DiagnosticsDialog(QDialog):
+    """Displays scrubbed diagnostics text with a one-click Copy button."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Redacted Diagnostics")
+        self.resize(740, 500)
+        lay = QVBoxLayout(self)
+        note = QLabel("All secret API keys, private keys, bearer tokens, and URL passwords have been redacted.")
+        note.setStyleSheet(f"color: {theme.LIME};")
+        lay.addWidget(note)
+        view = QPlainTextEdit(text, self)
+        view.setObjectName("mono")
+        view.setReadOnly(True)
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        copy_btn = QPushButton("Copy to Clipboard")
+        copy_btn.setObjectName("primary")
+        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(text))
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        row.addStretch(1)
+        row.addWidget(copy_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+
+
+class PrerequisitesDialog(QDialog):
+    """Modal prerequisite gate displaying clickable download links and install commands for missing software."""
+
+    def __init__(
+        self,
+        items: list,
+        recheck_fn: Callable[[], list] | None = None,
+        open_url_fn: Callable[[str], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._recheck_fn = recheck_fn
+        self._open_url_fn = open_url_fn or (lambda u: QDesktopServices.openUrl(QUrl(u)))
+        self._items = list(items)
+        self._workers: list[WorkerThread] = []
+
+        self.setWindowTitle("Required Software — fly-trader Setup")
+        self.resize(740, 520)
+        self._root = QVBoxLayout(self)
+        self._root.setSpacing(10)
+
+        self.banner = QLabel()
+        self.banner.setWordWrap(True)
+        self._root.addWidget(self.banner)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._container = QWidget()
+        self._list_lay = QVBoxLayout(self._container)
+        self._list_lay.setSpacing(8)
+        self._list_lay.setContentsMargins(0, 0, 0, 0)
+        scroll.setWidget(self._container)
+        self._root.addWidget(scroll, 1)
+
+        btn_row = QHBoxLayout()
+        self.recheck_btn = QPushButton("Re-check Now")
+        self.recheck_btn.clicked.connect(self._on_recheck)
+        if self._recheck_fn is None:
+            self.recheck_btn.setVisible(False)
+        self.quit_btn = QPushButton("Quit")
+        self.quit_btn.clicked.connect(self.reject)
+        self.continue_btn = QPushButton("Continue")
+        self.continue_btn.setObjectName("primary")
+        self.continue_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.recheck_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.quit_btn)
+        btn_row.addWidget(self.continue_btn)
+        self._root.addLayout(btn_row)
+
+        self.set_items(self._items)
+
+    def _clear_list(self) -> None:
+        while self._list_lay.count():
+            child = self._list_lay.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def set_items(self, items: list) -> None:
+        self._items = list(items)
+        self._clear_list()
+        missing_req = [i for i in self._items if i.required and not i.ok]
+        missing_opt = [i for i in self._items if not i.required and not i.ok]
+        ok_items = [i for i in self._items if i.ok]
+
+        if missing_req:
+            self.banner.setText(
+                f"MISSING {len(missing_req)} REQUIRED ITEM(S): You must install and start the required software below "
+                "before fly-trader can run. Click each download link, install it, then click 'Re-check Now'."
+            )
+            self.banner.setStyleSheet(
+                f"background: {theme.SURFACE_2}; border: 1px solid {theme.RED}; color: {theme.RED}; padding: 10px; font-weight: 700;"
+            )
+            self.continue_btn.setEnabled(False)
+        else:
+            self.banner.setText("All required software is installed and running. You are ready to continue.")
+            self.banner.setStyleSheet(
+                f"background: {theme.SURFACE_2}; border: 1px solid {theme.LIME}; color: {theme.LIME}; padding: 10px; font-weight: 700;"
+            )
+            self.continue_btn.setEnabled(True)
+
+        for item in (*missing_req, *missing_opt, *ok_items):
+            self._list_lay.addWidget(self._build_card(item))
+        self._list_lay.addStretch(1)
+
+    def _build_card(self, item) -> QFrame:
+        card = QFrame(self._container)
+        border_col = theme.LIME if item.ok else (theme.RED if item.required else theme.AMBER)
+        card.setStyleSheet(f"QFrame {{ background: {theme.SURFACE}; border: 1px solid {border_col}; padding: 8px; }}")
+        lay = QVBoxLayout(card)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        pill_txt = "OK" if item.ok else ("REQUIRED" if item.required else "RECOMMENDED")
+        pill_tone = "green" if item.ok else ("red" if item.required else "amber")
+        pill = StatusPill(pill_txt, pill_tone, card)
+        pill.setFixedWidth(108)
+        name_lbl = QLabel(item.name, card)
+        name_lbl.setStyleSheet("font-weight: 700; font-size: 13px; border: none;")
+        hdr.addWidget(pill)
+        hdr.addWidget(name_lbl, 1)
+        lay.addLayout(hdr)
+
+        desc = QLabel(item.summary, card)
+        desc.setWordWrap(True)
+        desc.setStyleSheet(f"color: {theme.TEXT_MUTED}; border: none;")
+        lay.addWidget(desc)
+
+        if not item.ok and (item.download_url or item.alt_url):
+            links = QHBoxLayout()
+            if item.download_url:
+                url = item.download_url
+                anchor = QLabel(f'<a style="color:{theme.PINK};" href="{url}">{url}</a>', card)
+                anchor.setOpenExternalLinks(True)
+                anchor.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                anchor.setStyleSheet("border: none;")
+                open_btn = QPushButton(item.download_label, card)
+                open_btn.setObjectName("primary")
+                open_btn.clicked.connect(lambda _=False, u=url: self._open_url_fn(u))
+                links.addWidget(open_btn)
+                links.addWidget(anchor, 1)
+            if item.alt_url:
+                alt = item.alt_url
+                alt_btn = QPushButton(item.alt_label or "Alternative", card)
+                alt_btn.clicked.connect(lambda _=False, u=alt: self._open_url_fn(u))
+                links.addWidget(alt_btn)
+            lay.addLayout(links)
+
+        if not item.ok and item.install_cmd:
+            cmd_row = QHBoxLayout()
+            cmd_edit = QLineEdit(item.install_cmd, card)
+            cmd_edit.setObjectName("mono")
+            cmd_edit.setReadOnly(True)
+            copy_btn = QPushButton("Copy Command", card)
+            copy_btn.clicked.connect(lambda _=False, c=item.install_cmd: QApplication.clipboard().setText(c))
+            cmd_row.addWidget(cmd_edit, 1)
+            cmd_row.addWidget(copy_btn)
+            lay.addLayout(cmd_row)
+
+        return card
+
+    def _on_recheck(self) -> None:
+        if self._recheck_fn is None:
+            return
+        self.recheck_btn.setEnabled(False)
+        self.recheck_btn.setText("Checking...")
+        w = WorkerThread(self._recheck_fn, self)
+        w.finished_ok.connect(self._on_rechecked)
+        w.failed.connect(lambda err: (
+            self.recheck_btn.setEnabled(True),
+            self.recheck_btn.setText("Re-check Now"),
+            QMessageBox.warning(self, "Re-check failed", err),
+        ))
+        self._workers.append(w)
+        w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        w.start()
+
+    def _on_rechecked(self, items: list) -> None:
+        self.recheck_btn.setEnabled(True)
+        self.recheck_btn.setText("Re-check Now")
+        self.set_items(items)
+

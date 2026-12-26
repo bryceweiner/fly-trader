@@ -36,7 +36,13 @@ def new_key(spec: EvmChainSpec, env_path: Path | None = None) -> str:
     if text and not text.endswith("\n"):
         text += "\n"
     text += f"# the {spec.market.name} bot wallet (fly-trader {spec.chain}-wallet new); fund it with {spec.market.unit}\n{key_env}=0x{key.hex()}\n{addr_env}={addr}\n"
-    path.write_text(text); os.chmod(path, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.truncate(0)
+            f.write(text)
+    finally:
+        os.chmod(path, 0o600)
     return addr
 
 

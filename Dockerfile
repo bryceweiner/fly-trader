@@ -28,6 +28,8 @@ ARG TORCH_INDEX=cpu
 ENV TORCH_INDEX=${TORCH_INDEX}
 RUN uv sync --frozen --no-dev --extra "${TORCH_INDEX}" \
     && chmod +x /app/docker/entrypoint.sh \
+    && python -c "from pathlib import Path; from fly_trader.ops.autoupdate import write_image_infra_manifest; write_image_infra_manifest(Path('/app'), Path('/etc/fly-image-infra-digest'))" \
+    && chmod 644 /etc/fly-image-infra-digest \
     && mkdir -p /app/fly_trader/ui/static/brain && chown -R 10001:10000 /app/fly_trader/ui/static/brain
 # The self-hosted compose file runs the container as root instead: its self-updater replaces /app, and it writes the
 # bind-mounted data/, logs/, .env.

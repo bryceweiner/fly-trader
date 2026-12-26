@@ -1,0 +1,19 @@
+# Optional named-volume override for Docker hosts where bind-mounted ./data or ./logs are slow or fragile
+# (for example, Windows installations stored outside WSL 2). Default docker-compose.yml keeps ./data and ./logs
+# bind-mounted so existing installations preserve their data in place.
+#
+# Use together with docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker/compose.volumes.yml up -d --build
+#
+# Or persist in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker/compose.volumes.yml
+services:
+  fly:
+    volumes:
+      - flydata:/app/data
+      - flylogs:/app/logs
+      - ./.env:/app/.env
+
+volumes:
+  flydata:
+  flylogs:

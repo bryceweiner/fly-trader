@@ -1,0 +1,298 @@
+"""Comprehensive tests for fly_launcher (pure logic + offscreen Qt smoke tests, synthetic fixtures only)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import plistlib
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from fly_launcher import autostart, docker_ctl, env_file, probes, updates
+
+
+def test_env_write_inplace_preserves_inode_comments_unknown_keys_and_mode(tmp_path):
+    p = tmp_path / ".env"
+    original = (
+        "# header comment\r\n"
+        "export HELIUS_API_KEY=old_helius_123456\r\n"
+        "UNKNOWN_CUSTOM_VAR=keep_me\r\n"
+        "# mid comment\r\n"
+        "CAPITAL_SOL=0.5\r\n"
+    )
+    p.write_bytes(original.encode("utf-8"))
+    if os.name == "posix":
+        os.chmod(p, 0o644)
+    ino_before = p.stat().st_ino
+
+    doc = env_file.EnvDocument.load(p)
+    rendered = doc.render({"HELIUS_API_KEY": "new_helius_987654", "NEW_KEY": "abc"})
+    res = env_file.write_inplace(p, rendered)
+
+    assert res["preserved_inode"] is True
+    assert p.stat().st_ino == ino_before
+    raw = p.read_bytes()
+    assert b"\r" not in raw
+    text = raw.decode("utf-8")
+    assert "# header comment" in text
+    assert "# mid comment" in text
+    assert "export HELIUS_API_KEY=new_helius_987654" in text
+    assert "UNKNOWN_CUSTOM_VAR=keep_me" in text
+    assert "NEW_KEY=abc" in text
+    if os.name == "posix":
+        assert (p.stat().st_mode & 0o777) == 0o600
+
+
+def test_masked_diff_and_scrub_never_leak_secrets():
+    old = {"HELIUS_API_KEY": "secret_old_111111", "CAPITAL_SOL": "0.5"}
+    new = {"HELIUS_API_KEY": "secret_new_222222", "CAPITAL_SOL": "1.0"}
+    diffs = dict((k, (ov, nv)) for k, ov, nv in env_file.masked_diff(old, new))
+    assert "secret_old_111111" not in str(diffs)
+    assert "secret_new_222222" not in str(diffs)
+    assert diffs["CAPITAL_SOL"] == ("0.5", "1.0")
+    assert "changed" in diffs["HELIUS_API_KEY"][1]
+
+    scrubbed = env_file.scrub_text(
+        f"url=https://u:pw123@h/?api-key=secret_new_222222 key=0x{'aa'*32} b58={'5'*88}",
+        new,
+    )
+    assert "secret_new_222222" not in scrubbed
+    assert "pw123" not in scrubbed
+    assert "aa" * 32 not in scrubbed
+    assert "5" * 88 not in scrubbed
+
+
+def test_validators_and_presets():
+    assert env_file.validate_solana_pubkey("1" * 32) is None
+    assert env_file.validate_solana_pubkey("not-valid-0OIl") is not None
+    assert env_file.validate_evm_address("0x" + "1a" * 20) is None
+    assert env_file.validate_evm_address("0x1234") is not None
+    assert env_file.validate_evm_private_key("0x" + "2b" * 32) is None
+    assert env_file.validate_evm_private_key("bad") is not None
+    assert env_file.validate_http_url("https://rpc.example.com") is None
+    assert env_file.validate_http_url("ftp://rpc.example.com") is not None
+    assert env_file.validate_hosts_list("192.168.1.5, box.local") is None
+    assert env_file.validate_hosts_list("http://192.168.1.5") is not None
+
+    errs = env_file.validate_settings({
+        "HELIUS_API_KEY": "h_123456",
+        "JUPITER_API_KEY": "j_123456",
+        "CAPITAL_SOL": "0.5",
+        "GAS_RESERVE_SOL": "0.6",
+        "MIN_POSITION_SOL": "0.1",
+        "MAX_POSITION_SOL": "0.05",
+        "RH_BOT_PRIVATE_KEY": "0x" + "3c" * 32,
+    })
+    assert any("GAS_RESERVE_SOL" in e for e in errs)
+    assert any("MIN_POSITION_SOL" in e for e in errs)
+    assert any("RH_BOT_ADDRESS" in e for e in errs)
+
+    paper = env_file.apply_preset("paper_only", {"LIVE_ENABLED": "1", "RH_LIVE_ENABLED": "1"})
+    assert paper["LIVE_ENABLED"] == "0" and paper["RH_LIVE_ENABLED"] == "0" and paper["ELY_LIVE_ENABLED"] == "0"
+
+
+def test_probes_mock_transport_and_chain_id_check():
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "helius" in u:
+            return httpx.Response(200, json={"result": "ok"})
+        if "jup.ag" in u:
+            return httpx.Response(403)
+        if "hypersync" in u:
+            return httpx.Response(200, json={"height": 42})
+        if "alchemy" in u:
+            return httpx.Response(200, json={"result": hex(4663)})
+        if "montra" in u:
+            return httpx.Response(200, json={"result": hex(99999)})  # mismatch!
+        return httpx.Response(200, json={"result": "ok"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        assert probes.probe_helius("h_tok_123456", cli).ok is True
+        jup = probes.probe_jupiter("j_tok_123456", cli)
+        assert jup.ok is False and jup.status == "error"
+        assert probes.probe_envio("e_tok_123456", client=cli).ok is True
+        assert probes.probe_alchemy_rh("a_tok_123456", client=cli).ok is True
+        ely = probes.probe_elysium_rpc(client=cli)
+        assert ely.ok is False and "mismatch" in ely.message
+
+
+def test_updates_precedence_and_banners(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    raw = json.dumps({"seq": 30}).encode()
+    (tmp_path / "release.json").write_bytes(raw)
+    (data / "hf_release.json").write_text(json.dumps({"seq": 30, "manifest_sha256": hashlib.sha256(raw).hexdigest()}))
+    (data / "autoupdate_status.json").write_text(json.dumps({"state": "up_to_date", "installed_seq": 30, "auto_update": True}))
+    u_ok = updates.check_update_status(tmp_path, check_remote=False, check_api=False)
+    assert u_ok.state == "up_to_date" and not u_ok.restart_required
+
+    (data / "autoupdate_status.json").write_text(json.dumps({
+        "state": "restart_required", "infra_changed": True, "action": "rebuild",
+        "changed_files": ["Dockerfile"], "installed_seq": 30, "auto_update": True,
+    }))
+    u_rr = updates.check_update_status(tmp_path, check_remote=False, check_api=False)
+    assert u_rr.state == "restart_required" and u_rr.restart_required is True and "RESTART REQUIRED" in u_rr.banner_text
+    assert u_rr.action == "rebuild"
+
+    (data / "autoupdate_status.json").write_text(json.dumps({"state": "update_failed", "installed_seq": 30, "auto_update": True, "message": "rolled back"}))
+    u_fail = updates.check_update_status(tmp_path, check_remote=False, check_api=False)
+    assert u_fail.state == "update_failed" and u_fail.severity == "error"
+
+    # Stopped container with AUTO_UPDATE=0 in .env reports disabled even if saved status was stale up_to_date
+    (tmp_path / ".env").write_text("AUTO_UPDATE=0\n")
+    (data / "autoupdate_status.json").write_text(json.dumps({"state": "up_to_date", "installed_seq": 30, "auto_update": True}))
+    u_off = updates.check_update_status(tmp_path, check_remote=False, check_api=False)
+    assert u_off.state == "disabled" and u_off.auto_update is False
+
+
+def test_docker_ctl_safety_and_wallet_overwrite_guards(tmp_path):
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    (tmp_path / ".env").write_text("BOT_PRIVATE_KEY=\nHELIUS_API_KEY=secret_val_123456\n")
+
+    ok, msg = docker_ctl.run_wallet_cli(tmp_path, "sol", "new", run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not exec")))
+    assert ok is False and "empty BOT_PRIVATE_KEY" in msg
+
+    (tmp_path / ".env").write_text("BOT_PRIVATE_KEY=existing_synthetic_key\n")
+    ok2, msg2 = docker_ctl.run_wallet_cli(tmp_path, "sol", "new", run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not exec")))
+    assert ok2 is False and "already exists" in msg2
+
+    # Running container + malformed check-restart-safety output => fail closed (unknown_state=True, safe=False)
+    def fake_run(cmd, **kw):
+        if "ps" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="cid123\n", stderr="")
+        if "inspect" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="running healthy 0\n", stderr="")
+        if "check-restart-safety" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="not-json", stderr="boom")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    safety = docker_ctl.check_restart_safety(tmp_path, run=fake_run)
+    assert safety["safe"] is False and safety["unknown_state"] is True
+
+    # Diagnostics redact secret values
+    diag = docker_ctl.build_redacted_diagnostics(tmp_path, run=fake_run)
+    assert "existing_synthetic_key" not in diag
+
+
+def test_autostart_plist_and_windows_run_format():
+    plist = plistlib.loads(autostart.build_macos_plist(["/usr/bin/python3", "-m", "fly_launcher", "--tray-only"]))
+    assert plist["Label"] == autostart.APP_LABEL
+    assert plist["RunAtLoad"] is True
+    assert autostart.format_windows_run_command([r"C:\Program Files\fly\launcher.exe", "--tray-only"]) == r'"C:\Program Files\fly\launcher.exe" --tray-only'
+
+
+def test_qt_offscreen_smoke(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    PySide6 = pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from fly_launcher import qr, tray, widgets, window, wizard
+
+    app = QApplication.instance() or QApplication([])
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    (tmp_path / ".env").write_text("HELIUS_API_KEY=demo_h_123456\nJUPITER_API_KEY=demo_j_123456\n")
+
+    q = qr.QrWidget("1" * 32, 128)
+    assert len(q._matrix) > 0
+    s = widgets.SecretLineEdit(confirm_reveal=False)
+    s.setText("abc")
+    assert s.text() == "abc"
+    diff_dlg = widgets.DiffConfirmDialog([("CAPITAL_SOL", "0.5", "1.0")], "recreate needed")
+    assert diff_dlg is not None
+    rs_dlg = widgets.RestartSafetyDialog("Restart", {"unknown_state": True, "error": "test"})
+    assert rs_dlg.ok_btn.isEnabled() is False
+    rs_dlg.confirm_cb.setChecked(True)
+    assert rs_dlg.ok_btn.isEnabled() is True
+
+    win = window.ConfigWindow(tmp_path)
+    upd = updates.UpdateInfo(
+        state="restart_required", message="Dockerfile changed.", banner_text="RESTART REQUIRED: Dockerfile changed.",
+        severity="warn", action="rebuild", restart_required=True, installed_seq=30,
+    )
+    st = docker_ctl.ContainerStatus(True, True, "running", "healthy")
+    win.apply_status(st, upd)
+    assert "RESTART REQUIRED" in win.update_lbl.text()
+    assert win.update_action_btn.text() == "Rebuild & Restart"
+
+    ctl = tray.TrayController(tmp_path, win)
+    ctl._on_poll((st, upd))
+    assert "Restart Required" in ctl.act_status.text()
+
+    wiz = wizard.SetupWizard(tmp_path)
+    assert wiz.pageIds()
+
+    # PrerequisitesDialog blocks Continue while any required item is missing, then unlocks on re-check
+    opened: list[str] = []
+    missing_items = [
+        docker_ctl.PrerequisiteItem(
+            id="docker", name="Docker Desktop", ok=False, required=True,
+            summary="Missing Docker.", download_url="https://www.docker.com/products/docker-desktop/",
+            download_label="Download Docker Desktop", install_cmd="winget install -e --id Docker.DockerDesktop",
+        ),
+        docker_ctl.PrerequisiteItem(id="git", name="Git", ok=True, required=True, summary="Git OK."),
+    ]
+    fixed_items = [
+        docker_ctl.PrerequisiteItem(id="docker", name="Docker Desktop", ok=True, required=True, summary="Docker OK."),
+        docker_ctl.PrerequisiteItem(id="git", name="Git", ok=True, required=True, summary="Git OK."),
+    ]
+    pdlg = widgets.PrerequisitesDialog(missing_items, recheck_fn=lambda: fixed_items, open_url_fn=opened.append)
+    assert pdlg.continue_btn.isEnabled() is False
+    pdlg.set_items(fixed_items)
+    assert pdlg.continue_btn.isEnabled() is True
+    # Verify clicking download button invokes open_url_fn
+    pdlg2 = widgets.PrerequisitesDialog(missing_items, open_url_fn=opened.append)
+    from PySide6.QtWidgets import QPushButton
+    dl_btns = [b for b in pdlg2.findChildren(QPushButton) if b.text() == "Download Docker Desktop"]
+    assert len(dl_btns) == 1
+    dl_btns[0].click()
+    assert opened == ["https://www.docker.com/products/docker-desktop/"]
+    assert app is not None
+
+
+def test_check_prerequisites_cross_platform(tmp_path):
+    # Windows missing WSL 2, Docker, Git
+    win_items = {
+        i.id: i for i in docker_ctl.check_prerequisites(
+            repo_dir=tmp_path,
+            run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+            which=lambda name: None,
+            platform_name="win32",
+            os_name="nt",
+        )
+    }
+    assert win_items["wsl2"].ok is False and "microsoft.com" in (win_items["wsl2"].download_url or "")
+    assert win_items["docker"].ok is False and "docker.com" in (win_items["docker"].download_url or "")
+    assert win_items["git"].ok is False and "git-scm.com" in (win_items["git"].download_url or "")
+    assert win_items["repo"].ok is False and "github.com" in (win_items["repo"].download_url or "")
+    assert len(docker_ctl.missing_required(list(win_items.values()))) >= 5
+
+    # macOS with Docker missing shows OrbStack alternative
+    mac_items = {
+        i.id: i for i in docker_ctl.check_prerequisites(
+            repo_dir=None,
+            run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+            which=lambda name: "/usr/bin/git" if name == "git" else None,
+            platform_name="darwin",
+            os_name="posix",
+        )
+    }
+    assert mac_items["git"].ok is True
+    assert mac_items["docker"].ok is False and mac_items["docker"].alt_url == "https://orbstack.dev"
+
+    # Linux all green when git + docker + compose v2 + daemon + repo present
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    lin_items = {
+        i.id: i for i in docker_ctl.check_prerequisites(
+            repo_dir=tmp_path,
+            run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="27.0.0\n", stderr=""),
+            which=lambda name: f"/usr/bin/{name}",
+            platform_name="linux",
+            os_name="posix",
+        )
+    }
+    assert docker_ctl.missing_required(list(lin_items.values())) == []

@@ -14,3 +14,4 @@ __pycache__
 .agents
 .claude
 console/node_modules
+launcher

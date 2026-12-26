@@ -31,6 +31,8 @@ services:
       DEVICE: auto          # the CPU in this image; an NVIDIA GPU with docker-compose.cuda.yml, an AMD one with docker-compose.rocm.yml
       # Robinhood Chain is opt-in: set RH_ENABLED=1 in .env (it needs ENVIO_API_TOKEN and room for its history)
       RH_ENABLED: ${RH_ENABLED:-0}
+      # Elysium L2 is opt-in: set ELY_ENABLED=1 in .env (it needs ENVIO_API_TOKEN and disk for its history)
+      ELY_ENABLED: ${ELY_ENABLED:-0}
     volumes:
       - ./data:/app/data        # models, the fly's plastic state, its hourly snapshots: survives restarts and rebuilds
       - ./logs:/app/logs

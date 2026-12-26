@@ -1,0 +1,43 @@
+name: Build Launcher (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [distribution]
+    paths:
+      - "launcher/**"
+      - ".github/workflows/launcher-build.yml"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact: fly-trader-launcher-macos
+            path: launcher/dist/fly-trader Launcher.app
+          - os: windows-latest
+            artifact: fly-trader-launcher-windows
+            path: launcher/dist/fly-trader-launcher.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install launcher dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Run launcher tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -q
+      - name: Build unsigned binary with PyInstaller
+        run: pyinstaller --clean --noconfirm fly_trader_launcher.spec
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}

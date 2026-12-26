@@ -7,6 +7,7 @@ chmod +x docker/bootstrap.sh 2>/dev/null || true
 if [ "${AUTO_UPDATE:-1}" = "1" ]; then
   exec python -m fly_trader.ops.autoupdate
 fi
+python -m fly_trader.ops.autoupdate --record-disabled 2>/dev/null || true
 sh docker/bootstrap.sh
 echo "fly-trader: console at http://localhost:${PORT:-8501}"
 exec fly-trader ui --port "${PORT:-8501}"
