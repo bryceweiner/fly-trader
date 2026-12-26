@@ -79,3 +79,11 @@ def test_jupiter_tokens_exhausted_429_raises_without_leaking_key_or_final_sleep(
     assert sleeps == [3.0, 3.0]  # no wasted sleep after final attempt
     assert recorded[-1]["args"][3] == 429
     assert "jup_super_secret_999999" not in str(recorded[-1]["args"][6])
+
+
+def test_jupiter_tokens_uses_dedicated_tokens_rps_default(monkeypatch):
+    monkeypatch.setattr(jt.config, "JUPITER_RPS", 8.0)
+    monkeypatch.setattr(jt.config, "JUPITER_TOKENS_RPS", 0.5)
+    cli = jt.JupiterTokens(api_key="jup_test_secret_123456")
+    assert cli.bucket.rate == 0.5
+    assert cli.bucket.capacity == 1.0

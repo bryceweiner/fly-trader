@@ -296,3 +296,32 @@ def test_evm_get_logs_splits_on_32005_max_block_range_and_chunks_proactively(mon
         raise AssertionError("expected RuntimeError")
     except RuntimeError as e:
         assert "401" in str(e)
+
+
+def test_evm_stream_warns_once_without_hypersync_or_logs_rpc(monkeypatch, caplog):
+    import logging
+    import threading
+    from fly_trader.db import schema as db_schema
+    from fly_trader.evm import stream as evm_stream
+
+    monkeypatch.setattr(evm_stream, "setup", lambda *a, **k: None)
+    monkeypatch.setattr(db_schema, "apply_schema", lambda: None)
+    monkeypatch.setattr(config, "ELY_ENABLED", True)
+    monkeypatch.setattr(config, "ELY_RPC_URL_LOGS", "")
+
+    stop = threading.Event()
+    stop.set()
+
+    # Plain RPC (no hs attr, no ELY_RPC_URL_LOGS) emits a clear single warning
+    monkeypatch.setattr(evm_stream, "logs_rpc", lambda spec: SimpleNamespace())
+    with caplog.at_level(logging.WARNING, logger="fly_trader.evm.stream"):
+        evm_stream.main(ely.ELY_SPEC, stop_event=stop)
+    msgs = [r.getMessage() for r in caplog.records if "ENVIO_API_TOKEN" in r.getMessage()]
+    assert len(msgs) == 1 and "ELY_ENABLED=0" in msgs[0] and "10000" in msgs[0]
+
+    # HyperRpc (has hs attr) emits no warning
+    caplog.clear()
+    monkeypatch.setattr(evm_stream, "logs_rpc", lambda spec: SimpleNamespace(hs=object()))
+    with caplog.at_level(logging.WARNING, logger="fly_trader.evm.stream"):
+        evm_stream.main(ely.ELY_SPEC, stop_event=stop)
+    assert not [r for r in caplog.records if "ENVIO_API_TOKEN" in r.getMessage()]

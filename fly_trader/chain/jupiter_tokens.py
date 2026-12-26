@@ -78,7 +78,7 @@ class JupiterTokens:
         if not self.api_key:
             raise RuntimeError("JUPITER_API_KEY is not set")
         self.base = config.JUPITER_TOKENS_BASE
-        self.bucket = TokenBucket(rps or config.JUPITER_RPS, burst=burst)
+        self.bucket = TokenBucket(rps or config.JUPITER_TOKENS_RPS, burst=burst)
         self.client = httpx.Client(timeout=30, headers={"x-api-key": self.api_key})
 
     def _get(self, path: str, params: dict | None = None, *, retries: int = 4) -> list[dict]:

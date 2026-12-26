@@ -169,6 +169,7 @@ HELIUS_WSS = "wss://mainnet.helius-rpc.com/"
 JUPITER_SWAP_BASE = "https://api.jup.ag/swap/v2"
 JUPITER_TOKENS_BASE = "https://api.jup.ag/tokens/v2"
 JUPITER_RPS = env_float("JUPITER_RPS", 8.0)
+JUPITER_TOKENS_RPS = env_float("JUPITER_TOKENS_RPS", 1.0)  # background discover/token_stats pacing (gentle on free keys)
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"

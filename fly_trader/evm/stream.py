@@ -143,6 +143,12 @@ def main(spec: EvmChainSpec, stop_event: threading.Event | None = None) -> None:
     from ..db import schema
     schema.apply_schema()
     rpc = logs_rpc(spec); stop = stop_event or threading.Event(); s = _st(spec)
+    if not hasattr(rpc, "hs") and not spec.rpc_url_logs():
+        log.warning(
+            "%s running on public RPC (%s) without ENVIO_API_TOKEN or %s: indexing chunks at <=%d blocks and backfills slowly. "
+            "Set %s=0 in .env if you do not need %s, or add ENVIO_API_TOKEN for fast HyperSync history.",
+            spec.stream_worker, spec.rpc_url(), spec._rpc_url_logs, scan.MAX_RANGE, spec._enabled, spec.chain.upper(),
+        )
     while not stop.is_set():
         try:
             out = one_pass(spec, rpc)
