@@ -446,9 +446,12 @@ def harden_permissions(path: Path) -> tuple[bool, str]:
     if not principal:
         return False, "could not determine Windows user for icacls"
     try:
+        icacls_kwargs: dict = {"capture_output": True, "text": True, "timeout": 15}
+        if os.name == "nt":
+            icacls_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
-            capture_output=True, text=True, timeout=15,
+            **icacls_kwargs,
         )
         if r.returncode == 0:
             return True, f"icacls restricted to {principal}"

@@ -66,11 +66,13 @@ class ContainerStatus:
     error: str | None = None
 
 
-def ensure_cli_path() -> str:
-    """Ensure GUI-launched apps (Finder / LaunchAgent) see Docker, Homebrew, OrbStack, and Git bins."""
+def ensure_cli_path(platform_name: str | None = None, os_name: str | None = None) -> str:
+    """Ensure GUI-launched apps (Finder / LaunchAgent / Explorer) see Docker, Homebrew, OrbStack, and Git bins."""
     cur = os.environ.get("PATH", "")
     parts = [p for p in cur.split(os.pathsep) if p]
-    if sys.platform == "darwin":
+    plat = platform_name if platform_name is not None else sys.platform
+    osn = os_name if os_name is not None else os.name
+    if plat == "darwin":
         extra = [
             "/opt/homebrew/bin",
             "/usr/local/bin",
@@ -81,10 +83,20 @@ def ensure_cli_path() -> str:
             "/usr/sbin",
             "/sbin",
         ]
-    elif os.name == "posix":
+    elif osn == "posix":
         extra = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     else:
-        extra = []
+        prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        extra = [
+            os.path.join(prog, "Docker", "Docker", "resources", "bin"),
+            os.path.join(prog, "Git", "cmd"),
+        ]
+        if local_app:
+            extra.extend([
+                os.path.join(local_app, "Docker", "Docker", "resources", "bin"),
+                os.path.join(local_app, "Programs", "Git", "cmd"),
+            ])
     changed = False
     for d in extra:
         if d not in parts and Path(d).is_dir():
@@ -143,12 +155,23 @@ def _check_windows_wsl(which=shutil.which, run: Runner = _default_run) -> tuple[
         if r.returncode != 0:
             return False, "WSL 2 is installed but not configured yet. Run 'wsl --install' in PowerShell (Admin) and restart Windows."
         lv = run(["wsl", "-l", "-v"], timeout=10)
-        out = ((lv.stdout or "") + (lv.stderr or "")).replace("\x00", "")
-        if lv.returncode == 0 and "2" not in out:
+        out = ((lv.stdout or "") + (lv.stderr or "")).replace("\x00", "").lstrip("\ufeff")
+        if lv.returncode == 0 and not _has_wsl2_distro(out):
             return False, "No WSL 2 Linux distro found. Run 'wsl --update && wsl --install -d Ubuntu' in PowerShell (Admin)."
         return True, "WSL 2 is ready."
     except Exception:
         return False, "Could not verify WSL 2 status. Run 'wsl --status' in PowerShell."
+
+
+def _has_wsl2_distro(wsl_lv_output: str) -> bool:
+    """Return True if ``wsl -l -v`` lists at least one distro whose VERSION column is ``2``."""
+    lines = [ln.strip() for ln in wsl_lv_output.replace("\x00", "").lstrip("\ufeff").splitlines() if ln.strip()]
+    # Skip header line (e.g. "NAME STATE VERSION" in any locale).
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1] == "2":
+            return True
+    return False
 
 
 def check_prerequisites(

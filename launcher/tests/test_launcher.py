@@ -300,7 +300,7 @@ def test_check_prerequisites_cross_platform(tmp_path):
 
 def test_ensure_cli_path_augments_minimal_gui_path(monkeypatch):
     import sys
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", "/bin"]))
     new_path = docker_ctl.ensure_cli_path()
     parts = new_path.split(os.pathsep)
     assert "/usr/bin" in parts and "/bin" in parts
@@ -310,6 +310,41 @@ def test_ensure_cli_path_augments_minimal_gui_path(monkeypatch):
                 assert cand in parts
     # Idempotent: no duplicates on repeat calls
     assert len(docker_ctl.ensure_cli_path().split(os.pathsep)) == len(parts)
+
+
+def test_windows_wsl_version_parsing():
+    # Ubuntu-24.04 on WSL 1 must NOT pass just because "2" appears in the distro name.
+    def run_wsl1(cmd, **kw):
+        if "-l" in cmd:
+            out = "\ufeff  NAME            STATE           VERSION\r\n* Ubuntu-24.04    Stopped         1\r\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out.encode("utf-16le").decode("latin1"), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Default Version: 2\n", stderr="")
+
+    ok1, msg1 = docker_ctl._check_windows_wsl(which=lambda _: r"C:\Windows\System32\wsl.exe", run=run_wsl1)
+    assert ok1 is False and "WSL 2" in msg1
+
+    def run_wsl2(cmd, **kw):
+        if "-l" in cmd:
+            out = "\ufeff  NAME            STATE           VERSION\r\n* Ubuntu-24.04    Running         2\r\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out.encode("utf-16le").decode("latin1"), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Default Version: 2\n", stderr="")
+
+    ok2, _ = docker_ctl._check_windows_wsl(which=lambda _: r"C:\Windows\System32\wsl.exe", run=run_wsl2)
+    assert ok2 is True
+
+
+def test_ensure_cli_path_windows_candidates(monkeypatch, tmp_path):
+    prog = tmp_path / "Program Files"
+    local = tmp_path / "LocalAppData"
+    docker_bin = prog / "Docker" / "Docker" / "resources" / "bin"
+    git_bin = local / "Programs" / "Git" / "cmd"
+    docker_bin.mkdir(parents=True)
+    git_bin.mkdir(parents=True)
+    monkeypatch.setenv("ProgramFiles", str(prog))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    parts = docker_ctl.ensure_cli_path(platform_name="win32", os_name="nt").split(os.pathsep)
+    assert str(docker_bin) in parts and str(git_bin) in parts
 
 
 def test_entry_point_has_no_relative_import_crash():
