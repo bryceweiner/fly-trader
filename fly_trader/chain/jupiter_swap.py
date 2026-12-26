@@ -50,7 +50,7 @@ import httpx
 from .. import config
 from ..db.apilog import record_api_call
 from ..logging_setup import scrub
-from .jupiter_tokens import TokenBucket
+from .jupiter_tokens import TokenBucket, retry_after_s
 
 log = logging.getLogger(__name__)
 
@@ -150,7 +150,7 @@ class JupiterSwap:
                 status = r.status_code
                 nbytes = len(r.content)
                 if status == 429 and attempt < retries:
-                    time.sleep(1.0 + attempt)
+                    time.sleep(retry_after_s(r.headers, attempt, max_wait_s=15.0))
                     bucket.acquire()
                     continue
                 break

@@ -85,17 +85,25 @@ def block_at(rpc, ts: float) -> int:
 
 # ---------------------------------------------------------------- one range
 def _get_logs(rpc, addresses, lo, hi, topics):
-    """eth_getLogs, splitting the range in halves while the RPC's 10,000-logs-per-query cap is hit."""
-    try:
-        out = rpc.get_logs_multi(addresses, lo, hi, topics)
-    except Exception as e:
-        msg = str(e).lower()
-        if ("exceeds limit" in msg or "too many" in msg or "timed out" in msg or "timeout" in msg) and hi > lo:      # too big a query: halve it
-            mid = (lo + hi) // 2
-            return _get_logs(rpc, addresses, lo, mid, topics) + _get_logs(rpc, addresses, mid + 1, hi, topics)
-        raise
-    if not getattr(rpc, "served_last", False):                # a read answered from a live pass's memory needs no pause
-        scan.pause()
+    """eth_getLogs, splitting the range under RPC log-count or block-range caps (e.g. -32005 / 10,000)."""
+    from ..evm.index import split_log_range
+    if hi < lo:
+        return []
+    pending = [(lo, hi)]
+    out = []
+    while pending:
+        c_lo, c_hi = pending.pop()
+        try:
+            chunk = rpc.get_logs_multi(addresses, c_lo, c_hi, topics)
+        except Exception as e:
+            parts = split_log_range(c_lo, c_hi, e)
+            if parts is not None:
+                pending.extend(reversed(parts))
+                continue
+            raise
+        out.extend(chunk)
+        if not getattr(rpc, "served_last", False):                # a read answered from a live pass's memory needs no pause
+            scan.pause()
     return out
 
 

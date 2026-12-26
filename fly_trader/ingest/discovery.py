@@ -15,7 +15,7 @@ from .. import config
 from ..chain.jupiter_tokens import JupiterTokens
 from ..db.apilog import record_event
 from ..db.connection import transaction
-from ..logging_setup import setup
+from ..logging_setup import scrub, setup
 
 log = logging.getLogger(__name__)
 
@@ -70,8 +70,9 @@ def run_forever(stop_event=None) -> None:
             with transaction() as conn:
                 log.info("stats refresh %s", refresh_stats(conn, client))
         except Exception as e:
-            log.exception("token stats refresh error")
-            record_event("error", "discover", f"stats refresh error: {type(e).__name__}: {e}")
+            err_s = f"{type(e).__name__}: {scrub(str(e))}"
+            log.exception("token stats refresh error: %s", err_s)
+            record_event("error", "discover", f"stats refresh error: {err_s}")
         # sleep the remainder of the interval, waking early on stop
         remaining = config.STATS_REFRESH_S - (time.monotonic() - t0)
         while remaining > 0 and not stopped["v"] and not (stop_event is not None and stop_event.is_set()):

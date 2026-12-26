@@ -7,7 +7,7 @@ import time
 from .. import config
 from .spec import EvmChainSpec
 
-MIN_RANGE, MAX_RANGE, START_RANGE = 250, 20_000, 5_000
+MIN_RANGE, MAX_RANGE, START_RANGE = 250, 10_000, 5_000
 MAX_RANGE_FAST = 200_000
 PAUSE_S = 0.8
 BACKOFF_S = 3.0

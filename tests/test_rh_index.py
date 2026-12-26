@@ -78,6 +78,26 @@ def test_log_queries_split_under_the_cap():
     assert len(out) == 8 and sorted(int(x["blockNumber"], 16) for x in out) == [0, 100, 200, 300, 400, 500, 600, 700]
 
 
+def test_rh_log_queries_split_on_32005_max_block_range():
+    seen = []
+
+    class R:
+        def get_logs_multi(self, addrs, lo, hi, topics):
+            seen.append((lo, hi))
+            if hi - lo + 1 > 10_000:
+                raise RuntimeError("evm rpc eth_getLogs error -32005: query exceeds max block range 10000")
+            return [{"blockNumber": hex(lo)}]
+
+    import fly_trader.rh.scan as scan
+    old = scan.PAUSE_S; scan.PAUSE_S = 0.0
+    try:
+        out = index._get_logs(R(), ["0x0"], 1, 22_000, None)
+    finally:
+        scan.PAUSE_S = old
+    assert seen == [(1, 22_000), (1, 10_000), (10_001, 20_000), (20_001, 22_000)]
+    assert [int(x["blockNumber"], 16) for x in out] == [1, 10_001, 20_001]
+
+
 def test_reference_hop_prices_invert_for_the_other_direction():
     sp = int((2.0 ** 0.5) * v4.Q96)
     h = {"token0": "0x01", "token1": "0x02", "dec0": 18, "dec1": 18, "token_in": "0x01"}

@@ -234,3 +234,65 @@ def test_shared_hypersync_pacer(monkeypatch):
     evm_hs.pace(live=True)
     evm_hs.pace(live=True)
     assert len(sleeps) == 1 and math.isclose(sleeps[0], 1.0, rel_tol=1e-6)
+
+
+def test_evm_get_logs_splits_on_32005_max_block_range_and_chunks_proactively(monkeypatch):
+    from fly_trader.evm import index as evm_index, scan as evm_scan
+
+    assert evm_scan.MAX_RANGE == 10_000
+    monkeypatch.setattr(evm_scan, "PAUSE_S", 0.0)
+
+    # Exact RPC error message from issue #1: chunks directly to 10,000-block spans in ascending order
+    seen_32005: list[tuple[int, int]] = []
+
+    class Rpc32005:
+        def get_logs_multi(self, addrs, lo, hi, topics):
+            seen_32005.append((lo, hi))
+            if hi - lo + 1 > 10_000:
+                raise RuntimeError(
+                    "evm rpc eth_getLogs error -32005: query exceeds max block range 10000: "
+                    "ask for 10000 blocks at a time, or name a contract and an indexed topic to ask for up to 100000"
+                )
+            return [{"blockNumber": hex(lo)}, {"blockNumber": hex(hi)}]
+
+    out = evm_index._get_logs(Rpc32005(), ["0x1"], 1, 25_000, None)
+    assert seen_32005 == [(1, 25_000), (1, 10_000), (10_001, 20_000), (20_001, 25_000)]
+    assert [int(x["blockNumber"], 16) for x in out] == [1, 10_000, 10_001, 20_000, 20_001, 25_000]
+
+    # Off-by-one fallback: when cap == span, halves cleanly instead of looping
+    seen_halve: list[tuple[int, int]] = []
+
+    class RpcOffByOne:
+        def get_logs_multi(self, addrs, lo, hi, topics):
+            seen_halve.append((lo, hi))
+            if hi - lo + 1 >= 10_000:
+                raise RuntimeError("error -32005: query exceeds max block range 10000")
+            return [{"blockNumber": hex(lo)}]
+
+    out2 = evm_index._get_logs(RpcOffByOne(), ["0x1"], 0, 9_999, None)
+    assert seen_halve == [(0, 9_999), (0, 4_999), (5_000, 9_999)]
+    assert [int(x["blockNumber"], 16) for x in out2] == [0, 5_000]
+
+    # Proactive max_span avoids even the initial -32005 round-trip
+    seen_proactive: list[tuple[int, int]] = []
+
+    class RpcStrict:
+        def get_logs_multi(self, addrs, lo, hi, topics):
+            seen_proactive.append((lo, hi))
+            assert hi - lo + 1 <= 10_000
+            return [{"blockNumber": hex(lo)}]
+
+    out3 = evm_index._get_logs(RpcStrict(), ["0x1"], 1, 25_000, None, max_span=evm_scan.MAX_RANGE)
+    assert seen_proactive == [(1, 10_000), (10_001, 20_000), (20_001, 25_000)]
+    assert len(out3) == 3
+
+    # Non-range errors still propagate immediately (no infinite split)
+    class RpcFatal:
+        def get_logs_multi(self, addrs, lo, hi, topics):
+            raise RuntimeError("HTTP 401 Unauthorized")
+
+    try:
+        evm_index._get_logs(RpcFatal(), ["0x1"], 1, 100, None)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as e:
+        assert "401" in str(e)

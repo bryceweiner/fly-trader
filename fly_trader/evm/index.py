@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -70,17 +71,58 @@ def block_at(rpc, ts: float) -> int:
     return lo
 
 
-def _get_logs(rpc, addresses, lo: int, hi: int, topics):
-    try:
-        out = rpc.get_logs_multi(addresses, lo, hi, topics)
-    except Exception as e:
-        msg = str(e).lower()
-        if ("exceeds limit" in msg or "too many" in msg or "timed out" in msg or "timeout" in msg) and hi > lo:
-            mid = (lo + hi) // 2
-            return _get_logs(rpc, addresses, lo, mid, topics) + _get_logs(rpc, addresses, mid + 1, hi, topics)
-        raise
-    if not getattr(rpc, "served_last", False):
-        scan.pause(getattr(rpc, "spec", None))
+_RANGE_LIMIT_RE = re.compile(r"max(?:imum)?\s+block\s+range[^\d]{0,16}(\d+)", re.IGNORECASE)
+_SPLIT_LOG_ERRORS = (
+    "exceeds limit",
+    "exceeds max",
+    "max block range",
+    "block range",
+    "range too large",
+    "-32005",
+    "too many",
+    "timed out",
+    "timeout",
+)
+
+
+def split_log_range(lo: int, hi: int, exc: Exception) -> list[tuple[int, int]] | None:
+    """Return smaller inclusive ``(c_lo, c_hi)`` chunks when ``exc`` indicates an oversized ``eth_getLogs`` call."""
+    if hi <= lo:
+        return None
+    msg = str(exc).lower()
+    if not any(tok in msg for tok in _SPLIT_LOG_ERRORS):
+        return None
+    span = hi - lo + 1
+    m = _RANGE_LIMIT_RE.search(msg)
+    if m:
+        cap = int(m.group(1))
+        if 0 < cap < span:
+            return [(c, min(hi, c + cap - 1)) for c in range(lo, hi + 1, cap)]
+    mid = (lo + hi) // 2
+    return [(lo, mid), (mid + 1, hi)]
+
+
+def _get_logs(rpc, addresses, lo: int, hi: int, topics, *, max_span: int | None = None):
+    if hi < lo:
+        return []
+    if max_span and max_span > 0 and (hi - lo + 1) > max_span:
+        pending = [(c, min(hi, c + max_span - 1)) for c in range(lo, hi + 1, max_span)][::-1]
+    else:
+        pending = [(lo, hi)]
+    out: list[dict] = []
+    while pending:
+        c_lo, c_hi = pending.pop()
+        try:
+            chunk = rpc.get_logs_multi(addresses, c_lo, c_hi, topics)
+        except Exception as e:
+            parts = split_log_range(c_lo, c_hi, e)
+            if parts is not None:
+                pending.extend(reversed(parts))
+                continue
+            raise
+        out.extend(chunk)
+        if not getattr(rpc, "served_last", False):
+            scan.pause(getattr(rpc, "spec", None))
     return out
 
 
@@ -146,8 +188,9 @@ def apply_v4(conn, rpc, spec: EvmChainSpec, logs: list[dict], fees: list[dict], 
     if swaps:
         lo_b, hi_b = min(s_["block"] for s_ in swaps), max(s_["block"] for s_ in swaps)
         per = TOKENS_PER_REQUEST_BULK if hasattr(rpc, "hs") else TOKENS_PER_REQUEST
+        max_span = None if hasattr(rpc, "hs") else scan.MAX_RANGE
         for i in range(0, len(toks), per):
-            transfers += _get_logs(rpc, toks[i:i + per], lo_b, hi_b, [TRANSFER])
+            transfers += _get_logs(rpc, toks[i:i + per], lo_b, hi_b, [TRANSFER], max_span=max_span)
     senders = traders_from_transfers(transfers, swaps, {k: v["token"] for k, v in pools.items()}, spec)
     n = {"swaps": 0, "liquidity": 0}
     last_state: dict[str, dict] = {}
@@ -211,10 +254,11 @@ def _backfill_curve(conn, rpc, spec: EvmChainSpec, grad_pids: list[str], upto_bl
         return {"swaps": 0, "liquidity": 0, "hook_fees": 0}
     fee_emitter, fee_topic = spec.adapter.fee_emitter_and_topic()
     tot = {"swaps": 0, "liquidity": 0, "hook_fees": 0}
+    max_span = None if hasattr(rpc, "hs") else scan.MAX_RANGE
     for r in rows:
         pid, ib = r["pool_id"], int(r["init_block"])
-        v4_logs = _get_logs(rpc, [spec.pool_manager()], ib, upto_block, [V4_TOPICS0, [pid]])
-        fee_logs = _get_logs(rpc, [fee_emitter], ib, upto_block, [[fee_topic], [pid]]) if (fee_emitter and fee_topic and v4_logs) else []
+        v4_logs = _get_logs(rpc, [spec.pool_manager()], ib, upto_block, [V4_TOPICS0, [pid]], max_span=max_span)
+        fee_logs = _get_logs(rpc, [fee_emitter], ib, upto_block, [[fee_topic], [pid]], max_span=max_span) if (fee_emitter and fee_topic and v4_logs) else []
         fees = [e for e in (spec.adapter.decode_fee(x) for x in _order(fee_logs)) if e is not None]
         res = apply_v4(conn, rpc, spec, v4_logs, fees, pool_ids=[pid])
         tot["swaps"] += res.get("swaps", 0); tot["liquidity"] += res.get("liquidity", 0); tot["hook_fees"] += len(fees)
