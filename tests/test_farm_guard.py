@@ -240,3 +240,65 @@ def test_usd_conversion_and_stale_rejection(db_conn):
             cur.execute("DELETE FROM rh_base_prices WHERE asset IN (%s, %s)", (st_addr, tk_addr))
             cur.execute("DELETE FROM rh_assets WHERE asset IN (%s, %s)", (st_addr, tk_addr))
         db_conn.commit()
+
+
+def test_stack_cache_key_includes_farm_guard_and_rq0_is_intraday_causal(tmp_path, monkeypatch):
+    from fly_trader.train import strategies
+
+    # 1. strategies._cache_path MUST separate SOL_FARM_GUARD=False vs True
+    ds = decisions.DecisionSet(
+        X=np.zeros((2, len(decisions.X_COLS)), dtype=np.float32),
+        y=np.zeros(2, dtype=np.int8),
+        fwd=np.zeros(2, dtype=np.float32),
+        fwd_pess=np.zeros(2, dtype=np.float32),
+        day=np.array([date(2026, 9, 10), date(2026, 9, 11)], dtype=object),
+        ts=np.array([T0, T0 + 86400.0], dtype=np.float64),
+        mint=np.array([SYNTH_MINT, SYNTH_MINT], dtype=object),
+        cols=list(decisions.X_COLS),
+        horizon_s=7200.0,
+    )
+    monkeypatch.setattr(config, "SOL_FARM_GUARD", False)
+    p_off = strategies._cache_path(ds, list(decisions.X_COLS), "memecoin|ev|hold180")
+    monkeypatch.setattr(config, "SOL_FARM_GUARD", True)
+    p_on = strategies._cache_path(ds, list(decisions.X_COLS), "memecoin|ev|hold180")
+    assert p_off != p_on
+
+    # 2. mature_farm_flags_for_rows MUST NOT peek ahead to a later positive resq_sol bar on the same day
+    from datetime import timedelta
+    mday = tmp_path / "mature"
+    mday.mkdir()
+    base = datetime(2026, 9, 12, 1, 0, tzinfo=timezone.utc)
+    rows = [
+        {"mint": SYNTH_MINT, "ts": base, "n_buys": 1, "n_sells": 0, "buy_sol": 0.1, "sell_sol": 0.0, "wash_sol": 0.0, "resq_sol": 0.0, "close": 1.0},
+        {"mint": SYNTH_MINT, "ts": base + timedelta(hours=10), "n_buys": 1, "n_sells": 0, "buy_sol": 100.0, "sell_sol": 0.0, "wash_sol": 0.0, "resq_sol": 600.0, "close": 1.1},
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), mday / "2026-09-12.parquet")
+    df_q = pd.DataFrame(rows)
+    df_q["resq"] = [550.0, 600.0]  # query bar 0 has age_h < 168 and resq=550, but rq_first wasn't positive until bar 1
+    df_q["age_h"] = [10.0, 20.0]
+    flags = flow.mature_farm_flags_for_rows(df_q, np.array(["sol", "sol"], dtype=object), mday)
+    assert flags.tolist() == [False, True]
+
+
+def test_live_only_farm_veto_does_not_alter_training(monkeypatch):
+    from fly_trader.agent import minute_engine as me
+
+    monkeypatch.setattr(config, "SOL_FARM_GUARD", False)
+    monkeypatch.setattr(config, "SOL_FARM_VETO_LIVE", True)
+    # Must NOT touch data_version or selector.in_universe (leaves trained models/caches intact)
+    assert "farm_guard" not in selector.data_version("sol")
+    X = np.zeros((2, len(decisions.X_COLS)), dtype=np.float32)
+    X[:, decisions.X_COLS.index("meta_known")] = 1.0
+    X[:, decisions.X_COLS.index("curve_known")] = 1.0
+    ff = np.array([False, True], dtype=bool)
+    assert selector.in_universe(X, decisions.X_COLS, chain="sol", farm_flag=ff).tolist() == [True, True]
+    assert markets.SOL.has("farm_guard") is False
+    assert markets.SOL.has("farm_veto_live") is True
+    assert markets.RH.has("farm_veto_live") is False
+    assert markets.ELY.has("farm_veto_live") is False
+
+    eng = me.MinuteEngine()
+    assert not eng.eligible({"broken": False, "resq": 500.0, "logvol_15m": 10.0, "farm_flag": True})
+    assert eng.eligible({"broken": False, "resq": 500.0, "logvol_15m": 10.0, "farm_flag": False})
+    monkeypatch.setattr(config, "SOL_FARM_VETO_LIVE", False)
+    assert eng.eligible({"broken": False, "resq": 500.0, "logvol_15m": 10.0, "farm_flag": True})

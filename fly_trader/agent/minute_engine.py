@@ -216,6 +216,8 @@ class MinuteEngine:
             r0 = conn.execute("SELECT resq_sol FROM pump_minutes WHERE mint = %s AND resq_sol > 0 ORDER BY ts ASC LIMIT 1", (mint,)).fetchone()
             if r0 and r0["resq_sol"] is not None:
                 s.first_resq = float(r0["resq_sol"])
+            elif row and row.get("rq0") is not None and math.isfinite(float(row["rq0"])) and float(row["rq0"]) > 0:
+                s.first_resq = float(row["rq0"])
         return s
 
     def _last_resq(self, conn, mint: str) -> float | None:
@@ -395,7 +397,7 @@ class MinuteEngine:
             if max_fee > 0 and fee is not None and float(fee) > max_fee + 1e-6:
                 return False
             return not info["broken"] and info["resq"] is not None and info["resq"] >= self.spec.min_resq() and info["logvol_15m"] >= math.log1p(self.spec.min_vol_15m())
-        if self.spec.has("farm_guard") and info.get("farm_flag"):
+        if (self.spec.has("farm_guard") or self.spec.has("farm_veto_live")) and info.get("farm_flag"):
             return False
         if self.quiet is not None and self.quiet.blocks(info):
             return False
@@ -431,6 +433,9 @@ class MinuteEngine:
                 in_uni = in_universe(x[None], X_COLS, chain=self.spec.chain, farm_flag=ff_arr)[0]
             if in_uni and self.eligible(info) and mint not in self.refused:   # the models' universe (train/selector.in_universe)
                 xs.append(x); infos.append(info); mints.append(mint)
+            elif in_uni and mint not in self.refused and info.get("farm_flag") and (self.spec.has("farm_guard") or self.spec.has("farm_veto_live")):
+                log.info("%s farm veto skipped %s (%s, resq=%s, age_h=%s)", self.spec.chain, mint[:10],
+                         info.get("farm_reason"), info.get("resq"), info.get("age_h"))
         return (np.stack(xs) if xs else np.zeros((0, len(X_COLS)), np.float32)), infos, mints, bars
 
     def warm_up(self, m1_epoch: float, minutes: int = WARMUP_MIN) -> int:

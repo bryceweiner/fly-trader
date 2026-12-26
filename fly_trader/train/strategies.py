@@ -273,6 +273,8 @@ def _cache_path(ds: DecisionSet, cols: list[str], tag: str) -> "Path":
         extra += (("train_window", tw), ("wf_warmup", _wf_warmup(ds)))
     # Non-Solana single-chain caches must NOT depend on Solana's AGG_VERSION so rebuilding Solana never wipes RH/ELY caches.
     agg_key = AGG_VERSION if (single in (None, "sol")) else None
+    if single in (None, "sol") and dv.get("farm_guard"):
+        extra += (("farm_guard", dv.get("farm_guard")),)
     k = repr((str(ds.days[0]), str(ds.days[-1]), int(len(ds.y)), float(ds.horizon_s), list(cols), tag,
               agg_key, dv.get("features"), dv.get("costs"), OBJECTIVE) + extra)
     return CACHE_DIR / f"{hashlib.sha256(k.encode()).hexdigest()[:20]}.npy"

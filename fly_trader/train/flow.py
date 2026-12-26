@@ -352,21 +352,28 @@ def mature_farm_flags_for_rows(df, chain_arr: np.ndarray, mature_dir) -> np.ndar
             continue
         m["ts_s"] = ((pd.to_datetime(m["ts"], utc=True) - ep) / pd.Timedelta(seconds=1)).astype(np.float64)
         m = m.sort_values(["mint", "ts_s"], kind="mergesort")
-        pos_rq = m[m["resq_sol"] > 0].groupby("mint")["resq_sol"].first()
-        for mt, rv in pos_rq.items():
-            if mt not in rq_first:
-                rq_first[mt] = float(rv)
         d_str = p.stem
         if d_str not in need_days:
-            # Keep last 2h tail for cross-midnight rolling windows of next day
+            pos_rq = m[m["resq_sol"] > 0].groupby("mint")["resq_sol"].first()
+            for mt, rv in pos_rq.items():
+                if mt not in rq_first:
+                    rq_first[mt] = float(rv)
+            # Keep last 3h tail (WINDOW_S) from prior buffer + current day for cross-midnight parity with FlowWindow
             tmax = float(m["ts_s"].max())
-            prev_tail = m[m["ts_s"] > tmax - 7200.0].copy()
+            combined = pd.concat([prev_tail, m], ignore_index=True) if not prev_tail.empty else m
+            prev_tail = combined[combined["ts_s"] > tmax - WINDOW_S].copy()
             continue
-        buf = pd.concat([prev_tail, m], ignore_index=True) if not prev_tail.empty else m.copy()
+        m_cur = m.copy()
+        m_cur["_is_cur"] = True
+        if not prev_tail.empty:
+            pt = prev_tail.copy()
+            pt["_is_cur"] = False
+            buf = pd.concat([pt, m_cur], ignore_index=True)
+        else:
+            buf = m_cur
         buf = buf.sort_values(["mint", "ts_s"], kind="mergesort").reset_index(drop=True)
         tmax = float(m["ts_s"].max())
-        prev_tail = m[m["ts_s"] > tmax - 7200.0].copy()
-        m_min_ts = float(m["ts_s"].min())
+        prev_tail = buf[buf["ts_s"] > tmax - WINDOW_S].drop(columns=["_is_cur"]).copy()
         mints = buf["mint"].to_numpy()
         t = buf["ts_s"].to_numpy(np.float64)
         nb = np.nan_to_num(buf["n_buys"].to_numpy(np.float64), nan=0.0)
@@ -375,12 +382,25 @@ def mature_farm_flags_for_rows(df, chain_arr: np.ndarray, mature_dir) -> np.ndar
         ss = np.nan_to_num(buf["sell_sol"].to_numpy(np.float64), nan=0.0)
         ws = np.nan_to_num(buf["wash_sol"].to_numpy(np.float64), nan=0.0)
         cl = np.nan_to_num(buf["close"].to_numpy(np.float64), nan=0.0)
+        rq_arr = np.nan_to_num(buf["resq_sol"].to_numpy(np.float64), nan=0.0)
         k_all = len(buf)
         bcs1h = np.full(k_all, 0.5); ab15 = np.zeros(k_all); w15 = np.zeros(k_all)
         ps1h = np.full(k_all, 0.5); nt1h = np.zeros(k_all); nbars1h = np.zeros(k_all)
+        rq0_arr = np.full(k_all, np.nan)
         starts = np.r_[0, np.flatnonzero(mints[1:] != mints[:-1]) + 1, k_all]
         for s, e in zip(starts[:-1], starts[1:]):
             tt = t[s:e]; kk = e - s
+            mt_val = str(mints[s])
+            # Strictly causal per-minute first positive resq_sol (never peeks ahead to later bars on the same day)
+            if mt_val in rq_first:
+                rq0_arr[s:e] = rq_first[mt_val]
+            else:
+                pos_idx = np.flatnonzero(rq_arr[s:e] > 0.0)
+                if len(pos_idx):
+                    fi = int(pos_idx[0])
+                    rv = float(rq_arr[s + fi])
+                    rq0_arr[s + fi:e] = rv
+                    rq_first[mt_val] = rv
             c_nb = np.r_[0.0, np.cumsum(nb[s:e])]; c_ns = np.r_[0.0, np.cumsum(ns[s:e])]
             c_bs = np.r_[0.0, np.cumsum(bs[s:e])]; c_ss = np.r_[0.0, np.cumsum(ss[s:e])]
             c_ws = np.r_[0.0, np.cumsum(ws[s:e])]
@@ -400,11 +420,11 @@ def mature_farm_flags_for_rows(df, chain_arr: np.ndarray, mature_dir) -> np.ndar
             w15[s:e] = np.where(tot15 > 0, ws15 / np.maximum(tot15, 1.0), 0.0)
             ps1h[s:e] = np.where(cnt1h > 0, (c_up[hi] - c_up[i1h]) / np.maximum(cnt1h, 1.0), 0.5)
             nt1h[s:e] = tot_n1h; nbars1h[s:e] = cnt1h
-        cur_m = buf["ts_s"] >= m_min_ts
+        cur_m = buf["_is_cur"].to_numpy(dtype=bool)
         cur = buf.loc[cur_m, ["mint", "ts_s"]].copy()
         cur["bcs1h"] = bcs1h[cur_m]; cur["ab15"] = ab15[cur_m]; cur["w15"] = w15[cur_m]
         cur["ps1h"] = ps1h[cur_m]; cur["nt1h"] = nt1h[cur_m]; cur["nbars1h"] = nbars1h[cur_m]
-        cur["rq0"] = cur["mint"].map(rq_first).fillna(np.nan)
+        cur["rq0"] = rq0_arr[cur_m]
         out_frames.append(cur)
     if not out_frames:
         return flags

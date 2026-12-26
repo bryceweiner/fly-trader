@@ -18,6 +18,7 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .. import config
@@ -247,51 +248,140 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
             per_root = [([f for f in files if f.split("/")[-2] >= lo], c, cur) for files, c, cur in per_root]
     if not any(files for files, _, _ in per_root):
         raise RuntimeError(f"no mature feature parts for chain={chain!r}; run build-mature")
-    frames = []
+    chunks: dict[str, list] = {}
+    all_cols: list[str] = []
     for files, c_name, current in per_root:
         if check_version:
             stale = [f for f in files if not current(f)]
             if stale:
                 raise RuntimeError(f"{len(stale)} feature part(s) were built with another feature or aggregation version (e.g. {stale[0]}); run build-mature")
         for f in files:
-            fr = pq.read_table(f, columns=[c for c in need if c not in optional or c in pq.read_schema(f).names]).to_pandas()
-            fr["_chain"] = c_name; frames.append(fr)
-    df = pd.concat(frames, ignore_index=True); del frames         # the per-day frames go before the sort's copy (~52 GB peak, not ~78)
-    df = df.sort_values(["mint", "ts"]).reset_index(drop=True)
-    c_arr_all = df["_chain"].to_numpy()
-    kk = np.where(c_arr_all == "rh", config.RH_ETH_PER_SOL, np.where(c_arr_all == "ely", config.ELY_HYPE_PER_SOL, 1.0))
+            names = set(pq.read_schema(f).names)
+            present = [c for c in need if c not in optional or c in names]
+            tbl = pq.read_table(f, columns=present)
+            nf = tbl.num_rows
+            for c in present:
+                if c not in chunks:
+                    chunks[c] = []
+                    all_cols.append(c)
+                if c == "ts":
+                    col_arr = tbl.column(c).cast(pa.timestamp("ns", tz="UTC")).to_numpy(zero_copy_only=False)
+                else:
+                    col_arr = tbl.column(c).to_numpy(zero_copy_only=False)
+                    if c != "mint" and col_arr.dtype == np.float64 and c not in ("open", "close", "resq", "exit_cost_0p1"):
+                        col_arr = col_arr.astype(np.float32, copy=False)
+                chunks[c].append(col_arr)
+            if "_chain" not in chunks:
+                chunks["_chain"] = []
+                all_cols.append("_chain")
+            chunks["_chain"].append(np.full(nf, c_name, dtype=object))
+            for c in optional:
+                if c not in names:
+                    if c not in chunks:
+                        chunks[c] = []
+                        all_cols.append(c)
+                    chunks[c].append(np.zeros(nf, dtype=np.float32))
+            del tbl
+    # Concatenate column-by-column (one temp array at a time, never a full DataFrame copy)
+    cols_data: dict[str, np.ndarray] = {}
+    for c in all_cols:
+        parts = chunks.pop(c)
+        if c == "ts":
+            cols_data[c] = pd.DatetimeIndex(np.concatenate(parts), tz="UTC") if len(parts) > 1 else pd.DatetimeIndex(parts[0], tz="UTC")
+        else:
+            # Handle rare mixed arrow string/object or bool/float chunks cleanly
+            first_dt = parts[0].dtype
+            if c == "mint" or c == "_chain":
+                cols_data[c] = np.concatenate([np.asarray(p, dtype=object) for p in parts])
+            elif all(p.dtype == first_dt for p in parts):
+                cols_data[c] = np.concatenate(parts)
+            else:
+                cols_data[c] = np.concatenate([np.asarray(p, dtype=np.float32) for p in parts])
+        del parts
+    del chunks
+    n_all = len(cols_data["mint"])
+    # Backfill any optional column absent from every file
     for c in optional:
-        if c not in df:
-            df[c] = 0.0
+        if c not in cols_data:
+            cols_data[c] = np.zeros(n_all, dtype=np.float32)
+    # Sort column-by-column via int32 mint codes + epoch ts (eliminates the ~28 GB sort_values DataFrame duplicate)
+    ts_s_raw = _epoch_s(pd.Series(cols_data["ts"]))
+    mint_codes, _ = pd.factorize(cols_data["mint"], sort=True)
+    if (mint_codes < 0).any():
+        mint_codes = np.where(mint_codes < 0, n_all, mint_codes)
+    if n_all > 1:
+        order = np.lexsort((np.arange(n_all, dtype=np.int32), ts_s_raw, mint_codes))
+        del ts_s_raw, mint_codes
+        for c in list(cols_data.keys()):
+            arr = cols_data.pop(c)
+            cols_data[c] = arr[order]
+            del arr
+        del order
+    else:
+        del ts_s_raw, mint_codes
+    c_arr_all = cols_data["_chain"]
+    kk = np.where(c_arr_all == "rh", config.RH_ETH_PER_SOL, np.where(c_arr_all == "ely", config.ELY_HYPE_PER_SOL, 1.0))
+    mints = cols_data["mint"]
+    starts = np.r_[0, np.flatnonzero(mints[1:] != mints[:-1]) + 1, n_all] if n_all else np.array([0], dtype=np.int64)
     # a mint whose series breaks scale (secondary pool in another quote, impossible reserve) is ineligible FROM THAT MINUTE ON —
     # never before it, so no decision row is judged with the token's future (rows before a dump keep their labels)
-    jump = (df["close"] / df.groupby("mint")["close"].shift(1)).fillna(1.0)
-    df["_off"] = ((jump > 50) | (jump < 1 / 50) | (df["resq"] > 1e5 * kk)).astype(np.int8)
-    broken = df.groupby("mint")["_off"].cummax().to_numpy().astype(bool)
+    cl = np.asarray(cols_data["close"], dtype=np.float64)
+    op = np.asarray(cols_data["open"], dtype=np.float64)
+    resq_all = np.asarray(cols_data["resq"], dtype=np.float64)
+    prev_cl = np.empty_like(cl)
+    if n_all:
+        prev_cl[1:] = cl[:-1]
+        prev_cl[starts[:-1]] = np.nan
+    with np.errstate(divide="ignore", invalid="ignore"):
+        jump = cl / prev_cl
+    off = (jump > 50) | (jump < 1 / 50) | (resq_all > 1e5 * kk)
+    del prev_cl, jump
+    broken = np.zeros(n_all, dtype=bool)
+    for s, e in zip(starts[:-1], starts[1:]):
+        broken[s:e] = np.maximum.accumulate(off[s:e])
+    del off
+    # Look up meta ONLY on unique mints (~200k rows) and np.repeat across sorted runs (eliminates ~28 GB merge copy)
     meta = load_features()
-    if (df["_chain"] == "rh").any():
+    if (c_arr_all == "rh").any():
         from ..rh.meta import load_features as rh_features
         rmeta = rh_features()
         with_q = rmeta.merge(_rh_quote_classes(), on="mint", how="left") if len(rmeta) else rmeta
         meta = pd.concat([meta, with_q], ignore_index=True)
-    if (df["_chain"] == "ely").any():
+    if (c_arr_all == "ely").any():
         from .. import ely
         emeta = ely.load_meta_features()
         with_q = emeta.merge(_ely_quote_classes(), on="mint", how="left") if len(emeta) else emeta
         meta = pd.concat([meta, with_q], ignore_index=True)
-    df = df.merge(meta, on="mint", how="left")
-    df["meta_known"] = df["ttg_min"].notna().astype(np.float32) if "ttg_min" in df else np.float32(0.0)
+    if len(meta):
+        meta = meta.drop_duplicates("mint", keep="last")
+    counts = np.diff(starts)
+    uniq_mints = mints[starts[:-1]] if n_all else np.array([], dtype=object)
+    meta_aligned = pd.DataFrame({"mint": uniq_mints}).merge(meta, on="mint", how="left")
+    for mc in meta_aligned.columns:
+        if mc == "mint":
+            continue
+        cols_data[mc] = np.repeat(meta_aligned[mc].to_numpy(), counts)
+    cols_data["meta_known"] = pd.notna(cols_data["ttg_min"]).astype(np.float32) if "ttg_min" in cols_data else np.zeros(n_all, dtype=np.float32)
+    del meta, meta_aligned, uniq_mints, counts
     H = horizon_min * 60.0
-    ts = _epoch_s(df["ts"]); cl = df["close"].to_numpy(); op = df["open"].to_numpy()
-    mints = df["mint"].to_numpy(); starts = np.r_[0, np.flatnonzero(mints[1:] != mints[:-1]) + 1, len(mints)]
-    fwd = np.full(len(df), np.nan); fwdp = np.full(len(df), np.nan)
+    ts_idx = cols_data["ts"]
+    ts_series = pd.Series(ts_idx)
+    ts = _epoch_s(ts_series)
+    fwd = np.full(n_all, np.nan); fwdp = np.full(n_all, np.nan)
     hold_list = sorted({int(h) for h in (holds or [])} | {int(h) for h in (tb_holds or [])})
     tb_list = sorted({int(h) for h in (tb_holds or [])})
-    fh = {h: np.full(len(df), np.nan) for h in hold_list}
-    tb_end = {h: np.zeros(len(df), dtype=np.int64) for h in tb_list}
-    entry_all = np.empty(len(df), dtype=np.float64) if tb_list else None
-    spike_all = np.zeros(len(df), dtype=bool) if tb_list else None
-    ec = _label_exit_cost(df) if fee is None else None                 # one-side cost fraction per minute, at the size the book trades
+    fh = {h: np.full(n_all, np.nan) for h in hold_list}
+    tb_end = {h: np.zeros(n_all, dtype=np.int64) for h in tb_list}
+    entry_all = np.empty(n_all, dtype=np.float64) if tb_list else None
+    spike_all = np.zeros(n_all, dtype=bool) if tb_list else None
+    if fee is None:
+        ec_df = {"exit_cost_0p1": pd.Series(cols_data["exit_cost_0p1"]), "resq": pd.Series(resq_all), "_chain": pd.Series(c_arr_all)}
+        if "quote_class" in cols_data:
+            ec_df["quote_class"] = pd.Series(cols_data["quote_class"])
+        ec = _label_exit_cost(ec_df)
+        del ec_df
+    else:
+        ec = None                 # one-side cost fraction per minute, at the size the book trades
     for s, e in zip(starts[:-1], starts[1:]):
         t = ts[s:e]; j = np.searchsorted(t, t + H, side="right") - 1 + s
         exit_px = cl[j]
@@ -328,7 +418,7 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         up_mult, dn_mult = 1.0 + TB_UP, 1.0 + TB_DN
         for hm in tb_list:
             tb = fh[hm].copy(); jend = tb_end[hm]
-            active = np.flatnonzero((jend > np.arange(len(df))) & np.isfinite(tb) & (eff_e > 0))
+            active = np.flatnonzero((jend > np.arange(n_all)) & np.isfinite(tb) & (eff_e > 0))
             max_k = int((jend[active] - active).max()) if len(active) else 0
             for k in range(1, max_k + 1):
                 if not len(active):
@@ -347,28 +437,48 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
                     tb[active[hit]] = ratio[hit] - 1.0
                     active = active[~hit]
             tbh[hm] = tb
-    hod = df["ts"].dt.hour + df["ts"].dt.minute / 60.0
-    df["hod_s"], df["hod_c"] = np.sin(2 * np.pi * hod / 24), np.cos(2 * np.pi * hod / 24)
-    df["age_known"] = df["age_h"].notna().astype(np.float32)
-    df["mayhem"] = df["mayhem"].astype(float) if "mayhem" in df else 0.0
-    last_ts = df["ts"].max()
-    df["chain_rh"] = (df["_chain"] == "rh").astype(np.float32)
-    qc = df["quote_class"] if "quote_class" in df else pd.Series(None, index=df.index)
+        del val, eff_e, entry_all, spike_all, tb_end
+    hod = ts_idx.hour.to_numpy(dtype=np.float64) + ts_idx.minute.to_numpy(dtype=np.float64) / 60.0
+    cols_data["hod_s"] = np.sin(2 * np.pi * hod / 24)
+    cols_data["hod_c"] = np.cos(2 * np.pi * hod / 24)
+    del hod
+    cols_data["age_known"] = pd.notna(cols_data["age_h"]).astype(np.float32)
+    cols_data["mayhem"] = pd.to_numeric(pd.Series(cols_data["mayhem"]), errors="coerce").to_numpy(dtype=np.float64) if "mayhem" in cols_data else np.zeros(n_all, dtype=np.float64)
+    last_ts = ts_idx.max()
+    cols_data["chain_rh"] = (c_arr_all == "rh").astype(np.float32)
+    qc = cols_data.get("quote_class")
     for c, cls in (("qc_stable", "stable"), ("qc_btc", "btc"), ("qc_stock", "stock")):
-        df[c] = (qc == cls).astype(np.float32)
+        cols_data[c] = (qc == cls).astype(np.float32) if qc is not None else np.zeros(n_all, dtype=np.float32)
     vol_line = np.where(kk == 1.0, math.log1p(MIN_VOL_15M_SOL), np.log1p(MIN_VOL_15M_SOL * kk))      # Solana: exactly today's threshold
-    elig = (np.isfinite(df["resq"]) & (df["resq"] >= MIN_RESQ_SOL * kk) & (df["logvol_15m"] >= vol_line)
-            & np.isfinite(fwd) & (df["ts"] < last_ts - pd.Timedelta(minutes=horizon_min + 5))).to_numpy() & ~broken
+    elig = (np.isfinite(resq_all) & (resq_all >= MIN_RESQ_SOL * kk) & (np.asarray(cols_data["logvol_15m"], dtype=np.float64) >= vol_line)
+            & np.isfinite(fwd) & np.asarray(ts_idx < last_ts - pd.Timedelta(minutes=horizon_min + 5), dtype=bool)) & ~broken
+    del broken, vol_line, kk
     for hm in hold_list:                             # no label where that hold runs past the data
-        past = (df["ts"] >= last_ts - pd.Timedelta(minutes=hm + 5)).to_numpy()
+        past = np.asarray(ts_idx >= last_ts - pd.Timedelta(minutes=hm + 5), dtype=bool)
         fh[hm][past] = np.nan
         if hm in tbh:
             tbh[hm][past] = np.nan
-    chain_arr = df["_chain"].to_numpy()[elig]
-    df = df[elig].reset_index(drop=True); fwd = fwd[elig]; fwdp = fwdp[elig]; ts = ts[elig]
+    chain_arr = c_arr_all[elig]; fwd = fwd[elig]; fwdp = fwdp[elig]; ts = ts[elig]
+    ts_elig = ts_idx[elig]
+    mints_elig = mints[elig]
+    resq_elig = resq_all[elig]
+    age_elig = np.asarray(cols_data["age_h"], dtype=np.float64)[elig] if "age_h" in cols_data else np.full(int(elig.sum()), np.nan)
+    ec01_elig = np.asarray(cols_data["exit_cost_0p1"], dtype=np.float64)[elig] if (chain_arr == "ely").any() else None
+    # Build X column-by-column directly into float32 (eliminates the ~36–108 GB float64 DataFrame copy on 50M rows)
     fmax = 1e18        # safely finite even when RobustScaler divides by scale = 1e-12 in float32
-    X64 = df[X_COLS].astype(np.float64).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy()
-    X = np.clip(X64, -fmax, fmax).astype(np.float32)
+    n_elig = int(elig.sum())
+    X = np.empty((n_elig, len(X_COLS)), dtype=np.float32)
+    for j, col_name in enumerate(X_COLS):
+        raw_c = cols_data.get(col_name)
+        if raw_c is None:
+            X[:, j] = 0.0
+            continue
+        raw_sel = raw_c[elig]
+        v = (pd.to_numeric(pd.Series(raw_sel), errors="coerce").to_numpy(dtype=np.float64)
+             if raw_sel.dtype == object else np.asarray(raw_sel, dtype=np.float64))
+        v = np.where(np.isfinite(v), v, 0.0)
+        X[:, j] = np.clip(v, -fmax, fmax).astype(np.float32)
+    del cols_data, cl, op, resq_all, ec, ts_idx, ts_series, mints, c_arr_all
     if (chain_arr == "rh").any():
         X = normalize_chain_units(X, X_COLS)
     fee_rate_arr = None
@@ -376,17 +486,18 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         ely_m = chain_arr == "ely"
         X[ely_m] = normalize_chain_units(X[ely_m], X_COLS, chain="ely")
         # Recover exact causal one-way pool/hook fee from exit_cost_0p1 minus 0.1*k impact & gas (for ELY_MAX_FEE_RATE gate)
-        rq_e = df["resq"].to_numpy(dtype=float)
         ref_e = 0.1 * config.ELY_HYPE_PER_SOL
-        ec01_e = np.clip(df["exit_cost_0p1"].to_numpy(dtype=float), 0.0, 1.0)
-        imp01_e = np.where(np.isfinite(rq_e) & (rq_e > 0), ref_e / (ref_e + rq_e), 1.0)
+        ec01_e = np.clip(ec01_elig, 0.0, 1.0)
+        imp01_e = np.where(np.isfinite(resq_elig) & (resq_elig > 0), ref_e / (ref_e + resq_elig), 1.0)
         fee_rate_arr = np.clip(ec01_e - imp01_e - config.ELY_TX_FEE_HYPE / ref_e, 0.0, 1.0).astype(np.float32)
     farm_flag_arr = None
     if config.SOL_FARM_GUARD and (chain_arr == "sol").any():
         from .flow import mature_farm_flags_for_rows
-        farm_flag_arr = mature_farm_flags_for_rows(df, chain_arr, config.CORPUS_DIR / "mature")
+        df_farm = pd.DataFrame({"mint": mints_elig, "ts": pd.Series(ts_elig), "resq": resq_elig, "age_h": age_elig})
+        farm_flag_arr = mature_farm_flags_for_rows(df_farm, chain_arr, config.CORPUS_DIR / "mature")
+        del df_farm
     return DecisionSet(X=X, y=(fwd > label_thr).astype(np.int8), fwd=fwd.astype(np.float32), fwd_pess=fwdp.astype(np.float32),
-                       day=df["ts"].dt.date.to_numpy(), ts=ts, mint=df["mint"].to_numpy(), cols=list(X_COLS), horizon_s=H,
+                       day=ts_elig.date, ts=ts, mint=mints_elig, cols=list(X_COLS), horizon_s=H,
                        fwd_h={hm: fh[hm][elig].astype(np.float32) for hm in hold_list},
                        tb_h={hm: tbh[hm][elig].astype(np.float32) for hm in tb_list},
                        chain=None if (chain_arr == "sol").all() else chain_arr.astype(object),

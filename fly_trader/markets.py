@@ -53,6 +53,7 @@ RULES: dict[str, dict[str, bool | str]] = {
     "v4_wallet":            {"sol": False,                 "rh": "RH_V4_WALLET",        "ely": "ELY_V4_WALLET"},       # live: the wallet buys plain v4 coins
     "strategy_rotator":     {"sol": False,                 "rh": True,                  "ely": False},                 # agent/regime.StrategyRotator, built by agent/minute_engine (live_rh also requires config.RH_ROTATOR_LIVE)
     "farm_guard":           {"sol": "SOL_FARM_GUARD",      "rh": False,                 "ely": False},                 # train/flow.is_pump_farm (opt-in causal Solana farm filter; live & train symmetric)
+    "farm_veto_live":       {"sol": "SOL_FARM_VETO_LIVE",  "rh": False,                 "ely": False},                 # live-only entry veto in MinuteEngine.eligible (never alters data_version/training)
 }
 
 
