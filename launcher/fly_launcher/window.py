@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from . import docker_ctl, env_file, probes, theme, updates
 from .qr import QrWidget
-from .widgets import DiagnosticsDialog, DiffConfirmDialog, PrerequisitesDialog, RestartSafetyDialog, SecretLineEdit, StatusPill, WorkerThread
+from .widgets import DiagnosticsDialog, DiffConfirmDialog, PrerequisitesDialog, RestartSafetyDialog, SecretLineEdit, StatusPill, WorkerThread, wrap_with_help
 
 _CLOUD_HINTS = ("onedrive", "icloud", "dropbox", "google drive", "googledrive", "mobile documents")
 
@@ -139,12 +139,13 @@ class ConfigWindow(QMainWindow):
         w.start()
         return w
 
-    def _reg_text(self, key: str, placeholder: str = "", secret: bool = False, confirm_reveal: bool = False) -> QWidget:
-        w: QWidget = SecretLineEdit(placeholder, confirm_reveal=confirm_reveal) if secret else QLineEdit()
+    def _reg_text(self, key: str, placeholder: str = "", secret: bool = False, confirm_reveal: bool = False, help_key: str | None = None) -> QWidget:
+        hk = help_key if help_key is not None else key
+        w: QWidget = SecretLineEdit(placeholder, confirm_reveal=confirm_reveal, help_key=hk if secret else None) if secret else QLineEdit()
         if not secret and isinstance(w, QLineEdit):
             w.setPlaceholderText(placeholder)
         self._fields[key] = w
-        return w
+        return w if secret else (wrap_with_help(w, help_key) if help_key else w)
 
     def _reg_check(self, key: str, label: str) -> QCheckBox:
         cb = QCheckBox(label)
@@ -207,7 +208,7 @@ class ConfigWindow(QMainWindow):
         form.addRow("SIGNER_RPC_FALLBACK_URLS:", self._reg_text("SIGNER_RPC_FALLBACK_URLS", "Comma-separated backup URLs", secret=True))
         form.addRow("SOLANA_RPC_FALLBACK_URLS:", self._reg_text("SOLANA_RPC_FALLBACK_URLS", "Comma-separated read backup URLs", secret=True))
         form.addRow("ENVIO_API_TOKEN:", self._reg_text("ENVIO_API_TOKEN", "https://envio.dev/app/api-tokens (RH / ELY)", secret=True))
-        form.addRow("ENVIO_HYPERSYNC_RPM:", self._reg_text("ENVIO_HYPERSYNC_RPM", "40"))
+        form.addRow("ENVIO_HYPERSYNC_RPM:", self._reg_text("ENVIO_HYPERSYNC_RPM", "40", help_key="ENVIO_HYPERSYNC_RPM"))
         form.addRow("ALCHEMY_API_KEY (RH):", self._reg_text("ALCHEMY_API_KEY", "Optional Robinhood Chain tx RPC", secret=True))
         form.addRow("QUICKNODE_RH_API_URL:", self._reg_text("QUICKNODE_RH_API_URL", "Optional QuickNode RH endpoint", secret=True))
         form.addRow("ELY_RPC_URL_TX:", self._reg_text("ELY_RPC_URL_TX", "Optional dedicated Elysium tx RPC", secret=True))

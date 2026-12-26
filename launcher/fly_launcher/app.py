@@ -9,7 +9,7 @@ from PySide6.QtCore import QDir, QLockFile, QSettings
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from . import docker_ctl, env_file, theme
-from .tray import TrayController
+from .tray import TrayController, make_app_icon
 from .widgets import PrerequisitesDialog, RepoSetupDialog
 from .window import ConfigWindow
 from .wizard import SetupWizard
@@ -56,6 +56,7 @@ def run(argv: list[str] | None = None) -> int:
     app.setOrganizationName("fly-trader")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(theme.QSS)
+    app.setWindowIcon(make_app_icon())
 
     lock = QLockFile(str(Path(QDir.tempPath()) / "fly-trader-launcher.lock"))
     if not lock.tryLock(100):

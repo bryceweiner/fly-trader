@@ -12,7 +12,7 @@ a = Analysis(
     ["launcher_entry.py"],
     pathex=["."],
     binaries=[],
-    datas=[],
+    datas=[("fly_launcher/assets", "fly_launcher/assets")],
     hiddenimports=hidden,
     hookspath=[],
     hooksconfig={},
@@ -31,11 +31,13 @@ if sys.platform == "darwin":
         strip=False,
         upx=False,
         console=False,
+        icon="fly_launcher/assets/app_icon.icns",
     )
     coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas, strip=False, upx=False, name="fly-trader-launcher")
     app = BUNDLE(
         coll,
         name="fly-trader Launcher.app",
+        icon="fly_launcher/assets/app_icon.icns",
         bundle_identifier="app.flytrader.launcher",
         info_plist={
             "CFBundleDisplayName": "fly-trader Launcher",
@@ -52,4 +54,5 @@ else:
         strip=False,
         upx=False,
         console=False,
+        icon="fly_launcher/assets/app_icon.ico",
     )

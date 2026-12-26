@@ -1,10 +1,11 @@
 """System tray controller with dynamic sharp status icon, menu, browser launch, and update alerts."""
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl
+from PySide6.QtCore import QObject, QTimer, Qt, QUrl
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -13,22 +14,50 @@ from .widgets import WorkerThread
 from .window import ConfigWindow
 
 
+def _asset_icon_path() -> Path | None:
+    candidates = [Path(__file__).resolve().parent / "assets" / "app_icon.png"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.insert(0, Path(meipass) / "fly_launcher" / "assets" / "app_icon.png")
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def make_app_icon() -> QIcon:
+    """Returns the website FlyWire brain icon for application windows and dialogs."""
+    p = _asset_icon_path()
+    if p is not None:
+        pm = QPixmap(str(p))
+        if not pm.isNull():
+            return QIcon(pm)
+    return make_tray_icon("gray")
+
+
 def make_tray_icon(tone: str = "gray") -> QIcon:
-    """Draws a crisp 0px square fly-trader icon with live status dot."""
+    """Draws the website FlyWire brain icon with a crisp live status square."""
     size = 64
     pm = QPixmap(size, size)
     pm.fill(QColor(theme.BG))
     p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    asset = _asset_icon_path()
+    src = QPixmap(str(asset)) if asset is not None else QPixmap()
+    if not src.isNull():
+        p.drawPixmap(0, 0, size, size, src)
+    else:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setPen(QColor(theme.PINK))
+        p.drawRect(2, 2, size - 5, size - 5)
+        p.fillRect(14, 14, 24, 6, QColor(theme.TEXT))
+        p.fillRect(14, 14, 6, 36, QColor(theme.TEXT))
+        p.fillRect(14, 30, 18, 6, QColor(theme.TEXT))
+    # Status square bottom-right with dark cutout border
     p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-    p.setPen(QColor(theme.PINK))
-    p.drawRect(2, 2, size - 5, size - 5)
-    # Minimal geometric monogram "F"
-    p.fillRect(14, 14, 24, 6, QColor(theme.TEXT))
-    p.fillRect(14, 14, 6, 36, QColor(theme.TEXT))
-    p.fillRect(14, 30, 18, 6, QColor(theme.TEXT))
-    # Status square bottom-right
+    p.fillRect(39, 39, 21, 21, QColor(theme.BG))
     dot_color = QColor(theme.STATUS_COLORS.get(tone, theme.GRAY))
-    p.fillRect(38, 38, 16, 16, dot_color)
+    p.fillRect(42, 42, 15, 15, dot_color)
     p.end()
     return QIcon(pm)
 

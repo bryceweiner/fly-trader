@@ -389,3 +389,90 @@ def test_repo_setup_dialog_messages(tmp_path, monkeypatch):
     dlg._use_existing()
     assert dlg.selected_repo == valid_dir
 
+
+def test_parse_git_progress_and_button_state(tmp_path, monkeypatch):
+    assert docker_ctl.parse_git_progress("Counting objects: 50% (10/20)") == (1, "Counting objects: 50% (10/20)")
+    p_recv, det_recv = docker_ctl.parse_git_progress("Receiving objects: 50% (500/1000), 12.0 MiB | 4.0 MiB/s")
+    assert p_recv == 45 and "Receiving objects: 50%" in (det_recv or "")
+    assert docker_ctl.parse_git_progress("Resolving deltas: 50% (50/100)")[0] == 90
+    assert docker_ctl.parse_git_progress("Updating files: 100% (400/400)")[0] == 100
+    assert docker_ctl.parse_git_progress("fatal: repository not found") == (None, None)
+
+    target = tmp_path / "prog"
+    events: list[tuple[int, str]] = []
+
+    def fake_run(cmd, **kw):
+        assert "--progress" in cmd
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "Dockerfile").write_text("FROM scratch\n")
+        (target / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+        err = "Receiving objects: 25% (1/4)\rReceiving objects: 100% (4/4)\rResolving deltas: 0% (0/2)\rResolving deltas: 100% (2/2)\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=err)
+
+    ok, _ = docker_ctl.clone_repository(target, run=fake_run, progress_cb=lambda p, d: events.append((p, d)))
+    assert ok is True
+    pcts = [p for p, _ in events]
+    assert pcts == sorted(pcts) and pcts[-1] == 100 and any(0 < p < 100 for p in pcts)
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from fly_launcher import widgets
+
+    _app = QApplication.instance() or QApplication([])
+    dlg = widgets.RepoSetupDialog(initial_dir=tmp_path / "dst")
+    dlg.clone_btn.setEnabled(False)
+    dlg._on_clone_progress(42, "Receiving objects: 46%")
+    assert dlg.clone_btn.isEnabled() is False
+    assert dlg.clone_btn.text() == "Downloading 42%"
+    assert "Receiving objects: 46%" in dlg.status_lbl.text()
+    dlg._on_cloned(tmp_path / "dst", (False, "network error"))
+    assert dlg.clone_btn.isEnabled() is True
+    assert dlg.clone_btn.text() == widgets._CLONE_BTN_LABEL
+    assert "network error" in dlg.status_lbl.text()
+
+
+def test_key_help_catalog_and_buttons(monkeypatch):
+    from fly_launcher import key_help
+
+    required_keys = (
+        "HELIUS_API_KEY", "JUPITER_API_KEY", "SIGNER_RPC_URL", "SIGNER_RPC_FALLBACK_URLS",
+        "SOLANA_RPC_FALLBACK_URLS", "ENVIO_API_TOKEN", "ENVIO_HYPERSYNC_RPM",
+        "ALCHEMY_API_KEY", "QUICKNODE_RH_API_URL", "ELY_RPC_URL_TX", "HL_PRIVATE_KEY",
+    )
+    for k in required_keys:
+        entry = key_help.KEY_HELP[k]
+        assert entry.url.startswith("https://")
+        assert len(entry.steps) >= 2
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from fly_launcher import widgets
+
+    _app = QApplication.instance() or QApplication([])
+    field = widgets.SecretLineEdit("hint", help_key="HELIUS_API_KEY")
+    assert field.help_btn is not None and field.help_btn.text() == "Help"
+    opened: list[str] = []
+    hdlg = widgets.KeyHelpDialog(key_help.KEY_HELP["HELIUS_API_KEY"], open_url_fn=opened.append)
+    btns = [b for b in hdlg.findChildren(QPushButton) if b.text() == "Open Helius Dashboard"]
+    assert len(btns) == 1
+    btns[0].click()
+    assert opened == ["https://dashboard.helius.dev"]
+
+
+def test_brand_icon_assets_and_tray_icon(monkeypatch):
+    assets = Path(__file__).resolve().parents[1] / "fly_launcher" / "assets"
+    for name in ("app_icon.png", "app_icon.icns", "app_icon.ico"):
+        p = assets / name
+        assert p.is_file() and p.stat().st_size > 1000
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from fly_launcher import tray
+
+    _app = QApplication.instance() or QApplication([])
+    assert tray._asset_icon_path() is not None
+    assert not tray.make_app_icon().isNull()
+    assert not tray.make_tray_icon("green").isNull()
+

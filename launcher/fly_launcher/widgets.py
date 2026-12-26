@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import theme
+from . import key_help, theme
 
 
 class WorkerThread(QThread):
@@ -45,12 +45,96 @@ class WorkerThread(QThread):
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
+class KeyHelpDialog(QDialog):
+    """Shows direct official link and step-by-step instructions for obtaining an API key or RPC URL."""
+
+    def __init__(self, entry: key_help.KeyHelpEntry, open_url_fn: Callable[[str], None] | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._open_url_fn = open_url_fn or (lambda u: QDesktopServices.openUrl(QUrl(u)))
+        self.setWindowTitle(f"Help — {entry.env_key}")
+        self.resize(620, 420)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        title = QLabel(entry.title, self)
+        title.setWordWrap(True)
+        title.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {theme.PINK};")
+        lay.addWidget(title)
+
+        link_row = QHBoxLayout()
+        open_btn = QPushButton(entry.url_label, self)
+        open_btn.setObjectName("primary")
+        open_btn.clicked.connect(lambda _=False, u=entry.url: self._open_url_fn(u))
+        anchor = QLabel(f'<a style="color:{theme.PINK};" href="{entry.url}">{entry.url}</a>', self)
+        anchor.setOpenExternalLinks(True)
+        anchor.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        link_row.addWidget(open_btn)
+        link_row.addWidget(anchor, 1)
+        lay.addLayout(link_row)
+
+        if entry.alt_links:
+            alt_row = QHBoxLayout()
+            lbl = QLabel("Alternatives:", self)
+            lbl.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+            alt_row.addWidget(lbl)
+            for name, alt_url in entry.alt_links:
+                b = QPushButton(name, self)
+                b.clicked.connect(lambda _=False, u=alt_url: self._open_url_fn(u))
+                alt_row.addWidget(b)
+            alt_row.addStretch(1)
+            lay.addLayout(alt_row)
+
+        steps_txt = "\n\n".join(f"{i}. {s}" for i, s in enumerate(entry.steps, 1))
+        steps_box = QPlainTextEdit(steps_txt, self)
+        steps_box.setReadOnly(True)
+        lay.addWidget(steps_box, 1)
+
+        if entry.note:
+            note_color = theme.RED if entry.note.upper().startswith("SECURITY:") else theme.AMBER
+            note = QLabel(entry.note, self)
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color: {note_color}; border: 1px solid {note_color}; background: {theme.SURFACE_2}; padding: 8px;")
+            lay.addWidget(note)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        close_btn = QPushButton("Close", self)
+        close_btn.clicked.connect(self.accept)
+        close_row.addWidget(close_btn)
+        lay.addLayout(close_row)
+
+
+def wrap_with_help(widget: QWidget, help_key: str) -> QWidget:
+    """Place a 'Help' button beside a plain input widget when a guide exists for ``help_key``."""
+    entry = key_help.KEY_HELP.get(help_key)
+    if entry is None:
+        return widget
+    box = QWidget(widget.parentWidget())
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(6)
+    help_btn = QPushButton("Help", box)
+    help_btn.setFixedWidth(60)
+    help_btn.setToolTip(f"Where to get {help_key}")
+    help_btn.clicked.connect(lambda _=False, e=entry, p=box: KeyHelpDialog(e, parent=p).exec())
+    lay.addWidget(widget, 1)
+    lay.addWidget(help_btn)
+    return box
+
+
 class SecretLineEdit(QWidget):
-    """Masked secret field with explicit Reveal button and automatic 30-second re-mask timer."""
+    """Masked secret field with explicit Reveal button, optional Help button, and 30-second re-mask timer."""
 
     textChanged = Signal(str)
 
-    def __init__(self, placeholder: str = "", confirm_reveal: bool = False, read_only: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        placeholder: str = "",
+        confirm_reveal: bool = False,
+        read_only: bool = False,
+        help_key: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._confirm_reveal = confirm_reveal
         self._revealed = False
@@ -72,6 +156,15 @@ class SecretLineEdit(QWidget):
         self.toggle_btn.clicked.connect(self._toggle)
         lay.addWidget(self.edit, 1)
         lay.addWidget(self.toggle_btn)
+
+        self.help_btn: QPushButton | None = None
+        entry = key_help.KEY_HELP.get(help_key) if help_key else None
+        if entry is not None:
+            self.help_btn = QPushButton("Help", self)
+            self.help_btn.setFixedWidth(60)
+            self.help_btn.setToolTip(f"Where to get {entry.env_key}")
+            self.help_btn.clicked.connect(lambda _=False, e=entry: KeyHelpDialog(e, parent=self).exec())
+            lay.addWidget(self.help_btn)
 
     def text(self) -> str:
         return self.edit.text()
@@ -413,6 +506,33 @@ class PrerequisitesDialog(QDialog):
 
 
 _REPO_CLOUD_HINTS = ("onedrive", "icloud", "dropbox", "google drive", "googledrive", "mobile documents")
+_CLONE_BTN_LABEL = "Clone fly-trader Here (Recommended)"
+
+
+class _CloneWorker(QThread):
+    """Runs git clone off the UI thread while emitting real progress percentages."""
+
+    progress = Signal(int, str)
+    done = Signal(bool, str)
+
+    def __init__(self, clone_fn, dest, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._clone_fn = clone_fn
+        self._dest = dest
+
+    def run(self) -> None:
+        try:
+            ok, msg = self._clone_fn(self._dest, progress_cb=lambda pct, detail: self.progress.emit(int(pct), str(detail)))
+            self.done.emit(bool(ok), str(msg))
+        except TypeError:
+            # Backwards compatibility for custom 1-arg clone callbacks (tests/callers)
+            try:
+                ok, msg = self._clone_fn(self._dest)
+                self.done.emit(bool(ok), str(msg))
+            except Exception as e:
+                self.done.emit(False, f"{type(e).__name__}: {e}")
+        except Exception as e:
+            self.done.emit(False, f"{type(e).__name__}: {e}")
 
 
 class RepoSetupDialog(QDialog):
@@ -476,7 +596,7 @@ class RepoSetupDialog(QDialog):
         self.quit_btn.clicked.connect(self.reject)
         self.use_btn = QPushButton("Use Selected Folder", self)
         self.use_btn.clicked.connect(self._use_existing)
-        self.clone_btn = QPushButton("Clone fly-trader Here (Recommended)", self)
+        self.clone_btn = QPushButton(_CLONE_BTN_LABEL, self)
         self.clone_btn.setObjectName("primary")
         self.clone_btn.clicked.connect(self._start_clone)
         btns.addWidget(self.quit_btn)
@@ -548,26 +668,34 @@ class RepoSetupDialog(QDialog):
         if not self._confirm_cloud_path(str(dest)):
             return
         self.clone_btn.setEnabled(False)
+        self.clone_btn.setText("Downloading 0%")
         self.use_btn.setEnabled(False)
         self.quit_btn.setEnabled(False)
-        self._set_status(f"Cloning distribution branch into {dest}...", theme.TEXT_MUTED)
+        self._set_status(f"Starting download into {dest}...", theme.TEXT_MUTED)
 
-        w = WorkerThread(lambda: self._clone_fn(dest), self)
-        w.finished_ok.connect(lambda res: self._on_cloned(dest, res))
-        w.failed.connect(lambda err: self._on_cloned(dest, (False, err)))
+        w = _CloneWorker(self._clone_fn, dest, self)
+        w.progress.connect(self._on_clone_progress)
+        w.done.connect(lambda ok, msg: self._on_cloned(dest, (ok, msg)))
         self._workers.append(w)
         w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
         w.start()
 
+    def _on_clone_progress(self, pct: int, detail: str) -> None:
+        clamped = max(0, min(100, int(pct)))
+        self.clone_btn.setText(f"Downloading {clamped}%")
+        self._set_status(detail, theme.TEXT_MUTED)
+
     def _on_cloned(self, dest, res: tuple[bool, str]) -> None:
-        self.clone_btn.setEnabled(True)
-        self.use_btn.setEnabled(True)
-        self.quit_btn.setEnabled(True)
         ok, msg = res
         if ok:
+            self.clone_btn.setText("Downloading 100%")
             self.selected_repo = dest
             self._set_status(msg, theme.LIME)
             self.accept()
         else:
+            self.clone_btn.setEnabled(True)
+            self.clone_btn.setText(_CLONE_BTN_LABEL)
+            self.use_btn.setEnabled(True)
+            self.quit_btn.setEnabled(True)
             self._set_status(f"Clone failed: {msg}", theme.RED)
 

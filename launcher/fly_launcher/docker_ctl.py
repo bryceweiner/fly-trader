@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -441,15 +443,44 @@ def is_valid_repo(path: Path) -> bool:
     return (path / "docker-compose.yml").is_file() and (path / "Dockerfile").is_file()
 
 
+_GIT_PROGRESS_RE = re.compile(
+    r"(Counting objects|Compressing objects|Receiving objects|Resolving deltas|Updating files):\s*(\d+)%(?:\s*\([^)]*\))?(?:,\s*[^,\r\n]+)*",
+    re.IGNORECASE,
+)
+_GIT_STAGE_RANGE = {
+    "counting objects": (0, 2),
+    "compressing objects": (2, 5),
+    "receiving objects": (5, 85),
+    "resolving deltas": (85, 95),
+    "updating files": (95, 100),
+}
+
+
+def parse_git_progress(line: str) -> tuple[int | None, str | None]:
+    """Map one ``git clone --progress`` line to ``(overall_pct_0_100, clean_detail)``."""
+    m = _GIT_PROGRESS_RE.search(line)
+    if not m:
+        return None, None
+    stage = m.group(1).lower()
+    raw_pct = max(0, min(100, int(m.group(2))))
+    lo, hi = _GIT_STAGE_RANGE.get(stage, (0, 100))
+    overall = round(lo + (hi - lo) * (raw_pct / 100.0))
+    detail = m.group(0).strip()
+    return overall, detail
+
+
 def clone_repository(
     dest_dir: Path,
     branch: str = DEFAULT_REPO_BRANCH,
     repo_url: str = DEFAULT_REPO_URL,
     run: Runner = _default_run,
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str]:
     """Clone the ``distribution`` branch into ``dest_dir`` (never overwrites non-empty folders)."""
     dest = Path(dest_dir).expanduser()
     if is_valid_repo(dest):
+        if progress_cb is not None:
+            progress_cb(100, f"Repository already exists at {dest}.")
         return True, f"Repository already exists at {dest}."
     if dest.exists():
         if not dest.is_dir():
@@ -463,15 +494,87 @@ def clone_repository(
         dest.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         return False, f"Cannot create parent folder {dest.parent}: {e}"
-    try:
-        r = run(["git", "clone", "-b", branch, repo_url, str(dest)], timeout=600)
-        out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
-        if r.returncode != 0:
-            return False, out or f"git clone exited with status {r.returncode}."
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
+
+    cmd = ["git", "clone", "--progress", "-b", branch, repo_url, str(dest)] if progress_cb is not None else [
+        "git", "clone", "-b", branch, repo_url, str(dest),
+    ]
+    last_pct = 0
+    if progress_cb is not None and run is _default_run:
+        ensure_cli_path()
+        kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "bufsize": 0}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+        buf = bytearray()
+        tail_lines: list[str] = []
+        deadline = time.monotonic() + 600.0
+        try:
+            assert proc.stderr is not None
+            while True:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    return False, "git clone timed out after 10 minutes."
+                chunk = proc.stderr.read(512)
+                if not chunk:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                buf.extend(chunk)
+                parts = re.split(rb"[\r\n]+", bytes(buf))
+                buf = bytearray(parts.pop())
+                for raw in parts:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    pct, detail = parse_git_progress(line)
+                    if pct is not None:
+                        last_pct = max(last_pct, pct)
+                        progress_cb(last_pct, detail or line)
+                    else:
+                        tail_lines.append(line)
+                        if len(tail_lines) > 20:
+                            tail_lines.pop(0)
+            if buf:
+                line = buf.decode("utf-8", errors="replace").strip()
+                if line:
+                    pct, detail = parse_git_progress(line)
+                    if pct is not None:
+                        last_pct = max(last_pct, pct)
+                        progress_cb(last_pct, detail or line)
+                    else:
+                        tail_lines.append(line)
+            rc = proc.wait(timeout=30)
+            out_s = (proc.stdout.read().decode("utf-8", errors="replace").strip() if proc.stdout else "")
+        except Exception as e:
+            proc.kill()
+            proc.wait(timeout=10)
+            return False, scrub_text(f"{type(e).__name__}: {e}")
+        if rc != 0:
+            err_msg = "\n".join(tail_lines).strip() or out_s or f"git clone exited with status {rc}."
+            return False, scrub_text(err_msg)
+    else:
+        try:
+            r = run(cmd, timeout=600)
+            out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
+            if progress_cb is not None and r.stderr:
+                for line in re.split(r"[\r\n]+", r.stderr):
+                    pct, detail = parse_git_progress(line.strip())
+                    if pct is not None:
+                        last_pct = max(last_pct, pct)
+                        progress_cb(last_pct, detail or line.strip())
+            if r.returncode != 0:
+                return False, scrub_text(out or f"git clone exited with status {r.returncode}.")
+        except Exception as e:
+            return False, scrub_text(f"{type(e).__name__}: {e}")
+
     if not is_valid_repo(dest):
         return False, f"Cloned {dest}, but Dockerfile or docker-compose.yml was not found (branch: {branch})."
+    if progress_cb is not None:
+        progress_cb(100, f"Cloned {branch} branch to {dest}.")
     return True, f"Cloned {branch} branch to {dest}."
 
 

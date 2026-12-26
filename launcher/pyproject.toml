@@ -26,5 +26,8 @@ fly-trader-launcher = "fly_launcher.__main__:main"
 where = ["."]
 include = ["fly_launcher*"]
 
+[tool.setuptools.package-data]
+fly_launcher = ["assets/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
