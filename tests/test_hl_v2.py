@@ -1269,3 +1269,26 @@ def test_rules_predict_live_drops_incomplete_1d_bar():
     cutoff = pd.Timestamp("2026-02-20T08:00:00Z")
     _decs, meta = rm.predict_live_decisions(panel, as_of=cutoff)
     assert pd.Timestamp(meta["bar_ts"]) == pd.Timestamp("2026-02-19T00:00:00Z")
+
+
+def test_ws_feed_preserves_hl_coin_casing_for_kpepe():
+    from fly_trader.hl.venue import AccountState, AssetSpec, VenueState
+    from fly_trader.hl.ws_feed import HLWebSocketFeed
+
+    spec = AssetSpec(
+        asset="KPEPE", asset_idx=15, sz_decimals=0, max_leverage=10.0,
+        mark_px=0.0038, oracle_px=0.0038, mid_px=0.0038, funding_1h=0.0,
+        premium_bps=0.0, open_interest=1e7, day_ntl_vlm=2e7, eligible=True, hl_coin="kPEPE",
+    )
+    vs = VenueState(ts=datetime.now(timezone.utc), assets={"KPEPE": spec}, account=AccountState(wallet=""))
+    assert vs.hl_coin_map == {"KPEPE": "kPEPE"}
+    feed = HLWebSocketFeed(["KPEPE"], hl_coin_map=vs.hl_coin_map)
+    assert feed._hl_coin("KPEPE") == "kPEPE"
+    feed._handle_hl_msg(
+        {"channel": "bbo", "data": {"coin": "kPEPE", "time": 1000, "bbo": [{"px": "0.0038", "sz": "100"}, {"px": "0.0039", "sz": "100"}]}},
+        recv_ms=1010.0,
+    )
+    assert feed.states["KPEPE"].bids == [(0.0038, 100.0)]
+    assert feed.states["KPEPE"].asks == [(0.0039, 100.0)]
+    feed.add_assets(["KBONK"], hl_coin_map={"KBONK": "kBONK"})
+    assert feed._hl_coin("KBONK") == "kBONK"

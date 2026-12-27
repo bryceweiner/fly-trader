@@ -197,6 +197,7 @@ class HLWebSocketFeed:
         self,
         assets: list[str],
         *,
+        hl_coin_map: dict[str, str] | None = None,
         hl_ws_url: str | None = None,
         hl_api_url: str | None = None,
         wallet: str | None = None,
@@ -216,6 +217,7 @@ class HLWebSocketFeed:
         self.on_user_event = on_user_event
         self.on_gap = on_gap
         self.states: dict[str, AssetBookState] = {a: AssetBookState(asset=a) for a in self.assets}
+        self._hl_coins: dict[str, str] = {str(k).upper(): str(v).strip() for k, v in (hl_coin_map or {}).items() if str(v).strip()}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.connected_hl = False
@@ -225,10 +227,20 @@ class HLWebSocketFeed:
         self._hl_pending_subs: list[str] = []
         self._cex_gen = 0
 
-    def add_assets(self, new_assets: list[str]) -> list[str]:
+    def _hl_coin(self, asset: str) -> str:
+        """Return Hyperliquid's case-sensitive wire coin name (e.g. ``kPEPE`` for internal key ``KPEPE``)."""
+        key = str(asset or "").upper()
+        return self._hl_coins.get(key) or asset
+
+    def add_assets(self, new_assets: list[str], *, hl_coin_map: dict[str, str] | None = None) -> list[str]:
         """Dynamically add assets (e.g. open positions or newly loaded model symbols) to live WS feeds."""
         added: list[str] = []
         with self._lock:
+            if hl_coin_map:
+                for k, v in hl_coin_map.items():
+                    sv = str(v or "").strip()
+                    if sv:
+                        self._hl_coins[str(k).upper()] = sv
             for raw in new_assets:
                 a = str(raw or "").upper().strip()
                 if not a or a in self.states:
@@ -271,7 +283,7 @@ class HLWebSocketFeed:
         """Rebuild full L2 snapshot via REST after any sequence/timestamp regression or crossed book."""
         try:
             with httpx.Client(timeout=6.0) as cli:
-                j = cli.post(self.hl_api_url, json={"type": "l2Book", "coin": asset}).json() or {}
+                j = cli.post(self.hl_api_url, json={"type": "l2Book", "coin": self._hl_coin(asset)}).json() or {}
             lvls = j.get("levels") or [[], []]
             bids = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[0]]
             asks = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[1]]
@@ -306,13 +318,14 @@ class HLWebSocketFeed:
             try:
                 async with websockets.connect(self.hl_ws_url, open_timeout=10, ping_interval=20, max_size=4 * 1024 * 1024) as ws:
                     self.connected_hl = True
-                    backoff = 1.0
+                    got_msg = False
                     with self._lock:
                         cur_assets = list(self.assets)
                         self._hl_pending_subs.clear()
                     for a in cur_assets:
+                        wire_coin = self._hl_coin(a)
                         for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
-                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": a}}))
+                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}}))
                     if self.wallet:
                         for typ in ("orderUpdates", "userFills", "userFundings"):
                             await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "user": self.wallet}}))
@@ -321,12 +334,16 @@ class HLWebSocketFeed:
                             pending = list(self._hl_pending_subs)
                             self._hl_pending_subs.clear()
                         for a in pending:
+                            wire_coin = self._hl_coin(a)
                             for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
-                                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": a}}))
+                                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}}))
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
                             continue
+                        if not got_msg:
+                            got_msg = True
+                            backoff = 1.0
                         recv_ms = time.time() * 1000.0
                         msg = json.loads(raw)
                         self._handle_hl_msg(msg, recv_ms)

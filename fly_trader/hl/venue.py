@@ -171,6 +171,7 @@ class AssetSpec:
     sar_bps: float = float("nan")
     eligible: bool = False
     skip_reason: str | None = None
+    hl_coin: str = ""
 
     @property
     def oi_usd(self) -> float:
@@ -211,6 +212,11 @@ class VenueState:
     @property
     def eligible_assets(self) -> list[str]:
         return sorted(a for a, spec in self.assets.items() if spec.eligible)
+
+    @property
+    def hl_coin_map(self) -> dict[str, str]:
+        """Map upper-cased internal symbol keys to Hyperliquid's case-sensitive coin names (e.g. ``KPEPE`` -> ``kPEPE``)."""
+        return {a: (spec.hl_coin or a) for a, spec in self.assets.items()}
 
 
 def _f(x, default: float = float("nan")) -> float:
@@ -347,7 +353,8 @@ def sync_venue_state(
         for idx, (u, c) in enumerate(zip(p_meta.get("universe") or [], p_ctxs or [])):
             if u.get("isDelisted"):
                 continue
-            name = str(u.get("name") or "").upper()
+            raw_name = str(u.get("name") or "").strip()
+            name = raw_name.upper()
             if not name:
                 continue
             prem = _f(c.get("premium"))
@@ -363,6 +370,7 @@ def sync_venue_state(
                 premium_bps=(prem * 1e4) if math.isfinite(prem) else float("nan"),
                 open_interest=_f(c.get("openInterest")),
                 day_ntl_vlm=_f(c.get("dayNtlVlm"), 0.0),
+                hl_coin=raw_name,
             )
 
         # Preliminary volume/OI filter before fetching L2 books to respect IP weight budget
@@ -374,7 +382,7 @@ def sync_venue_state(
             sar_sweep = max(1000.0, slot_usd * 5.0)
             for name in prelim:
                 try:
-                    raw = _post_json(cli, url, {"type": "l2Book", "coin": name}, expected_type=dict, retries=2, backoff_s=0.3, label=f"l2Book:{name}")
+                    raw = _post_json(cli, url, {"type": "l2Book", "coin": assets[name].hl_coin or name}, expected_type=dict, retries=2, backoff_s=0.3, label=f"l2Book:{name}")
                     lvls = raw.get("levels") or [[], []]
                     bids = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[0]]
                     asks = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[1]]

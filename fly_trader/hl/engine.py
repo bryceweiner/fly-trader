@@ -307,6 +307,7 @@ class HyperliquidV2Engine:
         if self.ws is None:
             self.ws = HLWebSocketFeed(
                 assets,
+                hl_coin_map=self.state.hl_coin_map,
                 on_trade=self._on_trade,
                 on_gap=lambda a, why: log.warning("hl_ws gap %s: %s", a, why),
             )
@@ -315,7 +316,7 @@ class HyperliquidV2Engine:
             self._ws_ever_connected = False
             self._ws_degraded_since = None
         else:
-            self.ws.add_assets(assets)
+            self.ws.add_assets(assets, hl_coin_map=self.state.hl_coin_map)
         self._last_uni = time.monotonic()
 
     def _ws_degraded_sustained(self, ws_ok: bool, ws_why: str, mono_now: float) -> bool:
@@ -1439,7 +1440,10 @@ def main(stop_event: threading.Event | None = None) -> None:
                     swing.reload_model()
                     intraday.reload_model()
                     if swing.ws is not None:
-                        swing.ws.add_assets(swing.required_ws_assets(intraday.required_ws_assets()))
+                        swing.ws.add_assets(
+                            swing.required_ws_assets(intraday.required_ws_assets()),
+                            hl_coin_map=swing.state.hl_coin_map if swing.state else None,
+                        )
                     swing._last_model = t_m
                 if t_m - swing._last_uni >= UNIVERSE_REFRESH_S:
                     new_state = None
@@ -1453,7 +1457,10 @@ def main(stop_event: threading.Event | None = None) -> None:
                         with transaction() as conn:
                             persist_universe(conn, new_state)
                         if swing.ws is not None:
-                            swing.ws.add_assets(swing.required_ws_assets(intraday.required_ws_assets()))
+                            swing.ws.add_assets(
+                                swing.required_ws_assets(intraday.required_ws_assets()),
+                                hl_coin_map=new_state.hl_coin_map,
+                            )
                     swing._last_uni = t_m
                 if swing.live_mode and swing.state and swing.state.schedule_cancel_supported and (t_m - swing._last_sc_hb) >= 120.0:
                     swing.router.schedule_cancel(lead_s=300.0)
