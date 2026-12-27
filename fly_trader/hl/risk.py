@@ -39,7 +39,14 @@ def blended_covariance(
         cov_norm = LedoitWolf().fit(R).covariance_
     except Exception:
         cov_norm = np.cov(R, rowvar=False)
-    stds = np.sqrt(np.maximum(np.diag(cov_norm), eig_floor))
+    def blended_covariance_floor(cov_norm: np.ndarray, eig_floor: float) -> float:
+        med_var = float(np.median(np.diag(cov_norm))) if cov_norm.size else eig_floor
+        if not math.isfinite(med_var) or med_var <= 0:
+            return eig_floor
+        return min(eig_floor, max(1e-9, med_var * 0.01))
+
+    eff_floor = blended_covariance_floor(cov_norm, eig_floor)
+    stds = np.sqrt(np.maximum(np.diag(cov_norm), eff_floor))
 
     # Downside-tail stress correlation matrix (crypto alt correlations spike -> ~1 in liquidations)
     mkt = R.mean(axis=1)
@@ -48,7 +55,7 @@ def blended_covariance(
     if len(tail) >= max(5, n_a):
         try:
             cov_t = LedoitWolf().fit(tail).covariance_
-            sd_t = np.sqrt(np.maximum(np.diag(cov_t), eig_floor))
+            sd_t = np.sqrt(np.maximum(np.diag(cov_t), eff_floor))
             corr_stress = np.clip(cov_t / np.outer(sd_t, sd_t), -1.0, 1.0)
         except Exception:
             corr_stress = np.full((n_a, n_a), 0.75)
@@ -61,35 +68,61 @@ def blended_covariance(
     # Symmetrize & floor eigenvalues for numerically safe matrix inversion
     blended = 0.5 * (blended + blended.T)
     eigvals, eigvecs = np.linalg.eigh(blended)
-    eigvals = np.maximum(eigvals, eig_floor)
+    eigvals = np.maximum(eigvals, eff_floor)
     return eigvecs @ np.diag(eigvals) @ eigvecs.T
 
 
-# ---------------------------------------------------------------- Fractional Kelly + Risk Caps
+# ---------------------------------------------------------------- Portfolio Risk Metrics & Half-Kelly
+def portfolio_risk_metrics(
+    weights: np.ndarray,
+    cov_bar: np.ndarray,
+    *,
+    bars_per_day: float = 6.0,
+    betas: np.ndarray | None = None,
+    z_99: float = 2.665,
+) -> tuple[float, float, float]:
+    """Return ``(gross_leverage, net_beta, daily_cvar_99_frac)`` for a weight vector and per-bar covariance."""
+    w = np.nan_to_num(np.asarray(weights, dtype=np.float64), nan=0.0)
+    gross = float(np.sum(np.abs(w)))
+    net_b = float(np.dot(w, np.nan_to_num(betas, nan=1.0))) if (betas is not None and len(betas) == len(w)) else 0.0
+    S = np.asarray(cov_bar, dtype=np.float64)
+    if S.shape != (len(w), len(w)):
+        return gross, net_b, 0.0
+    cov_daily = S * max(float(bars_per_day), 1e-6)
+    port_sd_daily = math.sqrt(max(float(w @ cov_daily @ w), 0.0))
+    return gross, net_b, float(z_99 * port_sd_daily)
+
+
 def fractional_kelly_weights(
     mu_net: np.ndarray,
     cov: np.ndarray,
     *,
-    kelly_frac: float = 0.15,
+    kelly_frac: float = 0.50,
     max_asset_frac: float = 0.25,
     max_gross_lev: float = 1.50,
     betas: np.ndarray | None = None,
     max_abs_beta: float = 0.35,
     cvar_99_limit: float = 0.05,
+    horizon_days: float = 1.0,
     z_99: float = 2.665,  # Gaussian E[Z | Z > Phi^-1(0.99)]
 ) -> np.ndarray:
-    """Compute risk-vetoed target weights via fractional Kelly, CVaR99, asset cap, gross lev cap & beta cap."""
+    """Compute risk-vetoed target weights via horizon-matched fractional Kelly (up to 0.50x), CVaR99, beta & caps.
+
+    ``mu_net`` and ``cov`` MUST share the same return horizon (``horizon_days`` converts ``cov`` to daily units
+    so ``cvar_99_limit`` is always enforced as a true daily 99% Expected Shortfall limit).
+    """
     mu = np.nan_to_num(np.asarray(mu_net, dtype=np.float64), nan=0.0)
     S = np.asarray(cov, dtype=np.float64)
     n = len(mu)
     if n == 0 or np.all(np.abs(mu) <= 1e-12):
         return np.zeros(n, dtype=np.float64)
-    lam = float(np.clip(kelly_frac, 0.05, 0.25))
+    lam = float(np.clip(kelly_frac, 0.05, 0.50))
     try:
         raw = lam * np.linalg.solve(S, mu)
     except np.linalg.LinAlgError:
         raw = lam * (np.linalg.pinv(S) @ mu)
     raw = np.where(np.isfinite(raw), raw, 0.0)
+    # Preserve direction & relative Kelly ratios when shrinking an oversized raw vector to max_asset_frac
     w = np.clip(raw, -max_asset_frac, max_asset_frac)
 
     # Neutralize excess net market beta when betas provided
@@ -106,8 +139,9 @@ def fractional_kelly_weights(
     if gross > max_gross_lev and gross > 1e-12:
         w *= max_gross_lev / gross
 
-    # Portfolio CVaR99 cap (parametric Gaussian tail ES)
-    port_sd = math.sqrt(max(float(w @ S @ w), 0.0))
+    # Daily portfolio CVaR99 cap (parametric Gaussian tail ES, normalized from horizon_days -> 1 day)
+    cov_daily = S / max(float(horizon_days), 1e-6)
+    port_sd = math.sqrt(max(float(w @ cov_daily @ w), 0.0))
     cvar99 = z_99 * port_sd
     if cvar99 > cvar_99_limit and cvar99 > 1e-12:
         w *= cvar_99_limit / cvar99
@@ -136,10 +170,15 @@ def check_order_risk(
     k_liq: float = 4.0,
     kill_tier: int = 0,
     max_asset_frac: float = 0.25,
+    cur_weight: float | None = None,
 ) -> RiskVeto:
     """Sole veto gate before order submission: bans martingale/averaging down, enforces liq buffer & daily loss stop."""
     w = float(target_weight)
-    is_reducing = (cur_signed_qty > 0 and w < 0) or (cur_signed_qty < 0 and w > 0) or abs(w) < 1e-9
+    same_sign_trim = (
+        cur_weight is not None
+        and ((cur_weight > 0 and 0.0 <= w < cur_weight) or (cur_weight < 0 and cur_weight < w <= 0.0))
+    )
+    is_reducing = (cur_signed_qty > 0 and w < 0) or (cur_signed_qty < 0 and w > 0) or abs(w) < 1e-9 or same_sign_trim
     if kill_tier >= 3:
         return RiskVeto(False, 0.0, "Tier-3 hard kill active")
     if kill_tier >= 2 and not is_reducing:

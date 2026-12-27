@@ -14,7 +14,7 @@ import pytest
 from fly_trader import config
 from fly_trader.agent import rails
 from fly_trader.db.connection import transaction
-from fly_trader.hl import LIVE_BOOK, SHADOW_BOOK
+from fly_trader.hl import INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
 from fly_trader.hl.alpha import compute_signal_panels, prepare_matrices, train_and_validate, triple_barrier_labels
 from fly_trader.hl.edge import evaluate_edge
 from fly_trader.hl.features import (
@@ -402,7 +402,7 @@ def test_hl_v2_console_topics_and_dormant(console, monkeypatch):
 
     monkeypatch.setattr(config, "HL_ENABLED", True)
     m = console.topic("meta").json()
-    assert m["hyperliquid"] is True and set(m["hl_books"]) == {SHADOW_BOOK, LIVE_BOOK}
+    assert m["hyperliquid"] is True and set(m["hl_books"]) == {SHADOW_BOOK, INTRADAY_SHADOW_BOOK, LIVE_BOOK}
     ov = console.topic("hl.overview").json()
     assert ov["book"] == SHADOW_BOOK and "universe" in ov and "reconcile" in ov
     val = console.topic("hl.validation").json()
@@ -593,7 +593,8 @@ def test_recorder_binance_429_bybit_fallback_and_skip_existing(tmp_path, monkeyp
     assert binance_calls == recorder.MAX_RATE_LIMIT_RETRIES + 1
     assert bybit_calls >= 1
     assert r1["results"]["BTC"]["primary_source"] == "bybit_linear_1m"
-    assert r1["results"]["BTC"]["bars"] == 1200
+    # i=0 is the currently-open minute (now_ms + 60s > end_ms) and MUST be dropped as incomplete
+    assert r1["results"]["BTC"]["bars"] == 1199
     assert (tmp_path / "BTC.parquet").is_file()
 
     # Second run skips existing parquet with sufficient rows without hitting HTTP
@@ -668,16 +669,15 @@ def test_replay_4h_funding_turnover_bps_and_maker_adverse_selection():
     assert np.linalg.norm(c_hi) < 0.35 * np.linalg.norm(c_lo)
 
 
-# ---------------------------------------------------------------- hl-v2-7 adapt_full3s_2x tests
+# ---------------------------------------------------------------- hl-v2-8 adapt_full3s_kelly tests
 def test_ensemble_expanding_panel_deadband_and_fail_closed():
     from fly_trader.hl.ensemble import (
         ALPHA_NAMES,
         CTX_NAMES,
         DEADBAND,
         ENSEMBLE_FAMILY,
-        GROSS_MULT,
         HLV3EnsembleModel,
-        MAX_ASSET_W,
+        UNIT_GROSS,
         _epoch_bar_idx,
         apply_deadband,
         apply_ood_fear_damp,
@@ -689,9 +689,10 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     # Schema DDL includes idempotent buy_vol_usd / sell_vol_usd columns for live CVD/VPIN parity
     ddl_txt = "\n".join(HL_DDL)
     assert "buy_vol_usd" in ddl_txt and "sell_vol_usd" in ddl_txt
-    assert ENSEMBLE_FAMILY == "adapt_full3s_2x"
-    assert GROSS_MULT == pytest.approx(2.0) and DEADBAND == pytest.approx(0.06) and MAX_ASSET_W == pytest.approx(1.0)
-    assert len(ALPHA_NAMES) == 10 and len(CTX_NAMES) == 12
+    assert ENSEMBLE_FAMILY == "adapt_full3s_kelly"
+    assert UNIT_GROSS == pytest.approx(1.0) and DEADBAND == pytest.approx(0.04)
+    assert len(ALPHA_NAMES) == 14 and len(CTX_NAMES) == 14
+    assert config.HL_KELLY_FRAC == pytest.approx(0.50)
 
     # Epoch-based 4h bar index MUST be invariant to slicing (prevents live-window phase drift!)
     ts_full = pd.date_range("2025-01-01", periods=100, freq="4h", tz="UTC")
@@ -704,15 +705,15 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     assert cm2_f == pytest.approx(0.30) and cg_f == pytest.approx(0.50)
     assert a_fear[0] == pytest.approx(0.4 * 0.30 * 0.50) and a_fear[1] == pytest.approx(0.3 * 0.50)
 
-    # Deadband holds weights within ±6% same-sign and always executes sign flips / zero exits
-    w_in = np.array([[0.40, -0.30, 0.20], [0.44, -0.25, -0.10], [0.0, 0.15, -0.15]])
+    # Deadband holds weights within ±4% same-sign and always executes sign flips / zero exits
+    w_in = np.array([[0.40, -0.30, 0.20], [0.43, -0.27, -0.10], [0.0, 0.15, -0.15]])
     w_db = apply_deadband(w_in, band=DEADBAND)
-    assert w_db[1, 0] == pytest.approx(0.40)   # held (+0.04 < 0.06)
-    assert w_db[1, 1] == pytest.approx(-0.30)  # held (+0.05 < 0.06)
+    assert w_db[1, 0] == pytest.approx(0.40)   # held (+0.03 < 0.04)
+    assert w_db[1, 1] == pytest.approx(-0.30)  # held (+0.03 < 0.04)
     assert w_db[1, 2] == pytest.approx(-0.10)  # sign flip ALWAYS executed
     assert w_db[2, 0] == pytest.approx(0.0)    # exit to zero ALWAYS executed
     assert w_db[2, 1] == pytest.approx(0.15)   # sign flip ALWAYS executed
-    assert w_db[2, 2] == pytest.approx(-0.10)  # held at -0.10 (|-0.15 - -0.10| = 0.05 < 0.06)
+    assert w_db[2, 2] == pytest.approx(-0.15)  # |-0.15 - -0.10| = 0.05 >= 0.04 -> executed
 
     # Synthetic 4h expanding panel: LATE coin joins halfway through and MUST be preserved (never dropped!)
     rng = np.random.default_rng(7)
@@ -724,7 +725,7 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
         vol = np.full(len(t_use), 2e7)
         bv = vol * rng.uniform(0.4, 0.6, len(t_use))
         parts.append(pd.DataFrame({
-            "ts": t_use, "asset": a, "open": px, "high": px * 1.01, "low": px * 0.99, "close": px,
+            "ts": t_use, "asset": a, "open": px * 0.998, "high": px * 1.01, "low": px * 0.99, "close": px,
             "vol_usd": vol, "buy_vol_usd": bv, "sell_vol_usd": vol - bv,
             "funding_1h": rng.normal(0.00002, 0.00008, len(t_use)),
             "premium_bps": rng.normal(0.0, 2.0, len(t_use)),
@@ -734,24 +735,163 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     assert "LATE" in mats["close"].columns
     assert bool(hw["LATE"].iloc[0]) is False and bool(hw["LATE"].iloc[-1]) is True
 
-    # End-to-end adaptive rolling walk-forward runs cleanly on synthetic random walk and MUST fail-closed!
+    # End-to-end adaptive half-Kelly rolling walk-forward runs cleanly on synthetic random walk and MUST fail-closed!
     res = train_and_validate_ensemble(panel=panel, holdout_days=15, save_artifact=False, persist_trials=False)
     assert res["deployable"] is False
     mt = res["metrics"]
-    assert mt["family"] == ENSEMBLE_FAMILY and mt["gross_mult"] == pytest.approx(2.0) and mt["deadband"] == pytest.approx(0.06)
+    assert mt["family"] == ENSEMBLE_FAMILY and mt["kelly_frac"] == pytest.approx(0.50) and mt["deadband"] == pytest.approx(0.04)
     assert set(mt["signal_coefs"].keys()) == set(ALPHA_NAMES)
     assert "monthly_blind" in mt and "blind_holdout" in mt and "pbo" in mt and "dsr" in mt and "spa_p" in mt
 
-    # Pure/idempotent live inference check (using live_m2_state via direct fit_m2_recency)
+    # Pure/idempotent live inference check (returns 5-tuple with real mu_bps, persisted live_state, risk_info)
     from fly_trader.hl.ensemble import build_feature_bundle, fit_m2_recency
     fb = build_feature_bundle(mats, hw, 0.4)
     raw_fwd = np.clip((mats["close"].shift(-20) / mats["close"].shift(-1) - 1.0).to_numpy(float), -0.4, 0.4)
     y_cs = raw_fwd - np.nanmean(raw_fwd, axis=1, keepdims=True)
     ms = fit_m2_recency(fb, y_cs, raw_fwd, len(mats["close"]))
     m = HLV3EnsembleModel(assets=list(mats["close"].columns), d_star=0.4, m2_state=ms)
-    w1, _ = m.predict_target_weights(panel)
-    w2, _ = m.predict_target_weights(panel)
-    assert w1 == w2 and set(m.last_alloc_snapshot.keys()) >= {"M2_rw", "M4", "M3", "CASH", "ood_q", "corr_q", "disp_q"}
+    w1, sig1, mu1, ls1, ri1 = m.predict_target_weights(panel)
+    w2, sig2, mu2, ls2, ri2 = m.predict_target_weights(panel)
+    assert w1 == w2 and mu1 == mu2 and ls1["alloc_state"] == ls2["alloc_state"]
+    assert set(m.last_alloc_snapshot.keys()) >= {"M2_rw", "M4", "M3", "CASH", "kelly_frac", "ood_q", "corr_q", "disp_q"}
+    assert "gross_lev" in ri1 and "net_beta" in ri1 and "cvar_99_frac" in ri1
+
+
+def test_half_kelly_units_cvar_and_partial_trim_accounting():
+    from fly_trader.hl.engine import HyperliquidV2Engine, _apply_partial_trim_accounting
+    from fly_trader.hl.ws_feed import HLWebSocketFeed
+
+    # 0.5x Kelly is NO LONGER silently clamped to 0.25x, and horizon_days normalizes daily CVaR99 properly
+    cov_1d = np.diag([0.04 ** 2, 0.04 ** 2])
+    mu_1d = np.array([0.0012, -0.0012])
+    w_q = fractional_kelly_weights(mu_1d, cov_1d, kelly_frac=0.25, max_asset_frac=1.0, max_gross_lev=5.0, cvar_99_limit=1.0)
+    w_h = fractional_kelly_weights(mu_1d, cov_1d, kelly_frac=0.50, max_asset_frac=1.0, max_gross_lev=5.0, cvar_99_limit=1.0)
+    assert w_h[0] == pytest.approx(2.0 * w_q[0], rel=1e-6)
+    # Scaling both mu and cov by 3 days must give the exact same CVaR99-capped weight as 1 day!
+    w_1d_c = fractional_kelly_weights(mu_1d * 2.0, cov_1d, kelly_frac=0.50, max_asset_frac=1.0, max_gross_lev=5.0, cvar_99_limit=0.05, horizon_days=1.0)
+    w_3d_c = fractional_kelly_weights(mu_1d * 6.0, cov_1d * 3.0, kelly_frac=0.50, max_asset_frac=1.0, max_gross_lev=5.0, cvar_99_limit=0.05, horizon_days=3.0)
+    assert np.allclose(w_1d_c, w_3d_c, atol=1e-9)
+
+    # Partial-trim accounting conserves exact lifetime net PnL down to 1e-10
+    pos = {"side": -1, "qty": 1.0, "entry_px": 100.0, "fee_usd": 0.10, "funding_usd": 0.20, "realized_usd": 0.0, "detail": {"fees_total_usd": 0.10, "trims": []}}
+    gross1, rem1, _ = _apply_partial_trim_accounting(pos, 0.4, 90.0, 0.04, datetime.now(timezone.utc))
+    assert gross1 == pytest.approx(4.0) and rem1 == pytest.approx(0.6)
+    assert pos["fee_usd"] == pytest.approx(0.06) and pos["funding_usd"] == pytest.approx(0.12)
+    assert pos["realized_usd"] == pytest.approx(4.0 + 0.08 - 0.04 - 0.04)
+    # Close remaining 0.6 at 95.0 with fee 0.06
+    gross2 = -1 * 0.6 * (95.0 - 100.0)
+    lifetime_net = pos["realized_usd"] + gross2 + pos["funding_usd"] - (pos["fee_usd"] + 0.06)
+    assert lifetime_net == pytest.approx((4.0 + 3.0) + 0.20 - (0.10 + 0.04 + 0.06))
+
+    # WS union subscription & REST fallback marking keep open low-vol positions alive
+    eng = HyperliquidV2Engine(book=SHADOW_BOOK, capital_usd=1000.0)
+    eng.open_pos = {"ONDO": {"side": -1, "qty": 100.0, "entry_px": 0.20, "mark_px": 0.20}}
+    eng.state = VenueState(
+        ts=datetime.now(timezone.utc),
+        assets={
+            "BTC": AssetSpec("BTC", 0, 5, 40.0, 50000.0, 50000.0, 50000.0, 0.00001, 0.0, 1e6, 1e9, eligible=True),
+            "ONDO": AssetSpec("ONDO", 1, 0, 10.0, 0.15, 0.15, 0.15, -0.00008, 0.0, 1e6, 1e6, eligible=False),
+        },
+        account=AccountState(wallet=""),
+    )
+    assert set(eng.required_ws_assets(["ZEC"])) == {"BTC", "ONDO", "ZEC"}
+    marks = eng._resolve_mark_mids({"BTC": 50100.0})
+    assert marks["ONDO"] == pytest.approx(0.15)
+    feed = HLWebSocketFeed(["BTC"])
+    assert feed.add_assets(["ONDO", "BTC"]) == ["ONDO"]
+    assert "ONDO" in feed.states and feed.add_assets(["ONDO"]) == []
+
+
+def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
+    from fly_trader.hl.features import (
+        atr,
+        bollinger_z_and_width,
+        candle_anatomy,
+        donchian_pos,
+        ema_spread,
+        garman_klass_vol,
+        macd_norm,
+        mtf_align_asof,
+        parkinson_vol,
+        relative_volume_norm,
+        rolling_vwap_z,
+        rsi,
+        signed_delta_ratio,
+        stoch_kd,
+    )
+    from fly_trader.hl.intraday import (
+        INTRADAY_FAMILY,
+        SIGNAL_NAMES,
+        HLV2IntradayModel,
+        compute_mtf_feature_bundle,
+        pivot_15m_matrices,
+        train_and_validate_intraday,
+    )
+    from fly_trader.hl.recorder import _clean_partial_flow_cols, resample_asset_frame
+
+    # Open-time left-labeling drops partial trailing 4h bar cleanly
+    ts_1m = pd.date_range("2026-12-27 00:00", periods=280, freq="1min", tz="UTC")
+    raw_1m = pd.DataFrame({
+        "ts": ts_1m, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+        "vol_usd": 1000.0, "buy_vol_usd": 600.0, "sell_vol_usd": 400.0,
+    })
+    rs = resample_asset_frame(raw_1m, "BTC", resample_rule="4h", as_of=datetime(2026, 12, 27, 4, 40, tzinfo=timezone.utc), drop_incomplete=True)
+    assert len(rs) == 1 and rs["ts"].iloc[0] == pd.Timestamp("2026-12-27 00:00:00Z")
+
+    # Partial/zero flow pairs become NaN instead of fake 0.0 imbalance
+    cleaned = _clean_partial_flow_cols(pd.DataFrame({"buy_vol_usd": [0.0, 50.0], "sell_vol_usd": [0.0, 50.0]}))
+    assert math.isnan(cleaned["buy_vol_usd"].iloc[0]) and cleaned["buy_vol_usd"].iloc[1] == 50.0
+    assert math.isnan(signed_delta_ratio(cleaned["buy_vol_usd"], cleaned["sell_vol_usd"]).iloc[0])
+
+    # Scale-invariant relative volume stays ~1.0 when liquidity stays steady regardless of magnitude
+    rv = relative_volume_norm(pd.Series([1e9] * 60), window=20)
+    assert rv.iloc[-1] == pytest.approx(1.0)
+
+    # MTF alignment hides in-progress HTF bar strictly until after close!
+    base_idx = pd.date_range("2026-01-01 00:00", periods=16, freq="15min", tz="UTC")
+    htf = pd.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]}, index=pd.date_range("2026-01-01 00:00", periods=4, freq="1h", tz="UTC"))
+    aligned = mtf_align_asof(base_idx, htf, "1h")
+    assert math.isnan(aligned.loc[pd.Timestamp("2026-01-01 00:45Z"), "v"])
+    assert aligned.loc[pd.Timestamp("2026-01-01 01:00Z"), "v"] == pytest.approx(1.0)
+
+    # Smoke-test all OHLC indicators + intraday 15m MTF train_and_validate_intraday (fail-closed on random walk)
+    rng = np.random.default_rng(99)
+    ts_15 = pd.date_range("2026-01-01", periods=520, freq="15min", tz="UTC")
+    parts = []
+    for a in ("BTC", "ETH", "SOL", "XRP"):
+        px = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.004, len(ts_15))))
+        hi = px * (1.0 + rng.uniform(0.001, 0.006, len(ts_15)))
+        lo = px * (1.0 - rng.uniform(0.001, 0.006, len(ts_15)))
+        op = np.roll(px, 1); op[0] = px[0]
+        vol = rng.uniform(1e6, 5e6, len(ts_15))
+        bv = vol * rng.uniform(0.35, 0.65, len(ts_15))
+        parts.append(pd.DataFrame({
+            "ts": ts_15, "asset": a, "open": op, "high": hi, "low": lo, "close": px,
+            "vol_usd": vol, "buy_vol_usd": bv, "sell_vol_usd": vol - bv,
+            "funding_1h": rng.normal(0.00003, 0.00005, len(ts_15)),
+            "premium_bps": rng.normal(0.0, 2.0, len(ts_15)),
+        }))
+    p15 = pd.concat(parts, ignore_index=True)
+    mats = pivot_15m_matrices(p15)
+    assert atr(mats["high"], mats["low"], mats["close"]).iloc[-1].gt(0).all()
+    assert parkinson_vol(mats["high"], mats["low"]).iloc[-1].gt(0).all()
+    assert garman_klass_vol(mats["open"], mats["high"], mats["low"], mats["close"]).iloc[-1].ge(0).all()
+    assert len(candle_anatomy(mats["open"], mats["high"], mats["low"], mats["close"])) == 4
+    assert rsi(mats["close"]).iloc[-1].between(0, 100).all()
+    assert len(macd_norm(mats["close"], atr(mats["high"], mats["low"], mats["close"]))) == 2
+    assert len(bollinger_z_and_width(mats["close"])) == 2
+    assert donchian_pos(mats["high"], mats["low"], mats["close"]).shape == mats["close"].shape
+    assert ema_spread(mats["close"]).shape == mats["close"].shape
+    assert rolling_vwap_z(mats["high"], mats["low"], mats["close"], mats["vol"], atr(mats["high"], mats["low"], mats["close"])).shape == mats["close"].shape
+    assert len(stoch_kd(mats["high"], mats["low"], mats["close"])) == 2
+    fb = compute_mtf_feature_bundle(mats)
+    assert fb["X"].shape[2] == len(SIGNAL_NAMES)
+
+    res = train_and_validate_intraday(panel_15m=p15, holdout_days=1, save_artifact=False, persist_trials=False)
+    assert res["deployable"] is False
+    assert res["metrics"]["family"] == INTRADAY_FAMILY and res["metrics"]["kelly_frac"] == pytest.approx(0.50)
+    assert set(res["metrics"]["signal_coefs"].keys()) == set(SIGNAL_NAMES)
+    assert isinstance(HLV2IntradayModel(assets=["BTC"], model_state={}), HLV2IntradayModel)
 
 
 def test_engine_reload_model_shadow_vs_live_gate(monkeypatch):

@@ -1,4 +1,4 @@
-"""Unified Hyperliquid Perpetuals v2.0 console API (replaces legacy 3-track ``hl_{overview,carry,signals,trades}``).
+"""Unified Hyperliquid Perpetuals v2.1 console API (Swing 4h + Intraday 15m MTF OHLC + Live default-deny).
 
 Topics: ``hl.overview``, ``hl.validation``, ``hl.trades``
 Actions: ``hl.refresh``, ``hl.pause``, ``hl.resume``, ``hl.reset_kill``, ``hl.reconcile``, ``hl.flatten``, ``hl.backfill``, ``hl.train``
@@ -9,18 +9,17 @@ import functools
 import json
 import math
 import threading
-from datetime import datetime, timezone
 
 from ... import config
 from ...agent import rails
 from ...db.connection import transaction
 from ...db.queries import q, q1
-from ...hl import HL_BOOKS, HL_VERSION, LIVE_BOOK, SHADOW_BOOK
+from ...hl import HL_BOOKS, HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
 from ..hub import ActionError, action, topic
 from ..state import hl_enabled, setting
 
 DORMANT = {"dormant": True}
-NOT_ENABLED = "Hyperliquid v2.0 is disabled on this install: set HL_ENABLED=1 in .env and restart the console."
+NOT_ENABLED = "Hyperliquid v2.1 is disabled on this install: set HL_ENABLED=1 in .env and restart the console."
 
 
 def _hl_topic(name: str, every: float):
@@ -55,16 +54,58 @@ def _active_book(params: dict | None = None) -> str:
     return LIVE_BOOK if (config.HL_LIVE_ENABLED and config.HL_WALLET_ADDRESS and config.HL_PRIVATE_KEY) else SHADOW_BOOK
 
 
-@_hl_topic("hl.overview", every=5)
-def overview(params: dict) -> dict:
-    book = _active_book(params)
-    st, updated = setting("hl_v2_status")
+def _book_status(book: str) -> tuple[dict, str | None]:
+    st, upd = setting(f"hl_v2_status_{book}")
+    if st is None and book in (SHADOW_BOOK, LIVE_BOOK):
+        st, upd = setting("hl_v2_status")
+    return (st if isinstance(st, dict) else {}), (upd.isoformat() if upd else None)
+
+
+def _book_equity_summary(book: str) -> dict:
     eq_row = q1("SELECT * FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1", (book,)) or {}
     spark = [
         _fin(r["equity_usd"])
         for r in q("SELECT equity_usd FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 180", (book,))
         if _fin(r["equity_usd"]) is not None
     ][::-1]
+    return {
+        "equity_usd": _fin(eq_row.get("equity_usd")),
+        "cash_usd": _fin(eq_row.get("cash_usd")),
+        "unrealized_usd": _fin(eq_row.get("unrealized_usd")) or 0.0,
+        "realized_usd": _fin(eq_row.get("realized_usd")) or 0.0,
+        "fee_usd": _fin(eq_row.get("fee_usd")) or 0.0,
+        "funding_usd": _fin(eq_row.get("funding_usd")) or 0.0,
+        "gross_leverage": _fin(eq_row.get("gross_leverage")) or 0.0,
+        "net_beta": _fin(eq_row.get("net_beta")) or 0.0,
+        "cvar_99_usd": _fin(eq_row.get("cvar_99_usd")) or 0.0,
+        "n_open": int(eq_row.get("n_open") or 0),
+        "kill_tier": int(eq_row.get("kill_tier") or 0),
+        "quota_util": _fin(eq_row.get("quota_util")) or 0.0,
+        "spark": spark,
+    }
+
+
+@_hl_topic("hl.overview", every=5)
+def overview(params: dict) -> dict:
+    book = _active_book(params)
+    st, updated = _book_status(book)
+    eq_sum = _book_equity_summary(book)
+    book_summaries = []
+    for bk, label in HL_BOOKS.items():
+        if bk == LIVE_BOOK and not config.HL_LIVE_ENABLED:
+            continue
+        b_st, b_upd = _book_status(bk)
+        b_eq = _book_equity_summary(bk)
+        book_summaries.append({
+            "book": bk,
+            "label": label,
+            "model_id": b_st.get("model_id"),
+            "model_family": b_st.get("model_family"),
+            "model_state": b_st.get("model_state"),
+            "updated_at": b_upd,
+            "adaptive_alloc": b_st.get("adaptive_alloc"),
+            **{k: v for k, v in b_eq.items() if k != "spark"},
+        })
     uni = q(
         """SELECT DISTINCT ON (asset) asset, asset_idx, sz_decimals, max_leverage, mark_px, oracle_px,
                   funding_1h, funding_ann, premium_bps, oi_usd, day_ntl_vlm, spread_bps, l2_depth_usd, sar_bps,
@@ -80,25 +121,17 @@ def overview(params: dict) -> dict:
         "version": HL_VERSION,
         "book": book,
         "books": HL_BOOKS,
+        "book_summaries": book_summaries,
         "live_enabled": bool(config.HL_LIVE_ENABLED),
         "wallet_set": bool(config.HL_WALLET_ADDRESS),
         "agent_key_set": bool(config.HL_PRIVATE_KEY),
         "capital_usd": float(config.HL_CAPITAL_USD),
+        "kelly_frac": float(config.HL_KELLY_FRAC),
+        "max_gross_lev": float(config.HL_MAX_GROSS_LEV),
+        "max_asset_frac": float(config.HL_MAX_ASSET_FRAC),
         "status": st,
-        "status_updated_at": updated.isoformat() if updated else None,
-        "equity": {
-            "equity_usd": _fin(eq_row.get("equity_usd")),
-            "cash_usd": _fin(eq_row.get("cash_usd")),
-            "unrealized_usd": _fin(eq_row.get("unrealized_usd")) or 0.0,
-            "realized_usd": _fin(eq_row.get("realized_usd")) or 0.0,
-            "fee_usd": _fin(eq_row.get("fee_usd")) or 0.0,
-            "funding_usd": _fin(eq_row.get("funding_usd")) or 0.0,
-            "gross_leverage": _fin(eq_row.get("gross_leverage")) or 0.0,
-            "n_open": int(eq_row.get("n_open") or 0),
-            "kill_tier": int(eq_row.get("kill_tier") or 0),
-            "quota_util": _fin(eq_row.get("quota_util")) or 0.0,
-            "spark": spark,
-        },
+        "status_updated_at": updated,
+        "equity": eq_sum,
         "circuit": {
             "paused": bool(c.entries_paused),
             "kill_switch": bool(c.kill_switch),
@@ -120,7 +153,10 @@ def overview(params: dict) -> dict:
 
 @_hl_topic("hl.validation", every=15)
 def validation(params: dict) -> dict:
-    models = q("SELECT id, ts, family, sha256, data_version, gate_fingerprint, deployable, reason, metrics FROM hl_models ORDER BY id DESC LIMIT 20")
+    from ...hl.ensemble import ENSEMBLE_FAMILY
+    from ...hl.intraday import INTRADAY_FAMILY
+
+    models = q("SELECT id, ts, family, sha256, data_version, gate_fingerprint, deployable, reason, metrics FROM hl_models ORDER BY id DESC LIMIT 30")
     for m in models:
         if isinstance(m["metrics"], str):
             try:
@@ -130,12 +166,16 @@ def validation(params: dict) -> dict:
     trials = q(
         """SELECT id, ts, family, params, n_trades, n_days, mean_bps, sharpe, sortino, calmar, max_dd_pct,
                   psr, dsr, pbo, spa_p, boot_ci_lo, double_fric_bps, neff_at_eval, promoted, reason
-           FROM hl_trials ORDER BY id DESC LIMIT 100"""
+           FROM hl_trials ORDER BY id DESC LIMIT 120"""
     )
     latest = models[0] if models else None
+    latest_swing = next((m for m in models if m.get("family") == ENSEMBLE_FAMILY), None)
+    latest_intraday = next((m for m in models if m.get("family") == INTRADAY_FAMILY), None)
     return {
         "models": models,
         "latest": latest,
+        "latest_swing": latest_swing,
+        "latest_intraday": latest_intraday,
         "trials": trials,
         "n_trials_total": int((q1("SELECT count(*) AS n FROM hl_trials") or {}).get("n") or 0),
         "n_promoted": int((q1("SELECT count(*) AS n FROM hl_trials WHERE promoted = true") or {}).get("n") or 0),
@@ -176,7 +216,7 @@ def act_pause(params: dict) -> dict:
     _require_hl()
     with transaction() as conn:
         rails.pause_entries(conn, "operator console pause", circuit_id=rails.HYPERLIQUID_CIRCUIT)
-    return {"message": "Hyperliquid v2 entries paused (reduceOnly exits remain active)."}
+    return {"message": "Hyperliquid v2 entries paused across all books (reduceOnly exits remain active)."}
 
 
 @action("hl.resume")
@@ -206,11 +246,13 @@ def act_reconcile(params: dict) -> dict:
 @action("hl.flatten")
 def act_flatten(params: dict) -> dict:
     _require_hl()
+    book = _active_book(params)
     with transaction() as conn:
         rails.pause_entries(conn, "operator Tier-3 flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
     from ...hl.engine import HyperliquidV2Engine
     from ...hl.venue import sync_venue_state
-    eng = HyperliquidV2Engine()
+    track = "intraday" if book == INTRADAY_SHADOW_BOOK else "swing"
+    eng = HyperliquidV2Engine(book=book, track=track)
     eng.state = sync_venue_state(fetch_l2=False)
     with transaction() as conn:
         eng.restore(conn)
@@ -222,15 +264,34 @@ def act_flatten(params: dict) -> dict:
 @action("hl.backfill")
 def act_backfill(params: dict) -> dict:
     _require_hl()
-    from ...hl.recorder import backfill_max_4h
-    threading.Thread(target=backfill_max_4h, daemon=True, name="hl_backfill").start()
-    return {"message": "Started incremental max-depth 4h Hyperliquid backfill in background."}
+    mode = str(params.get("mode") or "both").lower()
+    days = max(7, min(365, int(params.get("days") or 180)))
+
+    def _run():
+        from ...hl.recorder import backfill_max_4h, backfill_universe
+        if mode in ("max4h", "both"):
+            backfill_max_4h()
+        if mode in ("1m", "both"):
+            backfill_universe(days=days, incremental=True)
+
+    threading.Thread(target=_run, daemon=True, name="hl_backfill").start()
+    return {"message": f"Started Hyperliquid backfill ({mode}) in background."}
 
 
 @action("hl.train")
 def act_train(params: dict) -> dict:
     _require_hl()
-    holdout_days = int(params.get("holdout_days") or 180)
-    from ...hl.ensemble import train_and_validate_ensemble
-    threading.Thread(target=train_and_validate_ensemble, kwargs={"holdout_days": max(30, min(365, holdout_days))}, daemon=True, name="hl_train").start()
-    return {"message": f"Started hl-v2-7 adapt_full3s_2x validation (blind {holdout_days}d holdout) in background."}
+    mode = str(params.get("mode") or "both").lower()
+    holdout_days = max(30, min(365, int(params.get("holdout_days") or 180)))
+    intraday_holdout = max(7, min(90, int(params.get("intraday_holdout_days") or 30)))
+
+    def _run():
+        from ...hl.ensemble import train_and_validate_ensemble
+        from ...hl.intraday import train_and_validate_intraday
+        if mode in ("swing", "both"):
+            train_and_validate_ensemble(holdout_days=holdout_days)
+        if mode in ("intraday", "both"):
+            train_and_validate_intraday(days=180, holdout_days=intraday_holdout)
+
+    threading.Thread(target=_run, daemon=True, name="hl_train").start()
+    return {"message": f"Started Hyperliquid validation ({mode}) in background."}

@@ -1,22 +1,28 @@
-"""Hyperliquid v2.0 / ``hl-v2-7`` Causal Adaptive 3-Sleeve Portfolio (``adapt_full3s_2x``).
+"""Hyperliquid v2.1 / ``hl-v2-8`` Causal Adaptive 3-Sleeve Portfolio (``adapt_full3s_kelly``).
 
 Single shared source of truth for validation (purged 30d rolling walk-forward, CPCV/PBO/SPA/RW/DSR/bootstrap/
-2x-friction/blind-180d) AND live ``hl_engine`` inference (zero backtest-vs-live divergence, zero static freeze):
+2x-friction/blind-180d) AND live ``hl_engine`` inference (zero backtest-vs-live divergence):
 
   1. **Recency-Weighted Rolling Purged Refits (``M2_rw``):** Every 30d (180 4h bars) with a 20-bar purge gap,
-     refit the 10-signal weighted Ridge + 12-feature ``HistGradientBoostingClassifier`` meta-labeler using
-     180d exponential recency decay (``0.5 ** (age / 1080)``).
-  2. **Causal Dynamic Sleeve Weighting + Cash Abstention:** Score 3 epoch-anchored tranche sleeves on strictly
-     lagged realized NET bar returns (after ~7 bps one-way taker/spread/impact + exact UTC hourly funding,
+     refit the 14-signal weighted Ridge (10 perp/RV/flow + 4 real OHLC signals) + 14-feature
+     ``HistGradientBoostingClassifier`` meta-labeler using 180d exponential recency decay (``0.5 ** (age / 1080)``).
+  2. **Causal Dynamic Sleeve Weighting + Cash Abstention:** Score 3 epoch-anchored unit-gross tranche sleeves on
+     strictly lagged realized NET bar returns (after ~7 bps one-way taker/spread/impact + exact UTC hourly funding,
      30d EWMA half-life, updated daily):
-       - ``M2_rw``: 16-signal recency-weighted Ridge + ``HistGBC`` (6 staggered 24h tranches)
+       - ``M2_rw``: 14-signal recency-weighted Ridge + ``HistGBC`` (6 staggered 24h tranches)
        - ``M4``: Zero-ML ``14d + 28d`` xsec momentum plateau (12 staggered 48h tranches)
        - ``M3``: Zero-ML ``3d`` fast xsec trend (6 staggered 24h tranches)
      Positive-Sharpe weights shrink smoothly to ``CASH`` when best trailing annualized net Sharpe < 0.50.
   3. **OOD & Correlation-Stress Smooth Throttling:** Throttle ``M2_rw`` smoothly via RMS standardized feature
-     distance vs the refit fold (``ood_q`` 75th->100th pct ramps ``1.0 -> 0.30``), and throttle total gross
-     exposure smoothly during high-correlation / low-dispersion chop (``corr_q > 75%`` & ``disp_q < 50%``).
-  - **Gross Profile:** Uncapped (no BSC 25% vol throttle), ``2.0x`` gross (``DEADBAND = 0.06``, ``MAX_ASSET_W = 1.0``).
+     distance vs the refit fold (``ood_q`` 75th->100th pct ramps ``1.0 -> 0.30``), and throttle risk exposure
+     smoothly during high-correlation / low-dispersion chop (``corr_q > 75%`` & ``disp_q < 50%``).
+  4. **Venue-Scale-Invariant Flow & OHLC Signals:** Uses ``signed_delta_ratio(buy, sell)`` and
+     ``relative_volume_norm(vol)`` so cross-venue volume discontinuities (Binance -> Hyperliquid) never distort
+     CVD, Kyle lambda, Amihud illiquidity, or VPIN.
+  5. **Horizon-Matched Half-Kelly Sizing:** Combines ``M2_rw`` 72h Ridge return forecasts with equilibrium-implied
+     expected 72h returns from ``M4`` and ``M3`` (minus exact 72h funding carry), passed through shared
+     Ledoit-Wolf + downside-tail stress ``blended_covariance`` and ``fractional_kelly_weights`` (default ``0.50x``
+     half-Kelly, daily 99% CVaR cap, BTC beta cap, single-asset cap, gross leverage cap).
 """
 from __future__ import annotations
 
@@ -43,13 +49,22 @@ from .features import (
     KalmanPairFilter,
     RobustZScaler,
     amihud_illiquidity,
+    atr,
+    candle_anatomy,
+    donchian_pos,
     frac_diff,
+    garman_klass_vol,
     kyle_lambda,
+    relative_volume_norm,
     roll_spread,
+    rolling_vwap_z,
+    rsi,
     select_min_d_adf,
+    signed_delta_ratio,
     soft_vpin_quantile,
 )
 from .recorder import load_max_history_panel
+from .risk import blended_covariance, fractional_kelly_weights, portfolio_risk_metrics
 from .validation import (
     compute_pbo,
     effective_trial_count,
@@ -65,11 +80,13 @@ from .validation import (
 
 log = logging.getLogger(__name__)
 
-ENSEMBLE_FAMILY = "adapt_full3s_2x"
+ENSEMBLE_FAMILY = "adapt_full3s_kelly"
 BM_MIN = 240
 BAR_S = float(BM_MIN * 60)
+BARS_PER_DAY = 1440.0 / float(BM_MIN)
 WARMUP_BARS = 84            # 14d listing warmup before any coin may enter ranking
 HORIZON_BARS = 18           # 72h forward horizon on 4h bars
+HORIZON_DAYS = float(HORIZON_BARS) / BARS_PER_DAY  # 3.0 days
 M2_REBAL_BARS = 6           # 6 overlapping 24h tranches
 M4_REBAL_BARS = 12          # 12 overlapping 48h tranches
 M3_REBAL_BARS = 6           # 6 overlapping 24h tranches
@@ -77,14 +94,14 @@ REFIT_EVERY_BARS = 180      # 30 days on 4h bars
 DECAY_HALF_LIFE_BARS = 1080 # 180 days exponential recency half-life
 PURGE_BARS = HORIZON_BARS + 2
 ALLOC_HL_BARS = 180         # 30 days EWMA half-life for trailing net sleeve scoring
-ALLOC_EVERY_BARS = 6        # update sleeve weights once per UTC day
+ALLOC_EVERY_BARS = 6        # update sleeve weights & risk covariance once per UTC day
+COV_WINDOW_BARS = 180       # 30d trailing window for Ledoit-Wolf + tail-stress covariance
 RANK_WIN_BARS = 1080        # 180 days causal percentile-rank window
 RANK_MIN_P = 180            # 30 days min history before pct-rank deviates from 0.5
 EST_COST_ONE_WAY = 0.00070  # taker (4.5) + half-spread (1.0) + typical impact (1.5) bps
-GROSS_MULT = 2.0
-BSC_TARGET_VOL: float | None = None
-DEADBAND = 0.06             # 0.03 * 2.0 = 6.0% same-sign weight rebalance deadband
-MAX_ASSET_W = 1.0           # 0.5 * 2.0 ceiling (no artificial clipping)
+PRIOR_HAIRCUT = 0.74        # conservative OOS forecast shrinkage for Ridge predictions
+UNIT_GROSS = 1.0            # sleeves are unit-gross; Kelly sizing sets portfolio leverage
+DEADBAND = 0.04             # 4% NAV same-sign rebalance deadband
 
 ALPHA_NAMES: tuple[str, ...] = (
     "stat_arb_pca",
@@ -97,6 +114,10 @@ ALPHA_NAMES: tuple[str, ...] = (
     "funding_basis_rv",
     "vol_adj_carry",
     "session_mom",
+    "donchian_14d",
+    "rsi_z_4h",
+    "vwap_z_72h",
+    "candle_pressure",
 )
 CTX_NAMES: tuple[str, ...] = (
     "soft_vpin_q",
@@ -111,6 +132,8 @@ CTX_NAMES: tuple[str, ...] = (
     "primary_abs",
     "trend_cvd_agree",
     "signed_fund_bps",
+    "gk_vol_ratio",
+    "atr_pct",
 )
 
 
@@ -128,21 +151,24 @@ def build_expanding_matrices(
     warmup_bars: int = WARMUP_BARS,
     min_assets_start: int = 6,
 ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
-    """Pivot a 4h panel preserving late-listed assets and computing causal ``has_warmup`` listing masks."""
+    """Pivot a 4h OHLCV panel preserving late-listed assets and computing causal ``has_warmup`` listing masks."""
     if panel.empty:
         raise RuntimeError("empty max-history panel; run `fly-trader hl-backfill-max` first")
     work = panel.copy()
     work["ts"] = pd.to_datetime(work["ts"], utc=True)
     close = work.pivot_table(index="ts", columns="asset", values="close", aggfunc="last").sort_index()
+    open_ = work.pivot_table(index="ts", columns="asset", values="open", aggfunc="first").reindex_like(close).fillna(close) if "open" in work.columns else close.copy()
+    high = work.pivot_table(index="ts", columns="asset", values="high", aggfunc="max").reindex_like(close).fillna(close) if "high" in work.columns else close.copy()
+    low = work.pivot_table(index="ts", columns="asset", values="low", aggfunc="min").reindex_like(close).fillna(close) if "low" in work.columns else close.copy()
     vol = work.pivot_table(index="ts", columns="asset", values="vol_usd", aggfunc="sum").reindex_like(close).fillna(0.0)
     if "buy_vol_usd" in work.columns:
-        buy_v = work.pivot_table(index="ts", columns="asset", values="buy_vol_usd", aggfunc="sum").reindex_like(close).fillna(0.0)
+        buy_v = work.pivot_table(index="ts", columns="asset", values="buy_vol_usd", aggfunc=lambda s: s.sum(min_count=1)).reindex_like(close)
     else:
-        buy_v = pd.DataFrame(0.0, index=close.index, columns=close.columns)
+        buy_v = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
     if "sell_vol_usd" in work.columns:
-        sell_v = work.pivot_table(index="ts", columns="asset", values="sell_vol_usd", aggfunc="sum").reindex_like(close).fillna(0.0)
+        sell_v = work.pivot_table(index="ts", columns="asset", values="sell_vol_usd", aggfunc=lambda s: s.sum(min_count=1)).reindex_like(close)
     else:
-        sell_v = pd.DataFrame(0.0, index=close.index, columns=close.columns)
+        sell_v = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
     fund = work.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
     prem = work.pivot_table(index="ts", columns="asset", values="premium_bps", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
 
@@ -153,6 +179,9 @@ def build_expanding_matrices(
         raise RuntimeError(f"insufficient warm-up rows (need >= {warmup_bars} bars on >= {need} assets)")
     s0 = int(valid_rows[0])
     mats = {
+        "open": open_.iloc[s0:],
+        "high": high.iloc[s0:],
+        "low": low.iloc[s0:],
         "close": close.iloc[s0:],
         "vol": vol.iloc[s0:],
         "buy_vol": buy_v.iloc[s0:],
@@ -177,10 +206,13 @@ def _roll_z(df_in: pd.DataFrame, win: int = 168) -> pd.DataFrame:
 
 
 def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame, d_star: float) -> dict:
-    """Compute all 10 causal alpha signals, 12 context indicators, fast ``mom_3d``, and epoch bar indices."""
+    """Compute all 14 causal alpha signals (incl. 4 OHLC), 14 context indicators, scale-invariant flow & epoch idx."""
     close, vol, buy_v, sell_v, fund, prem = (
         mats["close"], mats["vol"], mats["buy_vol"], mats["sell_vol"], mats["funding"], mats["premium"]
     )
+    open_ = mats.get("open", close)
+    high = mats.get("high", close)
+    low = mats.get("low", close)
     idx, cols = close.index, close.columns
     n_t, n_a = close.shape
     mask_ok = has_warmup & close.notna()
@@ -200,6 +232,19 @@ def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame
     xsec_mom_14d = _xs_z(m14, mask_ok)
     xsec_mom_28d = _xs_z(m28, mask_ok)
     ts_mom_14d = m14.fillna(0.0)
+
+    # Real OHLC day-trader signals on 4h candles (strictly causal)
+    atr_14 = atr(high, low, close, period=14)
+    atr_pct = ((atr_14 / close.replace(0.0, np.nan)) * 100.0).clip(0.0, 40.0).fillna(2.0)
+    donch_14d = _xs_z(donchian_pos(high, low, close, window=84) - 0.5, mask_ok)
+    rsi_z_4h = _xs_z((rsi(close, period=14) - 50.0) / 25.0, mask_ok)
+    vwap_z_72h = rolling_vwap_z(high, low, close, vol, atr_14, window=18).clip(-4.0, 4.0).fillna(0.0)
+    body_r, upper_w, lower_w, _c_loc = candle_anatomy(open_, high, low, close)
+    press_raw = (body_r + (lower_w - upper_w)).ewm(span=6, min_periods=2).mean()
+    candle_pressure = _xs_z(press_raw, mask_ok)
+    gk_fast = garman_klass_vol(open_, high, low, close, window=18)
+    gk_slow = garman_klass_vol(open_, high, low, close, window=84).replace(0.0, np.nan)
+    gk_vol_ratio = (gk_fast / gk_slow).clip(0.2, 4.0).fillna(1.0)
 
     fd_dict = {}
     for c in cols:
@@ -229,8 +274,11 @@ def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame
                 kf_res[i, j] = -ri if math.isfinite(ri) else 0.0
     kalman_rv = _roll_z(pd.DataFrame(kf_res, index=idx, columns=cols), win=84)
 
-    delta_ratio = ((buy_v - sell_v) / vol.replace(0.0, np.nan)).fillna(0.0)
-    cvd_imbalance = _xs_z(delta_ratio.ewm(span=6, min_periods=2).mean() - delta_ratio.ewm(span=36, min_periods=6).mean(), mask_ok)
+    # Venue-scale-invariant taker flow & liquidity estimators (immune to Binance -> HL volume shift!)
+    delta_ratio = signed_delta_ratio(buy_v, sell_v)
+    dr_filled = delta_ratio.fillna(0.0)
+    cvd_imbalance = _xs_z(dr_filled.ewm(span=6, min_periods=2).mean() - dr_filled.ewm(span=36, min_periods=6).mean(), mask_ok)
+    rel_vol = relative_volume_norm(vol, window=42).fillna(1.0)
 
     hrs = idx.hour.to_numpy()
     sess_mom_arr = np.zeros((n_t, n_a), dtype=np.float64)
@@ -247,16 +295,17 @@ def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame
     for j, c in enumerate(cols):
         b_c = buy_v[c].to_numpy(dtype=np.float64)
         s_c = sell_v[c].to_numpy(dtype=np.float64)
-        v_c = vol[c].to_numpy(dtype=np.float64)
+        rv_c = rel_vol[c].to_numpy(dtype=np.float64)
+        dr_c = delta_ratio[c].to_numpy(dtype=np.float64)
         p_c = close[c].to_numpy(dtype=np.float64)
         r_c = rets_np[:, j]
-        sv_c = b_c - s_c
         vpin_arr[:, j] = np.nan_to_num(soft_vpin_quantile(b_c, s_c, window=w_mic), nan=0.5)
         for i in range(w_mic, n_t):
             if not math.isfinite(p_c[i]) or p_c[i] <= 0:
                 continue
-            kl = kyle_lambda(r_c[i - w_mic:i], sv_c[i - w_mic:i])
-            am = amihud_illiquidity(r_c[i - w_mic:i], v_c[i - w_mic:i])
+            # Scale-invariant: signed flow fraction (dr_c) and relative dollar volume (rv_c)
+            kl = kyle_lambda(r_c[i - w_mic:i], dr_c[i - w_mic:i] * 1e6)
+            am = amihud_illiquidity(r_c[i - w_mic:i], rv_c[i - w_mic:i] * 1e6)
             rs = roll_spread(p_c[i - w_mic:i])
             kyle_arr[i, j] = abs(kl) if (kl is not None and math.isfinite(kl)) else 0.0
             amih_arr[i, j] = am if (am is not None and math.isfinite(am)) else 0.0
@@ -284,6 +333,10 @@ def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame
         "funding_basis_rv": base_sig["funding_basis_rv"],
         "vol_adj_carry": base_sig["vol_adj_carry"],
         "session_mom": session_mom,
+        "donchian_14d": donch_14d,
+        "rsi_z_4h": rsi_z_4h,
+        "vwap_z_72h": vwap_z_72h,
+        "candle_pressure": candle_pressure,
     }
     XA = np.stack([np.nan_to_num(alpha_map[nm].to_numpy(dtype=np.float64), nan=0.0) for nm in ALPHA_NAMES], axis=2)
     mom_plateau = 0.5 * xsec_mom_14d.to_numpy(dtype=np.float64) + 0.5 * xsec_mom_28d.to_numpy(dtype=np.float64)
@@ -314,6 +367,8 @@ def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame
         "fund_bps_72": fund_bps_72,
         "utc_sin": utc_sin,
         "utc_cos": utc_cos,
+        "gk_vol_ratio": gk_vol_ratio.to_numpy(dtype=np.float64),
+        "atr_pct": atr_pct.to_numpy(dtype=np.float64),
     }
 
 
@@ -332,6 +387,8 @@ def _slice_ctx_matrix(fb: dict, prim_mat: np.ndarray, s_i: int, e_i: int) -> np.
         np.abs(prim_mat) * 1e2,
         p_sign * fb["cvd"][s_i:e_i],
         np.clip(-p_sign * fb["fund_bps_72"][s_i:e_i] / 50.0, -4.0, 4.0),
+        fb["gk_vol_ratio"][s_i:e_i],
+        fb["atr_pct"][s_i:e_i] / 5.0,
     ], axis=2)
 
 
@@ -374,7 +431,7 @@ def causal_pct_rank_point(hist: np.ndarray, val: float, *, win: int = RANK_WIN_B
 
 
 def apply_ood_fear_damp(eff_a: np.ndarray, ood_q: float, corr_q: float, disp_q: float) -> tuple[np.ndarray, float, float]:
-    """Smooth OOD ramp on ``M2_rw`` (idx 0) + correlation-stress × low-dispersion chop damp on gross."""
+    """Smooth OOD ramp on ``M2_rw`` (idx 0) + correlation-stress × low-dispersion chop damp on risk."""
     conf_m2 = float(np.clip(1.0 - 0.70 * np.clip((ood_q - 0.75) / 0.25, 0.0, 1.0), 0.30, 1.0))
     fear_chop = float(np.clip((corr_q - 0.75) / 0.25, 0.0, 1.0) * np.clip((0.50 - disp_q) / 0.50, 0.0, 1.0))
     conf_gross = float(np.clip(1.0 - 0.50 * fear_chop, 0.50, 1.0))
@@ -390,7 +447,7 @@ def _step_pos_sharpe_alloc(ew_mu: np.ndarray, ew_var: np.ndarray) -> np.ndarray:
     tot = float(np.sum(pos))
     if tot <= 1e-9:
         return np.zeros(len(ew_mu), dtype=np.float64)
-    best_sh_ann = float(np.max(sharpes)) * math.sqrt(6.0 * 365.0)
+    best_sh_ann = float(np.max(sharpes)) * math.sqrt(BARS_PER_DAY * 365.0)
     risk_frac = float(np.clip(best_sh_ann / 0.50, 0.0, 1.0)) if best_sh_ann < 0.50 else 1.0
     return (pos / tot) * risk_frac
 
@@ -406,6 +463,83 @@ def apply_deadband(weights: np.ndarray, band: float = DEADBAND, prev_w: np.ndarr
         out[i] = row
         prev = row
     return out
+
+
+def compute_rolling_betas(rets_win: np.ndarray, ref_idx: int) -> np.ndarray:
+    """Estimate causal asset betas relative to ``ref_idx`` (typically BTC)."""
+    r = np.nan_to_num(rets_win, nan=0.0)
+    m = r[:, ref_idx]
+    vm = float(np.var(m))
+    if vm <= 1e-12:
+        return np.ones(r.shape[1], dtype=np.float64)
+    betas = np.array([float(np.cov(r[:, j], m, ddof=0)[0, 1] / vm) for j in range(r.shape[1])], dtype=np.float64)
+    return np.clip(np.where(np.isfinite(betas), betas, 1.0), -2.0, 4.0)
+
+
+def compute_kelly_portfolio_step(
+    *,
+    w_sleeves: tuple[np.ndarray, np.ndarray, np.ndarray],
+    eff_a: np.ndarray,
+    ew_mu: np.ndarray,
+    prim_m2_row: np.ndarray,
+    fund_72h_row: np.ndarray,
+    cov_4h: np.ndarray,
+    betas: np.ndarray,
+    active_mask: np.ndarray,
+    kelly_frac: float,
+    max_asset_frac: float,
+    max_gross_lev: float,
+    max_abs_beta: float,
+    cvar_99_limit: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute horizon-matched (72h) half-Kelly weights & pure-price ``mu_price_72h`` (decimal) for one bar.
+
+    - ``M2_rw`` supplies shrunk Ridge pure-price 72h forecasts (clipped to ±15% so outliers cannot explode Σ⁻¹μ).
+    - ``M4`` and ``M3`` supply equilibrium-implied 72h returns ``Σ_72h w_s * (μ_s_72h / w_sᵀ Σ_72h w_s)`` so that
+      a standalone sleeve yields the exact Kelly leverage ``λ_K * (μ_s / σ_s²) * w_s``!
+    """
+    n_a = len(prim_m2_row)
+    w_out = np.zeros(n_a, dtype=np.float64)
+    mu_price_full = np.zeros(n_a, dtype=np.float64)
+    idx_act = np.flatnonzero(active_mask)
+    if len(idx_act) < 2 or float(np.sum(eff_a)) <= 1e-9:
+        return w_out, mu_price_full
+
+    cov_h = cov_4h[np.ix_(idx_act, idx_act)] * float(HORIZON_BARS)
+    mu_0 = np.clip(np.nan_to_num(prim_m2_row[idx_act], nan=0.0) * PRIOR_HAIRCUT, -0.15, 0.15)
+    mu_price_act = eff_a[0] * mu_0
+
+    for j in (1, 2):
+        aj = float(eff_a[j])
+        if aj <= 1e-9:
+            continue
+        w_s = np.nan_to_num(w_sleeves[j][idx_act], nan=0.0)
+        if np.sum(np.abs(w_s)) <= 1e-9:
+            continue
+        mu_s_72 = max(0.0, float(ew_mu[j]) * float(HORIZON_BARS))
+        if mu_s_72 <= 1e-8:
+            continue
+        var_s_72 = max(float(w_s @ cov_h @ w_s), 1e-5)
+        mu_price_act = mu_price_act + aj * (cov_h @ w_s) * (mu_s_72 / var_s_72)
+
+    mu_price_full[idx_act] = mu_price_act
+    sel = np.abs(mu_price_act) > 1e-6
+    if not np.any(sel):
+        return w_out, mu_price_full
+    # Apply funding carry only to active candidates so zero-signal assets never generate stray carry bets
+    mu_net_act = np.where(sel, mu_price_act - np.nan_to_num(fund_72h_row[idx_act], nan=0.0), 0.0)
+    w_act = fractional_kelly_weights(
+        mu_net_act, cov_h,
+        kelly_frac=kelly_frac,
+        max_asset_frac=max_asset_frac,
+        max_gross_lev=max_gross_lev,
+        betas=betas[idx_act],
+        max_abs_beta=max_abs_beta,
+        cvar_99_limit=cvar_99_limit,
+        horizon_days=HORIZON_DAYS,
+    )
+    w_out[idx_act] = w_act
+    return w_out, mu_price_full
 
 
 def run_tranche_weights(
@@ -425,10 +559,9 @@ def run_tranche_weights(
     buffer_k: int = 5,
     use_liq: bool = True,
     use_ctx: bool = True,
-    target_ann_vol: float | None = BSC_TARGET_VOL,
-    gross_mult: float = GROSS_MULT,
+    gross_mult: float = UNIT_GROSS,
 ) -> np.ndarray:
-    """Average equally over ALL ``rebal_bars`` epoch-anchored tranches (shared identically by train & live)."""
+    """Average equally over ALL ``rebal_bars`` epoch-anchored unit-gross tranches (shared by train & live)."""
     n_a = prim_mat.shape[1]
     sn = end_i - sl_i
     if sn <= 0:
@@ -500,19 +633,12 @@ def run_tranche_weights(
                 tot = sum(rws)
                 for c, rw in zip(grp, rws):
                     Wp[li, c] = sgn * (0.5 * (rw / max(tot, 1e-9)))
-
-        if target_ann_vol is not None:
-            p_r = np.sum(np.vstack([np.zeros((1, n_a)), Wp[:-1]]) * np.nan_to_num(rets_np[sl_i:end_i], nan=0.0), axis=1)
-            rv = pd.Series(p_r).rolling(180, min_periods=30).std(ddof=0).shift(1).to_numpy() * math.sqrt(6.0 * 365.0)
-            sv = np.where(np.isfinite(rv) & (rv > 0.02), np.clip(target_ann_vol / np.maximum(rv, 0.02), 0.25, 1.50), 1.0)
-            W_sum += np.clip(Wp * sv[:, None], -MAX_ASSET_W, MAX_ASSET_W)
-        else:
-            W_sum += Wp
+        W_sum += Wp
     return (W_sum / float(rebal_bars)) * float(gross_mult)
 
 
 def fit_m2_recency(fb: dict, y_cs: np.ndarray, raw_fwd: np.ndarray, end_i: int) -> dict:
-    """Purged exponential-decay refit of the 10-signal Ridge + 12-feature ``HistGBC`` meta-labeler."""
+    """Purged exponential-decay refit of the 14-signal Ridge + 14-feature ``HistGBC`` meta-labeler."""
     tr_end = max(60, int(end_i) - PURGE_BARS)
     XA = fb["XA"]
     n_a = XA.shape[1]
@@ -585,45 +711,84 @@ def _hours_crossed(idx: pd.DatetimeIndex) -> np.ndarray:
     return hrs
 
 
-def _run_adaptive_alloc(
+def _run_adaptive_kelly_alloc(
+    fb: dict,
+    start_i: int,
     sleeves: list[np.ndarray],
     ret_streams: list[np.ndarray],
-    bar_idx: np.ndarray,
+    prim_m2: np.ndarray,
     ood_q: np.ndarray,
     corr_q: np.ndarray,
     disp_q: np.ndarray,
     *,
+    kelly_frac: float,
+    max_asset_frac: float,
+    max_gross_lev: float,
+    max_abs_beta: float,
+    cvar_99_limit: float,
     use_ood: bool = True,
     band: float = DEADBAND,
-) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Run causal daily positive-Sharpe allocator + smooth OOD/corr-stress damp across ``sleeves``."""
+) -> tuple[np.ndarray, np.ndarray, dict, np.ndarray]:
+    """Run causal daily positive-Sharpe allocator + smooth OOD damp + horizon-matched half-Kelly sizing."""
     sn, n_a = sleeves[0].shape
     k = len(sleeves)
+    bar_idx = fb["bar_idx"][start_i:]
+    rets_full = np.nan_to_num(fb["rets_np"], nan=0.0)
+    hw_full = fb["hw_arr"]
+    fund_72_seg = fb["fund_bps_72"][start_i:] * 1e-4
+    ref_idx = list(fb["cols"]).index("BTC") if "BTC" in fb["cols"] else 0
+
     alpha = 1.0 - math.exp(-math.log(2.0) / float(ALLOC_HL_BARS))
     ew_mu = np.zeros(k, dtype=np.float64)
     ew_var = np.full(k, 1e-5, dtype=np.float64)
     cur_a = np.full(k, 1.0 / k, dtype=np.float64)
     alloc_hist = np.zeros((sn, k + 1), dtype=np.float64)
     W_out = np.zeros((sn, n_a), dtype=np.float64)
+    mu_hist = np.zeros((sn, n_a), dtype=np.float64)
     last_cm2, last_cg = 1.0, 1.0
+    cur_cov = np.eye(n_a, dtype=np.float64) * 1e-3
+    cur_betas = np.ones(n_a, dtype=np.float64)
+
     for i in range(sn):
+        gi = start_i + i
         if i >= 2:
             for j in range(k):
                 x = float(ret_streams[j][i - 1])
                 ew_mu[j] = (1.0 - alpha) * ew_mu[j] + alpha * x
                 ew_var[j] = (1.0 - alpha) * ew_var[j] + alpha * (x - ew_mu[j]) ** 2
-        if int(bar_idx[i]) % ALLOC_EVERY_BARS == 0 and i >= 60:
-            cur_a = _step_pos_sharpe_alloc(ew_mu, ew_var)
+        if int(bar_idx[i]) % ALLOC_EVERY_BARS == 0 or i == 0:
+            if i >= 60:
+                cur_a = _step_pos_sharpe_alloc(ew_mu, ew_var)
+            lo = max(0, gi - COV_WINDOW_BARS)
+            if gi - lo >= 20:
+                r_win = rets_full[lo:gi]
+                cur_cov = blended_covariance(r_win)
+                cur_betas = compute_rolling_betas(r_win, ref_idx)
         if use_ood:
             eff_a, last_cm2, last_cg = apply_ood_fear_damp(cur_a, float(ood_q[i]), float(corr_q[i]), float(disp_q[i]))
         else:
             eff_a, last_cm2, last_cg = cur_a.copy(), 1.0, 1.0
         alloc_hist[i, :k] = eff_a
         alloc_hist[i, k] = max(0.0, 1.0 - float(np.sum(eff_a)))
-        mix = np.zeros(n_a, dtype=np.float64)
-        for j in range(k):
-            mix += eff_a[j] * sleeves[j][i]
-        W_out[i] = mix
+
+        w_k, mu_p = compute_kelly_portfolio_step(
+            w_sleeves=(sleeves[0][i], sleeves[1][i], sleeves[2][i]),
+            eff_a=eff_a,
+            ew_mu=ew_mu,
+            prim_m2_row=prim_m2[gi],
+            fund_72h_row=fund_72_seg[i],
+            cov_4h=cur_cov,
+            betas=cur_betas,
+            active_mask=hw_full[gi],
+            kelly_frac=kelly_frac,
+            max_asset_frac=max_asset_frac,
+            max_gross_lev=max_gross_lev,
+            max_abs_beta=max_abs_beta,
+            cvar_99_limit=cvar_99_limit,
+        )
+        W_out[i] = w_k
+        mu_hist[i] = mu_p
+
     final_state = {
         "last_bar_idx": int(bar_idx[-1]) if sn else 0,
         "ew_mu": ew_mu.copy(),
@@ -632,7 +797,7 @@ def _run_adaptive_alloc(
         "conf_m2": last_cm2,
         "conf_gross": last_cg,
     }
-    return apply_deadband(W_out, band=band), alloc_hist, final_state
+    return apply_deadband(W_out, band=band), alloc_hist, final_state, mu_hist
 
 
 @dataclass
@@ -646,8 +811,11 @@ class HLV3EnsembleModel:
     horizon_bars: int = HORIZON_BARS
     bar_minutes: int = BM_MIN
     deadband: float = DEADBAND
-    gross_mult: float = GROSS_MULT
-    max_asset_w: float = MAX_ASSET_W
+    kelly_frac: float = 0.50
+    max_asset_w: float = 0.25
+    max_gross_lev: float = 1.50
+    max_abs_beta: float = 0.35
+    cvar_99_limit: float = 0.05
     deployable: bool = False
     reason: str = ""
     metrics: dict = field(default_factory=dict)
@@ -658,17 +826,27 @@ class HLV3EnsembleModel:
         panel: pd.DataFrame,
         *,
         prev_w: dict[str, float] | None = None,
-    ) -> tuple[dict[str, float], dict[str, float]]:
-        """Return ``(target_weights, bar_sigma_72h)`` for the latest bar — pure, restart-safe, and idempotent."""
+        live_state: dict | None = None,
+        kelly_frac: float | None = None,
+        max_asset_frac: float | None = None,
+        max_gross_lev: float | None = None,
+        max_abs_beta: float | None = None,
+        cvar_99_limit: float | None = None,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict, dict]:
+        """Return ``(weights, sigmas_72h, mu_price_bps, new_live_state, risk_info)`` — pure, restart-safe & idempotent.
+
+        ``live_state`` (loaded/saved by ``hl_engine`` in ``ui_settings``) carries ``alloc_state`` and rolling
+        ``hist_tail`` forward across restarts so bars beyond the 420-bar sliding window are NEVER dropped and
+        ``M2_rw``'s OOS ``ew_mu`` is never mixed with in-sample ``live_m2_state`` backtest returns.
+        """
         mats, has_warmup = build_expanding_matrices(panel, warmup_bars=WARMUP_BARS, min_assets_start=4)
         fb = build_feature_bundle(mats, has_warmup, self.d_star)
         cols = list(fb["cols"])
         n_t, n_a = fb["px_arr"].shape
-        sl_i = max(0, n_t - 420)  # ~70d window for tranche convergence + causal catch-up
+        sl_i = max(0, n_t - 420)
         ms = self.m2_state
         Z_all = ms["sc_r"].transform(fb["XA"].reshape(-1, len(ALPHA_NAMES))).reshape(n_t, n_a, -1)
         prim_m2 = (Z_all.reshape(-1, len(ALPHA_NAMES)) @ ms["coef_r"]).reshape(n_t, n_a)
-        # Compute live OOD z-score on [sl_i : n_t]
         ood_seg = np.zeros(n_t - sl_i, dtype=np.float64)
         for k in range(n_t - sl_i):
             gi = sl_i + k
@@ -683,17 +861,17 @@ class HLV3EnsembleModel:
             fb, prim_m2, sl_i, n_t,
             meta_scaler=ms["sc_m"], meta_clf=ms["clf"], p_min=float(ms["p_min"]),
             use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5,
-            use_liq=True, use_ctx=True, target_ann_vol=None, gross_mult=self.gross_mult,
+            use_liq=True, use_ctx=True, gross_mult=UNIT_GROSS,
         )
         w4 = run_tranche_weights(
             fb, fb["mom_plateau"], sl_i, n_t,
             use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4,
-            use_liq=False, use_ctx=False, target_ann_vol=None, gross_mult=self.gross_mult,
+            use_liq=False, use_ctx=False, gross_mult=UNIT_GROSS,
         )
         w3 = run_tranche_weights(
             fb, fb["mom_3d"], sl_i, n_t,
             use_meta=False, k_side=2, rebal_bars=M3_REBAL_BARS, buffer_k=4,
-            use_liq=False, use_ctx=False, target_ann_vol=None, gross_mult=self.gross_mult,
+            use_liq=False, use_ctx=False, gross_mult=UNIT_GROSS,
         )
         bar_idx_seg = fb["bar_idx"][sl_i:]
         hrs_seg = _hours_crossed(fb["idx"][sl_i:])
@@ -701,14 +879,14 @@ class HLV3EnsembleModel:
         sr4 = _sleeve_net_bar_rets(w4, fb["rets_np"][sl_i:], fb["fund_np"][sl_i:], hrs_seg)
         sr3 = _sleeve_net_bar_rets(w3, fb["rets_np"][sl_i:], fb["fund_np"][sl_i:], hrs_seg)
 
-        # Replay strictly new bars after saved alloc_state (never mutates self.alloc_state -> pure & idempotent!)
+        saved_alloc = (live_state or {}).get("alloc_state") if isinstance(live_state, dict) else None
+        base_alloc = saved_alloc if isinstance(saved_alloc, dict) else self.alloc_state
         alpha = 1.0 - math.exp(-math.log(2.0) / float(ALLOC_HL_BARS))
-        if self.alloc_state is not None:
-            last_bi = int(self.alloc_state["last_bar_idx"])
-            ew_mu = np.asarray(self.alloc_state["ew_mu"], dtype=np.float64).copy()
-            ew_var = np.asarray(self.alloc_state["ew_var"], dtype=np.float64).copy()
-            cur_a = np.asarray(self.alloc_state["cur_a"], dtype=np.float64).copy()
-            # Re-score net returns for bars strictly newer than last_bi using exact saved prior sleeve weights
+        if base_alloc is not None:
+            last_bi = int(base_alloc["last_bar_idx"])
+            ew_mu = np.asarray(base_alloc["ew_mu"], dtype=np.float64).copy()
+            ew_var = np.asarray(base_alloc["ew_var"], dtype=np.float64).copy()
+            cur_a = np.asarray(base_alloc["cur_a"], dtype=np.float64).copy()
             for i in range(len(bar_idx_seg)):
                 if int(bar_idx_seg[i]) <= last_bi:
                     continue
@@ -732,25 +910,73 @@ class HLV3EnsembleModel:
                 if int(bar_idx_seg[i]) % ALLOC_EVERY_BARS == 0 and i >= 60:
                     cur_a = _step_pos_sharpe_alloc(ew_mu, ew_var)
 
-        # Build causal percentile-rank histories (hist_tail from training + strictly newer live bars)
-        if self.hist_tail is not None:
-            ht_bi = np.asarray(self.hist_tail["bar_idx"], dtype=np.int64)
+        saved_tail = (live_state or {}).get("hist_tail") if isinstance(live_state, dict) else None
+        base_tail = saved_tail if isinstance(saved_tail, dict) else self.hist_tail
+        if base_tail is not None:
+            ht_bi = np.asarray(base_tail["bar_idx"], dtype=np.int64)
+            ht_corr = np.asarray(base_tail["corr_mean"], dtype=np.float64)
+            ht_disp = np.asarray(base_tail["disp_arr"], dtype=np.float64)
+            ht_ood = np.asarray(base_tail["ood_z"], dtype=np.float64)
             new_mask = bar_idx_seg > int(ht_bi[-1]) if len(ht_bi) else np.ones(len(bar_idx_seg), dtype=bool)
-            h_corr = np.concatenate([np.asarray(self.hist_tail["corr_mean"], dtype=np.float64), corr_seg[new_mask][:-1]]) if np.any(new_mask) else np.asarray(self.hist_tail["corr_mean"], dtype=np.float64)
-            h_disp = np.concatenate([np.asarray(self.hist_tail["disp_arr"], dtype=np.float64), disp_seg[new_mask][:-1]]) if np.any(new_mask) else np.asarray(self.hist_tail["disp_arr"], dtype=np.float64)
-            h_ood = np.concatenate([np.asarray(self.hist_tail["ood_z"], dtype=np.float64), ood_seg[new_mask][:-1]]) if np.any(new_mask) else np.asarray(self.hist_tail["ood_z"], dtype=np.float64)
+            if np.any(new_mask):
+                h_bi = np.concatenate([ht_bi, bar_idx_seg[new_mask]])[-RANK_WIN_BARS:]
+                h_corr_all = np.concatenate([ht_corr, corr_seg[new_mask]])[-RANK_WIN_BARS:]
+                h_disp_all = np.concatenate([ht_disp, disp_seg[new_mask]])[-RANK_WIN_BARS:]
+                h_ood_all = np.concatenate([ht_ood, ood_seg[new_mask]])[-RANK_WIN_BARS:]
+            else:
+                h_bi, h_corr_all, h_disp_all, h_ood_all = ht_bi, ht_corr, ht_disp, ht_ood
+            h_corr, h_disp, h_ood = h_corr_all[:-1], h_disp_all[:-1], h_ood_all[:-1]
         else:
+            h_bi = bar_idx_seg[-RANK_WIN_BARS:]
+            h_corr_all = corr_seg[-RANK_WIN_BARS:]
+            h_disp_all = disp_seg[-RANK_WIN_BARS:]
+            h_ood_all = ood_seg[-RANK_WIN_BARS:]
             h_corr, h_disp, h_ood = corr_seg[:-1], disp_seg[:-1], ood_seg[:-1]
+
         ood_q = causal_pct_rank_point(h_ood, float(ood_seg[-1]))
         corr_q = causal_pct_rank_point(h_corr, float(corr_seg[-1]))
         disp_q = causal_pct_rank_point(h_disp, float(disp_seg[-1]))
         eff_a, conf_m2, conf_gross = apply_ood_fear_damp(cur_a, ood_q, corr_q, disp_q)
+
+        kf = float(self.kelly_frac if kelly_frac is None else kelly_frac)
+        maf = float(self.max_asset_w if max_asset_frac is None else max_asset_frac)
+        mgl = float(self.max_gross_lev if max_gross_lev is None else max_gross_lev)
+        mab = float(self.max_abs_beta if max_abs_beta is None else max_abs_beta)
+        cvl = float(self.cvar_99_limit if cvar_99_limit is None else cvar_99_limit)
+
+        ref_idx = cols.index("BTC") if "BTC" in cols else 0
+        r_win = np.nan_to_num(fb["rets_np"][max(0, n_t - COV_WINDOW_BARS):n_t], nan=0.0)
+        cov_4h = blended_covariance(r_win)
+        betas = compute_rolling_betas(r_win, ref_idx)
+        w_raw, mu_price_72 = compute_kelly_portfolio_step(
+            w_sleeves=(w2[-1], w4[-1], w3[-1]),
+            eff_a=eff_a,
+            ew_mu=ew_mu,
+            prim_m2_row=prim_m2[-1],
+            fund_72h_row=fb["fund_bps_72"][-1] * 1e-4,
+            cov_4h=cov_4h,
+            betas=betas,
+            active_mask=fb["hw_arr"][-1],
+            kelly_frac=kf,
+            max_asset_frac=maf,
+            max_gross_lev=mgl,
+            max_abs_beta=mab,
+            cvar_99_limit=cvl,
+        )
+
+        prev_vec = np.array([float((prev_w or {}).get(c, 0.0)) for c in cols], dtype=np.float64)
+        final_row = apply_deadband(w_raw[None, :], band=self.deadband, prev_w=prev_vec)[0]
+        gross_lev, net_beta, cvar_99_frac = portfolio_risk_metrics(final_row, cov_4h, bars_per_day=BARS_PER_DAY, betas=betas)
 
         self.last_alloc_snapshot = {
             "M2_rw": round(float(eff_a[0]), 3),
             "M4": round(float(eff_a[1]), 3),
             "M3": round(float(eff_a[2]), 3),
             "CASH": round(max(0.0, 1.0 - float(np.sum(eff_a))), 3),
+            "kelly_frac": round(kf, 3),
+            "gross_lev": round(gross_lev, 3),
+            "net_beta": round(net_beta, 3),
+            "cvar_99_pct": round(cvar_99_frac * 100.0, 2),
             "ood_q": round(ood_q, 3),
             "corr_q": round(corr_q, 3),
             "disp_q": round(disp_q, 3),
@@ -758,15 +984,35 @@ class HLV3EnsembleModel:
             "conf_gross": round(conf_gross, 3),
             "bar_ts": fb["idx"][-1].isoformat(),
         }
-        raw_last = (eff_a[0] * w2[-1] + eff_a[1] * w4[-1] + eff_a[2] * w3[-1])[None, :]
-        prev_vec = np.array([float((prev_w or {}).get(c, 0.0)) for c in cols], dtype=np.float64)
-        final_row = apply_deadband(raw_last, band=self.deadband, prev_w=prev_vec)[0]
+        new_live_state = {
+            "alloc_state": {
+                "last_bar_idx": int(bar_idx_seg[-1]),
+                "ew_mu": [float(x) for x in ew_mu],
+                "ew_var": [float(x) for x in ew_var],
+                "cur_a": [float(x) for x in cur_a],
+                "conf_m2": float(conf_m2),
+                "conf_gross": float(conf_gross),
+            },
+            "hist_tail": {
+                "bar_idx": [int(x) for x in h_bi],
+                "corr_mean": [float(x) for x in h_corr_all],
+                "disp_arr": [float(x) for x in h_disp_all],
+                "ood_z": [float(x) for x in h_ood_all],
+            },
+        }
+        risk_info = {
+            "gross_lev": gross_lev,
+            "net_beta": net_beta,
+            "cvar_99_frac": cvar_99_frac,
+            "bar_key": int(bar_idx_seg[-1]),
+        }
         weights = {cols[j]: float(final_row[j]) for j in range(n_a)}
+        mu_bps = {cols[j]: float(mu_price_72[j] * 1e4) for j in range(n_a)}
         sigmas = {
             c: max(0.02, (float(fb["sd_slow"][-1, j]) if math.isfinite(fb["sd_slow"][-1, j]) else 0.02) * math.sqrt(self.horizon_bars))
             for j, c in enumerate(cols)
         }
-        return weights, sigmas
+        return weights, sigmas, mu_bps, new_live_state, risk_info
 
 
 def _seg_sharpe_from_w(close, vol, fund, W_full, idx, cols, indices) -> float:
@@ -791,10 +1037,21 @@ def train_and_validate_ensemble(
     panel: pd.DataFrame | None = None,
     assets: list[str] | None = None,
     holdout_days: int = 180,
+    kelly_frac: float | None = None,
+    max_asset_frac: float | None = None,
+    max_gross_lev: float | None = None,
+    max_abs_beta: float | None = None,
+    cvar_99_limit: float | None = None,
     save_artifact: bool = True,
     persist_trials: bool = True,
 ) -> dict:
-    """Validate ``adapt_full3s_2x`` (``hl-v2-7``) via purged 30d rolling walk-forward + blind holdout."""
+    """Validate ``adapt_full3s_kelly`` (``hl-v2-8``) via purged 30d rolling walk-forward + half-Kelly + blind holdout."""
+    kf = float(config.HL_KELLY_FRAC if kelly_frac is None else kelly_frac)
+    maf = float(config.HL_MAX_ASSET_FRAC if max_asset_frac is None else max_asset_frac)
+    mgl = float(config.HL_MAX_GROSS_LEV if max_gross_lev is None else max_gross_lev)
+    mab = float(config.HL_MAX_ABS_BETA if max_abs_beta is None else max_abs_beta)
+    cvl = float(config.HL_CVAR_99_LIMIT if cvar_99_limit is None else cvar_99_limit)
+
     df = load_max_history_panel(assets=assets) if panel is None else panel
     mats, has_warmup = build_expanding_matrices(df, warmup_bars=WARMUP_BARS)
     close, vol, fund = mats["close"], mats["vol"], mats["funding"]
@@ -850,43 +1107,43 @@ def train_and_validate_ensemble(
         pmin_rw[s_i:e_i] = float(ms["p_min"])
 
     assert last_m2_state is not None
-    # Fit live-deployment M2_rw state up to [0 : n_t - PURGE_BARS] (zero stale gap for live forward inference!)
     live_m2_state = fit_m2_recency(fb, y_cs, raw_fwd, n_t) if n_t > start_eval + PURGE_BARS else last_m2_state
 
     corr_q = causal_pct_rank_series(corr_mean)
     disp_q = causal_pct_rank_series(disp_arr)
     ood_q = causal_pct_rank_series(ood_z)
 
-    # Shared epoch-anchored tranche sleeves over [start_eval : n_t]
+    # Unit-gross epoch-anchored tranche sleeves over [start_eval : n_t]
     w_m2 = run_tranche_weights(
         fb, prim_rw, start_eval, n_t,
         probs_override=prob_rw, pmin_override=pmin_rw,
         use_meta=True, k_side=3, rebal_bars=M2_REBAL_BARS, buffer_k=5,
-        use_liq=True, use_ctx=True, target_ann_vol=None, gross_mult=GROSS_MULT,
+        use_liq=True, use_ctx=True, gross_mult=UNIT_GROSS,
     )
     w_m4 = run_tranche_weights(
         fb, fb["mom_plateau"], start_eval, n_t,
         use_meta=False, k_side=2, rebal_bars=M4_REBAL_BARS, buffer_k=4,
-        use_liq=False, use_ctx=False, target_ann_vol=None, gross_mult=GROSS_MULT,
+        use_liq=False, use_ctx=False, gross_mult=UNIT_GROSS,
     )
     w_m3 = run_tranche_weights(
         fb, fb["mom_3d"], start_eval, n_t,
         use_meta=False, k_side=2, rebal_bars=M3_REBAL_BARS, buffer_k=4,
-        use_liq=False, use_ctx=False, target_ann_vol=None, gross_mult=GROSS_MULT,
+        use_liq=False, use_ctx=False, gross_mult=UNIT_GROSS,
     )
     hrs_ev = _hours_crossed(idx[start_eval:])
     sr2 = _sleeve_net_bar_rets(w_m2, fb["rets_np"][start_eval:], fb["fund_np"][start_eval:], hrs_ev)
     sr4 = _sleeve_net_bar_rets(w_m4, fb["rets_np"][start_eval:], fb["fund_np"][start_eval:], hrs_ev)
     sr3 = _sleeve_net_bar_rets(w_m3, fb["rets_np"][start_eval:], fb["fund_np"][start_eval:], hrs_ev)
 
-    w_adapt, alloc_hist, alloc_state = _run_adaptive_alloc(
-        [w_m2, w_m4, w_m3], [sr2, sr4, sr3], fb["bar_idx"][start_eval:],
+    w_adapt, alloc_hist, alloc_state, _mu_hist = _run_adaptive_kelly_alloc(
+        fb, start_eval, [w_m2, w_m4, w_m3], [sr2, sr4, sr3], prim_rw,
         ood_q[start_eval:], corr_q[start_eval:], disp_q[start_eval:],
+        kelly_frac=kf, max_asset_frac=maf, max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl,
         use_ood=True, band=DEADBAND,
     )
-    w_static = apply_deadband((w_m2 + w_m4 + w_m3) / 3.0, band=DEADBAND)
+    w_static = apply_deadband(np.clip((w_m2 + w_m4 + w_m3) / 3.0 * min(mgl, 1.0), -maf, maf), band=DEADBAND)
 
-    cand_names = ("M2_rw_2x", "M4_2x", "M3_fast3d_2x", ENSEMBLE_FAMILY, "STATIC_33_33_33_2x")
+    cand_names = ("M2_rw_unit", "M4_unit", "M3_fast3d_unit", ENSEMBLE_FAMILY, "STATIC_33_33_33_unit")
     cand_all = (w_m2, w_m4, w_m3, w_adapt, w_static)
     best_idx = 3
 
@@ -930,7 +1187,6 @@ def train_and_validate_ensemble(
     nw_t, nw_p = newey_west_tstat(np.asarray(r_dev.daily_returns, dtype=np.float64))
     boot_mu, boot_lo, boot_hi = stationary_bootstrap_ci(np.asarray(r_dev.daily_returns, dtype=np.float64))
 
-    # Strict unrelaxed Go/No-Go gate (must clear dev statistical suite AND blind holdout!)
     fails = []
     if r_dev.n_days < 30:
         fails.append(f"n_days {r_dev.n_days} < 30")
@@ -962,7 +1218,6 @@ def train_and_validate_ensemble(
     deployable = len(fails) == 0
     reason = f"passed all {ENSEMBLE_FAMILY} dev + blind {holdout_days}d gates" if deployable else "; ".join(fails)
 
-    # Monthly sleeve allocation & BTC comparison on blind holdout
     w_hx = w_best_h_df.shift(1).fillna(0.0)
     hr = c_h.pct_change().fillna(0.0)
     pr_h = (w_hx * hr).sum(axis=1)
@@ -991,9 +1246,13 @@ def train_and_validate_ensemble(
         "holdout_days": holdout_days,
         "resample_rule": "4h",
         "bar_minutes": BM_MIN,
-        "gross_mult": GROSS_MULT,
+        "kelly_frac": round(kf, 3),
         "deadband": DEADBAND,
-        "max_asset_w": MAX_ASSET_W,
+        "max_asset_w": round(maf, 3),
+        "max_gross_lev": round(mgl, 3),
+        "max_abs_beta": round(mab, 3),
+        "cvar_99_limit": round(cvl, 3),
+        "avg_gross_lev": round(float(np.mean(np.sum(np.abs(w_adapt), axis=1))), 3),
         "refit_every_days": REFIT_EVERY_BARS // 6,
         "decay_half_life_days": DECAY_HALF_LIFE_BARS // 6,
         "alloc_half_life_days": ALLOC_HL_BARS // 6,
@@ -1050,11 +1309,11 @@ def train_and_validate_ensemble(
                 _, loj, _ = stationary_bootstrap_ci(np.asarray(rj.daily_returns, dtype=np.float64), n_boot=200)
                 record_trial(
                     conn, family=nm,
-                    params={"gross_mult": GROSS_MULT, "deadband": DEADBAND if j >= 3 else 0.0, "holdout_days": holdout_days, "refit_days": REFIT_EVERY_BARS // 6},
+                    params={"kelly_frac": kf, "max_gross_lev": mgl, "max_asset_w": maf, "deadband": DEADBAND if j >= 3 else 0.0, "holdout_days": holdout_days},
                     res=rj, psr=srj["psr"], dsr=srj["dsr"], pbo=pbo_val, spa_p=spa_p,
                     boot_ci_lo=loj, double_fric_bps=r_dev_2x.mean_bps if j == best_idx else 0.0,
                     neff=neff, promoted=(j == best_idx and deployable),
-                    reason=reason if j == best_idx else "evaluated in adapt_full3s_2x walk-forward audit",
+                    reason=reason if j == best_idx else "evaluated in adapt_full3s_kelly walk-forward audit",
                 )
 
     tail_s = max(0, n_t - RANK_WIN_BARS)
@@ -1072,8 +1331,11 @@ def train_and_validate_ensemble(
         alloc_state=alloc_state,
         family=ENSEMBLE_FAMILY,
         deadband=DEADBAND,
-        gross_mult=GROSS_MULT,
-        max_asset_w=MAX_ASSET_W,
+        kelly_frac=kf,
+        max_asset_w=maf,
+        max_gross_lev=mgl,
+        max_abs_beta=mab,
+        cvar_99_limit=cvl,
         deployable=deployable,
         reason=reason,
         metrics=metrics,

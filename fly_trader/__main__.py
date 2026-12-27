@@ -589,6 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     hb.add_argument("--days", type=int, default=180); hb.add_argument("--max-assets", type=int, default=None)
     hb.add_argument("--assets", default=None, help="comma-separated asset override")
     hb.add_argument("--skip-existing", action="store_true", help="skip assets that already have sufficient parquet rows")
+    hb.add_argument("--incremental", action="store_true", help="append recent minutes onto existing 1m parquet files")
     hb.set_defaults(fn=_cmd_hl_backfill)
     hbm = sub.add_parser("hl-backfill-max", help="incrementally backfill max-depth Binance 4h OHLCV (+ buy/sell vol) + funding + HL overlay")
     hbm.add_argument("--assets", default=None, help="comma-separated asset override")
@@ -598,10 +599,15 @@ def build_parser() -> argparse.ArgumentParser:
     ht.add_argument("--horizon-bars", type=int, default=None, help="forward hold in bars (default: 16 on 15m=4h, 8 on 1h=8h, 6 on 4h=24h)")
     ht.add_argument("--assets", default=None, help="comma-separated asset override")
     ht.set_defaults(fn=_cmd_hl_train)
-    hte = sub.add_parser("hl-train-ensemble", help="train & validate hl-v2-7 adapt_full3s_2x (rolling refits + dyn net-Sharpe/cash + OOD damp, 2.0x gross)")
+    hte = sub.add_parser("hl-train-ensemble", help="train & validate hl-v2-8 adapt_full3s_kelly (4h rolling refits + OHLC + half-Kelly)")
     hte.add_argument("--holdout-days", type=int, default=180)
     hte.add_argument("--assets", default=None, help="comma-separated asset override")
     hte.set_defaults(fn=_cmd_hl_train_ensemble)
+    hti = sub.add_parser("hl-train-intraday", help="train & validate hl-intraday-v1 ohlc_mtf_15m_kelly (15m/1h/4h/1d OHLC + half-Kelly)")
+    hti.add_argument("--days", type=int, default=180)
+    hti.add_argument("--holdout-days", type=int, default=30)
+    hti.add_argument("--assets", default=None, help="comma-separated asset override")
+    hti.set_defaults(fn=_cmd_hl_train_intraday)
     sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
     sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
     hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
@@ -763,7 +769,7 @@ def _cmd_hl_backfill(args) -> None:
     import json as _json
     from .hl.recorder import backfill_universe
     assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
-    print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets, skip_existing=args.skip_existing), indent=2))
+    print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets, skip_existing=args.skip_existing, incremental=args.incremental), indent=2))
 
 
 def _cmd_hl_backfill_max(args) -> None:
@@ -785,6 +791,13 @@ def _cmd_hl_train_ensemble(args) -> None:
     from .hl.ensemble import train_and_validate_ensemble
     assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
     print(_json.dumps(train_and_validate_ensemble(assets=assets, holdout_days=args.holdout_days), indent=2, default=str))
+
+
+def _cmd_hl_train_intraday(args) -> None:
+    import json as _json
+    from .hl.intraday import train_and_validate_intraday
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(train_and_validate_intraday(days=args.days, holdout_days=args.holdout_days, assets=assets), indent=2, default=str))
 
 
 def _cmd_hl_run(args) -> None:

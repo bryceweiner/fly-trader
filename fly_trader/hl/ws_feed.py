@@ -221,6 +221,27 @@ class HLWebSocketFeed:
         self.connected_hl = False
         self.connected_cex: dict[str, bool] = {}
         self.reconnects = 0
+        self._lock = threading.Lock()
+        self._hl_pending_subs: list[str] = []
+        self._cex_gen = 0
+
+    def add_assets(self, new_assets: list[str]) -> list[str]:
+        """Dynamically add assets (e.g. open positions or newly loaded model symbols) to live WS feeds."""
+        added: list[str] = []
+        with self._lock:
+            for raw in new_assets:
+                a = str(raw or "").upper().strip()
+                if not a or a in self.states:
+                    continue
+                self.assets.append(a)
+                self.states[a] = AssetBookState(asset=a)
+                self._hl_pending_subs.append(a)
+                added.append(a)
+            if added:
+                self._cex_gen += 1
+        if added:
+            log.info("hl_ws dynamically added %d asset(s): %s", len(added), ",".join(added))
+        return added
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -286,13 +307,22 @@ class HLWebSocketFeed:
                 async with websockets.connect(self.hl_ws_url, open_timeout=10, ping_interval=20, max_size=4 * 1024 * 1024) as ws:
                     self.connected_hl = True
                     backoff = 1.0
-                    for a in self.assets:
+                    with self._lock:
+                        cur_assets = list(self.assets)
+                        self._hl_pending_subs.clear()
+                    for a in cur_assets:
                         for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
                             await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": a}}))
                     if self.wallet:
                         for typ in ("orderUpdates", "userFills", "userFundings"):
                             await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "user": self.wallet}}))
                     while not self._stop.is_set():
+                        with self._lock:
+                            pending = list(self._hl_pending_subs)
+                            self._hl_pending_subs.clear()
+                        for a in pending:
+                            for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
+                                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": a}}))
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
@@ -376,17 +406,22 @@ class HLWebSocketFeed:
     async def _binance_loop(self) -> None:
         import websockets
 
-        streams = "/".join(
-            s for a in self.assets for s in (f"{a.lower()}usdt@bookTicker", f"{a.lower()}usdt@forceOrder")
-        )
-        url = f"wss://fstream.binance.com/stream?streams={streams}"
         backoff = 1.0
         while not self._stop.is_set():
+            with self._lock:
+                cur_assets = list(self.assets)
+                my_gen = self._cex_gen
+            streams = "/".join(
+                s for a in cur_assets for s in (f"{a.lower()}usdt@bookTicker", f"{a.lower()}usdt@forceOrder")
+            )
+            url = f"wss://fstream.binance.com/stream?streams={streams}"
             try:
                 async with websockets.connect(url, open_timeout=10, ping_interval=20) as ws:
                     self.connected_cex["binance"] = True
                     backoff = 1.0
                     while not self._stop.is_set():
+                        if self._cex_gen != my_gen:
+                            break
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
@@ -427,9 +462,12 @@ class HLWebSocketFeed:
     async def _bybit_loop(self) -> None:
         import websockets
 
-        args = [x for a in self.assets for x in (f"tickers.{a}USDT", f"allLiquidation.{a}USDT")]
         backoff = 1.0
         while not self._stop.is_set():
+            with self._lock:
+                cur_assets = list(self.assets)
+                my_gen = self._cex_gen
+            args = [x for a in cur_assets for x in (f"tickers.{a}USDT", f"allLiquidation.{a}USDT")]
             try:
                 async with websockets.connect("wss://stream.bybit.com/v5/public/linear", open_timeout=10, ping_interval=20) as ws:
                     self.connected_cex["bybit"] = True
@@ -437,6 +475,8 @@ class HLWebSocketFeed:
                     for i in range(0, len(args), 10):
                         await ws.send(json.dumps({"op": "subscribe", "args": args[i:i + 10]}))
                     while not self._stop.is_set():
+                        if self._cex_gen != my_gen:
+                            break
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
@@ -478,15 +518,20 @@ class HLWebSocketFeed:
     async def _okx_loop(self) -> None:
         import websockets
 
-        args = [{"channel": "tickers", "instId": f"{a}-USDT-SWAP"} for a in self.assets]
         backoff = 1.0
         while not self._stop.is_set():
+            with self._lock:
+                cur_assets = list(self.assets)
+                my_gen = self._cex_gen
+            args = [{"channel": "tickers", "instId": f"{a}-USDT-SWAP"} for a in cur_assets]
             try:
                 async with websockets.connect("wss://ws.okx.com:8443/ws/v5/public", open_timeout=10, ping_interval=20) as ws:
                     self.connected_cex["okx"] = True
                     backoff = 1.0
                     await ws.send(json.dumps({"op": "subscribe", "args": args}))
                     while not self._stop.is_set():
+                        if self._cex_gen != my_gen:
+                            break
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
@@ -511,15 +556,20 @@ class HLWebSocketFeed:
     async def _coinbase_loop(self) -> None:
         import websockets
 
-        products = [f"{a}-USD" for a in self.assets]
         backoff = 1.0
         while not self._stop.is_set():
+            with self._lock:
+                cur_assets = list(self.assets)
+                my_gen = self._cex_gen
+            products = [f"{a}-USD" for a in cur_assets]
             try:
                 async with websockets.connect("wss://ws-feed.exchange.coinbase.com", open_timeout=10, ping_interval=20) as ws:
                     self.connected_cex["coinbase"] = True
                     backoff = 1.0
                     await ws.send(json.dumps({"type": "subscribe", "product_ids": products, "channels": ["ticker"]}))
                     while not self._stop.is_set():
+                        if self._cex_gen != my_gen:
+                            break
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:

@@ -1,4 +1,4 @@
-// Unified Hyperliquid Perpetuals v2.0 Execution Contract page (replaces legacy 3-track Hyperliquid pages).
+// Unified Hyperliquid Perpetuals v2.1 Execution Contract page (Swing 4h + Intraday 15m MTF OHLC + Live).
 // Topics & actions: fly_trader/ui/api/hl_v2.py.
 import { useState } from 'react'
 import { useApp } from '../context'
@@ -14,20 +14,44 @@ const TABS = ['Contract deck', 'Validation & trials', 'Trades & markouts'] as co
 type Tab = (typeof TABS)[number]
 type Dormant = { dormant: true }
 
+type BookSummary = {
+  book: string
+  label: string
+  model_id: number | null
+  model_family: string | null
+  model_state: string | null
+  updated_at: string | null
+  adaptive_alloc: Record<string, unknown> | null
+  equity_usd: number | null
+  unrealized_usd: number
+  realized_usd: number
+  fee_usd: number
+  funding_usd: number
+  gross_leverage: number
+  net_beta: number
+  cvar_99_usd: number
+  n_open: number
+  kill_tier: number
+}
+
 type OverviewData = {
   version: string
   book: string
   books: Record<string, string>
+  book_summaries: BookSummary[]
   live_enabled: boolean
   wallet_set: boolean
   agent_key_set: boolean
   capital_usd: number
+  kelly_frac: number
+  max_gross_lev: number
+  max_asset_frac: number
   status: Record<string, unknown>
   status_updated_at: string | null
   equity: {
     equity_usd: number | null; cash_usd: number | null; unrealized_usd: number; realized_usd: number
-    fee_usd: number; funding_usd: number; gross_leverage: number; n_open: number; kill_tier: number
-    quota_util: number; spark: number[]
+    fee_usd: number; funding_usd: number; gross_leverage: number; net_beta: number; cvar_99_usd: number
+    n_open: number; kill_tier: number; quota_util: number; spark: number[]
   }
   circuit: { paused: boolean; kill_switch: boolean; kill_reason: string | null; fail_count: number; tripped: boolean }
   reconcile: { ok: boolean | null; ts: string | null; equity_gap_usd: number | null; orphan_orders: number }
@@ -40,9 +64,13 @@ type OverviewData = {
   tax_drag_hurdle: number
 }
 
+type ModelRec = { id: number; ts: string; family: string; sha256?: string | null; deployable: boolean; reason: string; metrics: Record<string, unknown> }
+
 type ValidationData = {
-  models: Array<{ id: number; ts: string; family: string; sha256: string | null; deployable: boolean; reason: string; metrics: Record<string, unknown> }>
-  latest: { id: number; ts: string; deployable: boolean; reason: string; metrics: Record<string, unknown> } | null
+  models: ModelRec[]
+  latest: ModelRec | null
+  latest_swing: ModelRec | null
+  latest_intraday: ModelRec | null
   trials: Array<{
     id: number; ts: string; family: string; n_trades: number; n_days: number; mean_bps: number | null
     sharpe: number | null; dsr: number | null; psr: number | null; pbo: number | null; spa_p: number | null
@@ -64,11 +92,17 @@ type TradesData = {
 const isDormant = (x: unknown): x is Dormant => !!x && typeof x === 'object' && 'dormant' in x && !!(x as Dormant).dormant
 const TIER_COLOR = ['green', 'orange', 'red', 'red'] as const
 const TIER_LABEL = ['Tier 0 · Nominal', 'Tier 1 · 0.5× warning', 'Tier 2 · Paused', 'Tier 3 · Hard kill'] as const
+const BOOK_OPTS = ['shadow_hl_v2', 'shadow_hl_intraday', 'live_hl_v2'] as const
+const BOOK_LABEL: Record<string, string> = {
+  shadow_hl_v2: 'Swing 4h',
+  shadow_hl_intraday: 'Intraday 15m',
+  live_hl_v2: 'Live',
+}
 
 function DisabledNotice() {
   return (
     <Callout kind="info">
-      Hyperliquid v2.0 is disabled on this install. Set <code>HL_ENABLED=1</code> in <code>.env</code> and restart the console
+      Hyperliquid v2.1 is disabled on this install. Set <code>HL_ENABLED=1</code> in <code>.env</code> and restart the console
       to activate the unified WebSocket recorder, validation suite, and execution contract deck (live trading stays default-deny behind <code>HL_LIVE_ENABLED=0</code>).
     </Callout>
   )
@@ -77,25 +111,35 @@ function DisabledNotice() {
 export default function Hyperliquid() {
   const { meta } = useApp()
   const [tab, setTab] = useState<Tab>('Contract deck')
+  const [book, setBook] = useState<string>('shadow_hl_v2')
   const off = meta !== undefined && !meta.hyperliquid
   return (
     <>
       <PageHead title="Hyperliquid v2" icon="bx-line-chart" chain={false} status={!off}>
-        {!off && <Segmented options={TABS} value={tab} onChange={setTab} />}
+        {!off && (
+          <div className="d-flex flex-wrap gap-2">
+            {tab !== 'Validation & trials' && (
+              <Segmented options={BOOK_OPTS.map((b) => BOOK_LABEL[b])} value={BOOK_LABEL[book]}
+                onChange={(lbl) => setBook(BOOK_OPTS.find((b) => BOOK_LABEL[b] === lbl) ?? 'shadow_hl_v2')} />
+            )}
+            <Segmented options={TABS} value={tab} onChange={setTab} />
+          </div>
+        )}
       </PageHead>
-      {off ? <DisabledNotice /> : tab === 'Contract deck' ? <DeckTab /> : tab === 'Validation & trials' ? <ValidationTab /> : <TradesTab />}
+      {off ? <DisabledNotice /> : tab === 'Contract deck' ? <DeckTab book={book} /> : tab === 'Validation & trials' ? <ValidationTab /> : <TradesTab book={book} />}
     </>
   )
 }
 
-function DeckTab() {
-  const s = useTopic<OverviewData | Dormant>('hl.overview')
+function DeckTab({ book }: { book: string }) {
+  const s = useTopic<OverviewData | Dormant>('hl.overview', { book })
   if (isDormant(s.data)) return <DisabledNotice />
   return (
     <Loaded state={s} height={240}>
       {(d) => {
         if (isDormant(d)) return <DisabledNotice />
         const st = d.status ?? {}
+        const alloc = (st.adaptive_alloc && typeof st.adaptive_alloc === 'object' ? st.adaptive_alloc : null) as Record<string, number | string> | null
         const tier = Math.max(0, Math.min(3, d.equity.kill_tier))
         const eq = d.equity.equity_usd ?? d.capital_usd
         const pnl = eq - d.capital_usd
@@ -123,12 +167,12 @@ function DeckTab() {
               <Widget label="WebSocket feed" value={st.ws_ok ? 'Healthy' : 'Degraded'} icon="sensors"
                 delta={`${int(st.n_assets as number)} assets · ${String(st.ws_status ?? 'initializing')}`}
                 color={st.ws_ok ? 'success' : 'warning'} />
-              <Widget label="Quota & reconcile" value={`${(d.equity.quota_util * 100).toFixed(0)}%`} icon="bx-check-shield"
-                delta={d.reconcile.ok === null ? 'unreconciled' : d.reconcile.ok ? `OK · gap ${usd(d.reconcile.equity_gap_usd, 2)}` : `DRIFT · ${d.reconcile.orphan_orders} orphans`}
-                color={d.reconcile.ok === false ? 'danger' : d.equity.quota_util > 0.75 ? 'warning' : 'info'} />
+              <Widget label="Kelly & risk" value={`${d.kelly_frac.toFixed(2)}× Kelly`} icon="bx-check-shield"
+                delta={`gross cap ${d.max_gross_lev.toFixed(2)}× · asset cap ${(d.max_asset_frac * 100).toFixed(0)}%`}
+                color={d.reconcile.ok === false ? 'danger' : 'info'} />
             </WidgetGrid>
 
-            <Card title="Contract controls" icon="settings"
+            <Card title="Contract controls & book metrics" icon="settings"
               sub={`Mode: ${d.live_enabled ? 'LIVE enabled' : 'Shadow-live only (HL_LIVE_ENABLED=0)'} · agent key: ${d.agent_key_set ? 'set' : 'unset'} · scheduleCancel: ${st.schedule_cancel ? 'active' : 'local watchdog fallback'}`}
               actions={
                 <div className="d-flex flex-wrap gap-2">
@@ -138,25 +182,64 @@ function DeckTab() {
                     confirm={{ title: 'Reconcile Hyperliquid account?', body: 'Compares clearinghouseState and openOrders against hl_positions and hl_order_intents (pauses circuit 5 on drift).' }} />
                   {d.circuit.paused
                     ? <ActionButton label="Resume entries" icon="play" name="hl.resume" variant="primary"
-                        confirm={{ title: 'Resume Hyperliquid v2 entries?', body: 'Clears the pause flag on circuit 5 so eligible deployable models may enter again.' }} />
+                        confirm={{ title: 'Resume Hyperliquid v2 entries?', body: 'Clears the pause flag on circuit 5 so eligible models may enter again.' }} />
                     : <ActionButton label="Pause entries" icon="pause" name="hl.pause" variant="light"
                         confirm={{ title: 'Pause Hyperliquid v2 entries?', body: 'Blocks new risk-increasing entries on circuit 5 while keeping reduceOnly exits active.' }} />}
                   <ActionButton label="Reset kill" icon="refresh" name="hl.reset_kill" variant="light"
                     confirm={{ title: 'Reset Hyperliquid circuit 5?', body: 'Clears the kill switch and failure counter on circuit 5.' }} />
-                  <ActionButton label="Tier-3 flatten" icon="bx-stop-circle" name="hl.flatten" variant="danger"
-                    confirm={{ title: 'Flatten all Hyperliquid v2 positions?', body: 'Pauses circuit 5, cancels resting orders, and submits reduceOnly Ioc closes for every open position.', danger: true }} />
+                  <ActionButton label="Tier-3 flatten" icon="bx-stop-circle" name="hl.flatten" body={{ book }} variant="danger"
+                    confirm={{ title: `Flatten ${book}?`, body: 'Pauses circuit 5, cancels resting orders, and submits reduceOnly Ioc closes for every open position on this book.', danger: true }} />
                 </div>
               }>
               {d.circuit.kill_reason && <Callout kind="warning">Circuit 5: {d.circuit.kill_reason}</Callout>}
               <div className="row g-3 small text-muted2">
+                <div className="col-6 col-md-3">Realized: <strong className="text-white">{usd(d.equity.realized_usd, 2, true)}</strong></div>
+                <div className="col-6 col-md-3">Unrealized: <strong className="text-white">{usd(d.equity.unrealized_usd, 2, true)}</strong></div>
                 <div className="col-6 col-md-3">Funding: <strong className="text-white">{usd(d.equity.funding_usd, 2, true)}</strong></div>
                 <div className="col-6 col-md-3">Fees: <strong className="text-white">-{usd(d.equity.fee_usd, 2)}</strong></div>
-                <div className="col-6 col-md-3">Gross leverage: <strong className="text-white">{num(d.equity.gross_leverage, 2)}×</strong></div>
+                <div className="col-6 col-md-3">Gross lev: <strong className="text-white">{num(d.equity.gross_leverage, 2)}×</strong></div>
+                <div className="col-6 col-md-3">Net BTC β: <strong className="text-white">{num(d.equity.net_beta, 3, true)}</strong></div>
+                <div className="col-6 col-md-3">Daily CVaR99: <strong className="text-white">{usd(d.equity.cvar_99_usd, 2)}</strong></div>
                 <div className="col-6 col-md-3">Tax hurdle: <strong className="text-white">{pct(d.tax_drag_hurdle, 1, false)}</strong></div>
               </div>
+              {alloc && (
+                <div className="mt-3 pt-2 border-top border-secondary border-opacity-25 small text-muted2">
+                  {'M2_rw' in alloc ? (
+                    <>
+                      Sleeves: <strong className="text-white">M2_rw {pct(Number(alloc.M2_rw), 1, false)}</strong> ·{' '}
+                      <strong className="text-white">M4 {pct(Number(alloc.M4), 1, false)}</strong> ·{' '}
+                      <strong className="text-white">M3 {pct(Number(alloc.M3), 1, false)}</strong> ·{' '}
+                      <strong className="text-white">Cash {pct(Number(alloc.CASH), 1, false)}</strong> ·{' '}
+                      OOD q {num(Number(alloc.ood_q), 2)} · corr q {num(Number(alloc.corr_q), 2)} · disp q {num(Number(alloc.disp_q), 2)}
+                    </>
+                  ) : (
+                    <>
+                      Intraday 15m MTF OHLC: <strong className="text-white">{int(alloc.n_active as number)} active</strong> ·{' '}
+                      gross {num(Number(alloc.gross_lev), 2)}× · β {num(Number(alloc.net_beta), 3, true)} ·{' '}
+                      CVaR99 {num(Number(alloc.cvar_99_pct), 2)}% · p_min {num(Number(alloc.p_min), 2)}
+                    </>
+                  )}
+                </div>
+              )}
             </Card>
 
-            <Card title="Dynamic liquid perp universe" icon="bx-globe" sub="Filtered from live Hyperliquid metaAndAssetCtxs + L2 books (never hardcoded BTC/ETH/SOL)">
+            {d.book_summaries.length > 0 && (
+              <Card title="All Hyperliquid books (side-by-side)" icon="wallet">
+                <DataTable rows={d.book_summaries} filename="hl-v2-books" cols={[
+                  { key: 'label', label: 'book', render: (r) => <strong>{r.label}</strong> },
+                  { key: 'model_family', label: 'model', render: (r) => r.model_id ? `#${r.model_id} ${r.model_family ?? ''}` : 'none' },
+                  { key: 'equity_usd', label: 'equity', num: true, render: (r) => usd(r.equity_usd ?? d.capital_usd, 2) },
+                  { key: 'realized_usd', label: 'realized', num: true, render: (r) => usd(r.realized_usd, 2, true) },
+                  { key: 'unrealized_usd', label: 'unrealized', num: true, render: (r) => usd(r.unrealized_usd, 2, true) },
+                  { key: 'gross_leverage', label: 'gross', num: true, render: (r) => `${num(r.gross_leverage, 2)}×` },
+                  { key: 'net_beta', label: 'β', num: true, render: (r) => num(r.net_beta, 3, true) },
+                  { key: 'cvar_99_usd', label: 'CVaR99', num: true, render: (r) => usd(r.cvar_99_usd, 2) },
+                  { key: 'n_open', label: 'open', num: true },
+                ]} />
+              </Card>
+            )}
+
+            <Card title="Dynamic liquid perp universe" icon="bx-globe" sub="Filtered from live Hyperliquid metaAndAssetCtxs + L2 books (open positions stay WS-subscribed regardless of vol)">
               <DataTable rows={d.universe} cols={uniCols} filename="hl-v2-universe" empty="Click Sync universe (or start hl_engine) to populate." />
             </Card>
 
@@ -176,6 +259,26 @@ function DeckTab() {
         )
       }}
     </Loaded>
+  )
+}
+
+function ModelSummaryCard({ title, rec }: { title: string; rec: ModelRec | null }) {
+  const m = (rec?.metrics ?? {}) as Record<string, unknown>
+  const bh = (m.blind_holdout && typeof m.blind_holdout === 'object' ? m.blind_holdout : {}) as Record<string, number>
+  return (
+    <Card title={title} icon="target" sub={rec ? `#${rec.id} · ${rec.family} · ${dt(rec.ts)}` : 'not trained yet'}>
+      {!rec ? <Empty>Run validation to populate.</Empty> : (
+        <div className="row g-2 small text-muted2">
+          <div className="col-6">Gate: <Pill color={rec.deployable ? 'green' : 'orange'}>{rec.deployable ? 'deployable' : 'blocked (shadow only)'}</Pill></div>
+          <div className="col-6">Kelly / Gross: <strong className="text-white">{num(m.kelly_frac as number, 2)}× / {num(m.max_gross_lev as number, 2)}×</strong></div>
+          <div className="col-6">Dev SR / DD: <strong className="text-white">{num(m.sharpe as number, 2)} / {num(m.max_dd_pct as number, 1)}%</strong></div>
+          <div className="col-6">Dev PnL / 2×: <strong className="text-white">{usd(m.net_pnl_usd as number, 0, true)} / {usd(m.double_fric_pnl_usd as number, 0, true)}</strong></div>
+          <div className="col-6">PBO / DSR / SPA: <strong className="text-white">{num(m.pbo as number, 2)} / {num(m.dsr as number, 2)} / {num(m.spa_p as number, 3)}</strong></div>
+          <div className="col-6">Blind PnL / SR: <strong className="text-white">{usd(bh.net_pnl_usd, 0, true)} / {num(bh.sharpe, 2)}</strong></div>
+          <div className="col-12">{rec.reason}</div>
+        </div>
+      )}
+    </Card>
   )
 }
 
@@ -200,14 +303,18 @@ function ValidationTab() {
               <Widget label="SPA p / 2× PnL" value={`${num(lm.spa_p as number, 3)} / ${usd(lm.double_fric_pnl_usd as number, 2, true)}`}
                 delta="gates: SPA ≤ 0.05, 2× > $0" icon="shield" />
             </WidgetGrid>
+            <div className="row g-3">
+              <div className="col-12 col-lg-6"><ModelSummaryCard title="Swing 4h (adapt_full3s_kelly)" rec={d.latest_swing} /></div>
+              <div className="col-12 col-lg-6"><ModelSummaryCard title="Intraday 15m MTF OHLC (ohlc_mtf_15m_kelly)" rec={d.latest_intraday} /></div>
+            </div>
             <Card title="Offline validation actions" icon="database"
-              sub="Backfill real Hyperliquid fundingHistory + 1m perp klines, then run purged CPCV / PBO / DSR / SPA / stationary bootstrap / 2× friction"
+              sub="Backfill 4h max-depth + 1m incremental OHLCV, then run purged CPCV / PBO / DSR / SPA / RW / stationary bootstrap / 2× friction for both tracks"
               actions={
-                <div className="d-flex gap-2">
-                  <ActionButton label="Backfill 180d" icon="download" name="hl.backfill" body={{ days: 180 }} variant="light"
-                    confirm={{ title: 'Backfill 180d HL history?', body: 'Downloads Hyperliquid fundingHistory and matching 1m perp klines for the top liquid universe into data/hl_history/v1/.' }} />
-                  <ActionButton label="Run CPCV validation" icon="play" name="hl.train" body={{ days: 180 }} variant="primary"
-                    confirm={{ title: 'Run purged CPCV validation?', body: 'Evaluates the Hyperliquid v2 grid across CPCV, PBO, DSR, SPA, stationary bootstrap, and 2× friction replay; logs every trial to hl_trials.' }} />
+                <div className="d-flex flex-wrap gap-2">
+                  <ActionButton label="Backfill both" icon="download" name="hl.backfill" body={{ mode: 'both', days: 180 }} variant="light"
+                    confirm={{ title: 'Backfill HL 4h + 1m history?', body: 'Incrementally refreshes both data/hl_history_max/v1 (4h) and data/hl_history/v1 (1m) archives.' }} />
+                  <ActionButton label="Train both" icon="play" name="hl.train" body={{ mode: 'both', holdout_days: 180, intraday_holdout_days: 30 }} variant="primary"
+                    confirm={{ title: 'Run swing + intraday validation?', body: 'Runs full purged rolling walk-forward, CPCV, PBO, DSR, SPA, RW, and 2× friction replay for both Swing 4h and Intraday 15m MTF OHLC models.' }} />
                 </div>
               }>
               <DataTable rows={d.trials} filename="hl-v2-trials" empty="No validation trials recorded yet." cols={[
@@ -233,8 +340,8 @@ function ValidationTab() {
   )
 }
 
-function TradesTab() {
-  const s = useTopic<TradesData | Dormant>('hl.trades')
+function TradesTab({ book }: { book: string }) {
+  const s = useTopic<TradesData | Dormant>('hl.trades', { book })
   if (isDormant(s.data)) return <DisabledNotice />
   return (
     <Loaded state={s} height={240}>
@@ -253,10 +360,22 @@ function TradesTab() {
                 { key: 'side', label: 'side', render: (r) => <Pill color={Number(r.side) > 0 ? 'green' : 'magenta'}>{Number(r.side) > 0 ? 'long' : 'short'}</Pill> },
                 { key: 'qty', label: 'qty', num: true, render: (r) => num(r.qty as number, 5) },
                 { key: 'entry_px', label: 'entry', num: true, render: (r) => num(r.entry_px as number, 4) },
+                { key: 'mark_px', label: 'mark', num: true, render: (r) => num(r.mark_px as number, 4) },
                 { key: 'stop_px', label: 'stop', num: true, render: (r) => num(r.stop_px as number, 4) },
-                { key: 'tp_px', label: 'TP', num: true, render: (r) => num(r.tp_px as number, 4) },
+                { key: 'realized_usd', label: 'realized', num: true, render: (r) => usd(r.realized_usd as number, 2, true) },
                 { key: 'funding_usd', label: 'funding', num: true, render: (r) => usd(r.funding_usd as number, 3, true) },
                 { key: 'due_at', label: 'max hold', render: (r) => dt(r.due_at as string) },
+              ]} />
+            </Card>
+            <Card title="Closed positions" icon="bx-history">
+              <DataTable rows={d.closed_positions} filename="hl-v2-closed" empty="No closed positions yet." cols={[
+                { key: 'asset', label: 'asset' },
+                { key: 'side', label: 'side', render: (r) => <Pill color={Number(r.side) > 0 ? 'green' : 'magenta'}>{Number(r.side) > 0 ? 'long' : 'short'}</Pill> },
+                { key: 'entry_px', label: 'entry', num: true, render: (r) => num(r.entry_px as number, 4) },
+                { key: 'exit_px', label: 'exit', num: true, render: (r) => num(r.exit_px as number, 4) },
+                { key: 'realized_usd', label: 'net PnL', num: true, render: (r) => usd(r.realized_usd as number, 2, true) },
+                { key: 'exit_reason', label: 'reason' },
+                { key: 'closed_at', label: 'closed', render: (r) => dt(r.closed_at as string, true) },
               ]} />
             </Card>
             <Card title="WAL order intents (cloid)" icon="receipt">

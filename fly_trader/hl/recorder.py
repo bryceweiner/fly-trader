@@ -270,6 +270,7 @@ def backfill_universe(
     out_dir: Path | None = None,
     api_url: str | None = None,
     skip_existing: bool = False,
+    incremental: bool = False,
 ) -> dict:
     """Backfill real Hyperliquid hourly ``fundingHistory`` + 1m perp OHLCV for the top-N liquid HL perps."""
     url = api_url or config.HL_API_URL
@@ -288,6 +289,8 @@ def backfill_universe(
     with httpx.Client(timeout=15.0) as cli:
         for asset in use_assets:
             path = dst / f"{asset}.parquet"
+            existing = pd.DataFrame()
+            asset_start_ms = start_ms
             if skip_existing and path.is_file():
                 try:
                     n_rows = int(pq.read_metadata(path).num_rows)
@@ -297,56 +300,89 @@ def backfill_universe(
                         continue
                 except Exception as e:
                     log.warning("hl backfill %s: unreadable existing parquet (%s), refetching", asset, e)
+            if incremental and path.is_file():
+                try:
+                    existing = pd.read_parquet(path)
+                    if not existing.empty and "ts_ms" in existing.columns:
+                        asset_start_ms = max(start_ms, int(existing["ts_ms"].max()) - 10 * 60_000)
+                except Exception as e:
+                    log.warning("hl backfill %s: unreadable existing parquet for incremental (%s), refetching", asset, e)
+                    existing = pd.DataFrame()
             try:
-                fund = _fetch_hl_funding(cli, url, asset, start_ms, end_ms)
+                fund = _fetch_hl_funding(cli, url, asset, asset_start_ms, end_ms)
                 primary_source = "binance_fapi_1m"
                 try:
-                    bars = _fetch_binance_klines_1m(cli, asset, start_ms, end_ms)
+                    bars = _fetch_binance_klines_1m(cli, asset, asset_start_ms, end_ms)
                 except RateLimitError as e:
                     log.warning("hl backfill %s: Binance rate-limited (%s), falling back to Bybit", asset, e)
                     bars = []
                 if not bars:
                     primary_source = "bybit_linear_1m"
-                    bars = _fetch_bybit_klines_1m(cli, asset, start_ms, end_ms)
+                    bars = _fetch_bybit_klines_1m(cli, asset, asset_start_ms, end_ms)
                 # Overlay HL native 1m candles on the recent window (~3.5d) where available
-                hl_bars = _fetch_hl_candles_1m(cli, url, asset, max(start_ms, end_ms - 4 * 86_400_000), end_ms)
-                by_t: dict[int, dict] = {b["ts_ms"]: b for b in bars}
+                hl_bars = _fetch_hl_candles_1m(cli, url, asset, max(asset_start_ms, end_ms - 4 * 86_400_000), end_ms)
+                # Drop any still-open 1m bar (open_time + 60s > end_ms) so partial candles never persist
+                by_t: dict[int, dict] = {b["ts_ms"]: b for b in bars if (b["ts_ms"] + 60_000) <= end_ms}
                 if not bars and hl_bars:
                     primary_source = "hl_1m"
                 for hb in hl_bars:
+                    if (hb["ts_ms"] + 60_000) > end_ms:
+                        continue
                     prev = by_t.get(hb["ts_ms"])
                     if prev is not None:
                         hb["buy_vol_usd"] = prev["buy_vol_usd"]
                         hb["sell_vol_usd"] = prev["sell_vol_usd"]
                     by_t[hb["ts_ms"]] = hb
-                if not by_t:
+                if not by_t and existing.empty:
                     summary[asset] = {"bars": 0, "funding_rows": len(fund), "error": "no 1m candles available"}
                     continue
-                df_b = pd.DataFrame(sorted(by_t.values(), key=lambda x: x["ts_ms"]))
-                df_b["asset"] = asset
-                df_b["ts"] = pd.to_datetime(df_b["ts_ms"], unit="ms", utc=True)
-                if fund:
-                    df_f = pd.DataFrame(fund).drop_duplicates("ts_ms", keep="last").sort_values("ts_ms")
-                    df = pd.merge_asof(
-                        df_b.sort_values("ts_ms"),
-                        df_f[["ts_ms", "funding_1h", "premium_bps"]],
-                        on="ts_ms", direction="backward", tolerance=2 * 3_600_000,
-                    )
+                if by_t:
+                    df_b = pd.DataFrame(sorted(by_t.values(), key=lambda x: x["ts_ms"]))
+                    df_b["asset"] = asset
+                    df_b["ts"] = pd.to_datetime(df_b["ts_ms"], unit="ms", utc=True)
+                    if fund:
+                        df_f = pd.DataFrame(fund).drop_duplicates("ts_ms", keep="last").sort_values("ts_ms")
+                        df_new = pd.merge_asof(
+                            df_b.sort_values("ts_ms"),
+                            df_f[["ts_ms", "funding_1h", "premium_bps"]],
+                            on="ts_ms", direction="backward", tolerance=2 * 3_600_000,
+                        )
+                    else:
+                        df_new = df_b.copy()
+                        df_new["funding_1h"] = float("nan")
+                        df_new["premium_bps"] = float("nan")
+                    df = pd.concat([existing, df_new], ignore_index=True) if not existing.empty else df_new
+                    df = df.drop_duplicates("ts_ms", keep="last").sort_values("ts_ms").reset_index(drop=True)
+                    if days > 0:
+                        df = df[df["ts_ms"] >= start_ms].reset_index(drop=True)
                 else:
-                    df = df_b.copy()
-                    df["funding_1h"] = float("nan")
-                    df["premium_bps"] = float("nan")
+                    df = existing
                 df.to_parquet(path, index=False, compression="zstd")
-                summary[asset] = {"bars": len(df), "funding_rows": len(fund), "primary_source": primary_source, "path": str(path)}
-                log.info("hl backfill %s: %d 1m bars (%s), %d funding rows", asset, len(df), primary_source, len(fund))
+                summary[asset] = {"bars": len(df), "new_bars": len(by_t), "funding_rows": len(fund), "primary_source": primary_source, "path": str(path)}
+                log.info("hl backfill %s: %d 1m bars (%d new, %s), %d funding rows", asset, len(df), len(by_t), primary_source, len(fund))
             except Exception as e:
                 summary[asset] = {"bars": 0, "error": f"{type(e).__name__}: {e}"}
                 log.warning("hl backfill %s failed: %s", asset, e)
     return {"days": days, "assets": use_assets, "out_dir": str(dst), "results": summary}
 
 
-def resample_asset_frame(df: pd.DataFrame, asset: str, resample_rule: str = "15min") -> pd.DataFrame:
-    """Resample one asset's 1m frame to ``resample_rule`` using the exact shared aggregation for train & live."""
+def _sum_min1(s: pd.Series) -> float:
+    return float(s.sum(min_count=1))
+
+
+def resample_asset_frame(
+    df: pd.DataFrame,
+    asset: str,
+    resample_rule: str = "15min",
+    *,
+    as_of: datetime | None = None,
+    drop_incomplete: bool = False,
+) -> pd.DataFrame:
+    """Resample one asset's 1m frame to ``resample_rule`` using open-time ``label='left', closed='left'``.
+
+    Open-time labeling matches Binance/Bybit/Hyperliquid kline ``t`` timestamps identically across all timeframes
+    (e.g. ``04:00`` covers ``[04:00, 08:00)`` and is complete iff ``ts + 4h <= as_of``).
+    """
     if df.empty:
         return df.copy()
     work = df.copy()
@@ -355,13 +391,22 @@ def resample_asset_frame(df: pd.DataFrame, asset: str, resample_rule: str = "15m
     if resample_rule and resample_rule != "1min":
         agg = {
             "open": "first", "high": "max", "low": "min", "close": "last",
-            "vol_usd": "sum", "buy_vol_usd": "sum", "sell_vol_usd": "sum",
-            "n_trades": "sum", "funding_1h": "last", "premium_bps": "last",
+            "vol_usd": _sum_min1, "buy_vol_usd": _sum_min1, "sell_vol_usd": _sum_min1,
+            "n_trades": _sum_min1, "funding_1h": "last", "premium_bps": "last",
         }
-        rs = work.resample(resample_rule, label="right", closed="right").agg({k: v for k, v in agg.items() if k in work.columns})
+        rs = work.resample(resample_rule, label="left", closed="left").agg({k: v for k, v in agg.items() if k in work.columns})
         rs = rs.dropna(subset=["close"])
+        if drop_incomplete:
+            bar_td = pd.Timedelta(resample_rule)
+            cutoff = pd.Timestamp(as_of or datetime.now(timezone.utc))
+            cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+            rs = rs[(rs.index + bar_td) <= cutoff]
         rs["asset"] = asset.upper()
         return rs.reset_index()
+    if drop_incomplete:
+        cutoff = pd.Timestamp(as_of or datetime.now(timezone.utc))
+        cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+        work = work[(work.index + pd.Timedelta("1min")) <= cutoff]
     work["asset"] = asset.upper()
     return work.reset_index()
 
@@ -482,6 +527,9 @@ def backfill_max_4h(
                         break
                     for k in arr:
                         t_ms = (int(k[0]) // 14_400_000) * 14_400_000
+                        # Skip still-open 4h bar so partial candles never corrupt archive or live seam
+                        if (t_ms + 14_400_000) > now_ms:
+                            continue
                         tot_q, buy_q = float(k[7]), float(k[10])
                         bars.append({
                             "ts_ms": t_ms,
@@ -558,15 +606,40 @@ def load_max_history_panel(
     return pd.concat(parts, ignore_index=True).sort_values(["ts", "asset"]).reset_index(drop=True)
 
 
+def _clean_partial_flow_cols(df: pd.DataFrame) -> pd.DataFrame:
+    """Null out missing/incomplete taker buy/sell flow pairs so CVD/VPIN never see fake zeros."""
+    if "buy_vol_usd" in df.columns and "sell_vol_usd" in df.columns:
+        bv = pd.to_numeric(df["buy_vol_usd"], errors="coerce")
+        sv = pd.to_numeric(df["sell_vol_usd"], errors="coerce")
+        tot = bv + sv
+        bad = (~tot.notna()) | (tot <= 0.0)
+        df = df.copy()
+        df.loc[bad, "buy_vol_usd"] = float("nan")
+        df.loc[bad, "sell_vol_usd"] = float("nan")
+    return df
+
+
 def load_live_4h_panel(
     conn,
     assets: list[str],
     *,
     lookback_days: int = 120,
     src_dir: Path | None = None,
+    as_of: datetime | None = None,
 ) -> pd.DataFrame:
-    """Merge trailing ``data/hl_history_max/v1`` 4h archive with newer live ``hl_bars`` (zero cold-start blind window)."""
+    """Merge trailing ``data/hl_history_max/v1`` 4h archive with completed live ``hl_bars`` (open-time aligned).
+
+    Drops any incomplete trailing 4h bar (``ts + 4h > as_of``) from BOTH archive and live sources so partial
+    candles never enter feature computation or rebalancing.
+    """
+    cutoff_ts = pd.Timestamp(as_of or datetime.now(timezone.utc))
+    cutoff_ts = cutoff_ts.tz_localize("UTC") if cutoff_ts.tzinfo is None else cutoff_ts.tz_convert("UTC")
+    bar_td = pd.Timedelta("4h")
     hist = load_max_history_panel(assets=assets, lookback_days=lookback_days, src_dir=src_dir)
+    if not hist.empty:
+        hist = hist[(hist["ts"] + bar_td) <= cutoff_ts].copy()
+        if "source" not in hist.columns:
+            hist["source"] = "binance_fapi_4h"
     rows = conn.execute(
         "SELECT asset, ts, open, high, low, close, vol_usd, buy_vol_usd, sell_vol_usd, funding_1h, premium_bps "
         "FROM hl_bars WHERE ts >= now() - make_interval(days => %s) ORDER BY ts ASC",
@@ -574,24 +647,82 @@ def load_live_4h_panel(
     ).fetchall()
     parts = []
     if not hist.empty:
-        keep_cols = [c for c in ("asset", "ts", "open", "high", "low", "close", "vol_usd", "buy_vol_usd", "sell_vol_usd", "funding_1h", "premium_bps") if c in hist.columns]
-        parts.append(hist[keep_cols])
+        keep_cols = [c for c in ("asset", "ts", "open", "high", "low", "close", "vol_usd", "buy_vol_usd", "sell_vol_usd", "funding_1h", "premium_bps", "source") if c in hist.columns]
+        parts.append(_clean_partial_flow_cols(hist[keep_cols]))
     if rows:
         live_raw = pd.DataFrame([dict(r) for r in rows])
         live_raw["ts"] = pd.to_datetime(live_raw["ts"], utc=True)
         want = {a.upper() for a in assets}
         live_parts = [
-            resample_asset_frame(grp, str(a), resample_rule="4h")
+            resample_asset_frame(grp, str(a), resample_rule="4h", as_of=cutoff_ts.to_pydatetime(), drop_incomplete=True)
             for a, grp in live_raw.groupby("asset")
             if str(a).upper() in want
         ]
         if live_parts:
             live_4h = pd.concat(live_parts, ignore_index=True)
+            live_4h["source"] = "hl_bars_4h"
             if not hist.empty:
                 max_h = hist.groupby("asset")["ts"].max().to_dict()
                 live_4h = live_4h[[r.ts > max_h.get(r.asset, pd.Timestamp.min.tz_localize("UTC")) for r in live_4h.itertuples(index=False)]]
             if not live_4h.empty:
-                parts.append(live_4h)
+                parts.append(_clean_partial_flow_cols(live_4h))
     if not parts:
         return pd.DataFrame()
     return pd.concat(parts, ignore_index=True).sort_values(["ts", "asset"]).reset_index(drop=True)
+
+
+def load_live_intraday_panel(
+    conn,
+    assets: list[str],
+    *,
+    lookback_days: int = 14,
+    src_dir: Path | None = None,
+    as_of: datetime | None = None,
+) -> pd.DataFrame:
+    """Merge trailing ``data/hl_history/v1`` 1m archive with completed live ``hl_bars`` 1m rows."""
+    cutoff_ts = pd.Timestamp(as_of or datetime.now(timezone.utc))
+    cutoff_ts = cutoff_ts.tz_localize("UTC") if cutoff_ts.tzinfo is None else cutoff_ts.tz_convert("UTC")
+    bar_td = pd.Timedelta("1min")
+    d = src_dir or history_dir()
+    want = {a.upper() for a in assets}
+    parts = []
+    min_cutoff = cutoff_ts - pd.Timedelta(days=int(lookback_days))
+    if d.is_dir():
+        for f in sorted(d.glob("*.parquet")):
+            a = f.stem.upper()
+            if a not in want:
+                continue
+            df = pd.read_parquet(f)
+            if df.empty:
+                continue
+            df["ts"] = pd.to_datetime(df["ts"], utc=True)
+            df = df[(df["ts"] >= min_cutoff) & ((df["ts"] + bar_td) <= cutoff_ts)]
+            if df.empty:
+                continue
+            df["asset"] = a
+            if "source" not in df.columns:
+                df["source"] = "binance_fapi_1m"
+            keep = [c for c in ("asset", "ts", "open", "high", "low", "close", "vol_usd", "buy_vol_usd", "sell_vol_usd", "funding_1h", "premium_bps", "source") if c in df.columns]
+            parts.append(_clean_partial_flow_cols(df[keep]))
+    hist_max: dict[str, pd.Timestamp] = {}
+    if parts:
+        hm = pd.concat([p[["asset", "ts"]] for p in parts], ignore_index=True)
+        hist_max = hm.groupby("asset")["ts"].max().to_dict()
+    rows = conn.execute(
+        "SELECT asset, ts, open, high, low, close, vol_usd, buy_vol_usd, sell_vol_usd, funding_1h, premium_bps "
+        "FROM hl_bars WHERE ts >= %s ORDER BY ts ASC",
+        (min_cutoff.to_pydatetime(),),
+    ).fetchall()
+    if rows:
+        live = pd.DataFrame([dict(r) for r in rows])
+        live["ts"] = pd.to_datetime(live["ts"], utc=True)
+        live["asset"] = live["asset"].astype(str).str.upper()
+        live = live[live["asset"].isin(want) & ((live["ts"] + bar_td) <= cutoff_ts)]
+        if hist_max:
+            live = live[[r.ts > hist_max.get(r.asset, pd.Timestamp.min.tz_localize("UTC")) for r in live.itertuples(index=False)]]
+        if not live.empty:
+            live["source"] = "hl_bars_1m"
+            parts.append(_clean_partial_flow_cols(live))
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True).drop_duplicates(["asset", "ts"], keep="last").sort_values(["ts", "asset"]).reset_index(drop=True)

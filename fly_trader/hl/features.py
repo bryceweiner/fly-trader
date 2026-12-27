@@ -252,13 +252,171 @@ def bipower_jump_ratio(returns: np.ndarray) -> float:
 
 def soft_vpin_quantile(buy_vol: np.ndarray, sell_vol: np.ndarray, window: int = 24) -> np.ndarray:
     """Rolling soft VPIN percentile rank in ``[0, 1]`` (regime/spread modifier ONLY, never binary kill-gate)."""
-    b = np.nan_to_num(np.asarray(buy_vol, dtype=np.float64), nan=0.0)
-    s = np.nan_to_num(np.asarray(sell_vol, dtype=np.float64), nan=0.0)
+    b = np.asarray(buy_vol, dtype=np.float64)
+    s = np.asarray(sell_vol, dtype=np.float64)
     tot = b + s
-    raw = np.where(tot > 1e-9, np.abs(b - s) / np.maximum(tot, 1e-9), np.nan)
+    raw = np.where(np.isfinite(tot) & (tot > 1e-9), np.abs(b - s) / np.maximum(tot, 1e-9), np.nan)
     sr = pd.Series(raw)
     vpin = sr.rolling(window, min_periods=max(4, window // 3)).mean()
     return vpin.rolling(window * 8, min_periods=window).rank(pct=True).to_numpy(dtype=np.float64)
+
+
+# ---------------------------------------------------------------- Scale-invariant flow & OHLC day-trader indicators
+def signed_delta_ratio(buy_vol: pd.DataFrame | pd.Series, sell_vol: pd.DataFrame | pd.Series):
+    """Scale-invariant taker delta ``(buy - sell) / (buy + sell)`` with missing/zero totals masked as ``NaN``."""
+    tot = (buy_vol + sell_vol).replace(0.0, np.nan)
+    return ((buy_vol - sell_vol) / tot).clip(-1.0, 1.0)
+
+
+def relative_volume_norm(vol_usd: pd.DataFrame | pd.Series, window: int = 42):
+    """Strictly causal volume normalized by prior rolling median (immune to cross-venue liquidity scale shifts)."""
+    ref = vol_usd.where(vol_usd > 0.0).rolling(window, min_periods=max(6, window // 4)).median().shift(1)
+    return (vol_usd / ref.replace(0.0, np.nan)).clip(0.0, 20.0)
+
+
+def true_range(high: pd.DataFrame | pd.Series, low: pd.DataFrame | pd.Series, close: pd.DataFrame | pd.Series):
+    """Standard Wilder True Range using strictly causal ``prev_close``."""
+    prev_c = close.shift(1)
+    r1 = high - low
+    r2 = (high - prev_c).abs()
+    r3 = (low - prev_c).abs()
+    return np.maximum(r1, np.maximum(r2.fillna(r1), r3.fillna(r1)))
+
+
+def atr(high: pd.DataFrame | pd.Series, low: pd.DataFrame | pd.Series, close: pd.DataFrame | pd.Series, period: int = 14):
+    """Wilder-smoothed Average True Range."""
+    tr = true_range(high, low, close)
+    return tr.ewm(alpha=1.0 / max(period, 1), adjust=False, min_periods=max(2, period // 2)).mean()
+
+
+def parkinson_vol(high: pd.DataFrame | pd.Series, low: pd.DataFrame | pd.Series, window: int = 20):
+    """Parkinson (1980) high-low range volatility estimator (per-bar sigma)."""
+    hl = np.log((high.clip(lower=1e-12)) / (low.clip(lower=1e-12))).clip(lower=0.0)
+    k = 1.0 / (4.0 * math.log(2.0))
+    return np.sqrt((k * hl * hl).rolling(window, min_periods=max(4, window // 3)).mean().clip(lower=0.0))
+
+
+def garman_klass_vol(
+    open_: pd.DataFrame | pd.Series,
+    high: pd.DataFrame | pd.Series,
+    low: pd.DataFrame | pd.Series,
+    close: pd.DataFrame | pd.Series,
+    window: int = 20,
+):
+    """Garman-Klass (1980) OHLC volatility estimator capturing both range and open-close drift."""
+    hl = np.log(high.clip(lower=1e-12) / low.clip(lower=1e-12))
+    co = np.log(close.clip(lower=1e-12) / open_.clip(lower=1e-12))
+    var = 0.5 * (hl * hl) - (2.0 * math.log(2.0) - 1.0) * (co * co)
+    return np.sqrt(var.rolling(window, min_periods=max(4, window // 3)).mean().clip(lower=0.0))
+
+
+def candle_anatomy(
+    open_: pd.DataFrame | pd.Series,
+    high: pd.DataFrame | pd.Series,
+    low: pd.DataFrame | pd.Series,
+    close: pd.DataFrame | pd.Series,
+):
+    """Return ``(body_ratio, upper_wick_ratio, lower_wick_ratio, close_loc)`` bounded in ``[-1, 1]`` / ``[0, 1]``."""
+    rng = (high - low).replace(0.0, np.nan)
+    body_ratio = ((close - open_) / rng).clip(-1.0, 1.0)
+    upper_body = np.maximum(open_, close)
+    lower_body = np.minimum(open_, close)
+    upper_wick = ((high - upper_body) / rng).clip(0.0, 1.0)
+    lower_wick = ((lower_body - low) / rng).clip(0.0, 1.0)
+    close_loc = ((close - low) / rng).clip(0.0, 1.0)
+    return body_ratio, upper_wick, lower_wick, close_loc
+
+
+def rsi(close: pd.DataFrame | pd.Series, period: int = 14):
+    """Wilder Relative Strength Index in ``[0, 100]``."""
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_g = gain.ewm(alpha=1.0 / max(period, 1), adjust=False, min_periods=max(3, period // 2)).mean()
+    avg_l = loss.ewm(alpha=1.0 / max(period, 1), adjust=False, min_periods=max(3, period // 2)).mean()
+    rs = avg_g / avg_l.replace(0.0, np.nan)
+    out = 100.0 - (100.0 / (1.0 + rs))
+    return out.where(avg_l > 0.0, np.where(avg_g > 0.0, 100.0, 50.0))
+
+
+def ema_spread(close: pd.DataFrame | pd.Series, fast: int = 9, slow: int = 21, norm: pd.DataFrame | pd.Series | None = None):
+    """Causal EMA fast-minus-slow spread normalized by ``norm`` (typically ATR) or ``close``."""
+    ef = close.ewm(span=max(2, fast), adjust=False, min_periods=max(2, fast // 2)).mean()
+    es = close.ewm(span=max(3, slow), adjust=False, min_periods=max(3, slow // 2)).mean()
+    denom = (norm if norm is not None else close).replace(0.0, np.nan)
+    return ((ef - es) / denom).clip(-8.0, 8.0)
+
+
+def macd_norm(
+    close: pd.DataFrame | pd.Series,
+    norm: pd.DataFrame | pd.Series,
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+):
+    """Volatility-normalized ``(macd_line, macd_hist)``."""
+    ef = close.ewm(span=fast, adjust=False, min_periods=max(3, fast // 2)).mean()
+    es = close.ewm(span=slow, adjust=False, min_periods=max(4, slow // 2)).mean()
+    line = ef - es
+    sig = line.ewm(span=signal, adjust=False, min_periods=max(2, signal // 2)).mean()
+    denom = norm.replace(0.0, np.nan)
+    return (line / denom).clip(-8.0, 8.0), ((line - sig) / denom).clip(-8.0, 8.0)
+
+
+def bollinger_z_and_width(close: pd.DataFrame | pd.Series, window: int = 20):
+    """Causal Bollinger Band z-score ``(C - SMA) / SD`` and fractional bandwidth ``2*SD / SMA``."""
+    mu = close.rolling(window, min_periods=max(5, window // 2)).mean()
+    sd = close.rolling(window, min_periods=max(5, window // 2)).std().replace(0.0, np.nan)
+    z = ((close - mu) / sd).clip(-5.0, 5.0)
+    bw = ((2.0 * sd) / mu.replace(0.0, np.nan)).clip(0.0, 2.0)
+    return z, bw
+
+
+def donchian_pos(high: pd.DataFrame | pd.Series, low: pd.DataFrame | pd.Series, close: pd.DataFrame | pd.Series, window: int = 20):
+    """Causal Donchian channel position in ``[0, 1]`` using prior ``window`` high/low."""
+    hi = high.rolling(window, min_periods=max(4, window // 2)).max().shift(1)
+    lo = low.rolling(window, min_periods=max(4, window // 2)).min().shift(1)
+    rng = (hi - lo).replace(0.0, np.nan)
+    return ((close - lo) / rng).clip(-0.5, 1.5)
+
+
+def rolling_vwap_z(
+    high: pd.DataFrame | pd.Series,
+    low: pd.DataFrame | pd.Series,
+    close: pd.DataFrame | pd.Series,
+    vol_usd: pd.DataFrame | pd.Series,
+    norm: pd.DataFrame | pd.Series,
+    window: int = 96,
+):
+    """Causal rolling VWAP deviation ``(close - VWAP(HLC3)) / norm`` (typically ATR)."""
+    tp = (high + low + close) / 3.0
+    v = vol_usd.clip(lower=0.0)
+    pv = (tp * v).rolling(window, min_periods=max(6, window // 4)).sum()
+    vs = v.rolling(window, min_periods=max(6, window // 4)).sum().replace(0.0, np.nan)
+    vwap = pv / vs
+    return ((close - vwap) / norm.replace(0.0, np.nan)).clip(-8.0, 8.0)
+
+
+def stoch_kd(high: pd.DataFrame | pd.Series, low: pd.DataFrame | pd.Series, close: pd.DataFrame | pd.Series, k_win: int = 14, d_win: int = 3):
+    """Causal Stochastic Oscillator ``(%K, %D)`` in ``[0, 1]``."""
+    hi = high.rolling(k_win, min_periods=max(4, k_win // 2)).max()
+    lo = low.rolling(k_win, min_periods=max(4, k_win // 2)).min()
+    rng = (hi - lo).replace(0.0, np.nan)
+    k = ((close - lo) / rng).clip(0.0, 1.0)
+    d = k.rolling(d_win, min_periods=1).mean()
+    return k, d
+
+
+def mtf_align_asof(base_index: pd.DatetimeIndex, htf_df: pd.DataFrame, htf_rule: str) -> pd.DataFrame:
+    """Align open-time-labeled higher-timeframe features strictly AFTER each HTF bar closes (zero lookahead).
+
+    An HTF row labeled ``t`` covering ``[t, t + htf_td)`` becomes visible on the base grid ONLY at ``ts >= t + htf_td``.
+    """
+    if htf_df.empty:
+        return pd.DataFrame(index=base_index, columns=htf_df.columns, dtype=np.float64)
+    shifted = htf_df.copy()
+    shifted.index = shifted.index + pd.Timedelta(htf_rule)
+    return shifted.reindex(base_index, method="ffill")
 
 
 # ---------------------------------------------------------------- Kalman pair filter & rolling PCA residuals
