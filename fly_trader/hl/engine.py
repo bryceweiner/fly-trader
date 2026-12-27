@@ -35,7 +35,8 @@ from . import HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
 from .alpha import HLV2AlphaModel, bar_minutes_from_rule, compute_signal_panels, load_latest_model, prepare_matrices
 from .edge import evaluate_edge
 from .ensemble import HLV3EnsembleModel, compute_rolling_betas, load_latest_ensemble
-from .intraday import HLV2IntradayModel, load_latest_intraday
+from .intraday import HLV2IntradayModel
+from .rules_engine import BE_FEE_BUFFER, HLV2RulesModel, load_latest_rules
 from .monitor import TieredKillSwitch, persist_drift_event, record_markout_fill, update_due_markouts
 from .reconciler import reconcile_live_account
 from .recorder import DailyParquetRecorder, load_live_4h_panel, load_live_intraday_panel, resample_asset_frame
@@ -166,6 +167,8 @@ class HyperliquidV2Engine:
         self._bar_trades: dict[str, int] = {}
         self._last_4h_key: int | None = None
         self._last_15m_key: int | None = None
+        self._last_rules_key: int | None = None
+        self._pending_rules_meta: dict[str, dict] = {}
         self._live_alloc_state: dict | None = None
         self._last_net_beta: float = 0.0
         self._last_cvar_99_usd: float = 0.0
@@ -213,6 +216,8 @@ class HyperliquidV2Engine:
                 self._last_4h_key = int(saved_meta["last_4h_key"])
             if saved_meta.get("last_15m_key") is not None:
                 self._last_15m_key = int(saved_meta["last_15m_key"])
+            if saved_meta.get("last_rules_key") is not None:
+                self._last_rules_key = int(saved_meta["last_rules_key"])
             if saved_meta.get("model_id") == self.model_id and isinstance(saved_meta.get("live_alloc_state"), dict):
                 self._live_alloc_state = saved_meta["live_alloc_state"]
             if saved_meta.get("model_id") == self.model_id and isinstance(saved_meta.get("last_alloc_snapshot"), dict) and self.model is not None:
@@ -227,12 +232,13 @@ class HyperliquidV2Engine:
         snap = None
         if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None):
             snap = dict(self.model.last_alloc_snapshot)
-        elif isinstance(self.model, HLV2IntradayModel) and getattr(self.model, "last_snapshot", None):
+        elif isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None):
             snap = dict(self.model.last_snapshot)
         _save_ui_json(conn, _state_key("cursor", self.book), {
             "model_id": self.model_id,
             "last_4h_key": self._last_4h_key,
             "last_15m_key": self._last_15m_key,
+            "last_rules_key": self._last_rules_key,
             "live_alloc_state": self._live_alloc_state,
             "last_alloc_snapshot": snap,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -243,7 +249,7 @@ class HyperliquidV2Engine:
         # live real-money execution ALWAYS requires deployable=True (unrelaxed promotion gates).
         req_dep = bool(self.live_mode)
         if self.track == "intraday":
-            found = load_latest_intraday(require_deployable=req_dep)
+            found = load_latest_rules(require_deployable=req_dep)
         else:
             found = load_latest_ensemble(require_deployable=req_dep)
             if found is None:
@@ -478,7 +484,11 @@ class HyperliquidV2Engine:
             self._snapshot_equity(now, mark_mids)
             return
 
-        # Close positions past due_at or stop/TP using WS mids with REST fallback so no position freezes unclosable
+        # Process strict trade-through shadow Alo fills first (zero phantom zero-cost fills)
+        if not self.live_mode:
+            self._process_shadow_alo_fills(mark_mids)
+
+        # Close positions past due_at or stop/TP1->BE/TP2->TP1 using WS mids with REST fallback
         for a, pos in list(self.open_pos.items()):
             mid = mark_mids.get(a)
             if not mid:
@@ -487,12 +497,29 @@ class HyperliquidV2Engine:
             stop_px = pos.get("stop_px")
             tp_px = pos.get("tp_px")
             due_at = pos.get("due_at")
+            detail = dict(pos.get("detail") or {}) if isinstance(pos.get("detail"), dict) else {}
             hit_stop = stop_px is not None and ((side > 0 and mid <= float(stop_px)) or (side < 0 and mid >= float(stop_px)))
-            hit_tp = tp_px is not None and ((side > 0 and mid >= float(tp_px)) or (side < 0 and mid <= float(tp_px)))
-            hit_due = due_at is not None and now >= due_at
-            if hit_stop or hit_tp or hit_due:
-                why = "stop" if hit_stop else "tp" if hit_tp else "max_hold"
-                self._close_position(a, mid, now, reason=why)
+            if hit_stop:
+                tag = "be_stop" if (detail.get("tp1_hit") and not detail.get("tp2_hit")) else ("tp1_trail_stop" if detail.get("tp2_hit") else "stop")
+                self._close_position(a, mid, now, reason=tag)
+                continue
+            # Stepped partial take-profits for deterministic rules positions
+            if detail.get("rules_managed"):
+                tp1_px = detail.get("tp1_px")
+                tp2_px = detail.get("tp2_px")
+                if not detail.get("tp1_hit") and tp1_px is not None and ((side > 0 and mid >= float(tp1_px)) or (side < 0 and mid <= float(tp1_px))):
+                    self._partial_exit_rules(a, mid, now, frac=0.5, reason="tp1", move_sl_be=True)
+                    continue
+                if detail.get("tp1_hit") and not detail.get("tp2_hit") and tp2_px is not None and ((side > 0 and mid >= float(tp2_px)) or (side < 0 and mid <= float(tp2_px))):
+                    self._partial_exit_rules(a, mid, now, frac=0.5, reason="tp2", move_sl_to=float(tp1_px) if tp1_px else None)
+                    continue
+            else:
+                hit_tp = tp_px is not None and ((side > 0 and mid >= float(tp_px)) or (side < 0 and mid <= float(tp_px)))
+                if hit_tp:
+                    self._close_position(a, mid, now, reason="tp")
+                    continue
+            if due_at is not None and now >= due_at:
+                self._close_position(a, mid, now, reason="max_hold")
 
         # Always allow model-driven exits with mark_mids; gate risk-increasing entries strictly on fresh WS + rails
         if self.model is not None and ws_ok and not paused and self.kill.tier < 2:
@@ -504,6 +531,9 @@ class HyperliquidV2Engine:
         assert self.model is not None and self.state is not None and self.ws is not None
         if isinstance(self.model, HLV3EnsembleModel):
             self._evaluate_ensemble_step(now, ws_mids, mark_mids, daily_loss_pct)
+            return
+        if isinstance(self.model, HLV2RulesModel):
+            self._evaluate_rules_step(now, ws_mids, mark_mids, daily_loss_pct)
             return
         if isinstance(self.model, HLV2IntradayModel):
             self._evaluate_intraday_step(now, ws_mids, mark_mids, daily_loss_pct)
@@ -943,6 +973,279 @@ class HyperliquidV2Engine:
             horizon_hours=h_hrs, max_hold_days=max(0.5, (h_hrs * 2.0) / 24.0), bars_per_day=96.0, stop_floor=0.02,
         )
 
+    def _process_shadow_alo_fills(self, mark_mids: dict[str, float]) -> None:
+        fills = self.router.fill_shadow_resting(mark_mids, max_age_s=900.0)
+        for stale_k in list(self._pending_rules_meta):
+            if stale_k not in self.router._resting and all(fl["cloid"] != stale_k for fl in fills):
+                self._pending_rules_meta.pop(stale_k, None)
+        for fl in fills:
+            a = fl["asset"]
+            if fl["reduce_only"] or a in self.open_pos:
+                continue
+            meta = self._pending_rules_meta.pop(fl["cloid"], None)
+            if not meta:
+                continue
+            f_px = float(fl["fill_px"])
+            f_qty = float(fl["qty"])
+            f_fee = float(fl["fee_usd"])
+            now = fl["fill_ts"]
+            self.fees += f_fee
+            self.cash -= f_fee
+            detail = {
+                "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
+                "playbook": meta["playbook"], "entry_reasons": meta["entry_reasons"],
+                "tp1_px": meta["tp1_px"], "tp2_px": meta["tp2_px"], "tp1_hit": False, "tp2_hit": False,
+                "aoc_added": False, "orig_qty": f_qty, "atr7": meta["atr7"], "checklist": meta["checklist"],
+            }
+            with transaction() as conn:
+                row = conn.execute(
+                    """INSERT INTO hl_positions (
+                        book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                        fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,0,'open',%s,%s,%s,%s,%s) RETURNING id""",
+                    (self.book, a, int(fl["side"]), f_qty, f_qty * f_px, f_px, f_px,
+                     meta["stop_px"], meta["tp2_px"], f_fee, meta["strategy"], fl["cloid"], now, meta["due_at"], json.dumps(detail)),
+                ).fetchone()
+                record_markout_fill(
+                    conn, cloid=fl["cloid"], book=self.book, asset=a, side=int(fl["side"]),
+                    qty=f_qty, fill_px=f_px, decision_mid=f_px, fee_usd=f_fee,
+                    modeled_cost_bps=(self.state.account.maker_fee * 1e4 if self.state else 1.5),
+                    strategy=meta["strategy"], fill_ts=now,
+                )
+            self.open_pos[a] = {
+                "id": int(row["id"]), "asset": a, "side": int(fl["side"]), "qty": f_qty,
+                "entry_px": f_px, "mark_px": f_px, "stop_px": meta["stop_px"], "tp_px": meta["tp2_px"],
+                "fee_usd": f_fee, "funding_usd": 0.0, "realized_usd": 0.0, "due_at": meta["due_at"],
+                "strategy": meta["strategy"], "detail": detail,
+            }
+
+    def _partial_exit_rules(self, asset: str, mid: float, now: datetime, *, frac: float, reason: str,
+                            move_sl_be: bool = False, move_sl_to: float | None = None) -> None:
+        pos = self.open_pos.get(asset)
+        if not pos or self.state is None or asset not in self.state.assets:
+            return
+        spec = self.state.assets[asset]
+        side = -int(pos["side"])
+        q_part = format_size(float(pos["qty"]) * frac, spec.sz_decimals)
+        if q_part <= 0 or q_part * mid < 10.0:
+            return
+        lim_px = format_price(mid * (1.002 if side > 0 else 0.998), spec.sz_decimals, rounding="up" if side > 0 else "down")
+        intent = OrderIntent(
+            book=self.book, run_id=self.run_id, asset=asset, asset_idx=spec.asset_idx,
+            sz_decimals=spec.sz_decimals, side=side, qty=q_part, limit_px=lim_px,
+            tif="Ioc", reduce_only=True, strategy=f"rules_{reason}",
+            signal_ts_ms=int(now.timestamp() * 1000), seq=self._next_seq(),
+        )
+        res = self.router.submit(
+            intent, best_bid=mid, best_ask=mid,
+            maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
+            live_broadcast=self.live_mode,
+        )
+        if res.get("state") != "filled":
+            return
+        ex_px = float(res.get("avg_fill_px") or mid)
+        f_qty = float(res.get("filled_qty") or q_part)
+        ex_fee = float(res.get("fee_usd") or 0.0)
+        gross, rem_qty, detail = _apply_partial_trim_accounting(pos, f_qty, ex_px, ex_fee, now)
+        if reason == "tp1":
+            detail["tp1_hit"] = True
+        elif reason == "tp2":
+            detail["tp2_hit"] = True
+        if move_sl_be:
+            be_px = float(pos["entry_px"]) * (1.0 + BE_FEE_BUFFER if int(pos["side"]) > 0 else 1.0 - BE_FEE_BUFFER)
+            pos["stop_px"] = max(float(pos["stop_px"]), be_px) if int(pos["side"]) > 0 else min(float(pos["stop_px"]), be_px)
+        if move_sl_to is not None:
+            pos["stop_px"] = max(float(pos["stop_px"]), move_sl_to) if int(pos["side"]) > 0 else min(float(pos["stop_px"]), move_sl_to)
+        self.realized += gross
+        self.fees += ex_fee
+        self.cash += gross - ex_fee
+        pos["detail"] = detail
+        with transaction() as conn:
+            if rem_qty <= 1e-12 or rem_qty * ex_px < 10.0:
+                conn.execute(
+                    "UPDATE hl_positions SET status='closed', qty=0, exit_px=%s, mark_px=%s, fee_usd=%s, funding_usd=%s, "
+                    "realized_usd=%s, exit_reason=%s, exit_cloid=%s, closed_at=%s, detail=%s WHERE id=%s",
+                    (ex_px, ex_px, pos["fee_usd"], pos["funding_usd"], pos["realized_usd"], reason, res["cloid"], now, json.dumps(detail), pos["id"]),
+                )
+                del self.open_pos[asset]
+            else:
+                conn.execute(
+                    "UPDATE hl_positions SET qty=%s, notional_usd=%s, mark_px=%s, stop_px=%s, fee_usd=%s, "
+                    "funding_usd=%s, realized_usd=%s, detail=%s WHERE id=%s",
+                    (rem_qty, rem_qty * ex_px, ex_px, pos["stop_px"], pos["fee_usd"], pos["funding_usd"], pos["realized_usd"], json.dumps(detail), pos["id"]),
+                )
+            record_markout_fill(
+                conn, cloid=res["cloid"], book=self.book, asset=asset, side=side,
+                qty=f_qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
+                modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy=f"rules_{reason}", fill_ts=now,
+            )
+
+    def _evaluate_rules_step(self, now: datetime, ws_mids: dict[str, float], mark_mids: dict[str, float], daily_loss_pct: float) -> None:
+        """Run deterministic Go/No-Go checklists, exits, runner trails, winner-only AOC, and maker-first Alo entries."""
+        assert isinstance(self.model, HLV2RulesModel) and self.state is not None and self.ws is not None
+        tf = self.model.timeframe
+        bar_s = 900 if tf == "15min" else (14400 if tf == "4h" else 86400)
+        key = int(now.timestamp()) // bar_s
+        if self._last_rules_key == key:
+            return
+        with transaction() as conn:
+            panel = load_live_4h_panel(conn, self.model.assets, as_of=now) if tf in ("4h", "1D") else load_live_intraday_panel(conn, self.model.assets, lookback_days=28, as_of=now)
+        if panel.empty:
+            return
+        try:
+            decs, meta = self.model.predict_live_decisions(panel)
+        except Exception as e:
+            log.warning("hl_engine[%s] rules step skipped: %s", self.book, e)
+            return
+        self._last_rules_key = key
+        with transaction() as conn:
+            self._persist_cursor(conn)
+            _save_ui_json(conn, _state_key("checklists", self.book), {"updated_at": now.isoformat(), "timeframe": tf, "bar_ts": meta["bar_ts"], "items": decs})
+
+        eq = max(self._equity(mark_mids), 1.0)
+        gross_now = sum(float(p["qty"]) * (mark_mids.get(a) or float(p["entry_px"])) for a, p in self.open_pos.items()) / eq
+        now_ms = now.timestamp() * 1000.0
+        # 1. Manage existing positions: tighten runner trail, check deterministic invalidations, winner-only AOC
+        for a, pos in list(self.open_pos.items()):
+            d = decs.get(a)
+            mid = mark_mids.get(a)
+            if not d or not mid:
+                continue
+            s = int(pos["side"])
+            detail = dict(pos.get("detail") or {}) if isinstance(pos.get("detail"), dict) else {}
+            if s > 0:
+                tr_c = float(d.get("trail_long") or pos["stop_px"])
+                if math.isfinite(tr_c) and tr_c < mid and tr_c > float(pos["stop_px"]):
+                    pos["stop_px"] = tr_c
+                    with transaction() as conn:
+                        conn.execute("UPDATE hl_positions SET stop_px=%s WHERE id=%s", (tr_c, pos["id"]))
+                ex_r = d.get("long_exit_reasons") or []
+            else:
+                tr_c = float(d.get("trail_short") or pos["stop_px"])
+                if math.isfinite(tr_c) and tr_c > mid and tr_c < float(pos["stop_px"]):
+                    pos["stop_px"] = tr_c
+                    with transaction() as conn:
+                        conn.execute("UPDATE hl_positions SET stop_px=%s WHERE id=%s", (tr_c, pos["id"]))
+                ex_r = d.get("short_exit_reasons") or []
+            if ex_r:
+                self._close_position(a, mid, now, reason=str(ex_r[0]))
+                continue
+            # Winner-only Add-On Candle (AOC): strictly AFTER TP1 hit & unrealized > 0 (never martingale!)
+            if self.model.use_aoc and detail.get("tp1_hit") and (not detail.get("aoc_added")) and (s * (mid - float(pos["entry_px"])) > 0):
+                aoc_ok = bool(d.get("aoc_long")) if s > 0 else bool(d.get("aoc_short"))
+                if aoc_ok and a in ws_mids and a in self.state.assets:
+                    spec = self.state.assets[a]
+                    add_q = format_size(min(float(pos["qty"]) * 0.5, float(detail.get("orig_qty") or pos["qty"]) * 0.5), spec.sz_decimals)
+                    if add_q > 0 and add_q * mid >= 10.0 and (gross_now + add_q * mid / eq) <= config.HL_MAX_GROSS_LEV:
+                        lim_px = format_price(mid * (1.0015 if s > 0 else 0.9985), spec.sz_decimals, rounding="up" if s > 0 else "down")
+                        intent = OrderIntent(
+                            book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
+                            sz_decimals=spec.sz_decimals, side=s, qty=add_q, limit_px=lim_px,
+                            tif="Ioc", reduce_only=False, strategy=f"{self.model.family}_aoc",
+                            signal_ts_ms=int(now_ms), seq=self._next_seq(),
+                        )
+                        res = self.router.submit(intent, best_bid=mid, best_ask=mid, maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee, live_broadcast=self.live_mode)
+                        if res.get("state") == "filled":
+                            f_px = float(res.get("avg_fill_px") or mid)
+                            f_q = float(res.get("filled_qty") or add_q)
+                            f_fee = float(res.get("fee_usd") or 0.0)
+                            old_q = float(pos["qty"])
+                            pos["entry_px"] = (float(pos["entry_px"]) * old_q + f_px * f_q) / (old_q + f_q)
+                            pos["qty"] = old_q + f_q
+                            pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + f_fee
+                            detail["aoc_added"] = True
+                            detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or 0.0) + f_fee, 6)
+                            pos["detail"] = detail
+                            self.fees += f_fee
+                            self.cash -= f_fee
+                            gross_now += (f_q * f_px) / eq
+                            with transaction() as conn:
+                                conn.execute("UPDATE hl_positions SET qty=%s, notional_usd=%s, entry_px=%s, fee_usd=%s, detail=%s WHERE id=%s",
+                                             (pos["qty"], pos["qty"] * f_px, pos["entry_px"], pos["fee_usd"], json.dumps(detail), pos["id"]))
+
+        # 2. New GO entries (maker-first Alo passive limits, zero martingale, 0.50x half-Kelly risk budget)
+        for a, d in decs.items():
+            if d["side"] == 0 or a in self.open_pos or a not in ws_mids or a not in self.state.assets:
+                continue
+            spec = self.state.assets[a]
+            st = self.ws.states.get(a)
+            if st is None:
+                continue
+            mid = ws_mids[a]
+            side = int(d["side"])
+            atr_frac = max(0.004, float(d["atr7"]) / mid)
+            room = max(0.0, config.HL_MAX_GROSS_LEV - gross_now)
+            if room < 0.03:
+                continue
+            risk_w = min(config.HL_MAX_ASSET_FRAC, (config.HL_KELLY_FRAC * 0.04 / atr_frac) * float(d["score"]), room)
+            rv = check_order_risk(
+                asset=a, target_weight=side * risk_w, cur_signed_qty=0.0, entry_px=mid, mark_px=mid,
+                liq_px=None, sigma_jump=max(atr_frac, 0.01),
+                daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
+                kill_tier=self.kill.tier, max_asset_frac=config.HL_MAX_ASSET_FRAC,
+            )
+            if not rv.allowed:
+                continue
+            qty = format_size(abs(rv.clipped_weight) * eq / mid, spec.sz_decimals)
+            if qty <= 0 or qty * mid < 10.0:
+                continue
+            m = st.metrics(sar_notional_usd=max(1000.0, qty * mid))
+            use_alo = bool(self.model.use_maker)
+            lim_px = format_price(m["bid"] if side > 0 else m["ask"], spec.sz_decimals, rounding="down" if side > 0 else "up") if use_alo else format_price(mid * (1.0015 if side > 0 else 0.9985), spec.sz_decimals, rounding="up" if side > 0 else "down")
+            tif = "Alo" if use_alo else "Ioc"
+            intent = OrderIntent(
+                book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
+                sz_decimals=spec.sz_decimals, side=side, qty=qty, limit_px=lim_px,
+                tif=tif, reduce_only=False, strategy=f"{self.model.family}:{d['playbook']}",
+                signal_ts_ms=int(now_ms), seq=self._next_seq(),
+            )
+            res = self.router.submit(
+                intent, best_bid=m["bid"], best_ask=m["ask"],
+                maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
+                live_broadcast=self.live_mode,
+            )
+            due_at = now + timedelta(seconds=bar_s * int(self.model.max_hold_bars))
+            rules_meta = {
+                "playbook": d["playbook"], "entry_reasons": d["entry_reasons"], "strategy": f"{self.model.family}:{d['playbook']}",
+                "stop_px": float(d["stop_px"]), "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
+                "atr7": float(d["atr7"]), "due_at": due_at, "checklist": d["checklist"],
+            }
+            if res.get("state") == "acked":
+                self._pending_rules_meta[res["cloid"]] = rules_meta
+            elif res.get("state") == "filled":
+                f_px = float(res.get("avg_fill_px") or mid)
+                f_qty = float(res.get("filled_qty") or qty)
+                f_fee = float(res.get("fee_usd") or 0.0)
+                self.fees += f_fee
+                self.cash -= f_fee
+                gross_now += (f_qty * f_px) / eq
+                detail = {
+                    "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
+                    "playbook": d["playbook"], "entry_reasons": d["entry_reasons"],
+                    "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]), "tp1_hit": False, "tp2_hit": False,
+                    "aoc_added": False, "orig_qty": f_qty, "atr7": float(d["atr7"]), "checklist": d["checklist"],
+                }
+                with transaction() as conn:
+                    row = conn.execute(
+                        """INSERT INTO hl_positions (
+                            book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                            fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,0,'open',%s,%s,%s,%s,%s) RETURNING id""",
+                        (self.book, a, side, f_qty, f_qty * f_px, f_px, f_px, float(d["stop_px"]), float(d["tp2_px"]),
+                         f_fee, rules_meta["strategy"], res["cloid"], now, due_at, json.dumps(detail)),
+                    ).fetchone()
+                    record_markout_fill(
+                        conn, cloid=res["cloid"], book=self.book, asset=a, side=side, qty=f_qty, fill_px=f_px,
+                        decision_mid=mid, fee_usd=f_fee, modeled_cost_bps=self.state.account.taker_fee * 1e4,
+                        strategy=rules_meta["strategy"], fill_ts=now,
+                    )
+                self.open_pos[a] = {
+                    "id": int(row["id"]), "asset": a, "side": side, "qty": f_qty, "entry_px": f_px,
+                    "mark_px": f_px, "stop_px": float(d["stop_px"]), "tp_px": float(d["tp2_px"]),
+                    "fee_usd": f_fee, "funding_usd": 0.0, "realized_usd": 0.0, "due_at": due_at,
+                    "strategy": rules_meta["strategy"], "detail": detail,
+                }
+
     def _close_position(self, asset: str, mid: float, now: datetime, *, reason: str) -> None:
         pos = self.open_pos.get(asset)
         if not pos or self.state is None or asset not in self.state.assets:
@@ -1036,6 +1339,8 @@ class HyperliquidV2Engine:
         fam = None
         if isinstance(self.model, HLV3EnsembleModel):
             fam = self.model.family
+        elif isinstance(self.model, HLV2RulesModel):
+            fam = self.model.family
         elif isinstance(self.model, HLV2IntradayModel):
             fam = self.model.family
         elif self.model is not None:
@@ -1066,7 +1371,7 @@ class HyperliquidV2Engine:
             "adaptive_alloc": (
                 dict(self.model.last_alloc_snapshot)
                 if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None)
-                else (dict(self.model.last_snapshot) if isinstance(self.model, HLV2IntradayModel) and getattr(self.model, "last_snapshot", None) else None)
+                else (dict(self.model.last_snapshot) if isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None) else None)
             ),
             "updated_at": now.isoformat(),
         }

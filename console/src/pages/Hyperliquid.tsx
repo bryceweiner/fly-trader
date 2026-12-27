@@ -61,6 +61,7 @@ type OverviewData = {
     spread_bps: number | null; l2_depth_usd: number | null; sar_bps: number | null; eligible: boolean; skip_reason: string | null
   }>
   drift_events: Array<{ id: number; ts: string; detector: string; tier: number; metric: number; threshold: number; message: string }>
+  rules_checklists?: { updated_at?: string; timeframe?: string; bar_ts?: string; items?: Record<string, Record<string, unknown>> } | null
   tax_drag_hurdle: number
 }
 
@@ -95,7 +96,7 @@ const TIER_LABEL = ['Tier 0 · Nominal', 'Tier 1 · 0.5× warning', 'Tier 2 · P
 const BOOK_OPTS = ['shadow_hl_v2', 'shadow_hl_intraday', 'live_hl_v2'] as const
 const BOOK_LABEL: Record<string, string> = {
   shadow_hl_v2: 'Swing 4h',
-  shadow_hl_intraday: 'Intraday 15m',
+  shadow_hl_intraday: 'Rules Go/No-Go',
   live_hl_v2: 'Live',
 }
 
@@ -212,6 +213,13 @@ function DeckTab({ book }: { book: string }) {
                       <strong className="text-white">Cash {pct(Number(alloc.CASH), 1, false)}</strong> ·{' '}
                       OOD q {num(Number(alloc.ood_q), 2)} · corr q {num(Number(alloc.corr_q), 2)} · disp q {num(Number(alloc.disp_q), 2)}
                     </>
+                  ) : 'n_go' in alloc ? (
+                    <>
+                      Deterministic Rules ({String(alloc.timeframe ?? '')}): <strong className="text-white">{int(alloc.n_go as number)}/{int(alloc.n_assets as number)} GO</strong> ·{' '}
+                      playbooks: <strong className="text-white">{Array.isArray(alloc.playbooks) ? (alloc.playbooks as string[]).join(', ') : '—'}</strong> ·{' '}
+                      AOC: <strong className="text-white">{alloc.use_aoc ? 'winners-only' : 'off'}</strong> ·{' '}
+                      exec: <strong className="text-white">{alloc.use_maker ? 'maker-first Alo' : 'taker IOC'}</strong>
+                    </>
                   ) : (
                     <>
                       Intraday 15m MTF OHLC: <strong className="text-white">{int(alloc.n_active as number)} active</strong> ·{' '}
@@ -236,6 +244,48 @@ function DeckTab({ book }: { book: string }) {
                   { key: 'cvar_99_usd', label: 'CVaR99', num: true, render: (r) => usd(r.cvar_99_usd, 2) },
                   { key: 'n_open', label: 'open', num: true },
                 ]} />
+              </Card>
+            )}
+
+            {d.rules_checklists?.items && Object.keys(d.rules_checklists.items).length > 0 && (
+              <Card title={`Deterministic Go/No-Go checklist (${d.rules_checklists.timeframe ?? ''})`} icon="shield"
+                sub={d.rules_checklists.bar_ts ? `Completed bar: ${dt(d.rules_checklists.bar_ts, true)}` : undefined}>
+                <DataTable
+                  rows={Object.entries(d.rules_checklists.items).map(([asset, it]) => {
+                    const ck = (it.checklist && typeof it.checklist === 'object' ? it.checklist : {}) as Record<string, unknown>
+                    return {
+                      asset,
+                      decision: String(it.decision ?? 'NO_GO'),
+                      playbook: String(it.playbook ?? '—'),
+                      score: Number(it.score ?? 0),
+                      reasons: Array.isArray(it.entry_reasons) && it.entry_reasons.length ? (it.entry_reasons as string[]).join(', ') : (Array.isArray(it.blocked_by) ? (it.blocked_by as string[]).join(', ') : '—'),
+                      apb: `${Number(ck.ha_col ?? 0) > 0 ? 'G' : Number(ck.ha_col ?? 0) < 0 ? 'R' : '0'}#${String(ck.ha_run ?? 0)}`,
+                      tdi: `${String(ck.tdi_g ?? '—')}/${String(ck.tdi_r ?? '—')}`,
+                      adx: ck.adx as number | undefined,
+                      sqz: ck.sqz_fired ? 'FIRE' : ck.sqz_on ? 'ON' : 'off',
+                      st_pmax: `${Number(ck.st_dir ?? 0) > 0 ? '+' : '-'}/${Number(ck.pmax_dir ?? 0) > 0 ? '+' : '-'}`,
+                      cmf: ck.cmf as number | undefined,
+                      stop_px: it.stop_px as number | undefined,
+                      tp1_px: it.tp1_px as number | undefined,
+                    }
+                  })}
+                  filename="hl-rules-checklist"
+                  cols={[
+                    { key: 'asset', label: 'asset', render: (r) => <strong>{r.asset}</strong> },
+                    { key: 'decision', label: 'go/no-go', render: (r) => <Pill color={r.decision === 'GO_LONG' ? 'green' : r.decision === 'GO_SHORT' ? 'magenta' : 'gray'}>{r.decision}</Pill> },
+                    { key: 'playbook', label: 'playbook' },
+                    { key: 'score', label: 'score', num: true, render: (r) => num(r.score, 2) },
+                    { key: 'apb', label: 'APB' },
+                    { key: 'tdi', label: 'TDI G/R' },
+                    { key: 'adx', label: 'ADX', num: true, render: (r) => num(r.adx, 1) },
+                    { key: 'sqz', label: 'SQZ' },
+                    { key: 'st_pmax', label: 'ST/PM' },
+                    { key: 'cmf', label: 'CMF', num: true, render: (r) => num(r.cmf, 2) },
+                    { key: 'stop_px', label: 'SL', num: true, render: (r) => num(r.stop_px, 4) },
+                    { key: 'tp1_px', label: 'TP1', num: true, render: (r) => num(r.tp1_px, 4) },
+                    { key: 'reasons', label: 'triggers / veto', wrap: true },
+                  ]}
+                />
               </Card>
             )}
 
@@ -304,8 +354,8 @@ function ValidationTab() {
                 delta="gates: SPA ≤ 0.05, 2× > $0" icon="shield" />
             </WidgetGrid>
             <div className="row g-3">
-              <div className="col-12 col-lg-6"><ModelSummaryCard title="Swing 4h (adapt_full3s_kelly)" rec={d.latest_swing} /></div>
-              <div className="col-12 col-lg-6"><ModelSummaryCard title="Intraday 15m MTF OHLC (ohlc_mtf_15m_kelly)" rec={d.latest_intraday} /></div>
+              <div className="col-12 col-lg-6"><ModelSummaryCard title="Swing 4h (adapt_full3s_kelly / STATIC_33)" rec={d.latest_swing} /></div>
+              <div className="col-12 col-lg-6"><ModelSummaryCard title="Deterministic Rules (TradingView + TMS 15m/4h/1D)" rec={d.latest_intraday} /></div>
             </div>
             <Card title="Offline validation actions" icon="database"
               sub="Backfill 4h max-depth + 1m incremental OHLCV, then run purged CPCV / PBO / DSR / SPA / RW / stationary bootstrap / 2× friction for both tracks"
@@ -314,7 +364,7 @@ function ValidationTab() {
                   <ActionButton label="Backfill both" icon="download" name="hl.backfill" body={{ mode: 'both', days: 180 }} variant="light"
                     confirm={{ title: 'Backfill HL 4h + 1m history?', body: 'Incrementally refreshes both data/hl_history_max/v1 (4h) and data/hl_history/v1 (1m) archives.' }} />
                   <ActionButton label="Train both" icon="play" name="hl.train" body={{ mode: 'both', holdout_days: 180, intraday_holdout_days: 30 }} variant="primary"
-                    confirm={{ title: 'Run swing + intraday validation?', body: 'Runs full purged rolling walk-forward, CPCV, PBO, DSR, SPA, RW, and 2× friction replay for both Swing 4h and Intraday 15m MTF OHLC models.' }} />
+                    confirm={{ title: 'Run Swing 4h + Deterministic Rules validation?', body: 'Runs purged rolling walk-forward, CPCV, PBO, DSR, SPA, RW, and 2× friction replay for Swing 4h (adaptive vs STATIC_33) and TradingView + Britpip7 TMS Go/No-Go playbooks (15m / 4h / 1D).' }} />
                 </div>
               }>
               <DataTable rows={d.trials} filename="hl-v2-trials" empty="No validation trials recorded yet." cols={[

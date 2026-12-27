@@ -808,6 +808,91 @@ def _run_adaptive_kelly_alloc(
     return apply_deadband(W_out, band=band), alloc_hist, final_state, mu_hist
 
 
+def compute_static_kelly_step(
+    *,
+    w_sleeves: tuple[np.ndarray, np.ndarray, np.ndarray],
+    cov_4h: np.ndarray,
+    betas: np.ndarray,
+    active_mask: np.ndarray,
+    kelly_frac: float,
+    max_asset_frac: float,
+    max_gross_lev: float,
+    max_abs_beta: float,
+    cvar_99_limit: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Static 1/3 sleeve blend + beta/gross/daily-CVaR99 caps (eliminates noisy 30d adaptive ``ew_mu`` chasing)."""
+    n_a = len(w_sleeves[0])
+    w_out = np.zeros(n_a, dtype=np.float64)
+    mu_full = np.zeros(n_a, dtype=np.float64)
+    idx_act = np.flatnonzero(active_mask)
+    if len(idx_act) < 2:
+        return w_out, mu_full
+    w_ens = (
+        np.nan_to_num(w_sleeves[0][idx_act], nan=0.0)
+        + np.nan_to_num(w_sleeves[1][idx_act], nan=0.0)
+        + np.nan_to_num(w_sleeves[2][idx_act], nan=0.0)
+    ) / 3.0
+    scale = float(np.clip(kelly_frac / 0.50, 0.10, 1.0))
+    w = np.clip(w_ens * scale, -max_asset_frac, max_asset_frac)
+    if betas is not None and len(betas) == n_a:
+        b = np.nan_to_num(betas[idx_act], nan=1.0)
+        b_norm = float(np.dot(b, b))
+        net_b = float(np.dot(w, b))
+        if abs(net_b) > max_abs_beta and b_norm > 1e-6:
+            excess = math.copysign(abs(net_b) - max_abs_beta, net_b)
+            w = np.clip(w - (excess / b_norm) * b, -max_asset_frac, max_asset_frac)
+    gross = float(np.sum(np.abs(w)))
+    if gross > max_gross_lev and gross > 1e-12:
+        w *= max_gross_lev / gross
+    cov_d = cov_4h[np.ix_(idx_act, idx_act)] * float(BARS_PER_DAY)
+    cvar99 = 2.665 * math.sqrt(max(float(w @ cov_d @ w), 0.0))
+    if cvar99 > cvar_99_limit and cvar99 > 1e-12:
+        w *= cvar_99_limit / cvar99
+    # Equilibrium-implied 72h expected price return for Stage-3 edge_gate (scales with cov_h @ w)
+    cov_h = cov_4h[np.ix_(idx_act, idx_act)] * float(HORIZON_BARS)
+    mu_full[idx_act] = (cov_h @ w) * 0.50
+    w_out[idx_act] = w
+    return w_out, mu_full
+
+
+def _run_static_kelly_alloc(
+    fb: dict,
+    start_i: int,
+    sleeves: list[np.ndarray],
+    *,
+    kelly_frac: float,
+    max_asset_frac: float,
+    max_gross_lev: float,
+    max_abs_beta: float,
+    cvar_99_limit: float,
+    band: float = DEADBAND,
+) -> np.ndarray:
+    sn, n_a = sleeves[0].shape
+    bar_idx = fb["bar_idx"][start_i:]
+    rets_full = np.nan_to_num(fb["rets_np"], nan=0.0)
+    hw_full = fb["hw_arr"]
+    ref_idx = list(fb["cols"]).index("BTC") if "BTC" in fb["cols"] else 0
+    W_out = np.zeros((sn, n_a), dtype=np.float64)
+    cur_cov = np.eye(n_a, dtype=np.float64) * 1e-3
+    cur_betas = np.ones(n_a, dtype=np.float64)
+    for i in range(sn):
+        gi = start_i + i
+        if int(bar_idx[i]) % ALLOC_EVERY_BARS == 0 or i == 0:
+            lo = max(0, gi - COV_WINDOW_BARS)
+            if gi - lo >= 20:
+                r_win = rets_full[lo:gi]
+                cur_cov = blended_covariance(r_win)
+                cur_betas = compute_rolling_betas(r_win, ref_idx)
+        w_k, _ = compute_static_kelly_step(
+            w_sleeves=(sleeves[0][i], sleeves[1][i], sleeves[2][i]),
+            cov_4h=cur_cov, betas=cur_betas, active_mask=hw_full[gi],
+            kelly_frac=kelly_frac, max_asset_frac=max_asset_frac, max_gross_lev=max_gross_lev,
+            max_abs_beta=max_abs_beta, cvar_99_limit=cvar_99_limit,
+        )
+        W_out[i] = w_k
+    return apply_deadband(W_out, band=band)
+
+
 @dataclass
 class HLV3EnsembleModel:
     assets: list[str]
@@ -815,6 +900,7 @@ class HLV3EnsembleModel:
     m2_state: dict
     hist_tail: dict | None = None
     alloc_state: dict | None = None
+    alloc_mode: str = "adaptive"
     family: str = ENSEMBLE_FAMILY
     horizon_bars: int = HORIZON_BARS
     bar_minutes: int = BM_MIN
@@ -956,21 +1042,36 @@ class HLV3EnsembleModel:
         r_win = np.nan_to_num(fb["rets_np"][max(0, n_t - COV_WINDOW_BARS):n_t], nan=0.0)
         cov_4h = blended_covariance(r_win)
         betas = compute_rolling_betas(r_win, ref_idx)
-        w_raw, mu_price_72 = compute_kelly_portfolio_step(
-            w_sleeves=(w2[-1], w4[-1], w3[-1]),
-            eff_a=eff_a,
-            ew_mu=ew_mu,
-            prim_m2_row=prim_m2[-1],
-            fund_72h_row=fb["fund_bps_72"][-1] * 1e-4,
-            cov_4h=cov_4h,
-            betas=betas,
-            active_mask=fb["hw_arr"][-1],
-            kelly_frac=kf,
-            max_asset_frac=maf,
-            max_gross_lev=mgl,
-            max_abs_beta=mab,
-            cvar_99_limit=cvl,
-        )
+        if getattr(self, "alloc_mode", "adaptive") == "static_33":
+            eff_a = np.full(3, 1.0 / 3.0, dtype=np.float64)
+            conf_m2, conf_gross = 1.0, 1.0
+            w_raw, mu_price_72 = compute_static_kelly_step(
+                w_sleeves=(w2[-1], w4[-1], w3[-1]),
+                cov_4h=cov_4h,
+                betas=betas,
+                active_mask=fb["hw_arr"][-1],
+                kelly_frac=kf,
+                max_asset_frac=maf,
+                max_gross_lev=mgl,
+                max_abs_beta=mab,
+                cvar_99_limit=cvl,
+            )
+        else:
+            w_raw, mu_price_72 = compute_kelly_portfolio_step(
+                w_sleeves=(w2[-1], w4[-1], w3[-1]),
+                eff_a=eff_a,
+                ew_mu=ew_mu,
+                prim_m2_row=prim_m2[-1],
+                fund_72h_row=fb["fund_bps_72"][-1] * 1e-4,
+                cov_4h=cov_4h,
+                betas=betas,
+                active_mask=fb["hw_arr"][-1],
+                kelly_frac=kf,
+                max_asset_frac=maf,
+                max_gross_lev=mgl,
+                max_abs_beta=mab,
+                cvar_99_limit=cvl,
+            )
 
         prev_vec = np.array([float((prev_w or {}).get(c, 0.0)) for c in cols], dtype=np.float64)
         final_row = apply_deadband(w_raw[None, :], band=self.deadband, prev_w=prev_vec)[0]
@@ -990,6 +1091,7 @@ class HLV3EnsembleModel:
             "disp_q": round(disp_q, 3),
             "conf_m2": round(conf_m2, 3),
             "conf_gross": round(conf_gross, 3),
+            "alloc_mode": getattr(self, "alloc_mode", "adaptive"),
             "bar_ts": fb["idx"][-1].isoformat(),
         }
         new_live_state = {
@@ -1149,11 +1251,15 @@ def train_and_validate_ensemble(
         kelly_frac=kf, max_asset_frac=maf, max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl,
         use_ood=True, band=DEADBAND,
     )
+    w_static_kelly = _run_static_kelly_alloc(
+        fb, start_eval, [w_m2, w_m4, w_m3],
+        kelly_frac=kf, max_asset_frac=maf, max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl,
+        band=DEADBAND,
+    )
     w_static = apply_deadband(np.clip((w_m2 + w_m4 + w_m3) / 3.0 * min(mgl, 1.0), -maf, maf), band=DEADBAND)
 
-    cand_names = ("M2_rw_unit", "M4_unit", "M3_fast3d_unit", ENSEMBLE_FAMILY, "STATIC_33_33_33_unit")
-    cand_all = (w_m2, w_m4, w_m3, w_adapt, w_static)
-    best_idx = 3
+    cand_names = ("M2_rw_unit", "M4_unit", "M3_fast3d_unit", ENSEMBLE_FAMILY, "STATIC_33_kelly", "STATIC_33_33_33_unit")
+    cand_all = (w_m2, w_m4, w_m3, w_adapt, w_static_kelly, w_static)
 
     d_len = max(1, n_dev - start_eval)
     c_d, v_d, f_d = close.iloc[start_eval:n_dev], vol.iloc[start_eval:n_dev], fund.iloc[start_eval:n_dev]
@@ -1179,12 +1285,17 @@ def train_and_validate_ensemble(
                 is_m[si, j] = _seg_sharpe_from_w(c_d, v_d, f_d, w_j[:d_len], c_d.index, cols, tr)
                 oos_m[si, j] = _seg_sharpe_from_w(c_d, v_d, f_d, w_j[:d_len], c_d.index, cols, va)
         pbo_val = float(compute_pbo(is_m, oos_m)["pbo"])
+        # Select strictly on DEV CPCV median OOS Sharpe between the two full risk-vetoed portfolio candidates (3 vs 4)
+        best_idx = 4 if float(np.median(oos_m[:, 4])) > float(np.median(oos_m[:, 3])) else 3
     else:
         pbo_val = 0.5
+        best_idx = 4 if dev_reps[4].sharpe > dev_reps[3].sharpe else 3
 
+    best_alloc_mode = "static_33" if best_idx == 4 else "adaptive"
+    w_best_all = cand_all[best_idx]
     r_dev = dev_reps[best_idx]
-    w_best_d_df = pd.DataFrame(w_adapt[:d_len], index=c_d.index, columns=cols)
-    w_best_h_df = pd.DataFrame(w_adapt[d_len:], index=c_h.index, columns=cols)
+    w_best_d_df = pd.DataFrame(w_best_all[:d_len], index=c_d.index, columns=cols)
+    w_best_h_df = pd.DataFrame(w_best_all[d_len:], index=c_h.index, columns=cols)
     r_dev_2x = replay_portfolio(c_d, v_d, f_d, w_best_d_df, capital_usd=config.HL_CAPITAL_USD, latency_bars=2, friction_mult=2.0)
     r_dev_mk = replay_portfolio(c_d, v_d, f_d, w_best_d_df, capital_usd=config.HL_CAPITAL_USD, adv_sel_bps=1.5, latency_bars=1, use_maker=True)
     r_hld = replay_portfolio(c_h, v_h, f_h, w_best_h_df, capital_usd=config.HL_CAPITAL_USD, latency_bars=1)
@@ -1260,7 +1371,9 @@ def train_and_validate_ensemble(
         "max_gross_lev": round(mgl, 3),
         "max_abs_beta": round(mab, 3),
         "cvar_99_limit": round(cvl, 3),
-        "avg_gross_lev": round(float(np.mean(np.sum(np.abs(w_adapt), axis=1))), 3),
+        "avg_gross_lev": round(float(np.mean(np.sum(np.abs(w_best_all), axis=1))), 3),
+        "alloc_mode": best_alloc_mode,
+        "selected_candidate": cand_names[best_idx],
         "refit_every_days": REFIT_EVERY_BARS // 6,
         "decay_half_life_days": DECAY_HALF_LIFE_BARS // 6,
         "alloc_half_life_days": ALLOC_HL_BARS // 6,
@@ -1337,6 +1450,7 @@ def train_and_validate_ensemble(
         m2_state=live_m2_state,
         hist_tail=hist_tail,
         alloc_state=alloc_state,
+        alloc_mode=best_alloc_mode,
         family=ENSEMBLE_FAMILY,
         deadband=DEADBAND,
         kelly_frac=kf,

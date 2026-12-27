@@ -1073,3 +1073,152 @@ def test_intraday_bugfixes_no_collinear_shift_and_cursor_snapshot():
     finally:
         eng_mod._save_ui_json = orig_save
         eng_mod._load_ui_json = orig_load
+
+
+def test_indicators_zero_repaint_and_rules_engine_conservation():
+    from fly_trader.hl.ensemble import compute_static_kelly_step
+    from fly_trader.hl.indicators import (
+        adx_dmi, aftershock_reload, asset_strength_index, candle_reversal_patterns,
+        causal_volume_profile_poc, chandelier_exit, cmf, confirmed_fractals, elder_ray,
+        ema_shifted, grover_llorens_activator, heiken_ashi_apb, hull_ma, hurst_exponent,
+        ichimoku, kalman_ratchet, lube_time_at_price, mfi, pmax, reclaim_band,
+        rolling_vwap_bands, smc_structure, sonic_shi_channel, squeeze_momentum, ssl_channel,
+        stoch_full, stoch_rsi, supertrend, tdi, ut_bot_trail, wavetrend, wilder_atr,
+    )
+    from fly_trader.hl.rules_engine import (
+        ALL_PLAYBOOKS, HLV2RulesModel, RULES_FAMILY, compute_rules_bundle,
+        evaluate_bar_decisions, replay_rules_slice, train_and_validate_rules,
+    )
+
+    rng = np.random.default_rng(123)
+    ts = pd.date_range("2025-01-01", periods=600, freq="4h", tz="UTC")
+    cols = ["BTC", "ETH", "SOL", "DOGE"]
+    c_dict, o_dict, h_dict, l_dict, v_dict, bv_dict, sv_dict, f_dict = {}, {}, {}, {}, {}, {}, {}, {}
+    for a, p0 in (("BTC", 50000.0), ("ETH", 3000.0), ("SOL", 150.0), ("DOGE", 0.12)):
+        px = p0 * np.cumprod(1.0 + rng.normal(0.0, 0.015, len(ts)))
+        op = np.roll(px, 1); op[0] = px[0]
+        hi = np.maximum(op, px) * (1.0 + rng.uniform(0.002, 0.018, len(ts)))
+        lo = np.minimum(op, px) * (1.0 - rng.uniform(0.002, 0.018, len(ts)))
+        vol = rng.uniform(5e6, 2e7, len(ts))
+        bf = rng.uniform(0.35, 0.65, len(ts))
+        c_dict[a], o_dict[a], h_dict[a], l_dict[a] = px, op, hi, lo
+        v_dict[a], bv_dict[a], sv_dict[a] = vol, vol * bf, vol * (1.0 - bf)
+        f_dict[a] = rng.normal(0.00002, 0.00005, len(ts))
+    mats_full = {
+        "open": pd.DataFrame(o_dict, index=ts), "high": pd.DataFrame(h_dict, index=ts),
+        "low": pd.DataFrame(l_dict, index=ts), "close": pd.DataFrame(c_dict, index=ts),
+        "vol": pd.DataFrame(v_dict, index=ts), "buy_vol": pd.DataFrame(bv_dict, index=ts),
+        "sell_vol": pd.DataFrame(sv_dict, index=ts), "funding": pd.DataFrame(f_dict, index=ts),
+    }
+    k_cut = 180
+    mats_cut = {k: v.iloc[:k_cut].copy() for k, v in mats_full.items()}
+
+    def _check_causal(fn):
+        r_full = fn(mats_full)
+        r_cut = fn(mats_cut)
+        if isinstance(r_full, dict):
+            keys = r_full.keys()
+            pairs = [(r_full[kk], r_cut[kk]) for kk in keys]
+        elif isinstance(r_full, tuple):
+            pairs = list(zip(r_full, r_cut))
+        else:
+            pairs = [(r_full, r_cut)]
+        for af, ac in pairs:
+            af_s = af.iloc[:k_cut].to_numpy(dtype=np.float64)
+            ac_s = ac.to_numpy(dtype=np.float64)
+            assert np.allclose(af_s, ac_s, rtol=1e-9, atol=1e-9, equal_nan=True), f"lookahead detected in {fn}"
+
+    for fn in (
+        lambda m: heiken_ashi_apb(m["open"], m["high"], m["low"], m["close"]),
+        lambda m: tdi(m["close"]),
+        lambda m: ema_shifted(m["high"], m["low"], m["close"], length=5, shift=2),
+        lambda m: stoch_full(m["high"], m["low"], m["close"]),
+        lambda m: candle_reversal_patterns(m["open"], m["high"], m["low"], m["close"]),
+        lambda m: confirmed_fractals(m["high"], m["low"], wing=2),
+        lambda m: sonic_shi_channel(m["close"], window=40),
+        lambda m: asset_strength_index(m["close"], windows=(8, 24, 48)),
+        lambda m: supertrend(m["high"], m["low"], m["close"]),
+        lambda m: hurst_exponent(m["close"], window=60),
+        lambda m: pmax(m["high"], m["low"], m["close"]),
+        lambda m: reclaim_band(m["high"], m["low"], m["close"]),
+        lambda m: hull_ma(m["close"], 21),
+        lambda m: ssl_channel(m["high"], m["low"], m["close"]),
+        lambda m: ichimoku(m["high"], m["low"], m["close"]),
+        lambda m: kalman_ratchet(m["close"], m["high"], m["low"]),
+        lambda m: squeeze_momentum(m["high"], m["low"], m["close"]),
+        lambda m: wavetrend(m["high"], m["low"], m["close"]),
+        lambda m: adx_dmi(m["high"], m["low"], m["close"]),
+        lambda m: stoch_rsi(m["close"]),
+        lambda m: elder_ray(m["high"], m["low"], m["close"]),
+        lambda m: smc_structure(m["open"], m["high"], m["low"], m["close"], pivot_len=5),
+        lambda m: aftershock_reload(m["open"], m["high"], m["low"], m["close"], m["vol"]),
+        lambda m: cmf(m["high"], m["low"], m["close"], m["vol"]),
+        lambda m: mfi(m["high"], m["low"], m["close"], m["vol"]),
+        lambda m: rolling_vwap_bands(m["high"], m["low"], m["close"], m["vol"], window=24),
+        lambda m: causal_volume_profile_poc(m["high"], m["low"], m["close"], m["vol"], window=40),
+        lambda m: lube_time_at_price(m["close"], wilder_atr(m["high"], m["low"], m["close"], 14), window=50),
+        lambda m: chandelier_exit(m["high"], m["low"], m["close"]),
+        lambda m: ut_bot_trail(m["open"], m["high"], m["low"], m["close"]),
+        lambda m: grover_llorens_activator(m["high"], m["low"], m["close"]),
+    ):
+        _check_causal(fn)
+
+    # Full bundle + discrete-event replay conservation check (exact PnL down to 1e-6!)
+    b = compute_rules_bundle(mats_full, timeframe="4h")
+    rep, diag = replay_rules_slice(b, 60, len(ts), playbooks=ALL_PLAYBOOKS, use_aoc=True, use_maker=True, capital_usd=1000.0)
+    assert diag["conservation_err_usd"] < 1e-6
+    assert rep.n_days >= 1
+
+    # Live decision parity matches evaluate_bar_decisions on identical completed bar
+    parts = []
+    for a in cols:
+        parts.append(pd.DataFrame({
+            "ts": ts, "asset": a, "open": o_dict[a], "high": h_dict[a], "low": l_dict[a], "close": c_dict[a],
+            "vol_usd": v_dict[a], "buy_vol_usd": bv_dict[a], "sell_vol_usd": sv_dict[a], "funding_1h": f_dict[a],
+        }))
+    panel_4h = pd.concat(parts, ignore_index=True)
+    rm = HLV2RulesModel(assets=cols, timeframe="4h", playbooks=ALL_PLAYBOOKS, use_aoc=True, use_maker=True)
+    live_decs, live_meta = rm.predict_live_decisions(panel_4h)
+    ref_decs = evaluate_bar_decisions(b, len(ts) - 1, playbooks=ALL_PLAYBOOKS)
+    for a in cols:
+        assert live_decs[a]["decision"] == ref_decs[a]["decision"]
+        assert live_decs[a]["playbook"] == ref_decs[a]["playbook"]
+        assert live_decs[a]["stop_px"] == pytest.approx(ref_decs[a]["stop_px"])
+    assert live_meta["n_go"] == sum(1 for d in ref_decs.values() if d["side"] != 0)
+
+    # train_and_validate_rules runs 4h + 1D cleanly and MUST fail-closed on synthetic noise
+    tr = train_and_validate_rules(timeframes=("4h", "1D"), holdout_days_htf=10, panel_4h=panel_4h, save_artifact=False, persist_trials=False)
+    assert tr["deployable"] is False
+    assert tr["metrics"]["family"] == RULES_FAMILY
+    assert "4h" in tr["metrics"]["all_timeframes"] and "1D" in tr["metrics"]["all_timeframes"]
+
+    # STATIC_33 Kelly step enforces beta, gross, and daily CVaR99 caps cleanly
+    cov_4h = np.diag([0.04 ** 2] * 4)
+    w_s, mu_s = compute_static_kelly_step(
+        w_sleeves=(np.array([0.4, 0.3, -0.1, -0.2]), np.array([0.3, 0.3, 0.0, -0.2]), np.array([0.3, 0.2, 0.0, -0.2])),
+        cov_4h=cov_4h, betas=np.ones(4), active_mask=np.ones(4, dtype=bool),
+        kelly_frac=0.50, max_asset_frac=0.25, max_gross_lev=1.50, max_abs_beta=0.35, cvar_99_limit=0.05,
+    )
+    assert np.all(np.abs(w_s) <= 0.25 + 1e-9)
+    assert float(np.sum(np.abs(w_s))) <= 1.50 + 1e-9
+    assert abs(float(np.sum(w_s))) <= 0.35 + 1e-6
+    assert np.all(np.isfinite(mu_s))
+
+
+def test_shadow_alo_strict_trade_through_and_router_expiry():
+    from fly_trader.hl.router import OrderIntent, OrderRouter
+
+    r = OrderRouter(book="shadow_hl_intraday")
+    # Post-only Alo mock (skip DB WAL via monkeypatch)
+    r._wal_insert = lambda _i: {"state": "pending"}
+    r._wal_update = lambda *_a, **_kw: None
+    it = OrderIntent(book="shadow_hl_intraday", run_id="test", asset="BTC", asset_idx=0, sz_decimals=5,
+                     side=1, qty=0.01, limit_px=49900.0, tif="Alo", reduce_only=False, strategy="test", signal_ts_ms=1000, seq=1)
+    res = r.submit(it, best_bid=49950.0, best_ask=50000.0, maker_fee=0.00015, taker_fee=0.00045, live_broadcast=False)
+    assert res["state"] == "acked"
+    # Touch NOT crossed -> zero phantom fills!
+    assert r.fill_shadow_resting({"BTC": 49920.0}) == []
+    # Strictly crossed -> maker fill charged maker_fee!
+    fills = r.fill_shadow_resting({"BTC": 49895.0})
+    assert len(fills) == 1 and fills[0]["fee_usd"] == pytest.approx(0.01 * 49900.0 * 0.00015)
+    assert r._resting == {}

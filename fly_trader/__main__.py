@@ -608,6 +608,15 @@ def build_parser() -> argparse.ArgumentParser:
     hti.add_argument("--holdout-days", type=int, default=30)
     hti.add_argument("--assets", default=None, help="comma-separated asset override")
     hti.set_defaults(fn=_cmd_hl_train_intraday)
+    htr = sub.add_parser("hl-train-rules", help="validate TradingView + Britpip7 TMS deterministic Go/No-Go playbooks across 15m/4h/1D")
+    htr.add_argument("--timeframes", default="15min,4h,1D", help="comma-separated timeframes (15min,4h,1D)")
+    htr.add_argument("--days-15m", type=int, default=180)
+    htr.add_argument("--holdout-days-15m", type=int, default=30)
+    htr.add_argument("--holdout-days-htf", type=int, default=180)
+    htr.add_argument("--no-aoc", action="store_true", help="disable winner-only Add-On Candles")
+    htr.add_argument("--taker", action="store_true", help="evaluate taker IOC instead of maker-first Alo")
+    htr.add_argument("--assets", default=None, help="comma-separated asset override")
+    htr.set_defaults(fn=_cmd_hl_train_rules)
     sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
     sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
     hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
@@ -798,6 +807,18 @@ def _cmd_hl_train_intraday(args) -> None:
     from .hl.intraday import train_and_validate_intraday
     assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
     print(_json.dumps(train_and_validate_intraday(days=args.days, holdout_days=args.holdout_days, assets=assets), indent=2, default=str))
+
+
+def _cmd_hl_train_rules(args) -> None:
+    import json as _json
+    from .hl.rules_engine import train_and_validate_rules
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    tfs = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
+    print(_json.dumps(train_and_validate_rules(
+        timeframes=tfs, days_15m=args.days_15m,
+        holdout_days_15m=args.holdout_days_15m, holdout_days_htf=args.holdout_days_htf,
+        use_aoc=not args.no_aoc, use_maker=not args.taker, assets=assets,
+    ), indent=2, default=str))
 
 
 def _cmd_hl_run(args) -> None:

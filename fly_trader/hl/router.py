@@ -305,8 +305,40 @@ class OrderRouter:
                 self._wal_update(cloid, state="rejected", error="Alo would cross touch", sent_at=now)
                 return {"ok": False, "state": "rejected", "cloid": cloid, "reason": "Alo would cross touch"}
         self._wal_update(cloid, state="acked", sent_at=now, acked_at=now)
-        self._resting[cloid] = {"asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side, "px": intent.limit_px, "ts": time.monotonic()}
+        self._resting[cloid] = {
+            "asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side,
+            "px": intent.limit_px, "qty": sz_q, "reduce_only": bool(intent.reduce_only),
+            "strategy": intent.strategy, "maker_fee": maker_fee, "ts": time.monotonic(),
+        }
         return {"ok": True, "state": "acked", "cloid": cloid, "shadow": True}
+
+    def fill_shadow_resting(self, mids: dict[str, float], *, max_age_s: float = 900.0) -> list[dict]:
+        """Fill resting shadow post-only ``Alo`` orders STRICTLY on trade-through; cancel stale orders."""
+        fills: list[dict] = []
+        now_m = time.monotonic()
+        now = datetime.now(timezone.utc)
+        for cloid, r in list(self._resting.items()):
+            a = r["asset"]
+            side = int(r["side"])
+            px = float(r["px"])
+            age = now_m - float(r.get("ts") or now_m)
+            mid = mids.get(a)
+            crossed = mid is not None and math.isfinite(mid) and ((side > 0 and mid <= px) or (side < 0 and mid >= px))
+            if crossed:
+                qty = float(r.get("qty") or 0.0)
+                mf = float(r.get("maker_fee") or 0.00015)
+                fee_u = qty * px * mf
+                self._wal_update(cloid, state="filled", filled_qty=qty, avg_fill_px=px, fee_usd=fee_u, acked_at=now)
+                self._resting.pop(cloid, None)
+                fills.append({
+                    "cloid": cloid, "asset": a, "side": side, "qty": qty, "fill_px": px,
+                    "fee_usd": fee_u, "reduce_only": bool(r.get("reduce_only")),
+                    "strategy": str(r.get("strategy") or "alo"), "fill_ts": now,
+                })
+            elif age >= max_age_s:
+                self._resting.pop(cloid, None)
+                self._wal_update(cloid, state="cancelled", error=f"Alo expired after {int(age)}s")
+        return fills
 
     def cancel_by_cloid(self, asset_idx: int, cloid: str, *, urgent: bool = False, live_broadcast: bool = False) -> dict:
         ok, why = self.can_cancel(cloid, urgent=urgent)

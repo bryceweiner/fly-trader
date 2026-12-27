@@ -147,6 +147,7 @@ def overview(params: dict) -> dict:
         },
         "universe": uni,
         "drift_events": drifts,
+        "rules_checklists": (setting(f"hl_v2_checklists_{INTRADAY_SHADOW_BOOK}")[0] or {}) if book == INTRADAY_SHADOW_BOOK else None,
         "tax_drag_hurdle": float(config.HL_TAX_DRAG),
     }
 
@@ -155,6 +156,7 @@ def overview(params: dict) -> dict:
 def validation(params: dict) -> dict:
     from ...hl.ensemble import ENSEMBLE_FAMILY
     from ...hl.intraday import INTRADAY_FAMILY
+    from ...hl.rules_engine import RULES_FAMILY
 
     models = q("SELECT id, ts, family, sha256, data_version, gate_fingerprint, deployable, reason, metrics FROM hl_models ORDER BY id DESC LIMIT 30")
     for m in models:
@@ -170,11 +172,13 @@ def validation(params: dict) -> dict:
     )
     latest = models[0] if models else None
     latest_swing = next((m for m in models if m.get("family") == ENSEMBLE_FAMILY), None)
-    latest_intraday = next((m for m in models if m.get("family") == INTRADAY_FAMILY), None)
+    latest_rules = next((m for m in models if m.get("family") == RULES_FAMILY), None)
+    latest_intraday = latest_rules or next((m for m in models if m.get("family") == INTRADAY_FAMILY), None)
     return {
         "models": models,
         "latest": latest,
         "latest_swing": latest_swing,
+        "latest_rules": latest_rules,
         "latest_intraday": latest_intraday,
         "trials": trials,
         "n_trials_total": int((q1("SELECT count(*) AS n FROM hl_trials") or {}).get("n") or 0),
@@ -287,11 +291,11 @@ def act_train(params: dict) -> dict:
 
     def _run():
         from ...hl.ensemble import train_and_validate_ensemble
-        from ...hl.intraday import train_and_validate_intraday
+        from ...hl.rules_engine import train_and_validate_rules
         if mode in ("swing", "both"):
             train_and_validate_ensemble(holdout_days=holdout_days)
-        if mode in ("intraday", "both"):
-            train_and_validate_intraday(days=180, holdout_days=intraday_holdout)
+        if mode in ("intraday", "rules", "both"):
+            train_and_validate_rules(days_15m=180, holdout_days_15m=intraday_holdout, holdout_days_htf=holdout_days)
 
     threading.Thread(target=_run, daemon=True, name="hl_train").start()
     return {"message": f"Started Hyperliquid validation ({mode}) in background."}

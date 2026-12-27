@@ -18,13 +18,13 @@ Modules:
 """
 from __future__ import annotations
 
-HL_VERSION = "hl-v2.1"
+HL_VERSION = "hl-v2.2"
 SHADOW_BOOK = "shadow_hl_v2"
 INTRADAY_SHADOW_BOOK = "shadow_hl_intraday"
 LIVE_BOOK = "live_hl_v2"
 HL_BOOKS: dict[str, str] = {
     SHADOW_BOOK: "Shadow-live · Swing 4h",
-    INTRADAY_SHADOW_BOOK: "Shadow-live · Intraday 15m",
+    INTRADAY_SHADOW_BOOK: "Shadow-live · Rules Go/No-Go",
     LIVE_BOOK: "Live · v2",
 }
 LEGACY_BOOKS: tuple[str, ...] = ("paper_perp_dir", "paper_perp_carry", "paper_perp_mm")
