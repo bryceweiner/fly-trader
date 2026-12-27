@@ -207,6 +207,82 @@ def test_race_hidden_racing_and_handed_over(console, monkeypatch):
                             "Live trading waits for LIVE_ENABLED=1, the live prerequisites and a funded wallet.")
 
 
+def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
+    """overview.achievements mirrors FlyBook._handover_check and try_start gate by gate."""
+    from fly_trader.train import fly_selector
+    monkeypatch.setattr(config, "HANDOVER_DAYS", 14)
+    monkeypatch.setattr(config, "HANDOVER_MIN_RACE_DAYS", 1.0)
+    monkeypatch.setattr(config, "HANDOVER_MIN_TRADES", 2)
+    monkeypatch.setattr(config, "HANDOVER_BEAT_SELECTOR", True)
+    monkeypatch.setattr(config, "SEAT_REVIEW_HOURS", 24.0)
+    now = datetime.now(timezone.utc)
+    fake_boot = tmp_path / "fly_sol.pt"
+    fake_boot.write_bytes(b"pt")
+    good_meta = {"chain": "sol", "gates_ok": True, "calibration": {"trades": 20, "mean": 0.05}, "data": fly_selector.fly_version("sol")}
+    bad_meta = {"chain": "sol", "gates_ok": False, "gate_failures": ["low mbon share"], "data": fly_selector.fly_version("sol")}
+    pass_verdict = {"data": fly_selector.verdict_version("sol"), "passed": True, "chains": {"sol": {"passed": True}}}
+    fail_verdict = {"data": fly_selector.verdict_version("sol"), "passed": False, "chains": {"sol": {"passed": False, "reason": "edge p too high"}}}
+    with transaction() as conn:
+        run_id = str(uuid.uuid4())
+        conn.execute("INSERT INTO runs (run_id, kind, config, status) VALUES (%s, 'fly_selector', '{}', 'done')", (run_id,))
+        missing_id = conn.execute(
+            "INSERT INTO brain_snapshots (run_id, path, kind, note) VALUES (%s, %s, 'fly_selector', %s) RETURNING id",
+            (run_id, str(tmp_path / "missing.pt"), json.dumps(good_meta)),
+        ).fetchone()["id"]
+    try:
+        with quiet(), setting("fly_status", {}), setting("fly_replay", fail_verdict), setting("handover", None), setting("handover_review", None):
+            d0 = _ok(console.topic("overview.achievements", chain="sol"))
+        g0 = {g["key"]: g for g in d0["gates"]}
+        assert d0["cleared"] == 0 and d0["total"] == 6 and d0["eligible"] is False and d0["seat_held"] is False
+        assert g0["replay"]["passed"] is False and g0["replay"]["detail"] == "edge p too high"
+        assert g0["bootstrap"]["passed"] is False and g0["bootstrap"]["detail"] == "bootstrap file missing"
+        assert g0["racing"]["passed"] is False and g0["holdout"]["passed"] is False
+        assert g0["trades"]["passed"] is False and g0["performance"]["passed"] is False
+
+        with transaction() as conn:
+            conn.execute("UPDATE brain_snapshots SET path = %s, note = %s WHERE id = %s",
+                         (str(fake_boot), json.dumps(bad_meta), missing_id))
+        with quiet(), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(hours=12)).timestamp()}), \
+                setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", None):
+            d1 = _ok(console.topic("overview.achievements", chain="sol"))
+        g1 = {g["key"]: g for g in d1["gates"]}
+        assert g1["replay"]["passed"] is True and g1["bootstrap"]["passed"] is False and "low mbon share" in g1["bootstrap"]["detail"]
+        assert g1["racing"]["passed"] is True and g1["holdout"]["passed"] is False and "12." in g1["holdout"]["detail"]
+
+        with transaction() as conn:
+            conn.execute("UPDATE brain_snapshots SET note = %s WHERE id = %s", (json.dumps(good_meta), missing_id))
+        pos = [
+            {"book": "paper_fly", "mint": MINT_A, "status": "closed", "realized_sol": 0.10, "cost_sol": 0.50, "closed_at": now - timedelta(hours=6)},
+            {"book": "paper_fly", "mint": MINT_B, "status": "closed", "realized_sol": 0.05, "cost_sol": 0.50, "closed_at": now - timedelta(hours=4)},
+            {"book": "paper_selector", "mint": MINT_A, "status": "closed", "realized_sol": 0.02, "cost_sol": 0.50, "closed_at": now - timedelta(hours=5)},
+        ]
+        review = {"at": (now - timedelta(hours=1)).timestamp(), "at_iso": (now - timedelta(hours=1)).isoformat(), "lead": "selector",
+                  "window_from": (now - timedelta(days=2)).timestamp()}
+        with quiet(), seeded([], pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
+                setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", review):
+            d2 = _ok(console.topic("overview.achievements", chain="sol"))
+        g2 = {g["key"]: g for g in d2["gates"]}
+        assert d2["eligible"] is True and d2["cleared"] == 6 and d2["seat_held"] is False and d2["review_due"] is False
+        assert g2["bootstrap"]["passed"] is True and f"#{missing_id}" in g2["bootstrap"]["detail"]
+        assert g2["holdout"]["passed"] is True and g2["trades"]["passed"] is True and g2["trades"]["detail"] == "2 / 2"
+        assert g2["performance"]["passed"] is True and "+15.00% vs +4.00%" in g2["performance"]["detail"]
+
+        # Seat held + RH isolation (no RH replay/bootstrap/trades seeded)
+        with quiet(), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
+                setting("fly_replay", pass_verdict), setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), \
+                setting("fly_status_rh", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
+                setting("fly_replay_rh", None), setting("handover_rh", None), setting("handover_rh_review", None):
+            d3 = _ok(console.topic("overview.achievements", chain="sol"))
+            drh = _ok(console.topic("overview.achievements", chain="rh"))
+        assert d3["seat_held"] is True
+        grh = {g["key"]: g for g in drh["gates"]}
+        assert drh["seat_held"] is False and grh["replay"]["passed"] is False and grh["bootstrap"]["passed"] is False and grh["trades"]["detail"] == "0 / 2"
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM brain_snapshots WHERE id = %s", (missing_id,))
+            conn.execute("DELETE FROM runs WHERE run_id = %s", (run_id,))
+
+
 def test_book_lists_open_positions_and_the_wealth_line(console):
     now = datetime.now(timezone.utc)
     pos = [{"book": "paper_selector", "mint": MINT_A, "status": "open", "cost_sol": 0.5, "entry_price": 1.0, "last_mark_price": 1.1, "hold_s": 1800,

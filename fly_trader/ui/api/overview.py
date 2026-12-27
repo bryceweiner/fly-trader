@@ -7,6 +7,7 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from ... import config, markets
 from ...agent import rising_clean
@@ -198,6 +199,145 @@ def race(params: dict) -> dict:
                         for b, t in titles],
             "days": dates,
             "series": _series(rows, books)}
+
+
+@topic("overview.achievements", every=15)
+def achievements(params: dict) -> dict:
+    """Every gate this chain's plastic fly must clear before it is eligible to take the live seat.
+
+    Uses ``agent/handover`` helpers so the UI matches ``FlyBook._handover_check`` and ``try_start`` without importing
+    ``torch`` at module load time."""
+    from ...agent import handover
+    from ...train import fly_replay, fly_selector
+    mk = market_param(params); s = system_state(mk); ho = s["handover"]; fly = s["fly"]; u = mk.unit
+    now = datetime.now(timezone.utc); now_ts = now.timestamp()
+    days = config.HANDOVER_DAYS
+    min_race_days = max(0.0, float(config.HANDOVER_MIN_RACE_DAYS))
+    min_trades = config.HANDOVER_MIN_TRADES
+    beat_selector = config.HANDOVER_BEAT_SELECTOR
+    review_h = config.SEAT_REVIEW_HOURS
+    rs_raw = fly.get("race_started_at")
+    race_started_at = float(rs_raw) if rs_raw is not None else None
+    fly_leads = bool(ho)
+    fly_running = _fly_running(fly)
+    replay_v = fly_replay.verdict(mk.chain)
+    if replay_v:
+        replay_ok, replay_why = handover.chain_passed(replay_v, mk.chain)
+        replay_detail = "passed" if replay_ok else (replay_why or "failed")
+    else:
+        replay_ok, replay_detail = False, "not run on current defs"
+    with transaction() as conn:
+        review = handover.last_review(conn, mk.chain)
+        boot = fly_selector.latest_deployable(conn, chain=mk.chain)
+        boot_why = None
+        if boot is None:
+            for r in conn.execute("SELECT path, note FROM brain_snapshots WHERE kind = 'fly_selector' ORDER BY id DESC LIMIT 30").fetchall():
+                try:
+                    meta = json.loads(r["note"] or "{}")
+                except ValueError:
+                    continue
+                if meta.get("chain", "sol") == mk.chain:
+                    ok, why = fly_selector.deployable(meta, chain=mk.chain)
+                    boot_why = "bootstrap file missing" if ok and not Path(r["path"]).exists() else why
+                    break
+            if not boot_why:
+                boot_why = "no bootstrap trained"
+        since_s = handover.window_since(now_ts, race_started_at, (review or {}).get("window_from"), days)
+        since = datetime.fromtimestamp(since_s, timezone.utc)
+        tally = handover.tally_books(conn, mk.fly_book, mk.selector_book, since)
+    fb, sb = tally[mk.fly_book], tally[mk.selector_book]
+    ev = handover.evaluate(now_ts, race_started_at, fb["pnl"], fb["cost"], fb["n"], sb["pnl"], sb["cost"], sb["n"], fly_leads,
+                           days=days, min_race_days=min_race_days, min_trades=min_trades, beat_selector=beat_selector)
+    win_label = "whole race" if days <= 0 else f"last {days} days"
+    if min_race_days <= 0:
+        holdout_detail = "no wait" if race_started_at is not None else "race not started"
+    elif race_started_at is None:
+        holdout_detail = f"not started (needs {min_race_days:g} d)"
+    elif min_race_days < 1.5 and ev["raced_days"] < 1.5:
+        holdout_detail = f"{ev['raced_days'] * 24:.1f} / {min_race_days * 24:g} h"
+    else:
+        holdout_detail = f"{ev['raced_days']:.1f} / {min_race_days:g} d"
+    if fb["n"] == 0:
+        perf_detail = "no closed fly trades"
+    elif sb["n"] == 0:
+        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs 0.00% (0 sel)"
+    elif ev["gap"] == 0.0:
+        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% (tie ≤ {100 * handover.SEAT_TIE:.2f} pp)"
+    else:
+        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% ({100 * ev['raw_gap']:+.2f} pp)"
+    tie_rule = f"more than {100 * handover.SEAT_TIE:.2f} pp ahead" if beat_selector else f"tied within {100 * handover.SEAT_TIE:.2f} pp or ahead"
+    gates = [
+        {
+            "key": "replay",
+            "label": "Replay passed",
+            "icon": "history",
+            "passed": replay_ok,
+            "detail": replay_detail,
+            "help": "Historical fly replay must pass on this chain's current definitions before the fly starts trading.",
+        },
+        {
+            "key": "bootstrap",
+            "label": "Deployable bootstrap",
+            "icon": "neurology",
+            "passed": boot is not None,
+            "detail": f"#{boot['id']} · deployable" if boot is not None else boot_why,
+            "help": "Current definitions, healthy network gates, and positive calibration/out-of-sample evidence.",
+        },
+        {
+            "key": "racing",
+            "label": "Paper racing",
+            "icon": "pulse",
+            "passed": fly_running,
+            "detail": "active" if fly_running else (str(fly.get("stage") or "not trading")),
+            "help": f"This chain's plastic fly is scoring and trading {mk.fly_book} every minute.",
+        },
+        {
+            "key": "holdout",
+            "label": "Holdout elapsed",
+            "icon": "time",
+            "passed": ev["raced"],
+            "detail": holdout_detail,
+            "help": f"Minimum race duration before a new fly can take the seat (HANDOVER_MIN_RACE_DAYS={min_race_days:g}).",
+        },
+        {
+            "key": "trades",
+            "label": "Closed trades",
+            "icon": "count",
+            "passed": ev["trades_ok"],
+            "detail": f"{fb['n']} / {min_trades}",
+            "help": f"Closed non-aborted fly-book trades in the {win_label} (HANDOVER_MIN_TRADES={min_trades}).",
+        },
+        {
+            "key": "performance",
+            "label": "Beats selector",
+            "icon": "up",
+            "passed": ev["beats_ok"],
+            "detail": perf_detail,
+            "help": f"Cost-weighted return per {u} staked over the {win_label} must be {tie_rule} of the selector.",
+        },
+    ]
+    next_review_at = None
+    review_due = False
+    if review and review.get("at") is not None:
+        nxt = float(review["at"]) + review_h * 3600.0
+        next_review_at = datetime.fromtimestamp(nxt, timezone.utc).isoformat()
+        review_due = now_ts >= nxt
+    return {
+        "hidden": False,
+        "unit": u,
+        "chain": mk.chain,
+        "seat_held": fly_leads,
+        "eligible": all(g["passed"] for g in gates),
+        "cleared": sum(1 for g in gates if g["passed"]),
+        "total": len(gates),
+        "window_label": win_label,
+        "review_hours": review_h,
+        "last_review_at": review.get("at_iso") if review else None,
+        "next_review_at": next_review_at,
+        "review_due": review_due,
+        "since": since.isoformat(),
+        "gates": gates,
+    }
 
 
 @topic("overview.book", every=15)

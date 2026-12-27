@@ -3,6 +3,17 @@
 Releases are identified by date. The Docker distribution (branch `distribution`, Hugging Face `bryceweiner/fly-trader`)
 ships signed releases built from this development line.
 
+## Unreleased
+
+### Added & improved
+
+- **Overview `Fly Achievements` gate box (`console/src/pages/Overview.tsx`, `console/src/theme/brand.css`, `fly_trader/ui/api/overview.py`, `fly_trader/agent/handover.py`):**
+  - Added a full-width `Fly Achievements` card directly above `In plain words` and `Win rate` displaying red/green Boxicons status tiles (`bx-check-circle` / `bx-x-circle`) for every seat-eligibility gate (`Replay passed`, `Deployable bootstrap`, `Paper racing`, `Holdout elapsed`, `Closed trades`, and `Beats selector`), plus a header badge (`Seat held`, `Eligible · next review`, or `N/total cleared`) and review timing.
+  - Extracted shared `SEAT_TIE`, `chain_passed()`, `window_since()`, `tally_books()`, and `evaluate()` helpers into `fly_trader/agent/handover.py` so `FlyBook._handover_check`, `try_start`, and `overview.achievements` evaluate identical rules without importing `torch` at module load time.
+- **Split `HANDOVER_MIN_RACE_DAYS` from rolling `HANDOVER_DAYS` window (`fly_trader/config.py`, `fly_trader/agent/fly_session.py`, `fly_trader/ui/`):**
+  - Added `HANDOVER_MIN_RACE_DAYS` (default `1.0`, 24 h) to gate the minimum race duration before a new fly can take the seat, while keeping `HANDOVER_DAYS` (default `14`) as the rolling comparison and `HANDOVER_MIN_TRADES` (`30`) window.
+  - Shortening `HANDOVER_MIN_RACE_DAYS` (or decoupling from a pre-split review) triggers an immediate one-time re-evaluation preserving `window_from`, then resumes the normal `SEAT_REVIEW_HOURS` cadence. Updated UI seat captions and `.env.example`.
+
 ## 2026-12-27, release 31: OOTB App Console, EVM -32005 fix, Jupiter rate-limit pacing & doctor/autoupdate
 
 ### Upgrading

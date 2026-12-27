@@ -71,7 +71,7 @@ NEXT_OPEN_S = 120.0          # entry at the next traded minute's open when it co
 JUMP = 50.0
 LABEL_LAG_S = 120.0          # a row teaches a minute after its exit minute, when the book has sold it
 OUTCOME_WAIT_S = 600.0       # a traded row whose book position is still open waits up to this long past its hold, else its label
-SEAT_TIE = 0.0025            # the seat review: books within 0.25 points of return per SOL staked are tied (the holder keeps the lead)
+SEAT_TIE = handover.SEAT_TIE   # the seat review: books within 0.25 points of return per SOL staked are tied (the holder keeps the lead)
 FILL_RETRY_S = 60.0          # a row whose live position is still open is looked at again a minute later
 FILL_WAIT_S = 4 * 3600.0     # ... until this long after its hold (a live position unsold 3 h past its hold is a dead-bag)
 FILL_IC_DAYS, FILL_IC_MIN = 7, 30   # the fill pathway's check: its predictions against the fills it learned
@@ -128,15 +128,7 @@ def resolve_label(bars: list, t: float, horizon_s: float) -> float | None:
     return float(exit_px / entry * (1 - rows[0][3]) * (1 - rows[j][3]) - 1)
 
 
-def chain_passed(v: dict, chain: str) -> tuple[bool, str]:
-    """Whether the replay lets this chain's book trade: its own per-chain verdict when markets.RULES 'chain_verdict'
-    holds for ``chain`` (a combined replay or a replay that records ``chains``), else the overall verdict."""
-    if "chains" in v:
-        c = v["chains"].get(chain)
-        return (bool(c and c.get("passed")), (c or {}).get("reason") or f"the replay has no {chain} verdict")
-    if markets.for_chain(chain).has("chain_verdict"):
-        return False, f"the replay judged no {chain} trades"
-    return bool(v.get("passed")), v.get("reason") or ""
+chain_passed = handover.chain_passed
 
 
 def try_start(live: bool = False, chain: str = "sol", brain: "FlyBook | None" = None) -> tuple["FlyBook | None", str]:
@@ -1340,22 +1332,19 @@ class FlyBook:
                          "and the race window starts now", {"chain": self.chain, "seat": seat})
             return
         days = config.HANDOVER_DAYS
-        since_s = max(self.race_started_at if days <= 0 else now - days * 86400.0, self.race_started_at, float((last or {}).get("window_from") or 0.0))
+        since_s = handover.window_since(now, self.race_started_at, (last or {}).get("window_from"), days)
         since = datetime.fromtimestamp(since_s, timezone.utc)
         fb, sb = self.BOOK, self.market.selector_book                 # this chain's race: its fly book against its selector book
-        pnl = {b: conn.execute("SELECT COALESCE(sum(realized_sol), 0) AS s, COALESCE(sum(cost_sol), 0) AS c, count(*) AS n FROM positions "
-                               "WHERE book = %s AND status = 'closed' AND closed_at >= %s AND cost_sol > 0 AND COALESCE(forced_exit_kind, '') <> 'aborted'",
-                               (b, since)).fetchone() for b in (fb, sb)}
-        fly_pnl, sel_pnl = float(pnl[fb]["s"]), float(pnl[sb]["s"]); n_fly, n_sel = int(pnl[fb]["n"]), int(pnl[sb]["n"])
-        fly_ret = fly_pnl / float(pnl[fb]["c"]) if float(pnl[fb]["c"]) > 0 else 0.0
-        sel_ret = sel_pnl / float(pnl[sb]["c"]) if float(pnl[sb]["c"]) > 0 else 0.0
-        gap = fly_ret - sel_ret if abs(fly_ret - sel_ret) > SEAT_TIE else 0.0     # the same picks a few hundredths of a point apart are a tie
-        raced = now - self.race_started_at >= min_race_days * 86400.0
-        fly_ahead = raced and n_fly >= config.HANDOVER_MIN_TRADES and (gap > 0 or (gap == 0 and not config.HANDOVER_BEAT_SELECTOR))
-        lead = "fly" if fly_ahead else "selector" if gap < 0 else ("fly" if fly_leads else "selector")
+        pnl = handover.tally_books(conn, fb, sb, since)
+        fly_pnl, fly_cost, n_fly = pnl[fb]["pnl"], pnl[fb]["cost"], pnl[fb]["n"]
+        sel_pnl, sel_cost, n_sel = pnl[sb]["pnl"], pnl[sb]["cost"], pnl[sb]["n"]
+        ev = handover.evaluate(now, self.race_started_at, fly_pnl, fly_cost, n_fly, sel_pnl, sel_cost, n_sel, fly_leads,
+                               days=days, min_race_days=min_race_days, min_trades=config.HANDOVER_MIN_TRADES,
+                               beat_selector=config.HANDOVER_BEAT_SELECTOR, tie=SEAT_TIE)
+        fly_ret, sel_ret, lead = ev["fly_ret"], ev["sel_ret"], ev["lead"]
         detail = {"at": now, "at_iso": at, "since": since.isoformat(), "fly_pnl": fly_pnl, "selector_pnl": sel_pnl, "fly_return": fly_ret, "selector_return": sel_ret,
                   "fly_trades": n_fly, "selector_trades": n_sel,
-                  "lead": lead, "changed": (lead == "fly") != fly_leads, "days": days, "min_race_days": min_race_days, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit,
+                  "lead": lead, "changed": ev["changed"], "days": days, "min_race_days": min_race_days, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit,
                   "window_from": (last or {}).get("window_from")}
         tally = (f"{100 * fly_ret:+.2f} % per {unit} staked ({fly_pnl:+.4f} {unit}) on {n_fly} trades vs the selector's {100 * sel_ret:+.2f} % "
                  f"({sel_pnl:+.4f} {unit}) on {n_sel} since {since:%Y-%m-%d %H:%M} UTC")

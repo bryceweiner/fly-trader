@@ -556,6 +556,60 @@ details.expander, pre.log, .addr,
 .fbadge.magenta { border-color: var(--magenta); color: var(--magenta); background: var(--magenta-glow); }
 .fbadge.gray { border-color: var(--border-bright); color: var(--text-secondary); background: var(--bg-elevated); }
 
+/* ---- Fly Achievements gate strip (Overview) */
+.fly-gates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 0.75rem;
+}
+.fly-gate {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border-bright);
+  border-left-width: 4px;
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+.fly-gate.green { border-color: var(--lime); background: rgba(182, 255, 59, 0.06); }
+.fly-gate.red { border-color: var(--red); background: rgba(255, 77, 109, 0.07); }
+.fly-gate-status { font-size: 1.35rem; line-height: 1; flex-shrink: 0; margin-top: 0.1rem; }
+.fly-gate.green .fly-gate-status { color: var(--lime); }
+.fly-gate.red .fly-gate-status { color: var(--red); }
+.fly-gate-body { min-width: 0; flex: 1; }
+.fly-gate-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-family: var(--fly-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.fly-gate-title > i { font-size: 0.9rem; color: var(--text-secondary); }
+.fly-gate-detail {
+  margin-top: 0.25rem;
+  font-family: var(--fly-mono);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.fly-gate-state {
+  margin-top: 0.2rem;
+  font-family: var(--fly-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.fly-gate.green .fly-gate-state { color: var(--lime); }
+.fly-gate.red .fly-gate-state { color: var(--red); }
+
 /* ---- help tooltips */
 .tip-wrap { position: relative; display: inline-flex; max-width: 100%; }
 .tip-bubble {

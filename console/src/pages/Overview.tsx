@@ -9,7 +9,7 @@ import { BarChart, LineChart, RadialGauge, type Series } from '../components/Cha
 import { DataTable, type Col } from '../components/DataTable'
 import { ActionButton } from '../components/feedback'
 import { HourWheel, hourColor, type HourBucket } from '../components/HourWheel'
-import { Callout, Caption, Card, Loaded, Md, Metric, Metrics, ProgressList, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
+import { Badge, Callout, Caption, Card, Help, Icon, Loaded, Md, Metric, Metrics, ProgressList, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
 import { useApp, type Market } from '../context'
 import { TickerCard } from '../fly/Ticker'
 import { ago, amount, int, num, pct, pctPts, tone } from '../lib/format'
@@ -58,6 +58,9 @@ type Minute = {
 }
 type RaceBook = { book: string; title: string; pnl: number | null; n: number; ret?: number | null; daily: number[] }
 type Race = { hidden: boolean; unit: string; handover?: boolean; success?: string | null; caption?: string | null; since?: string; metrics?: RaceBook[]; series?: Series[]; days?: string[] }
+type Gate = { key: string; label: string; icon: string; passed: boolean; detail: string; help: string }
+type Achievements = { hidden: boolean; unit: string; chain: string; seat_held: boolean; eligible: boolean; cleared: number; total: number
+  window_label: string; review_hours: number; last_review_at: string | null; next_review_at: string | null; review_due: boolean; since: string; gates: Gate[] }
 type RisingStat = { closed: number; open: number; pnl: number; mean: number | null }
 type Rising = { hidden: boolean; running?: boolean; observer?: boolean; days?: number; unit?: string; started_at?: string; go_live_at?: string | null
   live_since?: string | null; held?: { trades: number; pnl_sol: number; go_live_at: string } | null; breadth_chg?: number | null; rise?: number; rising?: boolean | null
@@ -85,7 +88,54 @@ function TokenButton({ chain, mint, token }: { chain: string; mint: string; toke
   return <button type="button" className="link-btn" title={mint} onClick={() => openInspector({ kind: 'token', chain, mint })}>{token}</button>
 }
 
-/** The money book's KPI row (live, else the paper book in the seat), then the narrative beside the win rate. */
+/** Full-width row above In plain words / Win rate showing red/green icon status for each seat-eligibility gate. */
+function AchievementsPanel() {
+  const { chain } = useApp()
+  const a = useTopic<Achievements>('overview.achievements', { chain })
+  const now = useNow(30_000)
+  return (
+    <div className="row gx-4">
+      <div className="col-12">
+        <Loaded state={a} height={96}>
+          {(d) => {
+            if (d.hidden) return null
+            const badge = d.seat_held
+              ? { text: 'Seat held', color: 'green', icon: 'bx-check-circle' }
+              : d.eligible
+                ? { text: 'Eligible · next review', color: 'green', icon: 'bx-time' }
+                : { text: `${d.cleared}/${d.total} cleared`, color: 'red', icon: 'bx-x-circle' }
+            const parts = [`window: ${d.window_label}`, `re-checked every ${d.review_hours} h`]
+            if (d.last_review_at) parts.push(`last check ${ago(d.last_review_at, now)}`)
+            if (d.review_due) parts.push('review due next hourly tick')
+            else if (d.next_review_at) parts.push(`next ${localText(d.next_review_at)}`)
+            return (
+              <Card title="Fly Achievements" icon="bx-trophy" sub={parts.join(' · ')} actions={<Badge {...badge} />}>
+                <div className="fly-gates">
+                  {d.gates.map((gate) => (
+                    <div key={gate.key} className={`fly-gate ${gate.passed ? 'green' : 'red'}`} aria-label={`${gate.label}: ${gate.passed ? 'cleared' : 'pending'} — ${gate.detail}`}>
+                      <Icon name={gate.passed ? 'bx-check-circle' : 'bx-x-circle'} className="fly-gate-status" />
+                      <div className="fly-gate-body">
+                        <div className="fly-gate-title">
+                          <Icon name={gate.icon} />
+                          <span>{gate.label}</span>
+                          <Help text={gate.help} />
+                        </div>
+                        <div className="fly-gate-detail">{gate.detail}</div>
+                        <div className="fly-gate-state">{gate.passed ? 'Cleared' : 'Pending'}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            )
+          }}
+        </Loaded>
+      </div>
+    </div>
+  )
+}
+
+/** The money book's KPI row (live, else the paper book in the seat), then Fly Achievements, then the narrative beside the win rate. */
 function SummaryPanel() {
   const { chain } = useApp()
   const s = useTopic<Summary>('overview.summary', { chain })
@@ -107,6 +157,7 @@ function SummaryPanel() {
               <Widget label="Drawdown" icon="drawdown" value={pct(d.drawdown, 2, false)} help="Below the book's peak wealth."
                 spark={d.dd_spark.length > 1 ? d.dd_spark.map((x) => -x) : null} />
             </WidgetGrid>
+            <AchievementsPanel />
             <div className="row gx-4">
               <div className="col-12 col-xl-8 d-flex">
                 <Card title="In plain words" icon="bx-message-square-detail" className="flex-fill"><Md text={d.narrative} /></Card>
