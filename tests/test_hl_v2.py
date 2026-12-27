@@ -1191,6 +1191,8 @@ def test_indicators_zero_repaint_and_rules_engine_conservation():
     assert tr["deployable"] is False
     assert tr["metrics"]["family"] == RULES_FAMILY
     assert "4h" in tr["metrics"]["all_timeframes"] and "1D" in tr["metrics"]["all_timeframes"]
+    import json as _json
+    assert len(_json.dumps(tr["metrics"])) > 100  # guards against circular references
 
     # STATIC_33 Kelly step enforces beta, gross, and daily CVaR99 caps cleanly
     cov_4h = np.diag([0.04 ** 2] * 4)

@@ -1209,7 +1209,9 @@ def train_and_validate_rules(
     # Select winning timeframe strictly by DEV Sharpe (never peeking at blind holdout!)
     best_tf = max(tf_results, key=lambda t: tf_results[t]["metrics"]["sharpe"] if tf_results[t]["metrics"]["dev_n_trades"] >= 30 else -99.0)
     win = tf_results[best_tf]
-    win["metrics"]["all_timeframes"] = {tf: r["metrics"] for tf, r in tf_results.items()}
+    win_metrics = dict(win["metrics"])
+    win_metrics["all_timeframes"] = {tf: dict(r["metrics"]) for tf, r in tf_results.items()}
+    win = {**win, "metrics": win_metrics}
 
     if persist_trials:
         with transaction() as conn:
