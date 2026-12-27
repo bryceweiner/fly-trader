@@ -426,7 +426,7 @@ def _fit_intraday_ridge_meta(
 
     sc = RobustZScaler(clip=4.0).fit(Xf)
     Zf = sc.transform(Xf)
-    alpha = max(100.0, float(ridge_lambda) * float(np.sum(swf)) * 0.05)
+    alpha = max(25.0, float(ridge_lambda) * float(np.sum(swf)) * 0.05)
     reg = Ridge(alpha=alpha, fit_intercept=False).fit(Zf, yf, sample_weight=swf)
     coef = reg.coef_.astype(np.float64)
 
@@ -500,7 +500,7 @@ def _intraday_weights_from_scores(
         mu_p = np.clip(np.nan_to_num(pred_mat[gi], nan=0.0) * haircut, -0.08, 0.08)
         mu_p = mu_p - float(np.mean(mu_p[valid_full[gi]])) if np.any(valid_full[gi]) else mu_p
         mu_hist[li] = mu_p
-        fund_h = fund_full[gi] * horizon_hours
+        fund_h = 0.35 * np.clip(fund_full[gi] * horizon_hours, -0.006, 0.006)
         mu_net = mu_p - fund_h
         ok_sig = valid_full[gi] & (prob_mat[gi] >= p_min_i) & (np.abs(mu_net) * 1e4 >= entry_bps)
         # Keep existing same-sign holdings down to exit hurdle (0.35 * entry_bps) to curb churn
@@ -588,7 +588,7 @@ class HLV2IntradayModel:
 
         horizon_hours = float(self.horizon_bars * BAR_MINUTES) / 60.0
         horizon_days = float(self.horizon_bars) / BARS_PER_DAY
-        fund_h = fb["fund_np"][-1] * horizon_hours
+        fund_h = 0.35 * np.clip(fb["fund_np"][-1] * horizon_hours, -0.006, 0.006)
         mu_net = mu_p - fund_h
         prev_vec = np.array([float((prev_w or {}).get(c, 0.0)) for c in cols], dtype=np.float64)
         ok_sig = ok_last & (probs_last >= float(ms["p_min"])) & (np.abs(mu_net) * 1e4 >= self.entry_bps)
@@ -679,9 +679,9 @@ def train_and_validate_intraday(
 
     grid = [
         {"horizon_bars": hb, "ridge_lambda": rl, "entry_bps": eb}
-        for hb in (8, 16, 24)      # 2h, 4h, 6h intraday holds
-        for rl in (0.5, 2.0)
-        for eb in (18.0, 28.0)
+        for hb in (16, 32)         # 4h, 8h intraday MTF holds (fee-to-edge viable vs 12 bps RT taker cost)
+        for rl in (0.05, 0.25)
+        for eb in (14.0, 22.0)
     ]
 
     cand_weights: list[np.ndarray] = []
@@ -735,7 +735,7 @@ def train_and_validate_intraday(
 
     d_len = max(1, n_dev - start_eval)
     ts_oos = np.array([t.timestamp() for t in c_d.index], dtype=np.float64)
-    purge_s = 26 * BAR_S
+    purge_s = 34 * BAR_S
     splits = purged_cpcv_splits(ts_oos, ts_oos + purge_s, n_groups=6, n_test_groups=2, embargo_s=purge_s)
     if splits:
         from .ensemble import _seg_sharpe_from_w

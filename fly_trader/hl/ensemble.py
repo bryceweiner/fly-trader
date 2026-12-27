@@ -494,9 +494,11 @@ def compute_kelly_portfolio_step(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute horizon-matched (72h) half-Kelly weights & pure-price ``mu_price_72h`` (decimal) for one bar.
 
-    - ``M2_rw`` supplies shrunk Ridge pure-price 72h forecasts (clipped to ±15% so outliers cannot explode Σ⁻¹μ).
-    - ``M4`` and ``M3`` supply equilibrium-implied 72h returns ``Σ_72h w_s * (μ_s_72h / w_sᵀ Σ_72h w_s)`` so that
-      a standalone sleeve yields the exact Kelly leverage ``λ_K * (μ_s / σ_s²) * w_s``!
+    Converts ALL THREE unit-gross staggered sleeves (``M2_rw`` with HistGBC meta-filter + 6 tranches,
+    ``M4`` with 12 tranches, ``M3`` with 6 tranches) uniformly into equilibrium-implied 72h returns
+    ``Σ_72h w_s * (μ_s_72h / w_sᵀ Σ_72h w_s)`` so that a standalone sleeve yields exact Kelly leverage
+    ``λ_K * (μ_s / σ_s²) * w_s`` without throwing away M2_rw's staggering or meta-label filtering.
+    Expected forward 72h funding is shrunk and clipped so brief 1h funding spikes cannot hijack Σ⁻¹μ.
     """
     n_a = len(prim_m2_row)
     w_out = np.zeros(n_a, dtype=np.float64)
@@ -506,28 +508,31 @@ def compute_kelly_portfolio_step(
         return w_out, mu_price_full
 
     cov_h = cov_4h[np.ix_(idx_act, idx_act)] * float(HORIZON_BARS)
-    mu_0 = np.clip(np.nan_to_num(prim_m2_row[idx_act], nan=0.0) * PRIOR_HAIRCUT, -0.15, 0.15)
-    mu_price_act = eff_a[0] * mu_0
-
-    for j in (1, 2):
+    mu_price_act = np.zeros(len(idx_act), dtype=np.float64)
+    # Include all 3 staggered unit-gross sleeves uniformly (preserves M2_rw HistGBC meta-filter & 6-tranche smoothing)
+    for j in (0, 1, 2):
         aj = float(eff_a[j])
         if aj <= 1e-9:
             continue
         w_s = np.nan_to_num(w_sleeves[j][idx_act], nan=0.0)
-        if np.sum(np.abs(w_s)) <= 1e-9:
+        g_s = float(np.sum(np.abs(w_s)))
+        if g_s <= 1e-6:
             continue
         mu_s_72 = max(0.0, float(ew_mu[j]) * float(HORIZON_BARS))
         if mu_s_72 <= 1e-8:
             continue
-        var_s_72 = max(float(w_s @ cov_h @ w_s), 1e-5)
-        mu_price_act = mu_price_act + aj * (cov_h @ w_s) * (mu_s_72 / var_s_72)
+        w_unit = w_s / g_s
+        var_unit_72 = max(float(w_unit @ cov_h @ w_unit), 1e-4)
+        # Scale by sleeve conviction g_s (so partial meta-filtered M2_rw scales down smoothly instead of blowing up 1/g_s)
+        mu_price_act = mu_price_act + aj * (cov_h @ w_s) * (mu_s_72 / var_unit_72)
 
     mu_price_full[idx_act] = mu_price_act
     sel = np.abs(mu_price_act) > 1e-6
     if not np.any(sel):
         return w_out, mu_price_full
-    # Apply funding carry only to active candidates so zero-signal assets never generate stray carry bets
-    mu_net_act = np.where(sel, mu_price_act - np.nan_to_num(fund_72h_row[idx_act], nan=0.0), 0.0)
+    # Extreme 1h funding spikes mean-revert rapidly; shrink and clip 72h carry impact to ±200 bps
+    fund_exp_72 = 0.35 * np.clip(np.nan_to_num(fund_72h_row[idx_act], nan=0.0), -0.02, 0.02)
+    mu_net_act = np.where(sel, mu_price_act - fund_exp_72, 0.0)
     w_act = fractional_kelly_weights(
         mu_net_act, cov_h,
         kelly_frac=kelly_frac,

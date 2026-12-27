@@ -802,6 +802,106 @@ def test_half_kelly_units_cvar_and_partial_trim_accounting():
     assert "ONDO" in feed.states and feed.add_assets(["ONDO"]) == []
 
 
+def test_kelly_portfolio_step_exact_scaling_and_funding_clip():
+    from fly_trader.hl.ensemble import HORIZON_BARS, compute_kelly_portfolio_step
+
+    cov_4h = np.diag([0.02 ** 2, 0.02 ** 2, 0.02 ** 2])
+    cov_h = cov_4h * float(HORIZON_BARS)
+    w_full = np.array([0.5, -0.5, 0.0])
+    z = np.zeros(3)
+    ew_mu = np.array([0.0005, 0.0, 0.0])  # 5 bps / 4h => 90 bps / 72h
+    w_1, mu_1 = compute_kelly_portfolio_step(
+        w_sleeves=(w_full, z, z),
+        eff_a=np.array([1.0, 0.0, 0.0]),
+        ew_mu=ew_mu,
+        prim_m2_row=z,
+        fund_72h_row=z,
+        cov_4h=cov_4h,
+        betas=np.ones(3),
+        active_mask=np.ones(3, dtype=bool),
+        kelly_frac=0.50,
+        max_asset_frac=2.0,
+        max_gross_lev=5.0,
+        max_abs_beta=1.0,
+        cvar_99_limit=1.0,
+    )
+    var_s = float(w_full @ cov_h @ w_full)
+    expected_w = 0.50 * ((ew_mu[0] * HORIZON_BARS) / var_s) * w_full
+    assert np.allclose(w_1, expected_w, atol=1e-9)
+    assert np.allclose(mu_1, (cov_h @ w_full) * ((ew_mu[0] * HORIZON_BARS) / var_s), atol=1e-9)
+
+    # Partial gross (e.g. HistGBC meta-filter leaves 1/4 active) must scale DOWN by 0.25, never blow up 4x
+    w_q, mu_q = compute_kelly_portfolio_step(
+        w_sleeves=(0.25 * w_full, z, z),
+        eff_a=np.array([1.0, 0.0, 0.0]),
+        ew_mu=ew_mu,
+        prim_m2_row=z,
+        fund_72h_row=z,
+        cov_4h=cov_4h,
+        betas=np.ones(3),
+        active_mask=np.ones(3, dtype=bool),
+        kelly_frac=0.50,
+        max_asset_frac=2.0,
+        max_gross_lev=5.0,
+        max_abs_beta=1.0,
+        cvar_99_limit=1.0,
+    )
+    assert np.allclose(w_q, 0.25 * w_1, atol=1e-9)
+    assert np.allclose(mu_q, 0.25 * mu_1, atol=1e-9)
+
+    # Extreme funding spike (-68% / 72h) is shrunk & clipped to -70 bps (-0.007), never exploding Kelly weight
+    w_f_spike, _ = compute_kelly_portfolio_step(
+        w_sleeves=(w_full, z, z),
+        eff_a=np.array([1.0, 0.0, 0.0]),
+        ew_mu=ew_mu,
+        prim_m2_row=z,
+        fund_72h_row=np.array([-0.68, 0.0, 0.0]),
+        cov_4h=cov_4h,
+        betas=np.ones(3),
+        active_mask=np.ones(3, dtype=bool),
+        kelly_frac=0.50,
+        max_asset_frac=2.0,
+        max_gross_lev=5.0,
+        max_abs_beta=1.0,
+        cvar_99_limit=1.0,
+    )
+    w_f_cap, _ = compute_kelly_portfolio_step(
+        w_sleeves=(w_full, z, z),
+        eff_a=np.array([1.0, 0.0, 0.0]),
+        ew_mu=ew_mu,
+        prim_m2_row=z,
+        fund_72h_row=np.array([-0.02, 0.0, 0.0]),
+        cov_4h=cov_4h,
+        betas=np.ones(3),
+        active_mask=np.ones(3, dtype=bool),
+        kelly_frac=0.50,
+        max_asset_frac=2.0,
+        max_gross_lev=5.0,
+        max_abs_beta=1.0,
+        cvar_99_limit=1.0,
+    )
+    assert np.allclose(w_f_spike, w_f_cap, atol=1e-12)
+    assert abs(w_f_spike[0] - w_1[0]) < 1.0  # bounded shift from -0.007 carry adjustment
+
+    # Non-positive expected return yields zero weights
+    w_0, _ = compute_kelly_portfolio_step(
+        w_sleeves=(w_full, z, z),
+        eff_a=np.array([1.0, 0.0, 0.0]),
+        ew_mu=np.array([-0.0001, 0.0, 0.0]),
+        prim_m2_row=z,
+        fund_72h_row=z,
+        cov_4h=cov_4h,
+        betas=np.ones(3),
+        active_mask=np.ones(3, dtype=bool),
+        kelly_frac=0.50,
+        max_asset_frac=2.0,
+        max_gross_lev=5.0,
+        max_abs_beta=1.0,
+        cvar_99_limit=1.0,
+    )
+    assert np.allclose(w_0, 0.0)
+
+
 def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
     from fly_trader.hl.features import (
         atr,
