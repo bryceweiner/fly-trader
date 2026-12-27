@@ -415,7 +415,7 @@ class FlyBook:
     def _new_race(self, old, seat: dict | None = None) -> None:
         """An untested fly: its own race starts at the next live minute (``race_started_at`` None) and it holds no seat.
         This chain's handover record is cleared, so the wallet trades the selector's decisions until this fly wins its own
-        race (Bryce, 2026-10-23: an untested fly races ``config.HANDOVER_DAYS`` before it trades live). Until then a new
+        race (Bryce, 2026-10-23: an untested fly races ``config.HANDOVER_MIN_RACE_DAYS`` before it trades live). Until then a new
         bootstrap kept racing the same book and kept the old fly's seat: an install whose fly had won its race handed a
         new fly live money at once (release 10's fly #561 on an install where #157 held the seat)."""
         self.race_started_at = None; self.has_seat = False
@@ -1313,7 +1313,7 @@ class FlyBook:
         chain's fly book and selector book closed in the window -- not the P&L itself: the books size from their own paper
         wealth, so on the same picks the richer book made more in a rising market and lost more in a falling one, and the
         seat would follow the market (3 changes in 13 days on 2026-11-11..24, each on ~0.002 SOL) --: the last ``config.HANDOVER_DAYS`` (0: the whole race), never before this race began. The fly
-        takes the lead once it has raced ``HANDOVER_DAYS``, closed ``HANDOVER_MIN_TRADES`` trades in the window and made more
+        takes the lead once it has raced ``HANDOVER_MIN_RACE_DAYS``, closed ``HANDOVER_MIN_TRADES`` trades in the window and made more
         (as much, with ``HANDOVER_BEAT_SELECTOR`` off); the selector takes it back whenever it made more; a tie keeps the
         holder (``SEAT_TIE``). Both books trade throughout (agent/selector_session), so the two cover the same minutes. A seat the
         one-way handover gave (held, never reviewed: the selector book was retired since) keeps the fly in the lead and
@@ -1321,12 +1321,21 @@ class FlyBook:
         if self.race_started_at is None:
             return
         last = handover.last_review(conn, self.chain)
-        if last is not None and now - float(last.get("at") or 0.0) < config.SEAT_REVIEW_HOURS * 3600.0:
+        min_race_days = max(0.0, float(config.HANDOVER_MIN_RACE_DAYS))
+        prev_min_race = (last or {}).get("min_race_days")
+        if prev_min_race is None and last is not None and last.get("days") is not None:
+            prev_min_race = float(last["days"])
+        seat = handover.state(conn, self.chain); fly_leads = seat is not None
+        # Re-evaluate immediately when the minimum race holdout is shortened (or first decoupled from HANDOVER_DAYS)
+        # so a fly already past the new holdout does not wait out the previous review cooldown.
+        holdout_shortened = (last is not None and not fly_leads and prev_min_race is not None
+                             and min_race_days < float(prev_min_race))
+        if last is not None and not holdout_shortened and now - float(last.get("at") or 0.0) < config.SEAT_REVIEW_HOURS * 3600.0:
             return
-        seat = handover.state(conn, self.chain); fly_leads = seat is not None; unit = self.market.unit
+        unit = self.market.unit
         at = datetime.fromtimestamp(now, timezone.utc).isoformat()
         if last is None and fly_leads:
-            handover.record_review(conn, {"at": now, "at_iso": at, "window_from": now, "lead": "fly", "changed": False, "chain": self.chain, "unit": unit}, self.chain)
+            handover.record_review(conn, {"at": now, "at_iso": at, "window_from": now, "lead": "fly", "changed": False, "chain": self.chain, "unit": unit, "min_race_days": min_race_days}, self.chain)
             record_event("info", "handover", f"seat reviews start on {self.market.name}: the fly keeps the lead, the selector book trades again "
                          "and the race window starts now", {"chain": self.chain, "seat": seat})
             return
@@ -1341,18 +1350,18 @@ class FlyBook:
         fly_ret = fly_pnl / float(pnl[fb]["c"]) if float(pnl[fb]["c"]) > 0 else 0.0
         sel_ret = sel_pnl / float(pnl[sb]["c"]) if float(pnl[sb]["c"]) > 0 else 0.0
         gap = fly_ret - sel_ret if abs(fly_ret - sel_ret) > SEAT_TIE else 0.0     # the same picks a few hundredths of a point apart are a tie
-        raced = now - self.race_started_at >= days * 86400.0
+        raced = now - self.race_started_at >= min_race_days * 86400.0
         fly_ahead = raced and n_fly >= config.HANDOVER_MIN_TRADES and (gap > 0 or (gap == 0 and not config.HANDOVER_BEAT_SELECTOR))
         lead = "fly" if fly_ahead else "selector" if gap < 0 else ("fly" if fly_leads else "selector")
         detail = {"at": now, "at_iso": at, "since": since.isoformat(), "fly_pnl": fly_pnl, "selector_pnl": sel_pnl, "fly_return": fly_ret, "selector_return": sel_ret,
                   "fly_trades": n_fly, "selector_trades": n_sel,
-                  "lead": lead, "changed": (lead == "fly") != fly_leads, "days": days, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit,
+                  "lead": lead, "changed": (lead == "fly") != fly_leads, "days": days, "min_race_days": min_race_days, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit,
                   "window_from": (last or {}).get("window_from")}
         tally = (f"{100 * fly_ret:+.2f} % per {unit} staked ({fly_pnl:+.4f} {unit}) on {n_fly} trades vs the selector's {100 * sel_ret:+.2f} % "
                  f"({sel_pnl:+.4f} {unit}) on {n_sel} since {since:%Y-%m-%d %H:%M} UTC")
         if lead == "fly" and not fly_leads:
             handover.record(conn, {"at": at, "fly_pnl_sol": fly_pnl, "selector_pnl_sol": sel_pnl, "fly_trades": n_fly, "selector_trades": n_sel, "days": days,
-                                   "beat_selector": config.HANDOVER_BEAT_SELECTOR, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit}, self.chain)
+                                   "min_race_days": min_race_days, "beat_selector": config.HANDOVER_BEAT_SELECTOR, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit}, self.chain)
             record_event("info", "handover", f"the fly takes the lead on {self.market.name}: {tally}", detail)
         elif lead == "selector" and fly_leads:
             handover.clear(conn, self.chain)

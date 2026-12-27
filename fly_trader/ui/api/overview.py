@@ -185,8 +185,10 @@ def race(params: dict) -> dict:
                                                       else f"Live trading waits for {live_env}=1, the live prerequisites and a funded wallet."))
     else:
         raced = (now - start).total_seconds() / 86400 if start else 0.0
+        min_race = max(0.0, float(config.HANDOVER_MIN_RACE_DAYS))
+        wait = f" after {min_race:g} day{'s' if min_race != 1 else ''} of racing" if min_race > 0 else ""
         caption = (f"The fly takes the lead when it returns more per {u} staked than the selector over the last {days} days, with at least "
-                   f"{config.HANDOVER_MIN_TRADES} trades" + (f" · racing for {raced:.1f} days." if start else " · the race starts when the fly first trades."))
+                   f"{config.HANDOVER_MIN_TRADES} trades{wait}" + (f" · racing for {raced:.1f} days." if start else " · the race starts when the fly first trades."))
     titles = ((mk.selector_book, f"Selector · {span}"), (mk.fly_book, f"Fly · {span}")) + (((mk.live_book, f"Live · {span}"),) if ho or s["live_money"] or s.get("live_wallet") else ())
     def ret(b):
         r = pnl.get(b) or {}

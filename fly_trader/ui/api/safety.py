@@ -473,7 +473,7 @@ def _money(live_on: bool, unit: str) -> tuple[str, str]:
     if live_on and config.LIVE_WITHOUT_HANDOVER:
         return ("live: the wallet trades whoever holds the seat",
                 f"The selector holds the live seat by default and trades the {unit} wallet now; once a plastic fly passes "
-                f"replay and wins its {config.HANDOVER_DAYS}-day race against the selector, it earns the seat.")
+                f"replay and wins its {config.HANDOVER_MIN_RACE_DAYS:g}-day race against the selector (over the last {config.HANDOVER_DAYS} days), it earns the seat.")
     return ("paper, then live once the fly holds the seat" if not live_on else "live once the fly holds the seat",
             f"The race runs on paper books; after the handover the fly also trades the {unit} wallet, its paper book as the mirror.")
 

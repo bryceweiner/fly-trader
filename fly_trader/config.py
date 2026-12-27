@@ -220,12 +220,13 @@ RESET_ON_START = env_bool("RESET_ON_START", True)  # wipe the paper book and its
 # Reviewed every SEAT_REVIEW_HOURS on both paper books' return per unit staked over the window (not their P&L: each sizes
 # from its own paper wealth): the fly leads while it did better, the selector while it did better; a tie (within 0.25
 # points) keeps the holder (Bryce, 2026-11-07).
-HANDOVER_DAYS = env_int("HANDOVER_DAYS", 14)                        # the window: the last N days (and days of racing before the fly can lead); 0 = the whole race
+HANDOVER_DAYS = env_int("HANDOVER_DAYS", 14)                        # rolling comparison window in days (0 = the whole race)
+HANDOVER_MIN_RACE_DAYS = env_float("HANDOVER_MIN_RACE_DAYS", 1.0)   # days a new fly must race before it can take the lead (0 = no wait)
 HANDOVER_MIN_TRADES = env_int("HANDOVER_MIN_TRADES", 30)            # closed fly-book trades in the window before the fly can take the lead
 HANDOVER_BEAT_SELECTOR = env_bool("HANDOVER_BEAT_SELECTOR", True)   # off: the fly also takes the lead on a tie
 SEAT_REVIEW_HOURS = env_float("SEAT_REVIEW_HOURS", 24.0)            # how often the lead is re-evaluated
 # The selector holds the live seat by default whenever signing is enabled; once a chain's plastic fly passes replay
-# and wins its handover race against the selector (HANDOVER_DAYS, HANDOVER_MIN_TRADES, HANDOVER_BEAT_SELECTOR), the
+# and wins its handover race against the selector (HANDOVER_DAYS, HANDOVER_MIN_RACE_DAYS, HANDOVER_MIN_TRADES, HANDOVER_BEAT_SELECTOR), the
 # fly earns the live seat — and the 24h seat review hands it back whenever the selector outperforms it.
 # Set LIVE_WITHOUT_HANDOVER=0 only to hold live funds idle until a fly has won handover.
 LIVE_WITHOUT_HANDOVER = env_bool("LIVE_WITHOUT_HANDOVER", True)

@@ -186,7 +186,7 @@ def test_race_hidden_racing_and_handed_over(console, monkeypatch):
                     w = _ok(console.topic("overview.race", chain="sol"))
     assert d["hidden"] is False and d["handover"] is False and d["success"] is None
     assert re.fullmatch(rf"The fly takes the lead when it returns more per SOL staked than the selector over the last 14 days, with at least {config.HANDOVER_MIN_TRADES} "
-                        r"trades · racing for \d+\.\d days\.", d["caption"])
+                        rf"trades after {config.HANDOVER_MIN_RACE_DAYS:g} day{'s' if config.HANDOVER_MIN_RACE_DAYS != 1 else ''} of racing · racing for \d+\.\d days\.", d["caption"])
     m = {x["book"]: x for x in d["metrics"]}
     assert [x["title"].split(" · ")[0] for x in d["metrics"]] == ["Selector", "Fly"]           # "14 days", or "since" the race began
     assert m["paper_selector"]["n"] == base.get("paper_selector", {}).get("n", 0) + 1 and m["paper_fly"]["n"] == base.get("paper_fly", {}).get("n", 0) + 2

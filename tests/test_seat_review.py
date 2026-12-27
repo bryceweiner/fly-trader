@@ -28,7 +28,8 @@ def clean(db_conn, monkeypatch):
                 k = handover._key(chain)
                 conn.execute("DELETE FROM ui_settings WHERE key IN (%s, %s)", (k, k + handover.REVIEW_SUFFIX))
             conn.execute("DELETE FROM positions WHERE mint LIKE 'SEAT_%%'")
-    monkeypatch.setattr(config, "HANDOVER_DAYS", 14); monkeypatch.setattr(config, "HANDOVER_MIN_TRADES", 3)
+    monkeypatch.setattr(config, "HANDOVER_DAYS", 14); monkeypatch.setattr(config, "HANDOVER_MIN_RACE_DAYS", 1.0)
+    monkeypatch.setattr(config, "HANDOVER_MIN_TRADES", 3)
     monkeypatch.setattr(config, "HANDOVER_BEAT_SELECTOR", True); monkeypatch.setattr(config, "SEAT_REVIEW_HOURS", 24.0)
     wipe()
     yield
@@ -89,10 +90,10 @@ def test_the_richer_books_bigger_stakes_do_not_decide_the_seat(clean):
 
 
 def test_the_fly_needs_its_race_and_its_trades_the_selector_does_not(clean):
-    young = _stub(race=NOW - timedelta(days=2))
-    _trades("paper_fly", [0.05, 0.05, 0.05], NOW - timedelta(days=1)); _trades("paper_selector", [0.01], NOW - timedelta(days=1))
+    young = _stub(race=NOW - timedelta(hours=12))
+    _trades("paper_fly", [0.05, 0.05, 0.05], NOW - timedelta(hours=6)); _trades("paper_selector", [0.01], NOW - timedelta(hours=6))
     seat, r = _review(young, NOW)
-    assert seat is None and r["lead"] == "selector"                     # 2 days into a 14-day race
+    assert seat is None and r["lead"] == "selector" and r["min_race_days"] == 1.0     # 12h into a 24h holdout
     with transaction() as conn:
         conn.execute("DELETE FROM positions WHERE mint LIKE 'SEAT_%%'")
     _trades("paper_fly", [0.05, 0.05], NOW + 2 * H); _trades("paper_selector", [0.01], NOW + 2 * H)
@@ -102,6 +103,35 @@ def test_the_fly_needs_its_race_and_its_trades_the_selector_does_not(clean):
     _trades("paper_selector", [0.30], NOW + 30 * H)
     seat, r = _review(young, NOW + 48 * H)
     assert seat is None and r["lead"] == "selector" and r["changed"]
+
+
+def test_shortened_holdout_re_evaluates_immediately_and_preserves_window_from(clean):
+    """A pre-split review (days=14, no min_race_days) re-evaluates right away when HANDOVER_MIN_RACE_DAYS shrinks to 1.0,
+    handing the seat to an eligible fly inside the 14d window while preserving window_from and resuming the 24h cooldown."""
+    wf = (NOW - timedelta(days=10)).timestamp()
+    with transaction() as conn:
+        handover.record_review(conn, {"at": (NOW - timedelta(hours=2)).timestamp(), "days": 14, "lead": "selector", "window_from": wf}, "sol")
+    _trades("paper_fly", [0.05, 0.05, 0.05], NOW - timedelta(days=1))
+    _trades("paper_selector", [0.01, 0.01, 0.01], NOW - timedelta(days=1))
+    seat, r1 = _review(_stub(race=NOW - timedelta(days=2)), NOW)
+    assert seat and seat["bootstrap"] == 641 and seat["min_race_days"] == 1.0
+    assert r1["lead"] == "fly" and r1["changed"] and r1["min_race_days"] == 1.0 and r1["window_from"] == wf
+    # Next minute respects the normal 24h cooldown even though lead stayed/changed
+    _trades("paper_selector", [0.50], NOW + timedelta(minutes=1))
+    seat, r2 = _review(_stub(race=NOW - timedelta(days=2)), NOW + timedelta(minutes=2))
+    assert seat and r2 == r1
+
+
+def test_shortened_holdout_still_waits_for_new_min_race_days_and_resumes_cooldown(clean):
+    with transaction() as conn:
+        handover.record_review(conn, {"at": (NOW - timedelta(hours=2)).timestamp(), "days": 14, "lead": "selector"}, "sol")
+    _trades("paper_fly", [0.05, 0.05, 0.05], NOW - timedelta(hours=6))
+    _trades("paper_selector", [0.01], NOW - timedelta(hours=6))
+    young = _stub(race=NOW - timedelta(hours=12))
+    seat, r1 = _review(young, NOW)
+    assert seat is None and r1["lead"] == "selector" and r1["min_race_days"] == 1.0
+    seat, r2 = _review(_stub(race=NOW - timedelta(days=2)), NOW + timedelta(minutes=1))
+    assert seat is None and r2 == r1                                    # normal cooldown resumed after recording min_race_days=1.0
 
 
 def test_beat_selector_off_gives_the_fly_ties_but_never_the_lead_while_behind(clean, monkeypatch):

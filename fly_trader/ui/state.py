@@ -425,7 +425,7 @@ def memecoin_widgets() -> list[dict]:
                           "The fly made more than the selector over the race window. The selector keeps racing on paper and takes the seat back if it makes more."))
     elif s.get("selector_live") or s.get("selector_warming"):
         out.append(widget("seat", "Seat", "Selector holds it", "violet", "swap", "default · fly must earn it",
-                          f"The selector trades the live seat by default. A passing fly races on paper for {config.HANDOVER_DAYS} days and takes the seat only if it outperforms the selector."))
+                          f"The selector trades the live seat by default. A passing fly races on paper for {config.HANDOVER_MIN_RACE_DAYS:g} day{'s' if config.HANDOVER_MIN_RACE_DAYS != 1 else ''} and takes the seat when it outperforms the selector over the last {config.HANDOVER_DAYS} days."))
     tr = s["train_status"]
     out.append(widget("training", "Training", "Running" if s["training"] else "Idle", "blue" if s["training"] else "gray", "model_training",
                       str(tr.get("stage") or "") if s["training"] else "not training", None))
