@@ -1103,7 +1103,7 @@ class HyperliquidV2Engine:
                 "tp1_px": meta["tp1_px"], "tp2_px": meta["tp2_px"], "tp1_hit": False, "tp2_hit": False,
                 "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px, "atr7": meta["atr7"], "checklist": meta.get("checklist") or {},
             }
-            for ek in ("fly_managed", "scored_ts", "channel", "sl_frac", "x_sweet", "x_bitter", "x_ctx", "sweet_score", "bitter_score", "net_score", "threshold"):
+            for ek in ("fly_managed", "scored_ts", "channel", "sl_frac", "teacher_prior", "x_sweet", "x_bitter", "x_ctx", "sweet_score", "bitter_score", "net_score", "threshold"):
                 if ek in meta:
                     detail[ek] = meta[ek]
             with transaction() as conn:
@@ -1381,7 +1381,7 @@ class HyperliquidV2Engine:
                 asset=asset, side=int(pos["side"]), channel=str(detail.get("channel") or "squeeze_reclaim_trend"),
                 scored_ts=detail.get("scored_ts"), x_sweet=detail.get("x_sweet"), x_bitter=detail.get("x_bitter"),
                 x_ctx=detail.get("x_ctx"), r_net=r_net, sl_frac=float(detail.get("sl_frac") or 0.02),
-                now=now, exit_reason=reason,
+                now=now, teacher_prior=float(detail.get("teacher_prior") or 0.0), exit_reason=reason,
             )
         except Exception as e:
             log.warning("hl_engine[%s] fly dopamine update failed for %s: %s", self.book, asset, e)
@@ -1525,7 +1525,7 @@ class HyperliquidV2Engine:
                 "playbook": d["channel"], "entry_reasons": d["entry_reasons"],
                 "strategy": f"{self.model.family}:{d['channel']}",
                 "stop_px": float(d["stop_px"]), "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
-                "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "due_at": due_at,
+                "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "teacher_prior": float(d.get("teacher_prior") or 0.0), "due_at": due_at,
                 "sweet_score": float(d["sweet_score"]), "bitter_score": float(d["bitter_score"]),
                 "net_score": float(d["net_score"]), "threshold": float(d["threshold"]),
                 "x_sweet": np.asarray(d["x_sweet"], dtype=float).tolist(),
@@ -1548,7 +1548,7 @@ class HyperliquidV2Engine:
                     "playbook": d["channel"], "channel": d["channel"], "scored_ts": meta["bar_ts"],
                     "entry_reasons": d["entry_reasons"], "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
                     "tp1_hit": False, "tp2_hit": False, "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px,
-                    "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]),
+                    "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "teacher_prior": float(fly_meta["teacher_prior"]),
                     "sweet_score": fly_meta["sweet_score"], "bitter_score": fly_meta["bitter_score"],
                     "net_score": fly_meta["net_score"], "threshold": fly_meta["threshold"],
                     "x_sweet": fly_meta["x_sweet"], "x_bitter": fly_meta["x_bitter"], "x_ctx": fly_meta["x_ctx"],

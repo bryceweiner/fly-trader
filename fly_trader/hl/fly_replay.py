@@ -81,9 +81,9 @@ PLASTIC_CONFIGS: list[tuple[float, float]] = [
     (0.03, 14.0),
 ]
 
-THETA_GRID: tuple[float, ...] = (0.04, 0.08, 0.12, 0.16, 0.22, 0.28, 0.35)
-BITTER_MAX_GRID: tuple[float, ...] = (0.48, 0.55, 0.62, 0.70)
-SWEET_MIN_DEFAULT: float = 0.45
+THETA_GRID: tuple[float, ...] = (0.00, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15)
+BITTER_MAX_GRID: tuple[float, ...] = (0.48, 0.55, 0.62, 0.70, 0.80)
+SWEET_MIN_DEFAULT: float = 0.42
 
 
 def _refresh_bn_stats(net: HLFlyNet, xs: np.ndarray, xb: np.ndarray, xc: np.ndarray, bs: int = 256) -> None:
@@ -112,9 +112,9 @@ def _polarity_probe(net: HLFlyNet) -> dict[str, float]:
         hi_b = torch.full_like(base_b, 0.8)
 
         def _eval(ts, tb):
-            y, u, k, _ = net.forward_parts_all_h(ts, tb, base_c)
+            _y, u, k, _ = net.forward_parts_all_h(ts, tb, base_c)
             ch = torch.zeros(1, dtype=torch.long, device=dev)
-            d = net.decompose_scores(y[:, 0], u, k, ch)
+            d = net.decompose_scores(torch.zeros(1, device=dev), u, k, ch)
             return float(d["net_score"][0]), float(d["sweet_score"][0]), float(d["bitter_score"][0])
 
         n0, s0, b0 = _eval(base_s, base_b)
@@ -145,28 +145,58 @@ def _train_bootstrap(
     rng = np.random.default_rng(seed)
     dev = torch.device(device) if device is not None else brain_device.resolve()
     net = HLFlyNet(g, n_strategies=len(CHANNELS), device=dev)
-    opt = torch.optim.AdamW(net.param_groups(lr_km=3e-4, lr_head=2e-3))
 
     tr_idx = np.flatnonzero(train_mask)
     va_idx = np.flatnonzero(val_mask)
-    if len(tr_idx) < 50:
+    if len(tr_idx) < 40:
         raise RuntimeError(f"insufficient HL fly training rows ({len(tr_idx)})")
 
     xs_tr, xb_tr, xc_tr = ds["x_sweet"][tr_idx], ds["x_bitter"][tr_idx], ds["x_ctx"][tr_idx]
     ch_tr = ds["ch_idx"][tr_idx].astype(np.int64)
+    tp_tr = ds["teacher_prior"][tr_idx].astype(np.float32)
     y_tr = labels["r_norm"][tr_idx].astype(np.float32)
-    # Emphasize playbook A/B candidates 3x while retaining all rows so bitter pathway learns rejection!
+    # Strongly emphasize A+B teacher candidates while keeping background rows for context/bitter rejection
     cand_tr = (ds["trig_b"][tr_idx] | ds["trig_a"][tr_idx])
-    w_tr = np.where(cand_tr, 3.0, 1.0).astype(np.float32)
-    # Penalize Layer-1 vetoed rows only if they actually lose — never inject fake labels, just upweight their loss 1.5x
-    w_tr = np.where(ds["veto"][tr_idx], w_tr * 1.5, w_tr).astype(np.float32)
+    w_tr = np.where(cand_tr, 6.0, 0.5).astype(np.float32)
+    w_tr = np.where(ds["veto"][tr_idx], w_tr * 1.25, w_tr).astype(np.float32)
 
     has_val = len(va_idx) >= 30
     if has_val:
         xs_va, xb_va, xc_va = ds["x_sweet"][va_idx], ds["x_bitter"][va_idx], ds["x_ctx"][va_idx]
         ch_va = ds["ch_idx"][va_idx].astype(np.int64)
+        tp_va = ds["teacher_prior"][va_idx].astype(np.float32)
         y_va = labels["r_norm"][va_idx].astype(np.float32)
-        va_w = np.where(ds["trig_b"][va_idx] | ds["trig_a"][va_idx], 3.0, 1.0).astype(np.float32)
+        va_w = np.where(ds["trig_b"][va_idx] | ds["trig_a"][va_idx], 6.0, 0.5).astype(np.float32)
+
+    # Fixed 3-point biological perturbation probe enforcing GRN_SWEET -> +GO and GRN_BITTER -> -NO_GO!
+    p_s = torch.zeros(3, net.n_sweet, device=dev)
+    p_s[1].fill_(0.8)
+    p_b = torch.zeros(3, net.n_bitter, device=dev)
+    p_b[2].fill_(0.8)
+    p_c = torch.zeros(3, net.n_ctx, device=dev)
+    p_ch = torch.zeros(3, dtype=torch.long, device=dev)
+    p_yd = torch.zeros(3, device=dev)
+
+    # Innate Drosophila gustatory valence priming (genetic prior; zero market labels touched!):
+    # ensures GRN_SWEET drives MBON_APP (+GO) and GRN_BITTER drives MBON_AV (-NO_GO) on all channels.
+    p_opt = torch.optim.Adam([{"params": [net.theta_km], "lr": 0.05}, {"params": [net.rho], "lr": 0.04}])
+    net.train()
+    for _ in range(40):
+        p_opt.zero_grad(set_to_none=True)
+        _py, pu, pk, _ = net.forward_parts_all_h(p_s, p_b, p_c)
+        loss_p = torch.tensor(0.0, device=dev)
+        for c_p in range(net.n_strategies):
+            psc = net.decompose_scores(p_yd, pu, pk, p_ch.fill_(c_p), use_running_stats=True)
+            loss_p = loss_p + (
+                Fn.relu(0.12 - (psc["net_score"][1] - psc["net_score"][0]))
+                + Fn.relu(0.12 + (psc["net_score"][2] - psc["net_score"][0]))
+                + Fn.relu(0.08 - (psc["sweet_score"][1] - psc["sweet_score"][0]))
+                + Fn.relu(0.08 - (psc["bitter_score"][2] - psc["bitter_score"][0]))
+            )
+        (loss_p / max(net.n_strategies, 1)).backward()
+        p_opt.step()
+
+    opt = torch.optim.AdamW(net.param_groups(lr_km=5e-3, lr_head=2e-3, lr_grn=5e-3))
 
     best_val = float("inf")
     best_ep = 0
@@ -188,22 +218,33 @@ def _train_bootstrap(
             tb = torch.as_tensor(xb_tr[bi], device=dev)
             tc = torch.as_tensor(xc_tr[bi], device=dev)
             tch = torch.as_tensor(ch_tr[bi], dtype=torch.long, device=dev)
+            ty_prior = torch.as_tensor(tp_tr[bi] * net.scale, device=dev)
             ty = torch.as_tensor(y_tr[bi], device=dev)
             tw = torch.as_tensor(w_tr[bi], device=dev)
             opt.zero_grad(set_to_none=True)
-            y_dn, u, k, _ = net.forward_parts_all_h(ts, tb, tc)
-            y_sel = y_dn[torch.arange(len(bi), device=dev), tch]
-            sc = net.decompose_scores(y_sel, u, k, tch)
+            _y_dn, u, k, _ = net.forward_parts_all_h(ts, tb, tc)
+            sc = net.decompose_scores(ty_prior, u, k, tch)
             pred = sc["net_score"]
-            # Weighted Huber loss matches continuous heavy-tailed perp returns
+            # Teacher-centered residual regression: MBON_APP (sweet) - MBON_AV (bitter) adjusts teacher_prior toward outcome
             mse = Fn.smooth_l1_loss(pred, ty, reduction="none", beta=0.25)
             loss_main = (mse * tw).sum() / tw.sum().clamp(min=1e-6)
-            # Biological valence polarity loss: MBON_APP - MBON_AV should align with win (+) vs loss (-)
+            # Mild shrinkage keeps untrained MBON adjustments near zero around the proven A+B teacher prior
             sb_diff = sc["sweet_raw"] - sc["bitter_raw"]
-            loss_sb = Fn.smooth_l1_loss(sb_diff, ty * 0.6, reduction="mean", beta=0.25)
-            # Prevent MBON saturation so dopamine plasticity retains dynamic range
+            loss_shrink = (sb_diff.pow(2)).mean()
+            # Explicit biological labeled-line polarity constraint (uses running stats so 3-row probe NEVER corrupts BatchNorm!)
+            _py, pu, pk, _ = net.forward_parts_all_h(p_s, p_b, p_c)
+            loss_pol = torch.tensor(0.0, device=dev)
+            for c_p in range(net.n_strategies):
+                psc = net.decompose_scores(p_yd, pu, pk, p_ch.fill_(c_p), use_running_stats=True)
+                loss_pol = loss_pol + (
+                    Fn.relu(0.08 - (psc["net_score"][1] - psc["net_score"][0]))
+                    + Fn.relu(0.08 + (psc["net_score"][2] - psc["net_score"][0]))
+                    + Fn.relu(0.06 - (psc["sweet_score"][1] - psc["sweet_score"][0]))
+                    + Fn.relu(0.06 - (psc["bitter_score"][2] - psc["bitter_score"][0]))
+                )
+            loss_pol = loss_pol / max(net.n_strategies, 1)
             loss_sat = Fn.relu(torch.tanh(u).abs() - 0.85).pow(2).mean()
-            loss = loss_main + 0.35 * loss_sb + 0.15 * loss_sat
+            loss = loss_main + 1.50 * loss_pol + 0.15 * loss_shrink + 0.15 * loss_sat
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
@@ -221,9 +262,9 @@ def _train_bootstrap(
                     tb = torch.as_tensor(xb_va[i0:i0 + batch_size], device=dev)
                     tc = torch.as_tensor(xc_va[i0:i0 + batch_size], device=dev)
                     tch = torch.as_tensor(ch_va[i0:i0 + batch_size], dtype=torch.long, device=dev)
-                    y_dn, u, k, _ = net.forward_parts_all_h(ts, tb, tc)
-                    y_sel = y_dn[torch.arange(len(tch), device=dev), tch]
-                    vp_l.append(net.decompose_scores(y_sel, u, k, tch)["net_score"].cpu())
+                    typ = torch.as_tensor(tp_va[i0:i0 + batch_size] * net.scale, device=dev)
+                    _y_dn, u, k, _ = net.forward_parts_all_h(ts, tb, tc)
+                    vp_l.append(net.decompose_scores(typ, u, k, tch)["net_score"].cpu())
                 vp = torch.cat(vp_l)
                 vy = torch.as_tensor(y_va)
                 vw = torch.as_tensor(va_w)
@@ -255,9 +296,9 @@ def _train_bootstrap(
             tb = torch.as_tensor(ds["x_bitter"][sl], device=dev)
             tc = torch.as_tensor(ds["x_ctx"][sl], device=dev)
             tch = torch.as_tensor(ds["ch_idx"][sl].astype(np.int64), dtype=torch.long, device=dev)
-            y_dn, u, k, _ = net.forward_parts_all_h(ts, tb, tc)
-            y_sel = y_dn[torch.arange(len(tch), device=dev), tch]
-            sc = net.decompose_scores(y_sel, u, k, tch)
+            typ = torch.as_tensor(ds["teacher_prior"][sl] * net.scale, dtype=torch.float32, device=dev)
+            _y_dn, u, k, _ = net.forward_parts_all_h(ts, tb, tc)
+            sc = net.decompose_scores(typ, u, k, tch)
             net_l.append(sc["net_score"].cpu())
             sb_l.append((sc["sweet_raw"] - sc["bitter_raw"]).cpu())
             sat_l.append((torch.tanh(u).abs() > 0.95).float().mean().cpu())
@@ -647,7 +688,8 @@ def _decisions_map_for_config(
         slf = float(ds["sl_frac"][ri])
         nv, sv, bv = float(net_sc[pos_i]), float(sw_sc[pos_i]), float(bt_sc[pos_i])
         exp_bps = nv * R_LABEL_SCALE * slf * 1e4
-        go = (not bool(ds["veto"][ri])) and (sv >= sweet_min) and (bv <= bmax) and (sv > bv) and (nv >= thr) and (exp_bps >= cost_floor_bps)
+        has_teacher = bool(ds["trig_a"][ri] or ds["trig_b"][ri])
+        go = has_teacher and (not bool(ds["veto"][ri])) and (sv >= sweet_min) and (bv <= bmax) and (sv > bv) and (nv >= thr) and (exp_bps >= cost_floor_bps)
         grouped.setdefault((t, j), []).append({"side": side, "go": go, "net_score": nv, "threshold": thr, "channel": ch_name, "sl_frac": slf})
 
     dec_by_bar: dict[int, dict[str, dict]] = {}
@@ -738,24 +780,23 @@ def run_hl_fly_replay(
     dev = torch.device(device) if device is not None else brain_device.resolve()
     net, boot_diag = _train_bootstrap(gg, ds, labels, train_mask, val_mask, epochs=epochs, seed=seed, device=dev)
 
-    # Precompute frozen parts once on replay+blind rows (blazing fast & exact)
+    # Precompute frozen parts once on replay+blind rows using exact canonical A+B teacher prior!
     net.eval()
     bs = net.batch_rows(ceiling=512)
     xr_s, xr_b, xr_c = ds["x_sweet"][replay_idx], ds["x_bitter"][replay_idx], ds["x_ctx"][replay_idx]
     xr_ch = ds["ch_idx"][replay_idx].astype(np.int64)
-    y_all, u0_all, k_all = [], [], []
+    xr_tp = ds["teacher_prior"][replay_idx].astype(np.float32)
+    u0_all, k_all = [], []
     with torch.no_grad():
         for i0 in range(0, len(replay_idx), bs):
-            yd, u, k, _ = net.forward_parts_all_h(
+            _yd, u, k, _ = net.forward_parts_all_h(
                 torch.as_tensor(xr_s[i0:i0 + bs], device=dev),
                 torch.as_tensor(xr_b[i0:i0 + bs], device=dev),
                 torch.as_tensor(xr_c[i0:i0 + bs], device=dev),
             )
-            ch_t = torch.as_tensor(xr_ch[i0:i0 + bs], dtype=torch.long, device=dev)
-            y_all.append(yd[torch.arange(len(ch_t), device=dev), ch_t].cpu())
             u0_all.append(u.cpu())
             k_all.append(k.cpu())
-    y_rep = torch.cat(y_all)
+    y_rep = torch.as_tensor(xr_tp * SCALE, dtype=torch.float32)
     u0_rep = torch.cat(u0_all)
     k_rep = torch.cat(k_all)
 
@@ -828,9 +869,10 @@ def run_hl_fly_replay(
             sw_mat[:, loc] = torch.sigmoid(3.0 * sw_raw).float().cpu().numpy()
             bt_mat[:, loc] = torch.sigmoid(3.0 * bt_raw).float().cpu().numpy()
 
-        # Tag non-vetoed rows above line whose trade closes in the future (strictly inside DEV/BLIND chronologically)
+        # Tag ONLY teacher-triggered non-vetoed A+B rows above line whose trade closes in the future
         row_glob = replay_idx[loc]
-        ok_tag = (~ds["veto"][row_glob]) & fin_lbl[row_glob] & (eg_arr[row_glob] > b_i)
+        has_t_loc = ds["trig_a"][row_glob] | ds["trig_b"][row_glob]
+        ok_tag = has_t_loc & (~ds["veto"][row_glob]) & fin_lbl[row_glob] & (eg_arr[row_glob] > b_i)
         if np.any(ok_tag):
             w_tag = plastic.row_weights(y_pred_cb, init_line)
             keep_pos = np.flatnonzero(ok_tag & ((w_tag > 0).any(0).cpu().numpy()))
@@ -846,11 +888,11 @@ def run_hl_fly_replay(
                         yd_b[sp], u0_b[sp], k_b[sp], w_tag[:, sp], s=ch_b[sp],
                     )
 
-    # Select threshold + winning config strictly on SELECTION half (purged: exits strictly < sel_end!)
+    # Select threshold + winning config strictly on teacher-triggered SELECTION half (purged: exits strictly < sel_end!)
     sel_pos = np.flatnonzero(sel_sub_mask)
-    sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end))
-    if len(sel_purged_pos) < 50:
-        sel_purged_pos = sel_pos
+    sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end) & (ds["trig_a"][replay_idx] | ds["trig_b"][replay_idx]))
+    if len(sel_purged_pos) < 30:
+        sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end))
     eval_pos = np.flatnonzero(eval_sub_mask)
     blind_pos = np.flatnonzero(blind_sub_mask)
     cfg_eval_table = []
@@ -860,6 +902,7 @@ def run_hl_fly_replay(
             net_mat[c_i, sel_purged_pos], sw_mat[c_i, sel_purged_pos], bt_mat[c_i, sel_purged_pos],
             ds["veto"][replay_idx[sel_purged_pos]], labels["r_net"][replay_idx[sel_purged_pos]],
             ds["sl_frac"][replay_idx[sel_purged_pos]], xr_ch[sel_purged_pos], cost_floor_bps=cost_floor_bps,
+            sweet_min=SWEET_MIN_DEFAULT, min_trades=15,
         )
         dmap_sel = _decisions_map_for_config(b, ds, replay_idx[sel_pos], net_mat[c_i, sel_pos], sw_mat[c_i, sel_pos], bt_mat[c_i, sel_pos], th_c, bm_c, SWEET_MIN_DEFAULT, cost_floor_bps)
         r_sel, _ = _replay_hl_fly_portfolio(b, replay_start, sel_end, dmap_sel, use_aoc=use_aoc, use_maker=use_maker, maker_fee=maker_fee, taker_fee=taker_fee, adv_sel_bps=adv_sel_bps)
@@ -892,10 +935,19 @@ def run_hl_fly_replay(
     r_ev_2x2, _ = _run_slice_eval(best_ci, eval_pos, sel_end, blind_start, th_win, bm_win, fric_m=2.0, lat_b=2)
     r_ev_frz, _ = _run_slice_eval(0, eval_pos, sel_end, blind_start, th_f0, bm_f0)
 
-    # Fallback to frozen if plastic did not beat frozen OOS on eval half!
+    # Fallback to frozen if plastic did not beat frozen OOS on eval half! (Record attempted plastic metrics transparently.)
+    plastic_attempted = None
     plastic_won = best_ci != 0 and (r_ev.sharpe > r_ev_frz.sharpe and r_ev.net_pnl_usd > r_ev_frz.net_pnl_usd)
     fallback_to_frozen = False
     if best_ci != 0 and not plastic_won:
+        r_pl_bl, _ = _run_slice_eval(best_ci, blind_pos, blind_start, n_t, th_win, bm_win)
+        plastic_attempted = {
+            "config": best_ci, "alpha": float(PLASTIC_CONFIGS[best_ci][0]),
+            "half_life_days": PLASTIC_CONFIGS[best_ci][1] if math.isfinite(PLASTIC_CONFIGS[best_ci][1]) else None,
+            "theta_exec": th_win, "bitter_max": bm_win,
+            "eval_pnl_usd": r_ev.net_pnl_usd, "eval_sharpe": r_ev.sharpe, "eval_trades": r_ev.n_trades,
+            "blind_pnl_usd": r_pl_bl.net_pnl_usd, "blind_sharpe": r_pl_bl.sharpe, "blind_trades": r_pl_bl.n_trades,
+        }
         fallback_to_frozen = True
         best_ci = 0
         th_win, bm_win = th_f0, bm_f0
@@ -976,6 +1028,7 @@ def run_hl_fly_replay(
         "half_life_days": hl_win if math.isfinite(hl_win) else None,
         "is_plastic": bool(best_ci != 0),
         "fallback_to_frozen": fallback_to_frozen,
+        "plastic_attempted": plastic_attempted,
         "theta_exec": th_win,
         "bitter_max": bm_win,
         "sweet_min": SWEET_MIN_DEFAULT,

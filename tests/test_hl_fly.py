@@ -152,11 +152,15 @@ def test_hl_fly_live_drops_incomplete_1d_and_replay_conservation():
 
     # End-to-end replay on CPU with tiny epochs verifies zero leakage, JSON purity & conservation < 1e-6
     res = run_hl_fly_replay(
-        timeframe="1D", holdout_days=15, epochs=2, panel_4h=panel_4h,
+        timeframe="1D", holdout_days=15, epochs=5, panel_4h=panel_4h,
         g=g, device="cpu", save_artifact=False, persist_db=False, seed=3,
     )
     assert res["conservation_err_usd"] < 1e-6
     assert res["deployable"] is False
+    pp = res["bootstrap"]["polarity_probe"]
+    assert pp["sweet_drive_delta_net"] > 0.0
+    assert pp["bitter_drive_delta_net"] < 0.0
+    assert pp["bitter_drive_delta_bitter"] > 0.0
     assert "theta_exec" in res and "bitter_max" in res and "pam_ppl1" in res
     assert "benchmarks" in res and "rules_AB_eval" in res["benchmarks"]
     assert len(json.dumps(res, default=str)) > 200

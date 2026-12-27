@@ -42,7 +42,7 @@ from ..brain.connectome import Connectome, EFFERENT_POP, SubConnectome
 from ..brain.plastic import assign_channels
 from ..db.connection import transaction
 from ..train import model_io
-from .rules_engine import BE_FEE_BUFFER, TF_META, _pivot_ohlcv, compute_rules_bundle, resample_panel_ohlcv
+from .rules_engine import BE_FEE_BUFFER, TF_META, _pivot_ohlcv, compute_rules_bundle, evaluate_bar_decisions, resample_panel_ohlcv
 
 log = logging.getLogger(__name__)
 
@@ -52,8 +52,8 @@ HL_FLY_PLASTIC_KIND = "hl_fly_plastic"
 HL_FLY_SUBDIR = "hl_policies"
 HL_FLY_PREFIX = "hl_fly"
 HL_FLY_VERSION = {
-    "fly": "hl-sweet-bitter-1",
-    "plastic": "mb-pam-ppl1-1",
+    "fly": "hl-sweet-bitter-2",
+    "plastic": "mb-pam-ppl1-2",
     "features": "tv-tms-v1",
     "labels": "exact-atr7-exits-1",
 }
@@ -88,9 +88,10 @@ CTX_COLS: tuple[str, ...] = (
 )
 
 # Default conservative execution gate before replay calibration (research-grounded floor).
-DEFAULT_THETA_EXEC = 0.08     # +0.16R net expected return (above ~6-11 bps RT cost floor)
-DEFAULT_BITTER_MAX = 0.58     # Hard ceiling on normalized MBON_AV bitter/NO-GO activation
-DEFAULT_SWEET_MIN = 0.45      # Minimum normalized MBON_APP sweet/GO activation
+DEFAULT_THETA_EXEC = 0.06     # +0.12R net expected return (above ~6-11 bps RT cost floor, centered under A+B teacher prior)
+DEFAULT_BITTER_MAX = 0.62     # Hard ceiling on normalized MBON_AV bitter/NO-GO activation
+DEFAULT_SWEET_MIN = 0.42      # Minimum normalized MBON_APP sweet/GO activation
+TEACHER_PRIOR_SCALE = 0.15    # Maps rules_AB score [0.55..1.0] -> [0.0825..0.150] in R_LABEL_SCALE=2.0 units (+0.165R..+0.30R)
 
 _GRAPH = None
 
@@ -121,7 +122,7 @@ def _fin(x: float, default: float = 0.0) -> float:
     return float(x) if math.isfinite(x) else default
 
 
-def extract_directional_features(b: dict, t: int, j: int, side: int) -> dict:
+def extract_directional_features(b: dict, t: int, j: int, side: int, *, rule_dec: dict | None = None) -> dict:
     """Extract strictly causal, side-aligned ``(sweet, bitter, ctx, veto, ch_triggers, levels)`` at bar ``t``, asset ``j``."""
     s = 1.0 if side > 0 else -1.0
     c = float(b["c_np"][t, j])
@@ -189,16 +190,15 @@ def extract_directional_features(b: dict, t: int, j: int, side: int) -> dict:
     st_flip_opp = bool(b["st_flip_dn"][t, j]) if side > 0 else bool(b["st_flip_up"][t, j])
     rev_pat = bool(b["prev_bull_pat"][t, j]) if side > 0 else bool(b["prev_bear_pat"][t, j])
 
-    # Playbook B trigger (squeeze_reclaim_trend) & Playbook A trigger (tms_apb_tdi) — relaxed soft candidate check
-    # lets the Fly evaluate all promising setups via Sweet/Bitter pathways, while tracking exact rule triggers too.
-    b_momo = (sqz_fired or lube_v < 0.30) and (s * sqz_momo > 0) and (sqz_up if side > 0 else not sqz_up)
-    b_trend = (s * st_dir > 0 or s * pmax_dir > 0) and (s * (c - hma_v) > 0 or s * ssl_dir > 0)
-    b_flow = (rv_v >= 1.05) and (s * cmf_v > 0) and (s * cvd_v >= -0.05) and (e_pow > 0)
-    trig_b = bool(b_momo and b_trend and b_flow and (not poc_blocked) and (adx_v >= 18.0 or sqz_fired))
-
-    apb_ok = (ha_col * side > 0) and (ha_run in (1, 2, 3)) and (0.70 <= ar <= 2.0) and (s * (c - ema5) > 0)
-    stoch_ok = (st8_k > st8_d) if side > 0 else (st8_k < st8_d)
-    trig_a = bool(apb_ok and (tdi_cross_same or s * (tdi_g - tdi_r) > 1.5) and (stoch_ok or rev_pat))
+    # Canonical A+B teacher decision (single code path shared with rules_engine.py — zero duplicated trigger math!)
+    asset_name = b["cols"][j]
+    rd = rule_dec if rule_dec is not None else evaluate_bar_decisions(b, t, playbooks=CHANNELS).get(asset_name, {})
+    r_side = int(rd.get("side") or 0)
+    r_pb = str(rd.get("playbook") or "")
+    r_score = float(rd.get("score") or 0.0)
+    trig_b = (r_side == side) and ("squeeze_reclaim_trend" in r_pb)
+    trig_a = (r_side == side) and ("tms_apb_tdi" in r_pb)
+    teacher_prior = (TEACHER_PRIOR_SCALE * r_score) if (trig_a or trig_b) else 0.0
 
     opp_conflict = int(
         (s * st_dir < 0 and s * pmax_dir < 0 and (s * cmf_v < -0.05))
@@ -295,6 +295,7 @@ def extract_directional_features(b: dict, t: int, j: int, side: int) -> dict:
         "vetos": vetos,
         "trig_b": trig_b,
         "trig_a": trig_a,
+        "teacher_prior": float(teacher_prior),
         "channel_idx": ch_idx,
         "channel": CHANNELS[ch_idx],
         "stop_px": float(stop_px),
@@ -316,8 +317,9 @@ def extract_bundle_dataset(b: dict, *, start_i: int = 40, end_i: int | None = No
     n_a = len(b["cols"])
     t_list, j_list, s_list = [], [], []
     xs_list, xb_list, xc_list = [], [], []
-    veto_list, tb_list, ta_list, ch_list, slf_list = [], [], [], [], []
+    veto_list, tb_list, ta_list, tp_list, ch_list, slf_list = [], [], [], [], [], []
     for t in range(max(40, int(start_i)), n_t):
+        bar_decs = evaluate_bar_decisions(b, t, playbooks=CHANNELS)
         for j in range(n_a):
             if not b["valid_np"][t, j]:
                 continue
@@ -325,8 +327,9 @@ def extract_bundle_dataset(b: dict, *, start_i: int = 40, end_i: int | None = No
             a7 = float(b["atr7"][t, j])
             if not (math.isfinite(c) and c > 0 and math.isfinite(a7) and a7 > 0):
                 continue
+            rd_j = bar_decs.get(b["cols"][j], {})
             for side in (1, -1):
-                fd = extract_directional_features(b, t, j, side)
+                fd = extract_directional_features(b, t, j, side, rule_dec=rd_j)
                 t_list.append(t)
                 j_list.append(j)
                 s_list.append(side)
@@ -336,6 +339,7 @@ def extract_bundle_dataset(b: dict, *, start_i: int = 40, end_i: int | None = No
                 veto_list.append(bool(fd["vetos"]))
                 tb_list.append(bool(fd["trig_b"]))
                 ta_list.append(bool(fd["trig_a"]))
+                tp_list.append(float(fd["teacher_prior"]))
                 ch_list.append(int(fd["channel_idx"]))
                 slf_list.append(float(fd["sl_frac"]))
     return {
@@ -348,6 +352,7 @@ def extract_bundle_dataset(b: dict, *, start_i: int = 40, end_i: int | None = No
         "veto": np.asarray(veto_list, dtype=bool),
         "trig_b": np.asarray(tb_list, dtype=bool),
         "trig_a": np.asarray(ta_list, dtype=bool),
+        "teacher_prior": np.asarray(tp_list, dtype=np.float32),
         "ch_idx": np.asarray(ch_list, dtype=np.int8),
         "sl_frac": np.asarray(slf_list, dtype=np.float32),
     }
@@ -566,13 +571,14 @@ class HLFlyNet(nn.Module):
             w_init = w_km0[ki, mj] * KM_INIT_SCALE
         self.theta_km = nn.Parameter(_inv_softplus(w_init).to(dev))
 
-        # Signed valence readout: MBON_APP (+, sweet/GO), MBON_AV (-, bitter/NO-GO), MBON_OTHER (free)
+        # Signed valence readout: MBON_APP (+, sweet/GO), MBON_AV (-, bitter/NO-GO), MBON_OTHER locked at 0
+        # so net_score = teacher_prior + (sweet_raw - bitter_raw) identically in BOTH decompose_scores & PlasticBank!
         c_sign = torch.zeros(self.n_mbon)
         c_sign[:self.n_app] = 1.0
         c_sign[self.n_app:self.n_app + self.n_av] = -1.0
         self.register_buffer("c_sign", c_sign.to(dev))
         self.rho = nn.Parameter(torch.full((self.n_mbon,), float(_inv_softplus(torch.tensor(C_INIT))), device=dev))
-        self.c_free = nn.Parameter(torch.zeros(self.n_mbon, device=dev))
+        self.register_buffer("c_free", torch.zeros(self.n_mbon, device=dev))
 
         # Non-negative labeled-line sensory input weights for sweet & bitter (monotonic excitation!)
         sw_init = torch.full((len(self.sweet_rows), self.n_sweet), 0.35 / math.sqrt(self.n_sweet), device=dev)
@@ -672,17 +678,21 @@ class HLFlyNet(nn.Module):
         k: torch.Tensor,
         ch_idx: torch.Tensor,
         D: torch.Tensor | None = None,
+        use_running_stats: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Return ``net_score``, ``sweet_score`` ∈ (0,1), ``bitter_score`` ∈ (0,1), ``sweet_raw``, ``bitter_raw``."""
         u = u0 if D is None else u0 + self.gain[self.mb0:self.mb1] * (k @ (D.to(self.dev) * self.mask))
-        z = self.mb_norm(torch.tanh(u))
+        tu = torch.tanh(u)
+        if use_running_stats:
+            z = Fn.batch_norm(tu, self.mb_norm.running_mean.detach(), self.mb_norm.running_var.detach(), None, None, False, 0.0, self.mb_norm.eps)
+        else:
+            z = self.mb_norm(tu)
         rm = self.read[ch_idx].float()
         c = self.c
         na, nv = self.n_app, self.n_av
         sweet_raw = ((z[:, :na] * rm[:, :na]) @ c[:na]) / self.scale
         bitter_raw = ((z[:, na:na + nv] * rm[:, na:na + nv]) @ (-c[na:na + nv])) / self.scale
-        other_raw = ((z[:, na + nv:] * rm[:, na + nv:]) @ c[na + nv:]) / self.scale
-        net = (y_dn / self.scale) + sweet_raw - bitter_raw + other_raw
+        net = (y_dn / self.scale) + sweet_raw - bitter_raw
         return {
             "net_score": net,
             "sweet_raw": sweet_raw,
@@ -691,12 +701,14 @@ class HLFlyNet(nn.Module):
             "bitter_score": torch.sigmoid(3.0 * bitter_raw),
         }
 
-    def param_groups(self, lr_km: float = 2e-4, lr_head: float = 2e-3) -> list[dict]:
+    def param_groups(self, lr_km: float = 2e-4, lr_head: float = 1e-3, lr_grn: float = 3e-3) -> list[dict]:
         km = [self.theta_km]
-        ids = {id(p) for p in km}
+        grn = [self.theta_sweet, self.theta_bitter]
+        ids = {id(p) for p in km + grn}
         return [
             {"params": km, "lr": lr_km, "weight_decay": 1e-3},
-            {"params": [p for p in self.parameters() if id(p) not in ids], "lr": lr_head, "weight_decay": 1e-2},
+            {"params": grn, "lr": lr_grn, "weight_decay": 1e-2},
+            {"params": [p for p in self.parameters() if id(p) not in ids], "lr": lr_head, "weight_decay": 5e-2},
         ]
 
 
@@ -797,7 +809,8 @@ class HLFlyModel:
             raise RuntimeError(f"insufficient {self.timeframe} bars ({t_last + 1}) for HL Fly")
 
         rows_meta = []
-        xs_l, xb_l, xc_l, ch_l = [], [], [], []
+        xs_l, xb_l, xc_l, ch_l, tp_l = [], [], [], [], []
+        bar_decs = evaluate_bar_decisions(b, t_last, playbooks=CHANNELS)
         for j, asset in enumerate(b["cols"]):
             if not b["valid_np"][t_last, j]:
                 continue
@@ -805,22 +818,26 @@ class HLFlyModel:
             a7 = float(b["atr7"][t_last, j])
             if not (math.isfinite(c) and c > 0 and math.isfinite(a7) and a7 > 0):
                 continue
+            rd_j = bar_decs.get(asset, {})
             for side in (1, -1):
-                fd = extract_directional_features(b, t_last, j, side)
+                fd = extract_directional_features(b, t_last, j, side, rule_dec=rd_j)
                 rows_meta.append((asset, side, fd))
                 xs_l.append(fd["x_sweet"])
                 xb_l.append(fd["x_bitter"])
                 xc_l.append(fd["x_ctx"])
                 ch_l.append(fd["channel_idx"])
+                tp_l.append(fd["teacher_prior"])
 
         out: dict[str, dict] = {}
         h_mean = None
         if xs_l:
             xs_a, xb_a, xc_a, ch_a = np.stack(xs_l), np.stack(xb_l), np.stack(xc_l), np.asarray(ch_l, dtype=np.int64)
-            y, u, k, h = self.parts_and_h(xs_a, xb_a, xc_a, D=D)
+            tp_a = np.asarray(tp_l, dtype=np.float32)
+            _y_unused, u, k, h = self.parts_and_h(xs_a, xb_a, xc_a, D=D)
             with torch.no_grad():
-                ci = torch.as_tensor(ch_a, dtype=torch.long, device=y.device)
-                y_sel = y[torch.arange(len(ci), device=y.device), ci]
+                ci = torch.as_tensor(ch_a, dtype=torch.long, device=u.device)
+                # Teacher-gated residual score: y_dn = teacher_prior * SCALE (matches PlasticBank verbatim!)
+                y_sel = torch.as_tensor(tp_a * self.net.scale, dtype=torch.float32, device=u.device)
                 sc = self.net.decompose_scores(y_sel, u, k, ci, D=None)
                 net_np = sc["net_score"].float().cpu().numpy()
                 sw_np = sc["sweet_score"].float().cpu().numpy()
@@ -838,6 +855,8 @@ class HLFlyModel:
                 net_v, sw_v, bt_v = float(net_np[i]), float(sw_np[i]), float(bt_np[i])
                 exp_bps = net_v * R_LABEL_SCALE * fd["sl_frac"] * 1e4
                 blocked = list(fd["vetos"])
+                if not (fd["trig_a"] or fd["trig_b"]):
+                    blocked.append("no_AB_teacher_trigger")
                 if bt_v > b_max:
                     blocked.append(f"bitter_veto({bt_v:.2f}>{b_max:.2f})")
                 if sw_v < self.sweet_min:
@@ -895,6 +914,7 @@ class HLFlyModel:
                     "trail_long": l_c["fd"]["trail_px"] if l_c else fd["stop_px"],
                     "trail_short": s_c["fd"]["trail_px"] if s_c else fd["stop_px"],
                     "x_sweet": fd["x_sweet"], "x_bitter": fd["x_bitter"], "x_ctx": fd["x_ctx"],
+                    "teacher_prior": float(fd["teacher_prior"]),
                     "y_dn": chosen["y_dn"], "u0": chosen["u0"], "k": chosen["k"],
                 }
 

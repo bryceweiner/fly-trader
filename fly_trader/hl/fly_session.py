@@ -299,6 +299,7 @@ class HLFlySession:
         r_net: float,
         sl_frac: float,
         now: datetime,
+        teacher_prior: float = 0.0,
         exit_reason: str = "",
     ) -> dict | None:
         """Fire ``DAN_PAM`` (reward, ``delta > 0``) or ``DAN_PPL1`` (punishment, ``delta < 0``) on trade exit."""
@@ -310,12 +311,12 @@ class HLFlySession:
         ch_idx = CHANNELS.index(channel) if channel in CHANNELS else 0
         dev = self.bank.dev
         with torch.no_grad():
-            y_dn, u0, k, _ = self.fly.net.forward_parts_all_h(
+            _y_unused, u0, k, _ = self.fly.net.forward_parts_all_h(
                 torch.as_tensor([x_sweet], dtype=torch.float32, device=dev),
                 torch.as_tensor([x_bitter], dtype=torch.float32, device=dev),
                 torch.as_tensor([x_ctx], dtype=torch.float32, device=dev),
             )
-        yd = y_dn[:, ch_idx]
+        yd = torch.tensor([float(teacher_prior) * SCALE], dtype=torch.float32, device=dev)
         w_one = torch.ones((1, 1), dtype=torch.float32, device=dev)
         tags = plastic.Tags(
             keys=[(asset, side, channel)],
