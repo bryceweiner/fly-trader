@@ -980,9 +980,9 @@ class HyperliquidV2Engine:
                 self._pending_rules_meta.pop(stale_k, None)
         for fl in fills:
             a = fl["asset"]
+            meta = self._pending_rules_meta.pop(fl["cloid"], None)
             if fl["reduce_only"] or a in self.open_pos:
                 continue
-            meta = self._pending_rules_meta.pop(fl["cloid"], None)
             if not meta:
                 continue
             f_px = float(fl["fill_px"])
@@ -1089,11 +1089,11 @@ class HyperliquidV2Engine:
         if self._last_rules_key == key:
             return
         with transaction() as conn:
-            panel = load_live_4h_panel(conn, self.model.assets, as_of=now) if tf in ("4h", "1D") else load_live_intraday_panel(conn, self.model.assets, lookback_days=28, as_of=now)
+            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=300 if tf == "1D" else 120, as_of=now) if tf in ("4h", "1D") else load_live_intraday_panel(conn, self.model.assets, lookback_days=28, as_of=now)
         if panel.empty:
             return
         try:
-            decs, meta = self.model.predict_live_decisions(panel)
+            decs, meta = self.model.predict_live_decisions(panel, as_of=now)
         except Exception as e:
             log.warning("hl_engine[%s] rules step skipped: %s", self.book, e)
             return
@@ -1403,7 +1403,19 @@ def main(stop_event: threading.Event | None = None) -> None:
         intraday.restore(conn)
 
     # Share ONE WS multiplexer, VenueState, Parquet recorder, and hl_bars writer across both books!
-    swing._sync_and_start_ws(extra_assets=intraday.required_ws_assets())
+    wait_ev = stop_event or threading.Event()
+    for attempt in range(5):
+        try:
+            swing._sync_and_start_ws(extra_assets=intraday.required_ws_assets())
+            break
+        except (httpx.HTTPError, ValueError, RuntimeError) as e:
+            if attempt >= 4 or wait_ev.is_set():
+                raise
+            delay = min(30.0, 3.0 * (2 ** attempt))
+            log.warning("hl_engine startup venue sync failed (attempt %d/5): %s; retrying in %.0fs", attempt + 1, e, delay)
+            if wait_ev.wait(delay):
+                lock_conn.close()
+                return
     intraday.state = swing.state
     intraday.ws = swing.ws
     intraday._ws_started_at = swing._ws_started_at
@@ -1430,16 +1442,18 @@ def main(stop_event: threading.Event | None = None) -> None:
                         swing.ws.add_assets(swing.required_ws_assets(intraday.required_ws_assets()))
                     swing._last_model = t_m
                 if t_m - swing._last_uni >= UNIVERSE_REFRESH_S:
+                    new_state = None
                     try:
                         new_state = sync_venue_state(fetch_l2=True)
+                    except (httpx.HTTPError, ValueError, RuntimeError) as e:
+                        log.warning("hl_engine universe sync transient error (keeping cached state): %s", e)
+                    if new_state is not None:
                         swing.state = new_state
                         intraday.state = new_state
                         with transaction() as conn:
                             persist_universe(conn, new_state)
                         if swing.ws is not None:
                             swing.ws.add_assets(swing.required_ws_assets(intraday.required_ws_assets()))
-                    except httpx.TransportError as e:
-                        log.warning("hl_engine universe sync transient error (keeping cached state): %s", e)
                     swing._last_uni = t_m
                 if swing.live_mode and swing.state and swing.state.schedule_cancel_supported and (t_m - swing._last_sc_hb) >= 120.0:
                     swing.router.schedule_cancel(lead_s=300.0)

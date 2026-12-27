@@ -124,7 +124,13 @@ def _pivot_ohlcv(panel: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return {"open": open_, "high": high, "low": low, "close": close, "vol": vol, "buy_vol": buy_v, "sell_vol": sell_v, "funding": fund}
 
 
-def resample_panel_ohlcv(df: pd.DataFrame, rule: str) -> dict[str, pd.DataFrame]:
+def resample_panel_ohlcv(
+    df: pd.DataFrame,
+    rule: str,
+    *,
+    as_of: pd.Timestamp | None = None,
+    drop_incomplete: bool = False,
+) -> dict[str, pd.DataFrame]:
     """Resample any raw 1m/4h panel cleanly (left-labeled open-time) into aligned OHLCV matrices."""
     if df.empty:
         raise RuntimeError(f"empty panel for resample rule {rule}")
@@ -133,7 +139,7 @@ def resample_panel_ohlcv(df: pd.DataFrame, rule: str) -> dict[str, pd.DataFrame]
     work["asset"] = work["asset"].astype(str).str.upper()
     parts = []
     for asset, grp in work.groupby("asset"):
-        rs = resample_asset_frame(grp, str(asset), resample_rule=rule)
+        rs = resample_asset_frame(grp, str(asset), resample_rule=rule, as_of=as_of, drop_incomplete=drop_incomplete)
         if not rs.empty:
             parts.append(rs)
     if not parts:
@@ -941,9 +947,19 @@ class HLV2RulesModel:
     last_snapshot: dict = field(default_factory=dict)
     last_checklists: dict = field(default_factory=dict)
 
-    def predict_live_decisions(self, panel: pd.DataFrame) -> tuple[dict[str, dict], dict]:
+    def predict_live_decisions(self, panel: pd.DataFrame, *, as_of=None) -> tuple[dict[str, dict], dict]:
         """Run the exact canonical Go/No-Go pipeline on the latest completed bar of ``panel``."""
-        mats = _pivot_ohlcv(panel) if self.timeframe == "4h" else resample_panel_ohlcv(panel, self.timeframe)
+        if self.timeframe == "4h":
+            work = panel
+            if as_of is not None and not panel.empty:
+                cutoff = pd.Timestamp(as_of)
+                cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+                work = panel.copy()
+                work["ts"] = pd.to_datetime(work["ts"], utc=True)
+                work = work[(work["ts"] + pd.Timedelta("4h")) <= cutoff]
+            mats = _pivot_ohlcv(work)
+        else:
+            mats = resample_panel_ohlcv(panel, self.timeframe, as_of=as_of, drop_incomplete=(as_of is not None))
         b = compute_rules_bundle(mats, timeframe=self.timeframe)
         t_last = len(b["idx"]) - 1
         if t_last < 40:

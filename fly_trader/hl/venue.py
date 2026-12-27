@@ -281,6 +281,43 @@ def select_liquid_universe(
     return sorted(selected)
 
 
+def _post_json(
+    cli: httpx.Client,
+    url: str,
+    payload: dict,
+    *,
+    expected_type: type | tuple[type, ...] | None = None,
+    retries: int = 3,
+    backoff_s: float = 0.75,
+    label: str = "",
+):
+    """POST to Hyperliquid ``/info`` with bounded retries on transport/429/5xx/null JSON responses."""
+    tag = label or str(payload.get("type") or "info")
+    last_err: Exception | None = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            resp = cli.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            if data is None:
+                raise ValueError(f"hyperliquid /info {tag} returned JSON null")
+            if expected_type is not None and not isinstance(data, expected_type):
+                raise ValueError(f"hyperliquid /info {tag} returned {type(data).__name__}, expected {expected_type}")
+            if tag == "metaAndAssetCtxs" and (len(data) != 2 or not isinstance(data[0], dict) or not isinstance(data[1], list)):
+                raise ValueError(f"hyperliquid /info {tag} returned malformed pair shape")
+            return data
+        except httpx.HTTPStatusError as e:
+            last_err = e
+            if e.response is not None and e.response.status_code != 429 and e.response.status_code < 500:
+                raise
+        except (httpx.TransportError, ValueError) as e:
+            last_err = e
+        if attempt + 1 < max(1, int(retries)):
+            time.sleep(backoff_s * (2 ** attempt))
+    assert last_err is not None
+    raise RuntimeError(f"hyperliquid /info {tag} failed after {max(1, int(retries))} attempts: {last_err}") from last_err
+
+
 def sync_venue_state(
     *,
     api_url: str | None = None,
@@ -306,7 +343,7 @@ def sync_venue_state(
 
     assets: dict[str, AssetSpec] = {}
     with httpx.Client(timeout=timeout) as cli:
-        p_meta, p_ctxs = cli.post(url, json={"type": "metaAndAssetCtxs"}).json()
+        p_meta, p_ctxs = _post_json(cli, url, {"type": "metaAndAssetCtxs"}, expected_type=list, label="metaAndAssetCtxs")
         for idx, (u, c) in enumerate(zip(p_meta.get("universe") or [], p_ctxs or [])):
             if u.get("isDelisted"):
                 continue
@@ -337,7 +374,7 @@ def sync_venue_state(
             sar_sweep = max(1000.0, slot_usd * 5.0)
             for name in prelim:
                 try:
-                    raw = cli.post(url, json={"type": "l2Book", "coin": name}).json() or {}
+                    raw = _post_json(cli, url, {"type": "l2Book", "coin": name}, expected_type=dict, retries=2, backoff_s=0.3, label=f"l2Book:{name}")
                     lvls = raw.get("levels") or [[], []]
                     bids = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[0]]
                     asks = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[1]]
@@ -356,7 +393,7 @@ def sync_venue_state(
         )
 
         fee_user = addr or "0x0000000000000000000000000000000000000000"
-        uf = cli.post(url, json={"type": "userFees", "user": fee_user}).json() or {}
+        uf = _post_json(cli, url, {"type": "userFees", "user": fee_user}, expected_type=dict, label="userFees")
         acct = AccountState(
             wallet=addr,
             maker_fee=_f(uf.get("userAddRate"), DEFAULT_MAKER_FEE),
@@ -370,7 +407,7 @@ def sync_venue_state(
             duv = uf.get("dailyUserVlm")
             if isinstance(duv, list):
                 acct.cum_volume_usd = sum(_f(x.get("userCross"), 0.0) + _f(x.get("userAdd"), 0.0) for x in duv if isinstance(x, dict))
-            chs = cli.post(url, json={"type": "clearinghouseState", "user": addr}).json() or {}
+            chs = _post_json(cli, url, {"type": "clearinghouseState", "user": addr}, expected_type=dict, label="clearinghouseState")
             ms = chs.get("marginSummary") or {}
             acct.equity_usd = _f(ms.get("accountValue"), 0.0)
             acct.total_ntl_usd = _f(ms.get("totalNtlPos"), 0.0)
@@ -388,9 +425,9 @@ def sync_venue_state(
                         "margin_used": _f(pos.get("marginUsed"), 0.0),
                         "unrealized_pnl": _f(pos.get("unrealizedPnl"), 0.0),
                     }
-            oo = cli.post(url, json={"type": "openOrders", "user": addr}).json() or []
-            acct.open_orders = list(oo) if isinstance(oo, list) else []
-            schs = cli.post(url, json={"type": "spotClearinghouseState", "user": addr}).json() or {}
+            oo = _post_json(cli, url, {"type": "openOrders", "user": addr}, expected_type=list, label="openOrders")
+            acct.open_orders = list(oo)
+            schs = _post_json(cli, url, {"type": "spotClearinghouseState", "user": addr}, expected_type=dict, label="spotClearinghouseState")
             for bal in schs.get("balances") or []:
                 if str(bal.get("coin") or "").upper() == "USDC":
                     acct.spot_usdc_free = max(0.0, _f(bal.get("total"), 0.0) - _f(bal.get("hold"), 0.0))

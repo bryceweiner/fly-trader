@@ -1224,3 +1224,48 @@ def test_shadow_alo_strict_trade_through_and_router_expiry():
     fills = r.fill_shadow_resting({"BTC": 49895.0})
     assert len(fills) == 1 and fills[0]["fee_usd"] == pytest.approx(0.01 * 49900.0 * 0.00015)
     assert r._resting == {}
+
+
+def test_venue_post_json_retries_null_and_429():
+    import httpx
+    from fly_trader.hl.venue import _post_json
+
+    calls = {"n": 0}
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, text="null")
+        if calls["n"] == 2:
+            return httpx.Response(429, text="rate limited")
+        return httpx.Response(200, json=[{"universe": []}, []])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cli:
+        out = _post_json(cli, "https://example.test/info", {"type": "metaAndAssetCtxs"}, expected_type=list, retries=3, backoff_s=0.0)
+    assert calls["n"] == 3 and out == [{"universe": []}, []]
+
+    def always_null(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="null")
+
+    with httpx.Client(transport=httpx.MockTransport(always_null)) as cli:
+        with pytest.raises(RuntimeError, match="failed after 2 attempts"):
+            _post_json(cli, "https://example.test/info", {"type": "clearinghouseState"}, expected_type=dict, retries=2, backoff_s=0.0)
+
+
+def test_rules_predict_live_drops_incomplete_1d_bar():
+    from fly_trader.hl.rules_engine import ALL_PLAYBOOKS, HLV2RulesModel
+
+    rng = np.random.default_rng(17)
+    # 50 complete days + 2 partial 4h bars on day 51 (00:00 and 04:00 UTC)
+    ts = pd.date_range("2026-01-01", periods=50 * 6 + 2, freq="4h", tz="UTC")
+    parts = []
+    for a, drift in [("BTC", 0.0005), ("ETH", 0.0003)]:
+        c = 100.0 * np.exp(np.cumsum(rng.normal(drift, 0.015, len(ts))))
+        parts.append(pd.DataFrame({
+            "asset": a, "ts": ts, "open": c * 0.999, "high": c * 1.008, "low": c * 0.992, "close": c,
+            "vol_usd": 1e6, "buy_vol_usd": 5.2e5, "sell_vol_usd": 4.8e5, "funding_1h": 1e-5,
+        }))
+    panel = pd.concat(parts, ignore_index=True)
+    rm = HLV2RulesModel(assets=["BTC", "ETH"], timeframe="1D", playbooks=ALL_PLAYBOOKS)
+    cutoff = pd.Timestamp("2026-02-20T08:00:00Z")
+    _decs, meta = rm.predict_live_decisions(panel, as_of=cutoff)
+    assert pd.Timestamp(meta["bar_ts"]) == pd.Timestamp("2026-02-19T00:00:00Z")
