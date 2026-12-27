@@ -215,15 +215,26 @@ class HyperliquidV2Engine:
                 self._last_15m_key = int(saved_meta["last_15m_key"])
             if saved_meta.get("model_id") == self.model_id and isinstance(saved_meta.get("live_alloc_state"), dict):
                 self._live_alloc_state = saved_meta["live_alloc_state"]
+            if saved_meta.get("model_id") == self.model_id and isinstance(saved_meta.get("last_alloc_snapshot"), dict) and self.model is not None:
+                if hasattr(self.model, "last_alloc_snapshot"):
+                    self.model.last_alloc_snapshot = dict(saved_meta["last_alloc_snapshot"])
+                elif hasattr(self.model, "last_snapshot"):
+                    self.model.last_snapshot = dict(saved_meta["last_alloc_snapshot"])
         if self.live_mode:
             self.router.reconcile_pending_intents()
 
     def _persist_cursor(self, conn) -> None:
+        snap = None
+        if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None):
+            snap = dict(self.model.last_alloc_snapshot)
+        elif isinstance(self.model, HLV2IntradayModel) and getattr(self.model, "last_snapshot", None):
+            snap = dict(self.model.last_snapshot)
         _save_ui_json(conn, _state_key("cursor", self.book), {
             "model_id": self.model_id,
             "last_4h_key": self._last_4h_key,
             "last_15m_key": self._last_15m_key,
             "live_alloc_state": self._live_alloc_state,
+            "last_alloc_snapshot": snap,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         })
 

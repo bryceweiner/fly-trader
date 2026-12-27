@@ -747,7 +747,11 @@ def test_ensemble_expanding_panel_deadband_and_fail_closed():
     from fly_trader.hl.ensemble import build_feature_bundle, fit_m2_recency
     fb = build_feature_bundle(mats, hw, 0.4)
     raw_fwd = np.clip((mats["close"].shift(-20) / mats["close"].shift(-1) - 1.0).to_numpy(float), -0.4, 0.4)
-    y_cs = raw_fwd - np.nanmean(raw_fwd, axis=1, keepdims=True)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        rm_t = np.nanmean(raw_fwd, axis=1, keepdims=True)
+    y_cs = raw_fwd - np.where(np.isfinite(rm_t), rm_t, 0.0)
     ms = fit_m2_recency(fb, y_cs, raw_fwd, len(mats["close"]))
     m = HLV3EnsembleModel(assets=list(mats["close"].columns), d_star=0.4, m2_state=ms)
     w1, sig1, mu1, ls1, ri1 = m.predict_target_weights(panel)
@@ -1004,3 +1008,68 @@ def test_engine_reload_model_shadow_vs_live_gate(monkeypatch):
     e.reload_model()
     assert e.model_id is None and e.model is None
     assert ("ens", True) in calls and ("mod", True) in calls
+
+
+def test_intraday_bugfixes_no_collinear_shift_and_cursor_snapshot():
+    from fly_trader.hl.intraday import SIGNAL_NAMES, compute_mtf_feature_bundle, pivot_15m_matrices
+
+    # No collinear mtf_confluence / unit-root slow clones inside intraday Ridge features
+    for bad in ("mtf_confluence", "trend_1d", "donchian_1d", "ema_spread_4h", "funding_carry_z", "cvd_diff_15m"):
+        assert bad not in SIGNAL_NAMES
+
+    rng = np.random.default_rng(7)
+    ts_15 = pd.date_range("2026-10-01", periods=160, freq="15min", tz="UTC")
+    parts = []
+    for a, base in (("BTC", 50000.0), ("ETH", 3000.0), ("SOL", 150.0), ("DOGE", 0.1)):
+        px = base * np.cumprod(1.0 + rng.normal(0.0, 0.004, len(ts_15)))
+        if a == "BTC":
+            px[-1] = px[-2] * 1.06  # sharp jump on latest COMPLETED bar t
+        vol = rng.uniform(1e6, 3e6, len(ts_15))
+        bv = vol * rng.uniform(0.35, 0.65, len(ts_15))
+        parts.append(pd.DataFrame({
+            "ts": ts_15, "asset": a, "open": px * 0.999, "high": px * 1.002, "low": px * 0.998, "close": px,
+            "vol_usd": vol, "buy_vol_usd": bv, "sell_vol_usd": vol - bv, "funding_1h": 0.00002, "premium_bps": rng.normal(0, 1, len(ts_15)),
+        }))
+    p15 = pd.concat(parts, ignore_index=True)
+    fb = compute_mtf_feature_bundle(pivot_15m_matrices(p15))
+    # Cross-sectionally standardized features must center near 0 across assets on the latest bar
+    for nm in ("macd_hist_15m", "bb_z_15m", "cvd_15m", "btc_lead_15m", "btc_lead_1h"):
+        row = fb["X"][-1, :, SIGNAL_NAMES.index(nm)]
+        assert abs(float(np.mean(row))) < 1e-6
+    # btc_lead_15m reacts IMMEDIATELY to BTC's completed-bar jump (no extra .shift(1) lag)
+    cols = list(fb["cols"])
+    lead_last = fb["X"][-1, :, SIGNAL_NAMES.index("btc_lead_15m")]
+    assert lead_last[cols.index("BTC")] < np.mean([lead_last[cols.index(x)] for x in ("ETH", "SOL", "DOGE")])
+
+    # Engine cursor persists & restores last_alloc_snapshot cleanly across restarts
+    from fly_trader.hl import engine as eng_mod
+    from fly_trader.hl.ensemble import HLV3EnsembleModel
+
+    saved = {}
+
+    class FakeConn:
+        def execute(self, *_a, **_kw):
+            return self
+        def fetchall(self):
+            return []
+        def fetchone(self):
+            return None
+
+    orig_save = eng_mod._save_ui_json
+    orig_load = eng_mod._load_ui_json
+    try:
+        eng_mod._save_ui_json = lambda _c, k, v: saved.__setitem__(k, v)
+        eng_mod._load_ui_json = lambda _c, k: saved.get(k)
+        e1 = eng_mod.HyperliquidV2Engine(book="shadow_hl_v2", capital_usd=1000.0)
+        e1.model_id = 19
+        e1.model = HLV3EnsembleModel(assets=["BTC"], d_star=0.2, m2_state={})
+        e1.model.last_alloc_snapshot = {"M4": 0.8, "M2_rw": 0.2, "net_beta": -0.04}
+        e1._persist_cursor(FakeConn())
+        e2 = eng_mod.HyperliquidV2Engine(book="shadow_hl_v2", capital_usd=1000.0)
+        e2.model_id = 19
+        e2.model = HLV3EnsembleModel(assets=["BTC"], d_star=0.2, m2_state={})
+        e2.restore(FakeConn())
+        assert e2.model.last_alloc_snapshot == {"M4": 0.8, "M2_rw": 0.2, "net_beta": -0.04}
+    finally:
+        eng_mod._save_ui_json = orig_save
+        eng_mod._load_ui_json = orig_load

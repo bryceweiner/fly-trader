@@ -11,7 +11,8 @@ with live completed ``hl_bars`` 1m candles — zero lookahead, zero backtest-vs-
   - **Perp-native & cross-sectional context:** BTC lead/lag return, funding carry z-score, bipower jump ratio,
     volatility regime, and UTC session sin/cos.
   - **Model & Risk Sizing:** Purged rolling recency-weighted Ridge + net-return ``HistGBC`` meta-labeler
-    predicting cross-sectionally demeaned pure-price ``H``-bar returns (decimal), sized with horizon-matched
+    over 15 orthogonal, stationary, cross-sectionally standardized 15m/1h/perp signals (no collinear clones or
+    unit-root HTF sums), predicting demeaned pure-price ``H``-bar returns (decimal), sized with horizon-matched
     Ledoit-Wolf + downside-tail stress ``fractional_kelly_weights`` (default ``0.50x`` half-Kelly, daily CVaR99
     cap, BTC beta cap, single-asset cap, gross leverage cap).
 """
@@ -49,10 +50,8 @@ from .features import (
     mtf_align_asof,
     parkinson_vol,
     relative_volume_norm,
-    rolling_vwap_z,
     rsi,
     signed_delta_ratio,
-    stoch_kd,
 )
 from .recorder import load_history_panel, resample_asset_frame
 from .risk import blended_covariance, fractional_kelly_weights, portfolio_risk_metrics
@@ -72,7 +71,7 @@ from .validation import (
 log = logging.getLogger(__name__)
 
 INTRADAY_FAMILY = "ohlc_mtf_15m_kelly"
-INTRADAY_DATA_VERSION = "hl-intraday-v1"
+INTRADAY_DATA_VERSION = "hl-intraday-v2"
 INTRADAY_GATE_FINGERPRINT = "hl-mtf-ohlc-15m-cpcv-spa-rw-2x"
 BASE_RULE = "15min"
 BAR_MINUTES = 15
@@ -85,42 +84,21 @@ REFIT_EVERY_BARS = 96 * 14 # bi-weekly refit (1344 15m bars)
 DECAY_HALF_LIFE_BARS = 96 * 45  # 45d exponential recency decay
 
 SIGNAL_NAMES: tuple[str, ...] = (
-    # Intra-bar 1m microstructure (inside completed 15m candle)
+    # Orthogonal, stationary, cross-sectionally standardized 15m/1h/perp signals (no collinear clones or unit-root HTF sums)
     "intra_vwap_pos",
     "intra_rv_gk_ratio",
-    # 15m classic day-trader OHLC + flow
-    "ema_spread_15m",
-    "ema_slope_15m",
-    "rsi_15m",
     "macd_hist_15m",
     "bb_z_15m",
     "bb_squeeze_15m",
-    "stoch_k_15m",
-    "donchian_15m",
-    "vwap_z_24h_15m",
     "body_15m",
     "wick_imb_15m",
     "rel_vol_15m",
     "cvd_15m",
-    "cvd_diff_15m",
-    # 1h aligned (strictly after close)
-    "ema_spread_1h",
-    "rsi_1h",
     "donchian_1h",
-    # 4h aligned (strictly after close)
-    "ema_spread_4h",
-    "rsi_4h",
-    "donchian_4h",
-    # 1d aligned (strictly after close)
-    "trend_1d",
-    "donchian_1d",
-    # Multi-timeframe confluence, cross-sectional & perp-native
-    "mtf_confluence",
     "xsec_rs_4h",
     "xsec_rs_24h",
     "btc_lead_15m",
     "btc_lead_1h",
-    "funding_carry_z",
     "premium_cs_z",
 )
 
@@ -129,12 +107,6 @@ def _xs_z(df_in: pd.DataFrame) -> pd.DataFrame:
     mu = df_in.mean(axis=1)
     sd = df_in.std(axis=1).replace(0.0, np.nan)
     return df_in.sub(mu, axis=0).div(sd, axis=0).clip(-4.0, 4.0).fillna(0.0)
-
-
-def _roll_z(df_in: pd.DataFrame, win: int = 96 * 3) -> pd.DataFrame:
-    mu = df_in.rolling(win, min_periods=max(12, win // 6)).mean()
-    sd = df_in.rolling(win, min_periods=max(12, win // 6)).std().replace(0.0, np.nan)
-    return ((df_in - mu) / sd).clip(-4.0, 4.0).fillna(0.0)
 
 
 def build_15m_mtf_panel_from_1m(df_1m: pd.DataFrame) -> dict[str, pd.DataFrame]:
@@ -247,48 +219,30 @@ def compute_mtf_feature_bundle(mats: dict[str, pd.DataFrame]) -> dict:
     pk_15 = parkinson_vol(high, low, window=16).replace(0.0, np.nan)
     vol_eff = gk_15.fillna(pk_15).fillna(sd_15).clip(lower=1e-4)
 
-    # Intra-bar 1m structure inside completed 15m candles
+    # Intra-bar 1m structure inside completed 15m candles (cross-sectionally standardized for demeaned y_cs)
     i_vwap = mats.get("intra_vwap", (high + low + close) / 3.0)
-    intra_vwap_pos = ((close - i_vwap) / atr_15.replace(0.0, np.nan)).clip(-4.0, 4.0).fillna(0.0)
+    intra_vwap_pos = _xs_z(((close - i_vwap) / atr_15.replace(0.0, np.nan)).clip(-4.0, 4.0).fillna(0.0))
     i_rv = mats.get("intra_rv", pd.DataFrame(np.nan, index=idx, columns=cols))
-    intra_rv_gk_ratio = (i_rv / vol_eff).clip(0.0, 4.0).fillna(1.0) - 1.0
+    intra_rv_gk_ratio = _xs_z((i_rv / vol_eff).clip(0.0, 4.0).fillna(1.0) - 1.0)
 
-    # 15m classic day-trader OHLC + flow
-    ema_15 = ema_spread(close, 9, 21, norm=atr_15).fillna(0.0)
-    ema21 = close.ewm(span=21, adjust=False, min_periods=8).mean()
-    ema_slope_15 = ((ema21 - ema21.shift(4)) / atr_15.replace(0.0, np.nan)).clip(-4.0, 4.0).fillna(0.0)
-    rsi_15 = ((rsi(close, 14) - 50.0) / 25.0).fillna(0.0)
+    # 15m non-collinear OHLC + taker flow signals (cross-sectionally standardized vs demeaned y_cs target)
     _ml, macd_h_15 = macd_norm(close, atr_15)
-    macd_h_15 = macd_h_15.fillna(0.0)
+    macd_h_15 = _xs_z(macd_h_15.fillna(0.0))
     bb_z_15, bb_w_15 = bollinger_z_and_width(close, window=20)
-    bb_z_15 = bb_z_15.fillna(0.0)
+    bb_z_15 = _xs_z(bb_z_15.fillna(0.0))
     bb_w_med = bb_w_15.rolling(96 * 3, min_periods=48).median().replace(0.0, np.nan)
-    bb_squeeze_15 = ((bb_w_15 / bb_w_med) - 1.0).clip(-1.0, 3.0).fillna(0.0)
-    st_k, _st_d = stoch_kd(high, low, close, 14, 3)
-    stoch_k_15 = ((st_k - 0.5) * 2.0).fillna(0.0)
-    donch_15 = (donchian_pos(high, low, close, 20) - 0.5).fillna(0.0)
-    vwap_z_24h = rolling_vwap_z(high, low, close, vol, atr_15, window=96).fillna(0.0)
+    bb_squeeze_15 = _xs_z(((bb_w_15 / bb_w_med) - 1.0).clip(-1.0, 3.0).fillna(0.0))
     body_r, upper_w, lower_w, _cl = candle_anatomy(open_, high, low, close)
-    body_15 = body_r.fillna(0.0)
-    wick_imb_15 = (lower_w - upper_w).fillna(0.0)
-    rel_vol_15 = (relative_volume_norm(vol, window=96) - 1.0).clip(-1.0, 5.0).fillna(0.0)
+    body_15 = _xs_z(body_r.fillna(0.0))
+    wick_imb_15 = _xs_z((lower_w - upper_w).fillna(0.0))
+    rel_vol_15 = _xs_z((relative_volume_norm(vol, window=96) - 1.0).clip(-1.0, 5.0).fillna(0.0))
 
     dr = signed_delta_ratio(buy_v, sell_v).fillna(0.0)
-    cvd_15 = dr.ewm(span=4, min_periods=1).mean().fillna(0.0)
-    cvd_diff_15 = (dr.ewm(span=4, min_periods=1).mean() - dr.ewm(span=32, min_periods=4).mean()).fillna(0.0)
+    cvd_15 = _xs_z(dr.ewm(span=4, min_periods=1).mean().fillna(0.0))
 
-    # Strictly causal aligned higher timeframes (1h, 4h, 1d)
-    ema_1h, rsi_1h, donch_1h, _tr1h = _htf_ohlc_features(open_, high, low, close, "1h", idx)
-    ema_4h, rsi_4h, donch_4h, _tr4h = _htf_ohlc_features(open_, high, low, close, "4h", idx)
-    _em1d, _rs1d, donch_1d, trend_1d = _htf_ohlc_features(open_, high, low, close, "1D", idx)
-
-    # Multi-timeframe confluence score across 15m, 1h, 4h, 1d
-    mtf_confluence = (
-        0.25 * np.tanh(ema_15)
-        + 0.25 * np.tanh(ema_1h)
-        + 0.25 * np.tanh(ema_4h)
-        + 0.25 * np.tanh(trend_1d)
-    )
+    # Single orthogonal 1h structure signal (strictly after close via mtf_align_asof)
+    _em1h, _rs1h, donch_1h, _tr1h = _htf_ohlc_features(open_, high, low, close, "1h", idx)
+    donch_1h = _xs_z(donch_1h)
 
     # Cross-sectional relative strength (4h & 24h)
     r4h = (close.pct_change(16) / (sd_15 * math.sqrt(16))).clip(-5.0, 5.0).fillna(0.0)
@@ -296,51 +250,33 @@ def compute_mtf_feature_bundle(mats: dict[str, pd.DataFrame]) -> dict:
     xsec_rs_4h = _xs_z(r4h)
     xsec_rs_24h = _xs_z(r24h)
 
-    # BTC lead-lag relative catch-up (BTC lagged return minus own lagged return)
+    # BTC lead-lag catch-up on the latest COMPLETED bar t (decision/entry executes at t+1; zero extra lag)
     ref_col = "BTC" if "BTC" in cols else cols[0]
-    btc_15 = rets[ref_col].fillna(0.0).shift(1).fillna(0.0)
-    btc_1h = close[ref_col].pct_change(4).fillna(0.0).shift(1).fillna(0.0)
-    alt_15 = rets.fillna(0.0).shift(1).fillna(0.0)
-    alt_1h = close.pct_change(4).fillna(0.0).shift(1).fillna(0.0)
-    btc_lead_15m = (alt_15.rsub(btc_15, axis=0) / sd_15).clip(-4.0, 4.0).fillna(0.0)
-    btc_lead_1h = (alt_1h.rsub(btc_1h, axis=0) / (sd_15 * 2.0)).clip(-4.0, 4.0).fillna(0.0)
+    btc_15 = rets[ref_col].fillna(0.0)
+    btc_1h = close[ref_col].pct_change(4).fillna(0.0)
+    alt_15 = rets.fillna(0.0)
+    alt_1h = close.pct_change(4).fillna(0.0)
+    btc_lead_15m = _xs_z((alt_15.rsub(btc_15, axis=0) / sd_15).clip(-4.0, 4.0).fillna(0.0))
+    btc_lead_1h = _xs_z((alt_1h.rsub(btc_1h, axis=0) / (sd_15 * 2.0)).clip(-4.0, 4.0).fillna(0.0))
 
-    # Perp-native funding & premium dispersion
-    f_ema = fund.ewm(span=96, min_periods=12).mean()
-    funding_carry_z = _roll_z(-f_ema / (sd_15 * 2.0).clip(lower=1e-4), win=96 * 7)
+    # Perp-native premium dispersion
     premium_cs_z = _xs_z(prem.ewm(span=16, min_periods=4).mean().fillna(0.0))
 
     sig_map = {
         "intra_vwap_pos": intra_vwap_pos,
         "intra_rv_gk_ratio": intra_rv_gk_ratio,
-        "ema_spread_15m": ema_15,
-        "ema_slope_15m": ema_slope_15,
-        "rsi_15m": rsi_15,
         "macd_hist_15m": macd_h_15,
         "bb_z_15m": bb_z_15,
         "bb_squeeze_15m": bb_squeeze_15,
-        "stoch_k_15m": stoch_k_15,
-        "donchian_15m": donch_15,
-        "vwap_z_24h_15m": vwap_z_24h,
         "body_15m": body_15,
         "wick_imb_15m": wick_imb_15,
         "rel_vol_15m": rel_vol_15,
         "cvd_15m": cvd_15,
-        "cvd_diff_15m": cvd_diff_15,
-        "ema_spread_1h": ema_1h,
-        "rsi_1h": rsi_1h,
         "donchian_1h": donch_1h,
-        "ema_spread_4h": ema_4h,
-        "rsi_4h": rsi_4h,
-        "donchian_4h": donch_4h,
-        "trend_1d": trend_1d,
-        "donchian_1d": donch_1d,
-        "mtf_confluence": mtf_confluence,
         "xsec_rs_4h": xsec_rs_4h,
         "xsec_rs_24h": xsec_rs_24h,
         "btc_lead_15m": btc_lead_15m,
         "btc_lead_1h": btc_lead_1h,
-        "funding_carry_z": funding_carry_z,
         "premium_cs_z": premium_cs_z,
     }
     X = np.stack([np.nan_to_num(sig_map[nm].to_numpy(dtype=np.float64), nan=0.0) for nm in SIGNAL_NAMES], axis=2)
@@ -388,10 +324,10 @@ def _build_ctx_matrix(
         fb["jump"][s_i:e_i],
         fb["utc_sin"][s_i:e_i],
         fb["utc_cos"][s_i:e_i],
-        fb["X"][s_i:e_i, :, SIGNAL_NAMES.index("mtf_confluence")],
+        side_seg * fb["X"][s_i:e_i, :, SIGNAL_NAMES.index("xsec_rs_4h")],
         fb["X"][s_i:e_i, :, SIGNAL_NAMES.index("bb_squeeze_15m")],
         fb["X"][s_i:e_i, :, SIGNAL_NAMES.index("rel_vol_15m")],
-        side_seg * fb["X"][s_i:e_i, :, SIGNAL_NAMES.index("cvd_diff_15m")],
+        side_seg * fb["X"][s_i:e_i, :, SIGNAL_NAMES.index("cvd_15m")],
     ], axis=2)
 
 

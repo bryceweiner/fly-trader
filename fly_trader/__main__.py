@@ -603,7 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
     hte.add_argument("--holdout-days", type=int, default=180)
     hte.add_argument("--assets", default=None, help="comma-separated asset override")
     hte.set_defaults(fn=_cmd_hl_train_ensemble)
-    hti = sub.add_parser("hl-train-intraday", help="train & validate hl-intraday-v1 ohlc_mtf_15m_kelly (15m/1h/4h/1d OHLC + half-Kelly)")
+    hti = sub.add_parser("hl-train-intraday", help="train & validate hl-intraday-v2 ohlc_mtf_15m_kelly (15m/1h OHLC + half-Kelly)")
     hti.add_argument("--days", type=int, default=180)
     hti.add_argument("--holdout-days", type=int, default=30)
     hti.add_argument("--assets", default=None, help="comma-separated asset override")
