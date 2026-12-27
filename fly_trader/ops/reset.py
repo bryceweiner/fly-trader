@@ -35,7 +35,8 @@ log = logging.getLogger(__name__)
 
 PRESERVED_BOOKS = ("live", "paper_selector", "paper_fly", "live_rh", "paper_rh_selector", "paper_rh_fly", "live_ely", "paper_ely_selector", "paper_ely_fly", "paper_rising", "paper_kalshi_taker", "paper_kalshi_maker", "live_kalshi_taker", "live_kalshi_maker")
 RACE_RUN_KINDS = ("selector", "fly", "kalshi_fly", "selector_rh", "fly_rh", "selector_ely", "fly_ely", "rising")
-MODEL_KINDS = ("selector", "fly_selector", "fly_plastic", "kalshi_selector", "kalshi_fly_selector", "kalshi_fly_plastic")
+MODEL_KINDS = ("selector", "fly_selector", "fly_plastic", "kalshi_selector", "kalshi_fly_selector", "kalshi_fly_plastic",
+               "hl_fly_selector", "hl_fly_plastic")
 FLY_BOOK, FLY_RUN_KIND = "paper_fly", "fly"
 FLY_BOOKS, FLY_RUN_KINDS = ("paper_fly", "paper_rh_fly", "paper_ely_fly"), ("fly", "fly_rh", "fly_ely")
 FLY_TABLES = ["fly_scored", "fly_calibrations", "fly_updates", "fly_rollbacks"]
@@ -43,7 +44,8 @@ BOOK_TABLES = ["positions", "orders", "fills"]
 TRAINING_EVENTS = {"selector": "(source = 'selector' AND (message LIKE 'walk-forward%' OR message LIKE 'selector saved%'))",   # per regimen: a fly
                    "fly_selector": "source = 'fly_selector'",                                                # run keeps the selector's
                    "kalshi_selector": "(source = 'kalshi_selector' AND (message LIKE 'walk-forward%' OR message LIKE 'selector saved%'))",
-                   "kalshi_fly_selector": "source = 'kalshi_fly_selector'"}
+                   "kalshi_fly_selector": "source = 'kalshi_fly_selector'",
+                   "hl_fly_selector": "source = 'hl_fly_selector'"}
 
 
 def _sql_list(xs) -> str:
@@ -176,6 +178,16 @@ def reset_kalshi_fly(reason: str = "operator", archive: bool = True) -> dict:
 def activity_dir() -> Path:
     """The fly's per-minute network activity for the console's brain view (``brain/activity.py``)."""
     return config.BRAIN_DIR / "activity"
+
+
+def hl_fly_state_dir() -> Path:
+    """The segregated Hyperliquid fly's learned mushroom-body state (``data/brain/plastic_hl/state.pt``)."""
+    return config.BRAIN_DIR / "plastic_hl"
+
+
+def hl_activity_dir() -> Path:
+    """The segregated Hyperliquid fly's recorded network activity for the 3D brain view."""
+    return config.BRAIN_DIR / "activity_hl"
 
 
 def reset_fly(reason: str = "operator", archive: bool = True) -> dict:

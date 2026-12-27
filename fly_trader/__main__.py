@@ -617,6 +617,15 @@ def build_parser() -> argparse.ArgumentParser:
     htr.add_argument("--taker", action="store_true", help="evaluate taker IOC instead of maker-first Alo")
     htr.add_argument("--assets", default=None, help="comma-separated asset override")
     htr.set_defaults(fn=_cmd_hl_train_rules)
+    hfr = sub.add_parser("hl-fly-replay", help="train & validate segregated HL Fly (Sweet/Bitter GRN + PAM/PPL1 dopamine) with threshold calibration")
+    hfr.add_argument("--timeframe", default="1D", choices=("1D", "4h"))
+    hfr.add_argument("--holdout-days", type=int, default=180)
+    hfr.add_argument("--epochs", type=int, default=16)
+    hfr.add_argument("--no-aoc", action="store_true")
+    hfr.add_argument("--taker", action="store_true")
+    hfr.add_argument("--assets", default=None)
+    hfr.add_argument("--seed", type=int, default=7)
+    hfr.set_defaults(fn=_cmd_hl_fly_replay)
     sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
     sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
     hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
@@ -818,6 +827,16 @@ def _cmd_hl_train_rules(args) -> None:
         timeframes=tfs, days_15m=args.days_15m,
         holdout_days_15m=args.holdout_days_15m, holdout_days_htf=args.holdout_days_htf,
         use_aoc=not args.no_aoc, use_maker=not args.taker, assets=assets,
+    ), indent=2, default=str))
+
+
+def _cmd_hl_fly_replay(args) -> None:
+    import json as _json
+    from .hl.fly_replay import run_hl_fly_replay
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(run_hl_fly_replay(
+        timeframe=args.timeframe, holdout_days=args.holdout_days, epochs=args.epochs,
+        use_aoc=not args.no_aoc, use_maker=not args.taker, assets=assets, seed=args.seed,
     ), indent=2, default=str))
 
 

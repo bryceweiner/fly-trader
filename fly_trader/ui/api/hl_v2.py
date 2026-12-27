@@ -14,7 +14,7 @@ from ... import config
 from ...agent import rails
 from ...db.connection import transaction
 from ...db.queries import q, q1
-from ...hl import HL_BOOKS, HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
+from ...hl import FLY_SHADOW_BOOK, HL_BOOKS, HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
 from ..hub import ActionError, action, topic
 from ..state import hl_enabled, setting
 
@@ -148,6 +148,8 @@ def overview(params: dict) -> dict:
         "universe": uni,
         "drift_events": drifts,
         "rules_checklists": (setting(f"hl_v2_checklists_{INTRADAY_SHADOW_BOOK}")[0] or {}) if book == INTRADAY_SHADOW_BOOK else None,
+        "fly_checklists": (setting(f"hl_v2_checklists_{FLY_SHADOW_BOOK}")[0] or {}) if book == FLY_SHADOW_BOOK else None,
+        "fly_status": (setting("hl_fly_status")[0] or {}),
         "tax_drag_hurdle": float(config.HL_TAX_DRAG),
     }
 
@@ -155,6 +157,7 @@ def overview(params: dict) -> dict:
 @_hl_topic("hl.validation", every=15)
 def validation(params: dict) -> dict:
     from ...hl.ensemble import ENSEMBLE_FAMILY
+    from ...hl.fly import HL_FLY_FAMILY
     from ...hl.intraday import INTRADAY_FAMILY
     from ...hl.rules_engine import RULES_FAMILY
 
@@ -173,12 +176,14 @@ def validation(params: dict) -> dict:
     latest = models[0] if models else None
     latest_swing = next((m for m in models if m.get("family") == ENSEMBLE_FAMILY), None)
     latest_rules = next((m for m in models if m.get("family") == RULES_FAMILY), None)
+    latest_hl_fly = next((m for m in models if m.get("family") == HL_FLY_FAMILY), None)
     latest_intraday = latest_rules or next((m for m in models if m.get("family") == INTRADAY_FAMILY), None)
     return {
         "models": models,
         "latest": latest,
         "latest_swing": latest_swing,
         "latest_rules": latest_rules,
+        "latest_hl_fly": latest_hl_fly,
         "latest_intraday": latest_intraday,
         "trials": trials,
         "n_trials_total": int((q1("SELECT count(*) AS n FROM hl_trials") or {}).get("n") or 0),
@@ -255,7 +260,7 @@ def act_flatten(params: dict) -> dict:
         rails.pause_entries(conn, "operator Tier-3 flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
     from ...hl.engine import HyperliquidV2Engine
     from ...hl.venue import sync_venue_state
-    track = "intraday" if book == INTRADAY_SHADOW_BOOK else "swing"
+    track = "fly" if book == FLY_SHADOW_BOOK else ("intraday" if book == INTRADAY_SHADOW_BOOK else "swing")
     eng = HyperliquidV2Engine(book=book, track=track)
     eng.state = sync_venue_state(fetch_l2=False)
     with transaction() as conn:
@@ -291,11 +296,14 @@ def act_train(params: dict) -> dict:
 
     def _run():
         from ...hl.ensemble import train_and_validate_ensemble
+        from ...hl.fly_replay import run_hl_fly_replay
         from ...hl.rules_engine import train_and_validate_rules
         if mode in ("swing", "both"):
             train_and_validate_ensemble(holdout_days=holdout_days)
         if mode in ("intraday", "rules", "both"):
             train_and_validate_rules(days_15m=180, holdout_days_15m=intraday_holdout, holdout_days_htf=holdout_days)
+        if mode in ("fly", "all"):
+            run_hl_fly_replay(timeframe="1D", holdout_days=holdout_days)
 
     threading.Thread(target=_run, daemon=True, name="hl_train").start()
     return {"message": f"Started Hyperliquid validation ({mode}) in background."}

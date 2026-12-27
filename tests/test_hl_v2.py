@@ -402,7 +402,8 @@ def test_hl_v2_console_topics_and_dormant(console, monkeypatch):
 
     monkeypatch.setattr(config, "HL_ENABLED", True)
     m = console.topic("meta").json()
-    assert m["hyperliquid"] is True and set(m["hl_books"]) == {SHADOW_BOOK, INTRADAY_SHADOW_BOOK, LIVE_BOOK}
+    from fly_trader.hl import FLY_SHADOW_BOOK
+    assert m["hyperliquid"] is True and set(m["hl_books"]) == {SHADOW_BOOK, INTRADAY_SHADOW_BOOK, FLY_SHADOW_BOOK, LIVE_BOOK}
     ov = console.topic("hl.overview").json()
     assert ov["book"] == SHADOW_BOOK and "universe" in ov and "reconcile" in ov
     val = console.topic("hl.validation").json()

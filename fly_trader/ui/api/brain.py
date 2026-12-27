@@ -29,7 +29,7 @@ from ...brain import activity, pathways as pw
 from ...brain.connectome import CONNECTOME_DIR
 from ...brain.geometry import build_full_geometry, build_geometry
 from ...db.queries import q, q1
-from ...ops.reset import activity_dir, fly_state_dir, kalshi_activity_dir, kalshi_fly_state_dir
+from ...ops.reset import activity_dir, fly_state_dir, hl_activity_dir, hl_fly_state_dir, kalshi_activity_dir, kalshi_fly_state_dir
 from ..cache import ttl_cache
 from ..hub import TopicError, topic
 from ..state import kalshi_enabled, kalshi_state, system_state
@@ -38,7 +38,7 @@ GEOMETRY_DIR = Path(__file__).resolve().parents[1] / "static" / "brain"
 EMPHASIS = ["KC", "MBON_APP", "MBON_AV", "MBON_OTHER"]
 MODES = {"bootstrap": "since bootstrap", "24h": "last 24 h"}
 N_PAIRS = 21438
-FLY_SNAP_KIND = {"memecoin": "fly_plastic", "kalshi": "kalshi_fly_plastic"}
+FLY_SNAP_KIND = {"memecoin": "fly_plastic", "kalshi": "kalshi_fly_plastic", "hl": "hl_fly_plastic"}
 STAMP_RE = re.compile(r"^\d{8}T\d{4}$")
 
 
@@ -47,6 +47,8 @@ def _dirs(fly: str) -> tuple[Path, Path]:
         return activity_dir(), fly_state_dir()
     if fly == "kalshi":
         return kalshi_activity_dir(), kalshi_fly_state_dir()
+    if fly == "hl":
+        return hl_activity_dir(), hl_fly_state_dir()
     raise TopicError(f"no fly {fly!r}")
 
 
@@ -189,6 +191,41 @@ def _mode(params: dict) -> str:
 
 
 # ---------------------------------------------------------------- topics
+@topic("brain.hl", every=10)
+def brain_hl(params: dict) -> dict:
+    """The segregated Hyperliquid Fly's 41,756 neurons (GRN_SWEET=GO / GRN_BITTER=NO-GO + PAM/PPL1 pathways)."""
+    from ..state import setting
+    mode = _mode(params)
+    fly_raw = setting("hl_fly_status")[0]
+    fly = fly_raw if isinstance(fly_raw, dict) else {}
+    fly_norm = {
+        "bootstrap": fly.get("bootstrap_id"),
+        "stage": "trading" if fly.get("bootstrap_id") else None,
+        "drift_by_strategy": {"hl_fly": fly.get("drift") or 0.0} if fly else {},
+        "channels": {"squeeze_reclaim_trend": [fly.get("alpha") or 0.0], "tms_apb_tdi": [fly.get("alpha") or 0.0]} if fly else {},
+        "learning_frozen": bool(fly.get("learning_frozen")),
+    }
+    running = _running(fly_norm)
+    try:
+        meta = geometry()
+    except FileNotFoundError as e:
+        return {"version": 1, "unavailable": f"No brain to draw: {e}"}
+    d = str(hl_activity_dir())
+    mins = minutes(d)
+    act = activity_at(mins[-1], d) if mins else None
+    fields, note = _act_fields(act, meta["n"], meta["connectome_file"])
+    pth = pathways(mode, fly_norm, meta, fly_name="hl") if running else empty_pathways(mode)
+    msg = note or (None if mins else ("HL Fly has not scored a bar yet." if running else "HL Fly is not running yet: run `fly-trader hl-fly-replay`."))
+    sha = meta["connectome_sha256"]
+    return {
+        "version": 1,
+        "geometry": {"url": static_url("geometry.bin", sha), "meta_url": static_url("geometry.json", sha), "sha": sha, "n": meta["n"]},
+        **fields, "pathways": pth, "strategies": ["squeeze_reclaim_trend", "tms_apb_tdi"], "emphasis": EMPHASIS, "message": msg,
+        "minutes": mins, "running": running, "caption": caption(act, pth, fly_norm, meta), "caption_rest": caption_rest(pth, fly_norm, meta),
+        "fly": "hl", "fly_detail": fly,
+    }
+
+
 @topic("brain.memecoin", every=5)
 def brain_memecoin(params: dict) -> dict:
     """The memecoin fly's 41,756 neurons lit by its newest scored minute, with the learned KC→MBON pathways."""

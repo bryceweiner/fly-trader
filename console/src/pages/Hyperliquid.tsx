@@ -62,6 +62,13 @@ type OverviewData = {
   }>
   drift_events: Array<{ id: number; ts: string; detector: string; tier: number; metric: number; threshold: number; message: string }>
   rules_checklists?: { updated_at?: string; timeframe?: string; bar_ts?: string; items?: Record<string, Record<string, unknown>> } | null
+  fly_checklists?: {
+    updated_at?: string; timeframe?: string; bar_ts?: string; sweet_min?: number; cost_floor_bps?: number
+    theta_exec?: Record<string, number>; bitter_max?: Record<string, number>
+    pam_total?: number; ppl1_total?: number; drift?: number; alpha?: number; learning_frozen?: boolean
+    items?: Record<string, Record<string, unknown>>
+  } | null
+  fly_status?: Record<string, unknown>
   tax_drag_hurdle: number
 }
 
@@ -71,6 +78,8 @@ type ValidationData = {
   models: ModelRec[]
   latest: ModelRec | null
   latest_swing: ModelRec | null
+  latest_rules: ModelRec | null
+  latest_hl_fly: ModelRec | null
   latest_intraday: ModelRec | null
   trials: Array<{
     id: number; ts: string; family: string; n_trades: number; n_days: number; mean_bps: number | null
@@ -289,6 +298,43 @@ function DeckTab({ book }: { book: string }) {
               </Card>
             )}
 
+            {d.fly_checklists?.items && Object.keys(d.fly_checklists.items).length > 0 && (
+              <Card title={`HL Fly · Sweet (GO) / Bitter (NO-GO) Dopamine Gate (${d.fly_checklists.timeframe ?? ''})`} icon="bx-brain"
+                sub={`Bar: ${d.fly_checklists.bar_ts ? dt(d.fly_checklists.bar_ts, true) : '—'} · Sweet ≥ ${num(d.fly_checklists.sweet_min, 2)} · Cost floor ${num(d.fly_checklists.cost_floor_bps, 1)} bps · PAM δ+ ${num(d.fly_checklists.pam_total, 3)} / PPL1 δ− ${num(d.fly_checklists.ppl1_total, 3)} · drift ${num((d.fly_checklists.drift ?? 0) * 100, 2)}% · α=${String(d.fly_checklists.alpha ?? 0)}${d.fly_checklists.learning_frozen ? ' (FROZEN)' : ''}`}>
+                <DataTable
+                  rows={Object.entries(d.fly_checklists.items).map(([asset, it]) => ({
+                    asset,
+                    decision: String(it.decision ?? 'NO_GO'),
+                    channel: String(it.channel ?? '—'),
+                    sweet: Number(it.sweet_score ?? 0),
+                    bitter: Number(it.bitter_score ?? 0),
+                    net: Number(it.net_score ?? 0),
+                    thr: Number(it.threshold ?? 0),
+                    bmax: Number(it.bitter_max ?? 0),
+                    exp_bps: Number(it.exp_bps ?? 0),
+                    stop_px: it.stop_px as number | undefined,
+                    tp1_px: it.tp1_px as number | undefined,
+                    reasons: Array.isArray(it.entry_reasons) && it.entry_reasons.length ? (it.entry_reasons as string[]).join(', ') : (Array.isArray(it.blocked_by) ? (it.blocked_by as string[]).join(', ') : '—'),
+                  }))}
+                  filename="hl-fly-sweet-bitter"
+                  cols={[
+                    { key: 'asset', label: 'asset', render: (r) => <strong>{r.asset}</strong> },
+                    { key: 'decision', label: 'gate', render: (r) => <Pill color={r.decision === 'GO_LONG' ? 'green' : r.decision === 'GO_SHORT' ? 'magenta' : 'gray'}>{r.decision}</Pill> },
+                    { key: 'channel', label: 'channel' },
+                    { key: 'sweet', label: 'Sweet (GO)', num: true, render: (r) => num(r.sweet, 3) },
+                    { key: 'bitter', label: 'Bitter (NO)', num: true, render: (r) => num(r.bitter, 3) },
+                    { key: 'net', label: 'Net (R/2)', num: true, render: (r) => num(r.net, 3, true) },
+                    { key: 'thr', label: 'θ exec', num: true, render: (r) => num(r.thr, 3, true) },
+                    { key: 'bmax', label: 'B max', num: true, render: (r) => num(r.bmax, 2) },
+                    { key: 'exp_bps', label: 'E[bps]', num: true, render: (r) => num(r.exp_bps, 1, true) },
+                    { key: 'stop_px', label: 'SL', num: true, render: (r) => num(r.stop_px, 4) },
+                    { key: 'tp1_px', label: 'TP1', num: true, render: (r) => num(r.tp1_px, 4) },
+                    { key: 'reasons', label: 'triggers / veto', wrap: true },
+                  ]}
+                />
+              </Card>
+            )}
+
             <Card title="Dynamic liquid perp universe" icon="bx-globe" sub="Filtered from live Hyperliquid metaAndAssetCtxs + L2 books (open positions stay WS-subscribed regardless of vol)">
               <DataTable rows={d.universe} cols={uniCols} filename="hl-v2-universe" empty="Click Sync universe (or start hl_engine) to populate." />
             </Card>
@@ -354,15 +400,18 @@ function ValidationTab() {
                 delta="gates: SPA ≤ 0.05, 2× > $0" icon="shield" />
             </WidgetGrid>
             <div className="row g-3">
-              <div className="col-12 col-lg-6"><ModelSummaryCard title="Swing 4h (adapt_full3s_kelly / STATIC_33)" rec={d.latest_swing} /></div>
-              <div className="col-12 col-lg-6"><ModelSummaryCard title="Deterministic Rules (TradingView + TMS 15m/4h/1D)" rec={d.latest_intraday} /></div>
+              <div className="col-12 col-lg-4"><ModelSummaryCard title="Swing 4h (STATIC_33 / adaptive)" rec={d.latest_swing} /></div>
+              <div className="col-12 col-lg-4"><ModelSummaryCard title="Rules Go/No-Go (TV + TMS)" rec={d.latest_intraday} /></div>
+              <div className="col-12 col-lg-4"><ModelSummaryCard title="HL Fly (Sweet/Bitter PAM/PPL1)" rec={d.latest_hl_fly} /></div>
             </div>
             <Card title="Offline validation actions" icon="database"
-              sub="Backfill 4h max-depth + 1m incremental OHLCV, then run purged CPCV / PBO / DSR / SPA / RW / stationary bootstrap / 2× friction for both tracks"
+              sub="Backfill 4h max-depth + 1m incremental OHLCV, then run purged CPCV / PBO / DSR / SPA / RW / stationary bootstrap / 2× friction for all tracks"
               actions={
                 <div className="d-flex flex-wrap gap-2">
                   <ActionButton label="Backfill both" icon="download" name="hl.backfill" body={{ mode: 'both', days: 180 }} variant="light"
                     confirm={{ title: 'Backfill HL 4h + 1m history?', body: 'Incrementally refreshes both data/hl_history_max/v1 (4h) and data/hl_history/v1 (1m) archives.' }} />
+                  <ActionButton label="Train HL Fly" icon="bx-brain" name="hl.train" body={{ mode: 'fly', holdout_days: 180 }} variant="light"
+                    confirm={{ title: 'Run segregated HL Fly replay?', body: 'Bootstraps the non-visual FlyWire brain with GRN_SWEET (GO) / GRN_BITTER (NO-GO) pathways, runs DAN_PAM/DAN_PPL1 plastic replay, calibrates execution thresholds, and checks the 180d blind holdout.' }} />
                   <ActionButton label="Train both" icon="play" name="hl.train" body={{ mode: 'both', holdout_days: 180, intraday_holdout_days: 30 }} variant="primary"
                     confirm={{ title: 'Run Swing 4h + Deterministic Rules validation?', body: 'Runs purged rolling walk-forward, CPCV, PBO, DSR, SPA, RW, and 2× friction replay for Swing 4h (adaptive vs STATIC_33) and TradingView + Britpip7 TMS Go/No-Go playbooks (15m / 4h / 1D).' }} />
                 </div>

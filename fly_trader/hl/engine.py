@@ -31,10 +31,12 @@ from ..agent import rails
 from ..db.apilog import record_event
 from ..db.connection import connect, transaction
 from ..logging_setup import setup
-from . import HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
+from . import FLY_SHADOW_BOOK, HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
 from .alpha import HLV2AlphaModel, bar_minutes_from_rule, compute_signal_panels, load_latest_model, prepare_matrices
 from .edge import evaluate_edge
 from .ensemble import HLV3EnsembleModel, compute_rolling_betas, load_latest_ensemble
+from .fly import HLFlyModel, R_LABEL_SCALE
+from .fly_session import HLFlySession
 from .intraday import HLV2IntradayModel
 from .rules_engine import BE_FEE_BUFFER, HLV2RulesModel, load_latest_rules
 from .monitor import TieredKillSwitch, persist_drift_event, record_markout_fill, update_due_markouts
@@ -124,13 +126,19 @@ class HyperliquidV2Engine:
 
     def __init__(self, *, book: str | None = None, capital_usd: float | None = None, track: str = "swing"):
         self.track = str(track or "swing")
+        is_fly = self.track == "fly" or book == FLY_SHADOW_BOOK
         is_intraday = self.track == "intraday" or book == INTRADAY_SHADOW_BOOK
-        if is_intraday:
+        if is_fly:
+            self.track = "fly"
+            self.live_mode = False
+            self.book = book or FLY_SHADOW_BOOK
+        elif is_intraday:
             self.live_mode = False
             self.book = book or INTRADAY_SHADOW_BOOK
         else:
             self.live_mode = bool(config.HL_LIVE_ENABLED and config.HL_WALLET_ADDRESS and config.HL_PRIVATE_KEY) and book != SHADOW_BOOK
             self.book = book or (LIVE_BOOK if self.live_mode else SHADOW_BOOK)
+        self.fly_session: HLFlySession | None = HLFlySession(require_deployable=bool(self.live_mode)) if is_fly else None
         self.cap = float(capital_usd if capital_usd is not None else config.HL_CAPITAL_USD)
         self.run_id = f"hlv2-{int(time.time())}"
         self.quota = QuotaTracker()
@@ -168,6 +176,7 @@ class HyperliquidV2Engine:
         self._last_4h_key: int | None = None
         self._last_15m_key: int | None = None
         self._last_rules_key: int | None = None
+        self._last_fly_key: int | None = None
         self._pending_rules_meta: dict[str, dict] = {}
         self._live_alloc_state: dict | None = None
         self._last_net_beta: float = 0.0
@@ -218,6 +227,8 @@ class HyperliquidV2Engine:
                 self._last_15m_key = int(saved_meta["last_15m_key"])
             if saved_meta.get("last_rules_key") is not None:
                 self._last_rules_key = int(saved_meta["last_rules_key"])
+            if saved_meta.get("last_fly_key") is not None:
+                self._last_fly_key = int(saved_meta["last_fly_key"])
             if saved_meta.get("model_id") == self.model_id and isinstance(saved_meta.get("live_alloc_state"), dict):
                 self._live_alloc_state = saved_meta["live_alloc_state"]
             if saved_meta.get("model_id") == self.model_id and isinstance(saved_meta.get("last_alloc_snapshot"), dict) and self.model is not None:
@@ -234,11 +245,14 @@ class HyperliquidV2Engine:
             snap = dict(self.model.last_alloc_snapshot)
         elif isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None):
             snap = dict(self.model.last_snapshot)
+        elif isinstance(self.model, HLFlyModel) and self.fly_session and self.fly_session.last_snapshot:
+            snap = dict(self.fly_session.last_snapshot)
         _save_ui_json(conn, _state_key("cursor", self.book), {
             "model_id": self.model_id,
             "last_4h_key": self._last_4h_key,
             "last_15m_key": self._last_15m_key,
             "last_rules_key": self._last_rules_key,
+            "last_fly_key": self._last_fly_key,
             "live_alloc_state": self._live_alloc_state,
             "last_alloc_snapshot": snap,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -248,6 +262,19 @@ class HyperliquidV2Engine:
         # Paper shadow books load latest trained model so shadow parity can run over unverified gates;
         # live real-money execution ALWAYS requires deployable=True (unrelaxed promotion gates).
         req_dep = bool(self.live_mode)
+        if self.track == "fly":
+            if self.fly_session is None:
+                self.fly_session = HLFlySession(require_deployable=req_dep)
+            changed = self.fly_session.reload()
+            if self.fly_session.loaded:
+                self.model_id = self.fly_session.boot_id
+                self.model = self.fly_session.fly
+                if changed:
+                    log.info("hl_engine[%s] loaded HL Fly bootstrap #%s (%s, %d assets, deployable=%s)",
+                             self.book, self.model_id, self.model.timeframe, len(self.model.assets), self.model.deployable)
+            else:
+                self.model_id, self.model = None, None
+            return
         if self.track == "intraday":
             found = load_latest_rules(require_deployable=req_dep)
         else:
@@ -535,6 +562,9 @@ class HyperliquidV2Engine:
             return
         if isinstance(self.model, HLV2RulesModel):
             self._evaluate_rules_step(now, ws_mids, mark_mids, daily_loss_pct)
+            return
+        if isinstance(self.model, HLFlyModel):
+            self._evaluate_fly_step(now, ws_mids, mark_mids, daily_loss_pct)
             return
         if isinstance(self.model, HLV2IntradayModel):
             self._evaluate_intraday_step(now, ws_mids, mark_mids, daily_loss_pct)
@@ -996,8 +1026,11 @@ class HyperliquidV2Engine:
                 "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
                 "playbook": meta["playbook"], "entry_reasons": meta["entry_reasons"],
                 "tp1_px": meta["tp1_px"], "tp2_px": meta["tp2_px"], "tp1_hit": False, "tp2_hit": False,
-                "aoc_added": False, "orig_qty": f_qty, "atr7": meta["atr7"], "checklist": meta["checklist"],
+                "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px, "atr7": meta["atr7"], "checklist": meta.get("checklist") or {},
             }
+            for ek in ("fly_managed", "scored_ts", "channel", "sl_frac", "x_sweet", "x_bitter", "x_ctx", "sweet_score", "bitter_score", "net_score", "threshold"):
+                if ek in meta:
+                    detail[ek] = meta[ek]
             with transaction() as conn:
                 row = conn.execute(
                     """INSERT INTO hl_positions (
@@ -1068,6 +1101,7 @@ class HyperliquidV2Engine:
                     "realized_usd=%s, exit_reason=%s, exit_cloid=%s, closed_at=%s, detail=%s WHERE id=%s",
                     (ex_px, ex_px, pos["fee_usd"], pos["funding_usd"], pos["realized_usd"], reason, res["cloid"], now, json.dumps(detail), pos["id"]),
                 )
+                self._on_fly_position_closed(asset, pos, float(pos["realized_usd"]), now, reason)
                 del self.open_pos[asset]
             else:
                 conn.execute(
@@ -1247,6 +1281,211 @@ class HyperliquidV2Engine:
                     "strategy": rules_meta["strategy"], "detail": detail,
                 }
 
+    def _on_fly_position_closed(self, asset: str, pos: dict, net_lifetime_usd: float, now: datetime, reason: str) -> None:
+        if self.fly_session is None or not self.fly_session.loaded:
+            return
+        detail = pos.get("detail") if isinstance(pos.get("detail"), dict) else {}
+        if not detail.get("fly_managed"):
+            return
+        orig_not = max(float(detail.get("orig_qty") or pos.get("qty") or 0.0) * float(detail.get("orig_entry_px") or pos.get("entry_px") or 0.0), 1e-9)
+        r_net = float(net_lifetime_usd) / orig_not
+        try:
+            self.fly_session.record_trade_outcome(
+                asset=asset, side=int(pos["side"]), channel=str(detail.get("channel") or "squeeze_reclaim_trend"),
+                scored_ts=detail.get("scored_ts"), x_sweet=detail.get("x_sweet"), x_bitter=detail.get("x_bitter"),
+                x_ctx=detail.get("x_ctx"), r_net=r_net, sl_frac=float(detail.get("sl_frac") or 0.02),
+                now=now, exit_reason=reason,
+            )
+        except Exception as e:
+            log.warning("hl_engine[%s] fly dopamine update failed for %s: %s", self.book, asset, e)
+
+    def _evaluate_fly_step(self, now: datetime, ws_mids: dict[str, float], mark_mids: dict[str, float], daily_loss_pct: float) -> None:
+        """Run segregated HL Fly (GRN_SWEET=GO / GRN_BITTER=NO-GO + PAM/PPL1 plasticity) on completed bars."""
+        assert isinstance(self.model, HLFlyModel) and self.fly_session is not None and self.state is not None and self.ws is not None
+        tf = self.model.timeframe
+        bar_s = 14400 if tf == "4h" else 86400
+        key = int(now.timestamp()) // bar_s
+        if self._last_fly_key == key:
+            return
+        with transaction() as conn:
+            panel = load_live_4h_panel(conn, self.model.assets, lookback_days=300 if tf == "1D" else 120, as_of=now)
+        if panel.empty:
+            return
+        cost_floor_bps = 2.0 * (self.state.account.maker_fee + 0.00015) * 1e4 if self.model.use_maker else 2.0 * (self.state.account.taker_fee + 0.0001) * 1e4
+        try:
+            decs, meta = self.fly_session.evaluate_bar(panel, now, cost_floor_bps=cost_floor_bps)
+        except Exception as e:
+            log.warning("hl_engine[%s] fly step skipped: %s", self.book, e)
+            return
+        self._last_fly_key = key
+        with transaction() as conn:
+            self._persist_cursor(conn)
+            _save_ui_json(conn, _state_key("checklists", self.book), {
+                "updated_at": now.isoformat(), "timeframe": tf, "bar_ts": meta["bar_ts"],
+                "theta_exec": dict(self.model.theta_exec), "bitter_max": dict(self.model.bitter_max),
+                "sweet_min": float(self.model.sweet_min), "cost_floor_bps": round(cost_floor_bps, 2),
+                "pam_total": round(self.fly_session.pam_total, 4), "ppl1_total": round(self.fly_session.ppl1_total, 4),
+                "drift": round(float(self.fly_session.bank.drift()[0]), 5) if self.fly_session.bank else 0.0,
+                "alpha": float(self.fly_session.cfg[0]), "learning_frozen": self.fly_session.learning_frozen,
+                "items": meta["ui_items"],
+            })
+
+        eq = max(self._equity(mark_mids), 1.0)
+        gross_now = sum(float(p["qty"]) * (mark_mids.get(a) or float(p["entry_px"])) for a, p in self.open_pos.items()) / eq
+        now_ms = now.timestamp() * 1000.0
+        # 1. Manage open positions (tighten runner trail, deterministic invalidation exit, winner-only AOC)
+        for a, pos in list(self.open_pos.items()):
+            d = decs.get(a)
+            mid = mark_mids.get(a)
+            if not d or not mid:
+                continue
+            s = int(pos["side"])
+            detail = dict(pos.get("detail") or {}) if isinstance(pos.get("detail"), dict) else {}
+            if s > 0:
+                tr_c = float(d.get("trail_long") or pos["stop_px"])
+                if math.isfinite(tr_c) and tr_c < mid and tr_c > float(pos["stop_px"]):
+                    pos["stop_px"] = tr_c
+                    with transaction() as conn:
+                        conn.execute("UPDATE hl_positions SET stop_px=%s WHERE id=%s", (tr_c, pos["id"]))
+                ex_r = d.get("long_exit_reasons") or []
+            else:
+                tr_c = float(d.get("trail_short") or pos["stop_px"])
+                if math.isfinite(tr_c) and tr_c > mid and tr_c < float(pos["stop_px"]):
+                    pos["stop_px"] = tr_c
+                    with transaction() as conn:
+                        conn.execute("UPDATE hl_positions SET stop_px=%s WHERE id=%s", (tr_c, pos["id"]))
+                ex_r = d.get("short_exit_reasons") or []
+            if ex_r:
+                self._close_position(a, mid, now, reason=str(ex_r[0]))
+                continue
+            if self.model.use_aoc and detail.get("tp1_hit") and (not detail.get("aoc_added")) and (s * (mid - float(pos["entry_px"])) > 0) and d.get("aoc_ok"):
+                if a in ws_mids and a in self.state.assets:
+                    spec = self.state.assets[a]
+                    add_q = format_size(min(float(pos["qty"]) * 0.5, float(detail.get("orig_qty") or pos["qty"]) * 0.5), spec.sz_decimals)
+                    if add_q > 0 and add_q * mid >= 10.0 and (gross_now + add_q * mid / eq) <= config.HL_MAX_GROSS_LEV:
+                        lim_px = format_price(mid * (1.0015 if s > 0 else 0.9985), spec.sz_decimals, rounding="up" if s > 0 else "down")
+                        intent = OrderIntent(
+                            book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
+                            sz_decimals=spec.sz_decimals, side=s, qty=add_q, limit_px=lim_px,
+                            tif="Ioc", reduce_only=False, strategy=f"{self.model.family}_aoc",
+                            signal_ts_ms=int(now_ms), seq=self._next_seq(),
+                        )
+                        res = self.router.submit(intent, best_bid=mid, best_ask=mid, maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee, live_broadcast=self.live_mode)
+                        if res.get("state") == "filled":
+                            f_px = float(res.get("avg_fill_px") or mid)
+                            f_q = float(res.get("filled_qty") or add_q)
+                            f_fee = float(res.get("fee_usd") or 0.0)
+                            old_q = float(pos["qty"])
+                            pos["entry_px"] = (float(pos["entry_px"]) * old_q + f_px * f_q) / (old_q + f_q)
+                            pos["qty"] = old_q + f_q
+                            pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + f_fee
+                            detail["aoc_added"] = True
+                            detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or 0.0) + f_fee, 6)
+                            pos["detail"] = detail
+                            self.fees += f_fee
+                            self.cash -= f_fee
+                            gross_now += (f_q * f_px) / eq
+                            with transaction() as conn:
+                                conn.execute("UPDATE hl_positions SET qty=%s, notional_usd=%s, entry_px=%s, fee_usd=%s, detail=%s WHERE id=%s",
+                                             (pos["qty"], pos["qty"] * f_px, pos["entry_px"], pos["fee_usd"], json.dumps(detail), pos["id"]))
+
+        # 2. New Sweet-GO entries (maker-first Alo passive limits, 0.50x half-Kelly scaled over theta_exec)
+        for a, d in decs.items():
+            if d["side"] == 0 or a in self.open_pos or a not in ws_mids or a not in self.state.assets:
+                continue
+            spec = self.state.assets[a]
+            st = self.ws.states.get(a)
+            if st is None:
+                continue
+            mid = ws_mids[a]
+            side = int(d["side"])
+            atr_frac = max(0.004, float(d["atr7"]) / mid)
+            room = max(0.0, config.HL_MAX_GROSS_LEV - gross_now)
+            if room < 0.03:
+                continue
+            excess = max(0.0, float(d["net_score"]) - float(d["threshold"]))
+            conv = min(1.0, max(0.35, 0.35 + excess / 0.20))
+            risk_w = min(config.HL_MAX_ASSET_FRAC, (config.HL_KELLY_FRAC * 0.04 / atr_frac) * conv, room)
+            rv = check_order_risk(
+                asset=a, target_weight=side * risk_w, cur_signed_qty=0.0, entry_px=mid, mark_px=mid,
+                liq_px=None, sigma_jump=max(atr_frac, 0.01),
+                daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
+                kill_tier=self.kill.tier, max_asset_frac=config.HL_MAX_ASSET_FRAC,
+            )
+            if not rv.allowed:
+                continue
+            qty = format_size(abs(rv.clipped_weight) * eq / mid, spec.sz_decimals)
+            if qty <= 0 or qty * mid < 10.0:
+                continue
+            m = st.metrics(sar_notional_usd=max(1000.0, qty * mid))
+            use_alo = bool(self.model.use_maker)
+            lim_px = format_price(m["bid"] if side > 0 else m["ask"], spec.sz_decimals, rounding="down" if side > 0 else "up") if use_alo else format_price(mid * (1.0015 if side > 0 else 0.9985), spec.sz_decimals, rounding="up" if side > 0 else "down")
+            intent = OrderIntent(
+                book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
+                sz_decimals=spec.sz_decimals, side=side, qty=qty, limit_px=lim_px,
+                tif="Alo" if use_alo else "Ioc", reduce_only=False, strategy=f"{self.model.family}:{d['channel']}",
+                signal_ts_ms=int(now_ms), seq=self._next_seq(),
+            )
+            res = self.router.submit(
+                intent, best_bid=m["bid"], best_ask=m["ask"],
+                maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
+                live_broadcast=self.live_mode,
+            )
+            due_at = now + timedelta(seconds=bar_s * int(self.model.max_hold_bars))
+            fly_meta = {
+                "fly_managed": True, "scored_ts": meta["bar_ts"], "channel": d["channel"],
+                "playbook": d["channel"], "entry_reasons": d["entry_reasons"],
+                "strategy": f"{self.model.family}:{d['channel']}",
+                "stop_px": float(d["stop_px"]), "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
+                "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "due_at": due_at,
+                "sweet_score": float(d["sweet_score"]), "bitter_score": float(d["bitter_score"]),
+                "net_score": float(d["net_score"]), "threshold": float(d["threshold"]),
+                "x_sweet": np.asarray(d["x_sweet"], dtype=float).tolist(),
+                "x_bitter": np.asarray(d["x_bitter"], dtype=float).tolist(),
+                "x_ctx": np.asarray(d["x_ctx"], dtype=float).tolist(),
+                "checklist": {k: d[k] for k in ("sweet_score", "bitter_score", "net_score", "threshold", "bitter_max", "exp_bps")},
+            }
+            if res.get("state") == "acked":
+                self._pending_rules_meta[res["cloid"]] = fly_meta
+            elif res.get("state") == "filled":
+                f_px = float(res.get("avg_fill_px") or mid)
+                f_qty = float(res.get("filled_qty") or qty)
+                f_fee = float(res.get("fee_usd") or 0.0)
+                self.fees += f_fee
+                self.cash -= f_fee
+                gross_now += (f_qty * f_px) / eq
+                detail = {
+                    "rules_managed": True, "fly_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
+                    "playbook": d["channel"], "channel": d["channel"], "scored_ts": meta["bar_ts"],
+                    "entry_reasons": d["entry_reasons"], "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
+                    "tp1_hit": False, "tp2_hit": False, "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px,
+                    "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]),
+                    "sweet_score": fly_meta["sweet_score"], "bitter_score": fly_meta["bitter_score"],
+                    "net_score": fly_meta["net_score"], "threshold": fly_meta["threshold"],
+                    "x_sweet": fly_meta["x_sweet"], "x_bitter": fly_meta["x_bitter"], "x_ctx": fly_meta["x_ctx"],
+                    "checklist": fly_meta["checklist"],
+                }
+                with transaction() as conn:
+                    row = conn.execute(
+                        """INSERT INTO hl_positions (
+                            book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                            fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,0,'open',%s,%s,%s,%s,%s) RETURNING id""",
+                        (self.book, a, side, f_qty, f_qty * f_px, f_px, f_px, float(d["stop_px"]), float(d["tp2_px"]),
+                         f_fee, fly_meta["strategy"], res["cloid"], now, due_at, json.dumps(detail)),
+                    ).fetchone()
+                    record_markout_fill(
+                        conn, cloid=res["cloid"], book=self.book, asset=a, side=side, qty=f_qty, fill_px=f_px,
+                        decision_mid=mid, fee_usd=f_fee, modeled_cost_bps=self.state.account.taker_fee * 1e4,
+                        strategy=fly_meta["strategy"], fill_ts=now,
+                    )
+                self.open_pos[a] = {
+                    "id": int(row["id"]), "asset": a, "side": side, "qty": f_qty, "entry_px": f_px,
+                    "mark_px": f_px, "stop_px": float(d["stop_px"]), "tp_px": float(d["tp2_px"]),
+                    "fee_usd": f_fee, "funding_usd": 0.0, "realized_usd": 0.0, "due_at": due_at,
+                    "strategy": fly_meta["strategy"], "detail": detail,
+                }
+
     def _close_position(self, asset: str, mid: float, now: datetime, *, reason: str) -> None:
         pos = self.open_pos.get(asset)
         if not pos or self.state is None or asset not in self.state.assets:
@@ -1290,6 +1529,7 @@ class HyperliquidV2Engine:
                 qty=qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
                 modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy=f"close_{reason}", fill_ts=now,
             )
+        self._on_fly_position_closed(asset, pos, float(net_lifetime), now, reason)
         del self.open_pos[asset]
 
     def flatten_all(self, mids: dict[str, float], *, reason: str = "tier3_flatten") -> int:
@@ -1342,6 +1582,8 @@ class HyperliquidV2Engine:
             fam = self.model.family
         elif isinstance(self.model, HLV2RulesModel):
             fam = self.model.family
+        elif isinstance(self.model, HLFlyModel):
+            fam = self.model.family
         elif isinstance(self.model, HLV2IntradayModel):
             fam = self.model.family
         elif self.model is not None:
@@ -1372,7 +1614,7 @@ class HyperliquidV2Engine:
             "adaptive_alloc": (
                 dict(self.model.last_alloc_snapshot)
                 if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None)
-                else (dict(self.model.last_snapshot) if isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None) else None)
+                else (dict(self.model.last_snapshot) if isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None) else (dict(self.fly_session.last_snapshot) if isinstance(self.model, HLFlyModel) and self.fly_session and self.fly_session.last_snapshot else None))
             ),
             "updated_at": now.isoformat(),
         }
@@ -1394,20 +1636,25 @@ def main(stop_event: threading.Event | None = None) -> None:
     # Primary book: live_hl_v2 (default-deny) or shadow_hl_v2 (4h swing ensemble)
     swing = HyperliquidV2Engine(track="swing")
     swing.reload_model()
-    # Secondary shadow book: shadow_hl_intraday (15m multi-timescale OHLC + microstructure day-trader)
+    # Secondary shadow book: shadow_hl_intraday (TradingView + TMS deterministic Go/No-Go)
     intraday = HyperliquidV2Engine(book=INTRADAY_SHADOW_BOOK, track="intraday")
     intraday.reload_model()
+    # Segregated Fly shadow book: shadow_hl_fly (real FlyWire GRN_SWEET/GRN_BITTER + DAN_PAM/DAN_PPL1)
+    fly_eng = HyperliquidV2Engine(book=FLY_SHADOW_BOOK, track="fly")
+    fly_eng.reload_model()
 
     with transaction() as conn:
         conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (rails.HYPERLIQUID_CIRCUIT,))
         swing.restore(conn)
         intraday.restore(conn)
+        fly_eng.restore(conn)
 
-    # Share ONE WS multiplexer, VenueState, Parquet recorder, and hl_bars writer across both books!
+    # Share ONE WS multiplexer, VenueState, Parquet recorder, and hl_bars writer across all three books!
     wait_ev = stop_event or threading.Event()
+    extra_init = sorted(set(intraday.required_ws_assets() + fly_eng.required_ws_assets()))
     for attempt in range(5):
         try:
-            swing._sync_and_start_ws(extra_assets=intraday.required_ws_assets())
+            swing._sync_and_start_ws(extra_assets=extra_init)
             break
         except (httpx.HTTPError, ValueError, RuntimeError) as e:
             if attempt >= 4 or wait_ev.is_set():
@@ -1420,12 +1667,15 @@ def main(stop_event: threading.Event | None = None) -> None:
     intraday.state = swing.state
     intraday.ws = swing.ws
     intraday._ws_started_at = swing._ws_started_at
+    fly_eng.state = swing.state
+    fly_eng.ws = swing.ws
+    fly_eng._ws_started_at = swing._ws_started_at
     swing._last_bar_flush = time.monotonic() - (BAR_FLUSH_S - 15.0)
     if not (swing.state and swing.state.schedule_cancel_supported):
         swing.watchdog.start()
-    record_event("info", "hl_engine", f"hl_engine started ({swing.book} + {intraday.book})", {
+    record_event("info", "hl_engine", f"hl_engine started ({swing.book} + {intraday.book} + {fly_eng.book})", {
         "version": HL_VERSION, "live_mode": swing.live_mode,
-        "swing_model_id": swing.model_id, "intraday_model_id": intraday.model_id,
+        "swing_model_id": swing.model_id, "intraday_model_id": intraday.model_id, "fly_boot_id": fly_eng.model_id,
         "kelly_frac": config.HL_KELLY_FRAC,
         "schedule_cancel": swing.state.schedule_cancel_supported if swing.state else False,
     })
@@ -1439,9 +1689,10 @@ def main(stop_event: threading.Event | None = None) -> None:
                 if t_m - swing._last_model >= MODEL_RELOAD_S:
                     swing.reload_model()
                     intraday.reload_model()
+                    fly_eng.reload_model()
                     if swing.ws is not None:
                         swing.ws.add_assets(
-                            swing.required_ws_assets(intraday.required_ws_assets()),
+                            swing.required_ws_assets(sorted(set(intraday.required_ws_assets() + fly_eng.required_ws_assets()))),
                             hl_coin_map=swing.state.hl_coin_map if swing.state else None,
                         )
                     swing._last_model = t_m
@@ -1454,11 +1705,12 @@ def main(stop_event: threading.Event | None = None) -> None:
                     if new_state is not None:
                         swing.state = new_state
                         intraday.state = new_state
+                        fly_eng.state = new_state
                         with transaction() as conn:
                             persist_universe(conn, new_state)
                         if swing.ws is not None:
                             swing.ws.add_assets(
-                                swing.required_ws_assets(intraday.required_ws_assets()),
+                                swing.required_ws_assets(sorted(set(intraday.required_ws_assets() + fly_eng.required_ws_assets()))),
                                 hl_coin_map=new_state.hl_coin_map,
                             )
                     swing._last_uni = t_m
@@ -1469,8 +1721,10 @@ def main(stop_event: threading.Event | None = None) -> None:
                     mids = swing._flush_bars(now)
                     swing._portfolio_step(now, mids)
                     intraday._portfolio_step(now, mids)
+                    fly_eng._portfolio_step(now, mids)
                     sw_st = swing._publish_status(now, mids, key=STATUS_KEY)
                     intraday._publish_status(now, mids, key=_state_key("status", intraday.book))
+                    fly_eng._publish_status(now, mids, key=_state_key("status", fly_eng.book))
                     with transaction() as conn:
                         _save_ui_json(conn, _state_key("status", swing.book), sw_st)
                     swing._last_bar_flush = t_m
@@ -1485,6 +1739,9 @@ def main(stop_event: threading.Event | None = None) -> None:
             swing.watchdog.stop()
             swing.router.cancel_all_resting(live_broadcast=swing.live_mode)
             intraday.router.cancel_all_resting(live_broadcast=False)
+            fly_eng.router.cancel_all_resting(live_broadcast=False)
+            if fly_eng.fly_session is not None:
+                fly_eng.fly_session.write_state()
             if swing.ws:
                 swing.ws.stop()
             swing.recorder.flush()
