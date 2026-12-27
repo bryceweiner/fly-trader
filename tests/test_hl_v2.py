@@ -849,7 +849,7 @@ def test_kelly_portfolio_step_exact_scaling_and_funding_clip():
     assert np.allclose(w_q, 0.25 * w_1, atol=1e-9)
     assert np.allclose(mu_q, 0.25 * mu_1, atol=1e-9)
 
-    # Extreme funding spike (-68% / 72h) is shrunk & clipped to -70 bps (-0.007), never exploding Kelly weight
+    # Extreme off-span funding spikes must NOT be fed into Σ⁻¹μ (prevents error-maximizing alt carry arbitrage)
     w_f_spike, _ = compute_kelly_portfolio_step(
         w_sleeves=(w_full, z, z),
         eff_a=np.array([1.0, 0.0, 0.0]),
@@ -865,23 +865,7 @@ def test_kelly_portfolio_step_exact_scaling_and_funding_clip():
         max_abs_beta=1.0,
         cvar_99_limit=1.0,
     )
-    w_f_cap, _ = compute_kelly_portfolio_step(
-        w_sleeves=(w_full, z, z),
-        eff_a=np.array([1.0, 0.0, 0.0]),
-        ew_mu=ew_mu,
-        prim_m2_row=z,
-        fund_72h_row=np.array([-0.02, 0.0, 0.0]),
-        cov_4h=cov_4h,
-        betas=np.ones(3),
-        active_mask=np.ones(3, dtype=bool),
-        kelly_frac=0.50,
-        max_asset_frac=2.0,
-        max_gross_lev=5.0,
-        max_abs_beta=1.0,
-        cvar_99_limit=1.0,
-    )
-    assert np.allclose(w_f_spike, w_f_cap, atol=1e-12)
-    assert abs(w_f_spike[0] - w_1[0]) < 1.0  # bounded shift from -0.007 carry adjustment
+    assert np.allclose(w_f_spike, w_1, atol=1e-12)
 
     # Non-positive expected return yields zero weights
     w_0, _ = compute_kelly_portfolio_step(

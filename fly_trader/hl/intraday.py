@@ -10,7 +10,7 @@ with live completed ``hl_bars`` 1m candles — zero lookahead, zero backtest-vs-
     trend EMA spreads, RSI, Donchian positions, cross-sectional relative strength, and multi-timeframe confluence.
   - **Perp-native & cross-sectional context:** BTC lead/lag return, funding carry z-score, bipower jump ratio,
     volatility regime, and UTC session sin/cos.
-  - **Model & Risk Sizing:** Purged rolling recency-weighted Ridge + triple-barrier ``HistGBC`` meta-labeler
+  - **Model & Risk Sizing:** Purged rolling recency-weighted Ridge + net-return ``HistGBC`` meta-labeler
     predicting cross-sectionally demeaned pure-price ``H``-bar returns (decimal), sized with horizon-matched
     Ledoit-Wolf + downside-tail stress ``fractional_kelly_weights`` (default ``0.50x`` half-Kelly, daily CVaR99
     cap, BTC beta cap, single-asset cap, gross leverage cap).
@@ -34,7 +34,7 @@ from sklearn.linear_model import Ridge
 
 from .. import config
 from ..db.connection import transaction
-from .alpha import MODEL_DIR, triple_barrier_labels
+from .alpha import MODEL_DIR
 from .ensemble import compute_rolling_betas
 from .features import (
     RobustZScaler,
@@ -433,14 +433,24 @@ def _fit_intraday_ridge_meta(
     pred_tr = (sc.transform(X.reshape(-1, len(SIGNAL_NAMES))) @ coef).reshape(tr_end, n_a)
     mu_tr = _demean_haircut(pred_tr, fb["valid_mask"][:tr_end])
     side_tr = np.sign(mu_tr)
-    hit_tp, _rr, _ei = triple_barrier_labels(fb["close"].iloc[:tr_end], side_tr, horizon_bars=horizon_bars, tp_mult=1.5, sl_mult=1.2)
+    # Align meta-label target with continuous-horizon Kelly payoff (net after RT cost & funding),
+    # rather than rare TP-before-timeout barrier hits whose ~10% base rate conflicts with fixed p_min clips.
+    raw_fwd_tr = (
+        fb["close"].iloc[:tr_end].shift(-horizon_bars - 1) / fb["close"].iloc[:tr_end].shift(-1) - 1.0
+    ).to_numpy(dtype=np.float64)
+    horizon_hours = float(horizon_bars * BAR_MINUTES) / 60.0
+    fund_tr = 0.35 * np.clip(fb["fund_np"][:tr_end] * horizon_hours, -0.006, 0.006)
+    rt_cost = 0.0012  # conservative ~12 bps RT taker + slippage hurdle
+    net_dir_ret = side_tr * raw_fwd_tr - rt_cost - side_tr * fund_tr
+    y_bin = np.where(np.isfinite(raw_fwd_tr) & (side_tr != 0), (net_dir_ret > 0.0).astype(np.float64), np.nan)
     ctx_tr = _build_ctx_matrix(fb, mu_tr, 0, tr_end)
-    mk = np.isfinite(hit_tp) & fb["valid_mask"][:tr_end]
+    cand_mk = np.isfinite(y_bin) & fb["valid_mask"][:tr_end] & (np.abs(mu_tr) >= 0.0006)
+    mk = cand_mk if int(cand_mk.sum()) >= 200 else (np.isfinite(y_bin) & fb["valid_mask"][:tr_end])
     meta_sc = None
     meta_clf = None
-    p_min = 0.50
-    if int(mk.sum()) >= 200 and len(np.unique(hit_tp[mk])) == 2:
-        Xm, ym, swm = ctx_tr[mk], hit_tp[mk].astype(int), sw_2d[mk]
+    p_min = 0.45
+    if int(mk.sum()) >= 200 and len(np.unique(y_bin[mk])) == 2:
+        Xm, ym, swm = ctx_tr[mk], y_bin[mk].astype(int), sw_2d[mk]
         meta_sc = RobustZScaler(clip=4.0).fit(Xm)
         meta_clf = HistGradientBoostingClassifier(
             max_depth=3, max_iter=100, learning_rate=0.05,
@@ -448,7 +458,7 @@ def _fit_intraday_ridge_meta(
             l2_regularization=40.0, random_state=42,
         ).fit(meta_sc.transform(Xm), ym, sample_weight=swm)
         probs = meta_clf.predict_proba(meta_sc.transform(Xm))[:, 1]
-        p_min = float(np.clip(np.quantile(probs, 0.45), 0.48, 0.62))
+        p_min = float(np.clip(np.quantile(probs, 0.40), 0.30, 0.58))
     return {"sc": sc, "coef": coef, "meta_sc": meta_sc, "meta_clf": meta_clf, "p_min": p_min}
 
 
@@ -463,6 +473,7 @@ def _intraday_weights_from_scores(
     pmin_override: np.ndarray | None = None,
     horizon_bars: int,
     entry_bps: float,
+    rebal_bars: int = 8,
     kelly_frac: float,
     max_asset_frac: float,
     max_gross_lev: float,
@@ -471,7 +482,10 @@ def _intraday_weights_from_scores(
     haircut: float = 0.74,
     deadband: float = DEADBAND,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Convert pure-price ``horizon_bars`` forecasts to horizon-matched half-Kelly weights (shared train & live)."""
+    """Convert pure-price ``horizon_bars`` forecasts to horizon-matched half-Kelly weights (shared train & live).
+
+    Rebalances on epoch-anchored bars ``bar_key % rebal_bars == 0`` to match holding horizon and avoid taker churn.
+    """
     sn = end_i - start_i
     n_a = pred_mat.shape[1]
     W = np.zeros((sn, n_a), dtype=np.float64)
@@ -482,6 +496,9 @@ def _intraday_weights_from_scores(
     horizon_hours = float(horizon_bars * BAR_MINUTES) / 60.0
     horizon_days = float(horizon_bars) / BARS_PER_DAY
     ref_idx = list(fb["cols"]).index("BTC") if "BTC" in fb["cols"] else 0
+    rb = max(1, int(rebal_bars))
+    epoch = pd.Timestamp("1970-01-01T00:00:00Z")
+    bar_keys = ((fb["idx"] - epoch) // pd.Timedelta(seconds=int(BAR_S))).to_numpy(dtype=np.int64)
 
     cur_cov = np.eye(n_a, dtype=np.float64) * 1e-4
     cur_betas = np.ones(n_a, dtype=np.float64)
@@ -500,6 +517,10 @@ def _intraday_weights_from_scores(
         mu_p = np.clip(np.nan_to_num(pred_mat[gi], nan=0.0) * haircut, -0.08, 0.08)
         mu_p = mu_p - float(np.mean(mu_p[valid_full[gi]])) if np.any(valid_full[gi]) else mu_p
         mu_hist[li] = mu_p
+        # Hold existing positions between epoch-anchored rebalance bars to prevent 15m fee churn
+        if int(bar_keys[gi]) % rb != 0:
+            W[li] = prev_w
+            continue
         fund_h = 0.35 * np.clip(fund_full[gi] * horizon_hours, -0.006, 0.006)
         mu_net = mu_p - fund_h
         ok_sig = valid_full[gi] & (prob_mat[gi] >= p_min_i) & (np.abs(mu_net) * 1e4 >= entry_bps)
@@ -534,6 +555,7 @@ class HLV2IntradayModel:
     model_state: dict
     horizon_bars: int = DEFAULT_HORIZON_BARS
     entry_bps: float = 20.0
+    rebal_bars: int = 8
     bar_minutes: int = BAR_MINUTES
     deadband: float = DEADBAND
     kelly_frac: float = 0.50
@@ -599,7 +621,12 @@ class HLV2IntradayModel:
         cov_15 = blended_covariance(r_win)
         ref_idx = cols.index("BTC") if "BTC" in cols else 0
         betas = compute_rolling_betas(r_win, ref_idx)
-        if np.any(active):
+        epoch = pd.Timestamp("1970-01-01T00:00:00Z")
+        bar_key = int((fb["idx"][-1] - epoch) // pd.Timedelta(seconds=int(BAR_S)))
+        rb = max(1, int(getattr(self, "rebal_bars", 8)))
+        if bar_key % rb != 0:
+            final_row = prev_vec
+        elif np.any(active):
             cand = fractional_kelly_weights(
                 np.where(active, mu_net, 0.0),
                 cov_15 * float(self.horizon_bars),
@@ -613,8 +640,6 @@ class HLV2IntradayModel:
             final_row = np.zeros(n_a, dtype=np.float64)
 
         gross_lev, net_beta, cvar_99_frac = portfolio_risk_metrics(final_row, cov_15, bars_per_day=BARS_PER_DAY, betas=betas)
-        epoch = pd.Timestamp("1970-01-01T00:00:00Z")
-        bar_key = int((fb["idx"][-1] - epoch) // pd.Timedelta(seconds=int(BAR_S)))
         self.last_snapshot = {
             "kelly_frac": round(kf, 3),
             "gross_lev": round(gross_lev, 3),
@@ -622,6 +647,7 @@ class HLV2IntradayModel:
             "cvar_99_pct": round(cvar_99_frac * 100.0, 2),
             "n_active": int(np.sum(np.abs(final_row) > 1e-4)),
             "p_min": round(float(ms["p_min"]), 3),
+            "rebal_bars": rb,
             "bar_ts": fb["idx"][-1].isoformat(),
         }
         weights = {cols[j]: float(final_row[j]) for j in range(n_a)}
@@ -678,10 +704,10 @@ def train_and_validate_intraday(
     start_eval = max(120, int(n_dev * 0.35))
 
     grid = [
-        {"horizon_bars": hb, "ridge_lambda": rl, "entry_bps": eb}
-        for hb in (16, 32)         # 4h, 8h intraday MTF holds (fee-to-edge viable vs 12 bps RT taker cost)
-        for rl in (0.05, 0.25)
-        for eb in (14.0, 22.0)
+        {"horizon_bars": hb, "ridge_lambda": 0.25, "entry_bps": eb, "rebal_bars": rb}
+        for hb in (16, 32)         # 4h, 8h intraday MTF holds
+        for eb in (18.0, 22.0)     # clear >= 12 bps RT taker cost + spread
+        for rb in (8, 16)          # 2h, 4h epoch-anchored rebalance cadence
     ]
 
     cand_weights: list[np.ndarray] = []
@@ -719,6 +745,7 @@ def train_and_validate_intraday(
         w_ev, _mu_ev = _intraday_weights_from_scores(
             fb, pred_rw, prob_rw, start_eval, n_t,
             p_min=0.50, pmin_override=pmin_rw, horizon_bars=hb, entry_bps=p["entry_bps"],
+            rebal_bars=int(p["rebal_bars"]),
             kelly_frac=kf, max_asset_frac=maf, max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl,
         )
         d_len = max(1, n_dev - start_eval)
@@ -808,6 +835,7 @@ def train_and_validate_intraday(
         "bar_minutes": BAR_MINUTES,
         "horizon_bars": int(best_p["horizon_bars"]),
         "horizon_hours": round(float(best_p["horizon_bars"] * BAR_MINUTES) / 60.0, 2),
+        "rebal_bars": int(best_p["rebal_bars"]),
         "best_params": best_p,
         "kelly_frac": round(kf, 3),
         "deadband": DEADBAND,
@@ -880,6 +908,7 @@ def train_and_validate_intraday(
         model_state=live_ms,
         horizon_bars=int(best_p["horizon_bars"]),
         entry_bps=float(best_p["entry_bps"]),
+        rebal_bars=int(best_p["rebal_bars"]),
         deadband=DEADBAND,
         kelly_frac=kf,
         max_asset_w=maf,

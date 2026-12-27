@@ -496,9 +496,12 @@ def compute_kelly_portfolio_step(
 
     Converts ALL THREE unit-gross staggered sleeves (``M2_rw`` with HistGBC meta-filter + 6 tranches,
     ``M4`` with 12 tranches, ``M3`` with 6 tranches) uniformly into equilibrium-implied 72h returns
-    ``Σ_72h w_s * (μ_s_72h / w_sᵀ Σ_72h w_s)`` so that a standalone sleeve yields exact Kelly leverage
+    ``Σ_72h w_s * (μ_s_72h / w_unitᵀ Σ_72h w_unit)`` so that a standalone full-gross sleeve yields exact Kelly leverage
     ``λ_K * (μ_s / σ_s²) * w_s`` without throwing away M2_rw's staggering or meta-label filtering.
-    Expected forward 72h funding is shrunk and clipped so brief 1h funding spikes cannot hijack Σ⁻¹μ.
+    Raw ``fund_72h_row`` is deliberately NOT subtracted before ``Σ⁻¹``: ``M2_rw`` already prices funding carry
+    (``funding_basis_rv`` / ``vol_adj_carry``), subtracting off-span carry before matrix inversion creates
+    error-maximizing covariance-arbitrage bets across correlated alts, and exact hourly funding is enforced in
+    both ``replay_portfolio`` and the live ``edge_gate``.
     """
     n_a = len(prim_m2_row)
     w_out = np.zeros(n_a, dtype=np.float64)
@@ -530,11 +533,11 @@ def compute_kelly_portfolio_step(
     sel = np.abs(mu_price_act) > 1e-6
     if not np.any(sel):
         return w_out, mu_price_full
-    # Extreme 1h funding spikes mean-revert rapidly; shrink and clip 72h carry impact to ±200 bps
-    fund_exp_72 = 0.35 * np.clip(np.nan_to_num(fund_72h_row[idx_act], nan=0.0), -0.02, 0.02)
-    mu_net_act = np.where(sel, mu_price_act - fund_exp_72, 0.0)
+    # Do NOT subtract off-span raw funding before Σ⁻¹ (error-maximization across correlated alts);
+    # M2_rw already prices carry features, replay_portfolio charges exact hourly funding, and edge_gate checks carry.
+    _ = fund_72h_row
     w_act = fractional_kelly_weights(
-        mu_net_act, cov_h,
+        np.where(sel, mu_price_act, 0.0), cov_h,
         kelly_frac=kelly_frac,
         max_asset_frac=max_asset_frac,
         max_gross_lev=max_gross_lev,
