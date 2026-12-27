@@ -106,20 +106,39 @@ def test_rh_withdrawals_and_payouts_are_not_losses(ledger_rows):
     assert m["start"] == pytest.approx(0.2) and m["realized"] == pytest.approx(0.005)
 
 
-def test_rh_post_start_deposits_are_subtracted_not_counted_as_profit(ledger_rows):
-    """Post-start top-ups (ts > start_ts) are excluded from realized PnL; the reconciler's opening-balance row
-    is never subtracted even if its timestamp falls after the first wealth mark."""
-    _mark(RH.live_book, -91001, 0.20)  # ts = 2100-01-01 00:41 UTC (abs(-91001) % 60 == 41)
-    _mark(RH.live_book, -91002, 0.24)  # ts = 2100-01-01 00:42 UTC; +0.10 top-up, -0.06 unknown_outbound loss => true realized = -0.06
+def test_rh_matches_across_wallet_overview_and_trades(ledger_rows, monkeypatch):
+    """Matching-timestamp regression: 0.225 opening mark, -0.06000086 unknown_outbound, +0.02539358 top-up,
+    +0.00000190 dust, 0.36821033 final flat mark -> wallets.money, Overview, and Trades all report +0.14321033."""
+    rh_mk = SimpleNamespace(chain="rh", live_book=RH.live_book, name="Robinhood Chain", unit="ETH",
+                            capital=lambda: 0.190392716, books=(RH.live_book,))
+    _mark(RH.live_book, -91001, 0.225)
+    _mark(RH.live_book, -91002, 0.36821033149891313)
     with transaction() as c:
         c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: opening balance')",
-                  (datetime(2100, 1, 1, 0, 41, 30, tzinfo=timezone.utc), int(round(0.20 * 1e18))))
-        c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: unexplained increase')",
-                  (datetime(2100, 1, 1, 0, 41, 45, tzinfo=timezone.utc), int(round(0.10 * 1e18))))
+                  (datetime(2100, 1, 1, 0, 41, 30, tzinfo=timezone.utc), 225000000000000000))
         c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'out', 'unknown_outbound', %s, 'reconciler')",
-                  (datetime(2100, 1, 1, 0, 41, 50, tzinfo=timezone.utc), int(round(0.06 * 1e18))))
-    m = wallets.money(RH)
-    assert m["start"] == pytest.approx(0.20) and m["realized"] == pytest.approx(-0.06)
+                  (datetime(2100, 1, 1, 0, 41, 40, tzinfo=timezone.utc), 60000860947738000))
+        c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: unexplained increase')",
+                  (datetime(2100, 1, 1, 0, 41, 50, tzinfo=timezone.utc), 25393577024652989))
+        c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: unexplained increase')",
+                  (datetime(2100, 1, 1, 0, 41, 55, tzinfo=timezone.utc), 1896570034460))
+    m = wallets.money(rh_mk)
+    want = 0.36821033149891313 - 0.225
+    assert m["start"] == pytest.approx(0.225)
+    assert m["realized"] == pytest.approx(want)
+    assert m["pnl_since_start"] == pytest.approx(want)
+    st = {**_state(market=rh_mk, live_money=True, money_book=RH.live_book),
+          "trading": "trading", "trading_why": "live", "feed_ok": True, "feed_age": 1.0, "feed": {}}
+    monkeypatch.setattr(overview, "system_state", lambda mk: st)
+    monkeypatch.setattr(overview, "market_param", lambda p: rh_mk)
+    monkeypatch.setattr(overview, "market_info", lambda mk: {"chain": "rh", "unit": "ETH"})
+    monkeypatch.setattr(overview, "narrative", lambda s: "words")
+    monkeypatch.setattr(trades_api, "market_param", lambda p: rh_mk)
+    monkeypatch.setattr(trades_api, "_book", lambda p, mk: RH.live_book)
+    ov = overview.summary({"chain": "rh"})
+    tr = trades_api.summary({"chain": "rh", "book": RH.live_book})["metrics"]
+    assert ov["pnl"] == pytest.approx(want) and ov["pnl_since_start"] == pytest.approx(want)
+    assert tr["realized"] == pytest.approx(want)
 
 
 def test_rh_a_base_lot_is_held_at_its_basis(ledger_rows):
@@ -141,10 +160,11 @@ def _live_state(mk, monkeypatch):
 
 def test_overview_shows_the_wallet_for_the_live_book(console, monkeypatch):
     _live_state(markets.SOL, monkeypatch)
-    monkeypatch.setattr(overview.wallets, "money", lambda mk: {"start": 5.000011, "realized": 0.031972})
+    monkeypatch.setattr(overview.wallets, "money", lambda mk: {"start": 5.000011, "realized": 0.031972, "pnl_since_start": 0.031972})
     with quiet():
         d = _ok(console.topic("overview.summary", chain="sol"))
     assert d["live"] and d["capital"] == 5.000011 and d["pnl"] == pytest.approx(0.031972)
+    assert d["pnl_since_start"] == pytest.approx(0.031972)
     assert d["wealth_help"].endswith("started at 5.00001 SOL.")
     assert not d["pnl_spark"] or d["pnl_spark"][-1] == pytest.approx(0.031972)                  # the line ends at the figure shown
 
@@ -156,7 +176,7 @@ def test_overview_keeps_a_paper_book_on_its_trades(console):
 
 
 def test_trades_page_shows_the_wallet_for_the_live_book_only(console, monkeypatch):
-    monkeypatch.setattr(trades_api, "money", lambda mk: {"start": 5.0, "realized": 0.032})
+    monkeypatch.setattr(trades_api, "money", lambda mk: {"start": 5.0, "realized": 0.032, "pnl_since_start": 0.032})
     live = _ok(console.topic("trades.summary", chain="sol", book="live"))["metrics"]
     paper = _ok(console.topic("trades.summary", chain="sol", book="paper_selector"))["metrics"]
     assert live["realized"] == pytest.approx(0.032) and paper["realized"] == paper["pnl"]

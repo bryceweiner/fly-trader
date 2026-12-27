@@ -100,8 +100,9 @@ function Dashboard({ d }: { d: Summary }) {
         <Widget label="Trades" value={int(m.n)} icon="count" spark={d.daily.map((x) => x.n)} sparkType="bar" delta={d.daily.length ? `${d.daily.length} trading days` : null} tone="off"
           help="Closed positions in this book; the bars are trades closed per day (last 90 days)." />
         <Widget label="Realized P&L" value={amount(realized, u, 4, true)} icon="pnl" spark={cum.map((x) => x[1])}
+          delta={wallet && Math.abs(shift) > 1e-6 ? `trades ${amount(m.pnl, u, 4, true)} · non-trade ${amount(shift, u, 4, true)}` : null} tone="off"
           color={realized == null || realized === 0 ? null : realized > 0 ? 'success' : 'danger'}
-          help={wallet ? 'The wallet now, with open positions at cost, minus the starting amount.' : 'Realized P&L of every closed trade; the line is its running total.'} />
+          help={wallet ? 'The wallet now, with open positions at cost, minus the starting amount (includes non-trade wallet flows and fee shares).' : 'Realized P&L of every closed trade; the line is its running total.'} />
         <Widget label="Average return" value={pct(m.avg_ret)} icon="up" help="Per trade, after fees and price impact."
           color={m.avg_ret == null || m.avg_ret === 0 ? null : m.avg_ret > 0 ? 'teal' : 'danger'} />
         <Widget label="Winners" value={m.win_rate === null ? '—' : pct(m.win_rate, 0, false)} icon="target" progress={m.win_rate}

@@ -70,35 +70,30 @@ def address(chain: str) -> str | None:
 
 
 def money(spec) -> dict | None:
-    """The live book's money from its wallet, not its trades (None before the first wealth mark): ``start`` the first
-    mark, the amount it started with, and ``realized`` what it holds with open positions at cost, plus withdrawals/payouts,
-    less post-start deposits (excluding the reconciler's opening-balance row) and ``start``. Unexplained outbound flows
-    (``unknown_outbound``) are intentionally NOT added back, matching ``rh/accounting.py``
-    so missing funds appear as losses rather than profit. Solana's ``wallet_events`` records withdrawals/ATA closes only
-    (no deposit kind or direction column)."""
+    """The live book's money from its wallet, not its trades (None before the first wealth mark): ``start`` is the first
+    mark, ``realized`` is what it holds with open positions at cost plus withdrawals/payouts less ``start`` (keeping what
+    the trade ledger never sees: holder fee-shares on Solana, ETH burned or topped up outside a trade on Robinhood Chain),
+    and ``pnl_since_start`` is current wealth plus withdrawals/payouts less ``start``. Single source of truth used by
+    Overview and Trades so no page recomputes a conflicting figure."""
     book = spec.live_book
     with transaction() as conn:
         m = conn.execute("SELECT wealth, positions_value, exposure FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (book,)).fetchone()
         if m is None:
             return None
-        first = conn.execute("SELECT ts, wealth FROM wealth_marks WHERE book = %s ORDER BY ts LIMIT 1", (book,)).fetchone()
-        start = float(first["wealth"])
-        start_ts = first["ts"]
+        start = float(conn.execute("SELECT wealth FROM wealth_marks WHERE book = %s ORDER BY ts LIMIT 1", (book,)).fetchone()["wealth"])
         if spec.chain == "sol":
             out = float(conn.execute("SELECT COALESCE(sum((detail->>'sol')::float8), 0) AS s FROM wallet_events WHERE kind = 'withdrawal' AND detail->>'status' = 'confirmed'").fetchone()["s"])
-            deps = 0.0
             held = ledger.deposits_held(conn, book)
         else:
             es = evm.spec_for(spec.chain)
             out = float(conn.execute(f"SELECT COALESCE(sum(wei), 0) AS w FROM {es.t('wallet_flows')} WHERE kind IN ('withdrawal', 'payout')").fetchone()["w"]) / rh_withdraw.WEI
-            deps = float(conn.execute(
-                f"SELECT COALESCE(sum(wei), 0) AS d FROM {es.t('wallet_flows')} "
-                "WHERE direction = 'in' AND kind = 'deposit' AND ts > %s AND COALESCE(note, '') <> 'reconciler: opening balance'",
-                (start_ts,),
-            ).fetchone()["d"]) / rh_withdraw.WEI
             held = float(conn.execute(f"SELECT COALESCE(sum(basis_{es.u}), 0) AS s FROM {es.t('base_lots')} WHERE status = 'open'").fetchone()["s"])
-    return {"start": start, "realized": float(m["wealth"]) - float(m["positions_value"] or 0) + float(m["exposure"] or 0) + held + out - deps - start}
-
+    wealth_now = float(m["wealth"])
+    return {
+        "start": start,
+        "realized": wealth_now - float(m["positions_value"] or 0) + float(m["exposure"] or 0) + held + out - start,
+        "pnl_since_start": wealth_now + out - start,
+    }
 
 def _positions(book: str) -> dict:
     """The live book's open positions, valued at its last wealth mark (net of exit cost), or at cost before any mark."""

@@ -26,6 +26,7 @@ type Summary = {
   capital: number
   closed: number
   pnl: number | null
+  pnl_since_start?: number | null
   wins: number
   spark: number[]
   pnl_spark: number[]
@@ -96,7 +97,7 @@ function SummaryPanel() {
           <>
             <WidgetGrid>
               <Widget label={d.label} icon="wealth" value={amount(d.wealth, u)} color={d.live ? 'magenta' : null} help={d.wealth_help} spark={d.spark.length > 1 ? d.spark : null}
-                delta={d.wealth !== null ? `${signed(d.wealth - d.capital, 4)} ${u} since start` : null} />
+                delta={d.pnl_since_start != null ? `${signed(d.pnl_since_start, 4)} ${u} since start` : (d.wealth !== null ? `${signed(d.wealth - d.capital, 4)} ${u} since start` : null)} />
               <Widget label="Realized P&L" icon="pnl" value={amount(d.pnl, u, 4, true)} help={d.live ? 'The wallet now, with open positions at cost, minus the starting amount.' : 'Closed trades, after fees and price impact.'}
                 spark={d.pnl_spark.length > 1 ? d.pnl_spark : null} />
               <Widget label="Closed trades" icon="count" value={int(d.closed)} delta={winRate !== null ? `${Math.round(winRate * 100)}% winners` : null} tone="off"

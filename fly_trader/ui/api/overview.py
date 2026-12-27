@@ -111,11 +111,13 @@ def summary(params: dict) -> dict:
         peak = max(peak, x); dd_spark.append(1 - x / peak if peak > 0 else 0.0)
     trades = [float(r["realized_sol"] or 0) for r in q("SELECT realized_sol FROM positions WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'aborted' ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 180", (BOOK,))][::-1]
     pnl = money["realized"] if money else c.get("pnl")
+    pnl_since_start = money["pnl_since_start"] if money else ((float(w["wealth"]) - cap) if w.get("wealth") is not None else None)
     base = float(pnl or 0) - sum(trades); pnl_spark = []
     for r in trades:                        # cumulative realized P&L, ending at the total
         base += r; pnl_spark.append(base)
     return {"market": market_info(mk), "narrative": narrative(s), "marked": bool(w), "wealth": w.get("wealth"), "exposure": w.get("exposure"),
             "n_open": int(w.get("n_open") or 0), "drawdown": w.get("drawdown"), "capital": cap, "closed": int(c.get("n") or 0), "pnl": pnl,
+            "pnl_since_start": pnl_since_start,
             "wins": int(c.get("wins") or 0), "spark": spark, "pnl_spark": pnl_spark, "dd_spark": dd_spark, "live": live, "book": BOOK,
             "label": "Live wealth" if live else "Paper wealth",
             "reconcile": s.get("reconcile"),
