@@ -23,8 +23,11 @@ type BookSummary = {
   updated_at: string | null
   adaptive_alloc: Record<string, unknown> | null
   equity_usd: number | null
+  start_equity_usd: number
+  pnl_total_usd: number | null
   unrealized_usd: number
   realized_usd: number
+  realized_net_usd: number
   fee_usd: number
   funding_usd: number
   gross_leverage: number
@@ -49,7 +52,8 @@ type OverviewData = {
   status: Record<string, unknown>
   status_updated_at: string | null
   equity: {
-    equity_usd: number | null; cash_usd: number | null; unrealized_usd: number; realized_usd: number
+    equity_usd: number | null; start_equity_usd: number; pnl_total_usd: number | null
+    cash_usd: number | null; unrealized_usd: number; realized_usd: number; realized_net_usd: number
     fee_usd: number; funding_usd: number; gross_leverage: number; net_beta: number; cvar_99_usd: number
     n_open: number; kill_tier: number; quota_util: number; spark: number[]
   }
@@ -102,10 +106,11 @@ type TradesData = {
 const isDormant = (x: unknown): x is Dormant => !!x && typeof x === 'object' && 'dormant' in x && !!(x as Dormant).dormant
 const TIER_COLOR = ['green', 'orange', 'red', 'red'] as const
 const TIER_LABEL = ['Tier 0 · Nominal', 'Tier 1 · 0.5× warning', 'Tier 2 · Paused', 'Tier 3 · Hard kill'] as const
-const BOOK_OPTS = ['shadow_hl_v2', 'shadow_hl_intraday', 'live_hl_v2'] as const
+const BOOK_OPTS = ['shadow_hl_v2', 'shadow_hl_intraday', 'shadow_hl_fly', 'live_hl_v2'] as const
 const BOOK_LABEL: Record<string, string> = {
   shadow_hl_v2: 'Swing 4h',
   shadow_hl_intraday: 'Rules Go/No-Go',
+  shadow_hl_fly: 'HL Fly',
   live_hl_v2: 'Live',
 }
 
@@ -151,8 +156,9 @@ function DeckTab({ book }: { book: string }) {
         const st = d.status ?? {}
         const alloc = (st.adaptive_alloc && typeof st.adaptive_alloc === 'object' ? st.adaptive_alloc : null) as Record<string, number | string> | null
         const tier = Math.max(0, Math.min(3, d.equity.kill_tier))
-        const eq = d.equity.equity_usd ?? d.capital_usd
-        const pnl = eq - d.capital_usd
+        const startEq = d.equity.start_equity_usd ?? d.capital_usd
+        const eq = d.equity.equity_usd ?? startEq
+        const pnl = d.equity.pnl_total_usd ?? (eq - startEq)
         const uniCols: Col<OverviewData['universe'][number]>[] = [
           { key: 'asset', label: 'asset', render: (r) => <strong>{r.asset}</strong> },
           { key: 'eligible', label: 'status', render: (r) => <Pill color={r.eligible ? 'green' : 'gray'}>{r.eligible ? 'eligible' : 'skip'}</Pill> },
@@ -168,7 +174,7 @@ function DeckTab({ book }: { book: string }) {
         return (
           <>
             <WidgetGrid>
-              <Widget label={`Equity (${d.book})`} value={usd(eq, 2)} delta={`${pnl >= 0 ? '+' : ''}${usd(pnl, 2)} vs ${usd(d.capital_usd, 0)}`}
+              <Widget label={`Equity (${d.book})`} value={usd(eq, 2)} delta={`${pnl >= 0 ? '+' : ''}${usd(pnl, 2)} vs ${usd(startEq, 0)}`}
                 icon="wealth" spark={d.equity.spark.length > 1 ? d.equity.spark : null}
                 color={pnl > 0 ? 'success' : pnl < 0 ? 'danger' : 'dark'} />
               <Widget label="Kill-switch tier" value={TIER_LABEL[tier]} icon="shield"
@@ -202,11 +208,14 @@ function DeckTab({ book }: { book: string }) {
                 </div>
               }>
               {d.circuit.kill_reason && <Callout kind="warning">Circuit 5: {d.circuit.kill_reason}</Callout>}
-              <div className="row g-3 small text-muted2">
-                <div className="col-6 col-md-3">Realized: <strong className="text-white">{usd(d.equity.realized_usd, 2, true)}</strong></div>
-                <div className="col-6 col-md-3">Unrealized: <strong className="text-white">{usd(d.equity.unrealized_usd, 2, true)}</strong></div>
-                <div className="col-6 col-md-3">Funding: <strong className="text-white">{usd(d.equity.funding_usd, 2, true)}</strong></div>
-                <div className="col-6 col-md-3">Fees: <strong className="text-white">-{usd(d.equity.fee_usd, 2)}</strong></div>
+              <div className="row row-cols-2 row-cols-md-5 g-3 small text-muted2">
+                <div className="col">Realized (gross): <strong className="text-white">{usd(d.equity.realized_usd, 2, true)}</strong></div>
+                <div className="col">Realized (net): <strong className="text-white">{usd(d.equity.realized_net_usd, 2, true)}</strong></div>
+                <div className="col">Unrealized: <strong className="text-white">{usd(d.equity.unrealized_usd, 2, true)}</strong></div>
+                <div className="col">Funding: <strong className="text-white">{usd(d.equity.funding_usd, 2, true)}</strong></div>
+                <div className="col">Fees: <strong className="text-white">-{usd(d.equity.fee_usd, 2)}</strong></div>
+              </div>
+              <div className="row g-3 mt-1 small text-muted2">
                 <div className="col-6 col-md-3">Gross lev: <strong className="text-white">{num(d.equity.gross_leverage, 2)}×</strong></div>
                 <div className="col-6 col-md-3">Net BTC β: <strong className="text-white">{num(d.equity.net_beta, 3, true)}</strong></div>
                 <div className="col-6 col-md-3">Daily CVaR99: <strong className="text-white">{usd(d.equity.cvar_99_usd, 2)}</strong></div>
@@ -245,8 +254,11 @@ function DeckTab({ book }: { book: string }) {
                 <DataTable rows={d.book_summaries} filename="hl-v2-books" cols={[
                   { key: 'label', label: 'book', render: (r) => <strong>{r.label}</strong> },
                   { key: 'model_family', label: 'model', render: (r) => r.model_id ? `#${r.model_id} ${r.model_family ?? ''}` : 'none' },
-                  { key: 'equity_usd', label: 'equity', num: true, render: (r) => usd(r.equity_usd ?? d.capital_usd, 2) },
-                  { key: 'realized_usd', label: 'realized', num: true, render: (r) => usd(r.realized_usd, 2, true) },
+                  { key: 'equity_usd', label: 'equity', num: true, render: (r) => r.equity_usd == null ? '—' : usd(r.equity_usd, 2) },
+                  { key: 'start_equity_usd', label: 'start', num: true, render: (r) => usd(r.start_equity_usd ?? d.capital_usd, 2) },
+                  { key: 'pnl_total_usd', label: 'PnL vs start', num: true, render: (r) => r.pnl_total_usd == null ? '—' : usd(r.pnl_total_usd, 2, true) },
+                  { key: 'realized_usd', label: 'realized (gross)', num: true, render: (r) => usd(r.realized_usd, 2, true) },
+                  { key: 'realized_net_usd', label: 'realized (net)', num: true, render: (r) => usd(r.realized_net_usd, 2, true) },
                   { key: 'unrealized_usd', label: 'unrealized', num: true, render: (r) => usd(r.unrealized_usd, 2, true) },
                   { key: 'gross_leverage', label: 'gross', num: true, render: (r) => `${num(r.gross_leverage, 2)}×` },
                   { key: 'net_beta', label: 'β', num: true, render: (r) => num(r.net_beta, 3, true) },
@@ -461,7 +473,8 @@ function TradesTab({ book }: { book: string }) {
                 { key: 'entry_px', label: 'entry', num: true, render: (r) => num(r.entry_px as number, 4) },
                 { key: 'mark_px', label: 'mark', num: true, render: (r) => num(r.mark_px as number, 4) },
                 { key: 'stop_px', label: 'stop', num: true, render: (r) => num(r.stop_px as number, 4) },
-                { key: 'realized_usd', label: 'realized', num: true, render: (r) => usd(r.realized_usd as number, 2, true) },
+                { key: 'realized_usd', label: 'realized (net)', num: true, render: (r) => usd(r.realized_usd as number, 2, true) },
+                { key: 'fee_usd', label: 'fees', num: true, render: (r) => usd(r.fee_usd as number, 3) },
                 { key: 'funding_usd', label: 'funding', num: true, render: (r) => usd(r.funding_usd as number, 3, true) },
                 { key: 'due_at', label: 'max hold', render: (r) => dt(r.due_at as string) },
               ]} />
@@ -473,6 +486,8 @@ function TradesTab({ book }: { book: string }) {
                 { key: 'entry_px', label: 'entry', num: true, render: (r) => num(r.entry_px as number, 4) },
                 { key: 'exit_px', label: 'exit', num: true, render: (r) => num(r.exit_px as number, 4) },
                 { key: 'realized_usd', label: 'net PnL', num: true, render: (r) => usd(r.realized_usd as number, 2, true) },
+                { key: 'fee_usd', label: 'fees', num: true, render: (r) => usd(r.fee_usd as number, 3) },
+                { key: 'funding_usd', label: 'funding', num: true, render: (r) => usd(r.funding_usd as number, 3, true) },
                 { key: 'exit_reason', label: 'reason' },
                 { key: 'closed_at', label: 'closed', render: (r) => dt(r.closed_at as string, true) },
               ]} />

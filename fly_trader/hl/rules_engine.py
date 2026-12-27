@@ -666,7 +666,7 @@ def replay_rules_slice(
 
     # Open position state per asset index j
     pos: dict[int, dict] = {}
-    pending_entries: list[tuple[int, int, dict]] = []  # (fill_bar_gi, j, dec)
+    pending_entries: list[tuple[int, int, int, dict]] = []  # (fill_bar_gi, signal_bar_gi, j, dec)
     eq_curve: list[float] = []
     ts_list = [t.timestamp() for t in idx]
 
@@ -692,24 +692,24 @@ def replay_rules_slice(
             cur_betas = compute_rolling_betas(r_win, ref_idx)
 
         # 1. Execute scheduled entries at bar gi open (strictly latency_bars after signal close!)
-        still_pending: list[tuple[int, int, dict]] = []
-        for fill_gi, j, dec in pending_entries:
+        still_pending: list[tuple[int, int, int, dict]] = []
+        for fill_gi, sig_gi, j, dec in pending_entries:
             if fill_gi > gi:
-                still_pending.append((fill_gi, j, dec))
+                still_pending.append((fill_gi, sig_gi, j, dec))
                 continue
             if fill_gi < gi or j in pos or not b["valid_np"][gi, j]:
                 continue
             o_px = float(b["o_np"][gi, j])
-            c_prev = float(b["c_np"][gi - 1, j])
-            if o_px <= 0 or c_prev <= 0:
+            c_sig = float(b["c_np"][sig_gi, j])
+            if o_px <= 0 or c_sig <= 0:
                 continue
-            # Maker-first Alo check: limit posted at previous close (passive); fills only if bar touches <= limit (long) / >= limit (short)
+            # Maker-first Alo check: limit posted at the signal bar close (matching stop/TP anchors); fills only if bar touches <= limit (long) / >= limit (short)
             side = int(dec["side"])
             if use_maker:
-                filled_maker = (float(b["l_np"][gi, j]) <= c_prev) if side > 0 else (float(b["h_np"][gi, j]) >= c_prev)
+                filled_maker = (float(b["l_np"][gi, j]) <= c_sig) if side > 0 else (float(b["h_np"][gi, j]) >= c_sig)
                 if not filled_maker:
                     continue
-                fill_px = c_prev
+                fill_px = c_sig
             else:
                 fill_px = o_px
 
@@ -871,7 +871,7 @@ def replay_rules_slice(
                     continue
                 dec_j = decs_now.get(asset)
                 if dec_j and dec_j["side"] != 0:
-                    pending_entries.append((gi + lat, j, dec_j))
+                    pending_entries.append((gi + lat, gi, j, dec_j))
 
         # 5. Mark-to-market equity
         unrl = sum(p["side"] * p["qty"] * (float(b["c_np"][gi, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
@@ -1032,8 +1032,13 @@ def _evaluate_tf_candidates(
     r_dev = dev_reps[best_idx]
     d_dev = dev_diags[best_idx]
 
-    # Secondary runs: 2x-friction, taker-only, and blind holdout
+    # Secondary runs: pure 2x-friction (1-bar), 2x-friction + 2-bar latency stress, taker-only, and blind holdout
     r_dev_2x, _ = replay_rules_slice(
+        b, start_eval, n_dev, playbooks=best_pbs, use_aoc=use_aoc, use_maker=use_maker,
+        capital_usd=config.HL_CAPITAL_USD, kelly_frac=kf, max_asset_w=maf,
+        max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl, friction_mult=2.0, latency_bars=1,
+    )
+    r_dev_2x2, _ = replay_rules_slice(
         b, start_eval, n_dev, playbooks=best_pbs, use_aoc=use_aoc, use_maker=use_maker,
         capital_usd=config.HL_CAPITAL_USD, kelly_frac=kf, max_asset_w=maf,
         max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl, friction_mult=2.0, latency_bars=2,
@@ -1049,6 +1054,11 @@ def _evaluate_tf_candidates(
         max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl,
     )
     r_hld_2x, _ = replay_rules_slice(
+        b, n_dev, n_t, playbooks=best_pbs, use_aoc=use_aoc, use_maker=use_maker,
+        capital_usd=config.HL_CAPITAL_USD, kelly_frac=kf, max_asset_w=maf,
+        max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl, friction_mult=2.0, latency_bars=1,
+    )
+    r_hld_2x2, _ = replay_rules_slice(
         b, n_dev, n_t, playbooks=best_pbs, use_aoc=use_aoc, use_maker=use_maker,
         capital_usd=config.HL_CAPITAL_USD, kelly_frac=kf, max_asset_w=maf,
         max_gross_lev=mgl, max_abs_beta=mab, cvar_99_limit=cvl, friction_mult=2.0, latency_bars=2,
@@ -1125,6 +1135,7 @@ def _evaluate_tf_candidates(
             "gross_pnl_usd": d_dev["gross_pnl_usd"],
             "taker_net_pnl_usd": r_dev_tk.net_pnl_usd,
             "double_fric_pnl_usd": r_dev_2x.net_pnl_usd,
+            "double_fric_2bar_pnl_usd": r_dev_2x2.net_pnl_usd,
             "fee_usd": r_dev.fee_usd,
             "impact_usd": r_dev.impact_usd,
             "funding_usd": r_dev.funding_usd,
@@ -1152,6 +1163,7 @@ def _evaluate_tf_candidates(
             "blind_holdout": {
                 "n_days": r_hld.n_days, "n_trades": r_hld.n_trades,
                 "net_pnl_usd": r_hld.net_pnl_usd, "double_fric_pnl_usd": r_hld_2x.net_pnl_usd,
+                "double_fric_2bar_pnl_usd": r_hld_2x2.net_pnl_usd,
                 "gross_pnl_usd": d_hld["gross_pnl_usd"], "fee_usd": r_hld.fee_usd,
                 "impact_usd": r_hld.impact_usd, "funding_usd": r_hld.funding_usd,
                 "sharpe": r_hld.sharpe, "max_dd_pct": r_hld.max_dd_pct, "mean_bps": r_hld.mean_bps,

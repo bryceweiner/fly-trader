@@ -63,18 +63,31 @@ def _book_status(book: str) -> tuple[dict, str | None]:
 
 def _book_equity_summary(book: str) -> dict:
     eq_row = q1("SELECT * FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1", (book,)) or {}
+    first_eq = q1("SELECT equity_usd FROM hl_equity WHERE book = %s ORDER BY ts ASC LIMIT 1", (book,)) or {}
+    start_eq = _fin(first_eq.get("equity_usd"))
+    if start_eq is None:
+        start_eq = float(config.HL_CAPITAL_USD)
+    eq_usd = _fin(eq_row.get("equity_usd"))
+    realized = _fin(eq_row.get("realized_usd")) or 0.0
+    fee = _fin(eq_row.get("fee_usd")) or 0.0
+    funding = _fin(eq_row.get("funding_usd")) or 0.0
+    realized_net = realized + funding - fee
+    pnl_total = (eq_usd - start_eq) if eq_usd is not None else None
     spark = [
         _fin(r["equity_usd"])
         for r in q("SELECT equity_usd FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 180", (book,))
         if _fin(r["equity_usd"]) is not None
     ][::-1]
     return {
-        "equity_usd": _fin(eq_row.get("equity_usd")),
+        "equity_usd": eq_usd,
+        "start_equity_usd": start_eq,
+        "pnl_total_usd": pnl_total,
         "cash_usd": _fin(eq_row.get("cash_usd")),
         "unrealized_usd": _fin(eq_row.get("unrealized_usd")) or 0.0,
-        "realized_usd": _fin(eq_row.get("realized_usd")) or 0.0,
-        "fee_usd": _fin(eq_row.get("fee_usd")) or 0.0,
-        "funding_usd": _fin(eq_row.get("funding_usd")) or 0.0,
+        "realized_usd": realized,
+        "realized_net_usd": realized_net,
+        "fee_usd": fee,
+        "funding_usd": funding,
         "gross_leverage": _fin(eq_row.get("gross_leverage")) or 0.0,
         "net_beta": _fin(eq_row.get("net_beta")) or 0.0,
         "cvar_99_usd": _fin(eq_row.get("cvar_99_usd")) or 0.0,

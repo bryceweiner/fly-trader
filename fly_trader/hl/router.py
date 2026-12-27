@@ -215,7 +215,7 @@ class OrderRouter:
         """Persist WAL intent, enforce STP/min-notional, and submit to either shadow simulator or live Hyperliquid."""
         sz_q = format_size(intent.qty, intent.sz_decimals)
         ntl = sz_q * intent.limit_px
-        if sz_q <= 0 or not math.isfinite(intent.limit_px) or intent.limit_px <= 0 or ntl < MIN_NOTIONAL_USD:
+        if sz_q <= 0 or not math.isfinite(intent.limit_px) or intent.limit_px <= 0 or (not intent.reduce_only and ntl < MIN_NOTIONAL_USD):
             return {"ok": False, "state": "rejected", "reason": f"below min notional (${ntl:.2f} < ${MIN_NOTIONAL_USD:.0f})"}
         if not intent.reduce_only and self.check_stp(intent.asset, intent.side, intent.limit_px):
             return {"ok": False, "state": "rejected", "reason": f"internal STP blocked self-cross on {intent.asset}"}

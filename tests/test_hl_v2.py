@@ -777,16 +777,37 @@ def test_half_kelly_units_cvar_and_partial_trim_accounting():
     w_3d_c = fractional_kelly_weights(mu_1d * 6.0, cov_1d * 3.0, kelly_frac=0.50, max_asset_frac=1.0, max_gross_lev=5.0, cvar_99_limit=0.05, horizon_days=3.0)
     assert np.allclose(w_1d_c, w_3d_c, atol=1e-9)
 
-    # Partial-trim accounting conserves exact lifetime net PnL down to 1e-10
-    pos = {"side": -1, "qty": 1.0, "entry_px": 100.0, "fee_usd": 0.10, "funding_usd": 0.20, "realized_usd": 0.0, "detail": {"fees_total_usd": 0.10, "trims": []}}
-    gross1, rem1, _ = _apply_partial_trim_accounting(pos, 0.4, 90.0, 0.04, datetime.now(timezone.utc))
+    # Partial-trim accounting retains cumulative lifetime fee_usd / funding_usd while conserving exact net realized_usd
+    pos = {
+        "side": -1, "qty": 1.0, "entry_px": 100.0, "fee_usd": 0.10, "funding_usd": 0.20, "realized_usd": 0.0,
+        "detail": {"fees_total_usd": 0.10, "trims": [], "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0},
+    }
+    gross1, rem1, det1 = _apply_partial_trim_accounting(pos, 0.4, 90.0, 0.04, datetime.now(timezone.utc))
     assert gross1 == pytest.approx(4.0) and rem1 == pytest.approx(0.6)
-    assert pos["fee_usd"] == pytest.approx(0.06) and pos["funding_usd"] == pytest.approx(0.12)
+    assert pos["fee_usd"] == pytest.approx(0.14) and pos["funding_usd"] == pytest.approx(0.20)
+    assert det1["fee_alloc_settled_usd"] == pytest.approx(0.04)
+    assert det1["fund_alloc_settled_usd"] == pytest.approx(0.08)
+    assert det1["trim_fees_settled_usd"] == pytest.approx(0.04)
     assert pos["realized_usd"] == pytest.approx(4.0 + 0.08 - 0.04 - 0.04)
-    # Close remaining 0.6 at 95.0 with fee 0.06
-    gross2 = -1 * 0.6 * (95.0 - 100.0)
-    lifetime_net = pos["realized_usd"] + gross2 + pos["funding_usd"] - (pos["fee_usd"] + 0.06)
-    assert lifetime_net == pytest.approx((4.0 + 3.0) + 0.20 - (0.10 + 0.04 + 0.06))
+    # Accrue hourly funding (-0.05), scale-in/AOC (0.2 @ 95, fee 0.02), then second trim (0.3 @ 92, fee 0.03)
+    pos["funding_usd"] += -0.05
+    pos["entry_px"] = (0.6 * 100.0 + 0.2 * 95.0) / 0.8
+    pos["qty"] = 0.8
+    pos["fee_usd"] += 0.02
+    gross2, rem2, det2 = _apply_partial_trim_accounting(pos, 0.3, 92.0, 0.03, datetime.now(timezone.utc))
+    assert gross2 == pytest.approx(2.025) and rem2 == pytest.approx(0.5)
+    assert pos["fee_usd"] == pytest.approx(0.19) and pos["funding_usd"] == pytest.approx(0.15)
+    assert det2["fee_alloc_settled_usd"] == pytest.approx(0.07)
+    assert det2["fund_alloc_settled_usd"] == pytest.approx(0.10625)
+    assert det2["trim_fees_settled_usd"] == pytest.approx(0.07)
+    # Close remaining 0.5 at 90.0 with fee 0.05 using _position_alloc_state (exact lifetime net & no double-count!)
+    from fly_trader.hl.engine import _position_alloc_state
+    _det, life_fee, life_fund, _fa, _fna, _tfa, un_fee, un_fund = _position_alloc_state(pos)
+    gross3 = -1 * 0.5 * (90.0 - pos["entry_px"])
+    lifetime_net = pos["realized_usd"] + gross3 + un_fund - un_fee - 0.05
+    assert life_fee + 0.05 == pytest.approx(0.10 + 0.04 + 0.02 + 0.03 + 0.05)
+    assert life_fund == pytest.approx(0.20 - 0.05)
+    assert lifetime_net == pytest.approx((4.0 + 2.025 + 4.375) + 0.15 - 0.24)
 
     # WS union subscription & REST fallback marking keep open low-vol positions alive
     eng = HyperliquidV2Engine(book=SHADOW_BOOK, capital_usd=1000.0)
@@ -1293,3 +1314,272 @@ def test_ws_feed_preserves_hl_coin_casing_for_kpepe():
     assert feed.states["KPEPE"].asks == [(0.0039, 100.0)]
     feed.add_assets(["KBONK"], hl_coin_map={"KBONK": "kBONK"})
     assert feed._hl_coin("KBONK") == "kBONK"
+
+
+def test_engine_lifecycle_restore_dust_day_start_and_legacy_trim_compat(monkeypatch):
+    import json
+    from fly_trader.hl.engine import HyperliquidV2Engine
+
+    book = f"shadow_acct_{uuid.uuid4().hex[:6]}"
+    now = datetime.now(timezone.utc)
+    today_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+    yest = today_start - timedelta(hours=2)
+    # Pre-seed yesterday (950), earliest today (1015), latest today (980) to test day_start_eq restore
+    with transaction() as conn:
+        conn.execute("INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,950,950,0)", (book, yest))
+        conn.execute("INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,1015,1015,0)", (book, today_start + timedelta(minutes=1)))
+        conn.execute("INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,980,980,0)", (book, today_start + timedelta(minutes=30)))
+
+    try:
+        eng = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+        with transaction() as conn:
+            eng.restore(conn)
+        assert eng.day_start_eq == pytest.approx(1015.0)
+        assert eng.last_day == now.date()
+
+        # Fallback to latest equity when today has no rows yet, and to cap when table is empty
+        book_yest = f"shadow_yest_{uuid.uuid4().hex[:6]}"
+        book_empty = f"shadow_empty_{uuid.uuid4().hex[:6]}"
+        with transaction() as conn:
+            conn.execute("INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,920,920,0)", (book_yest, yest))
+            ey = HyperliquidV2Engine(book=book_yest, capital_usd=1000.0)
+            ey.restore(conn)
+            ee = HyperliquidV2Engine(book=book_empty, capital_usd=1000.0)
+            ee.restore(conn)
+            conn.execute("DELETE FROM hl_equity WHERE book = %s", (book_yest,))
+        assert ey.day_start_eq == pytest.approx(920.0)
+        assert ee.day_start_eq == pytest.approx(1000.0)
+
+        # Full DB round-trip: entry -> trim1 -> funding -> restart/restore -> close conserves exact lifetime PnL, fees, funding
+        monkeypatch.setattr(config, "HL_LIVE_ENABLED", False)
+        eng_rt = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+        eng_rt.state = VenueState(
+            ts=now,
+            assets={
+                "SOL": AssetSpec("SOL", 2, 2, 20.0, 100.0, 100.0, 100.0, 0.0002, 0.0, 1e7, 1e8, eligible=True),
+                "ETH": AssetSpec("ETH", 1, 3, 20.0, 2000.0, 2000.0, 2000.0, 0.0, 0.0, 1e7, 1e8, eligible=True),
+            },
+            account=AccountState(wallet="", maker_fee=0.00015, taker_fee=0.00045),
+        )
+        eng_rt.fees = 0.045
+        eng_rt.cash = 1000.0 - 0.045
+        init_det = {
+            "rules_managed": True, "fees_total_usd": 0.045, "trims": [],
+            "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
+        }
+        with transaction() as conn:
+            pid = conn.execute(
+                """INSERT INTO hl_positions (
+                    book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                    fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                ) VALUES (%s,'SOL',1,1.0,100.0,100.0,100.0,90.0,120.0,0.045,0.0,0.0,'open','test',%s,%s,%s,%s) RETURNING id""",
+                (book, f"e-{uuid.uuid4().hex[:8]}", now, now + timedelta(days=1), json.dumps(init_det)),
+            ).fetchone()["id"]
+            eng_rt.open_pos["SOL"] = {
+                "id": int(pid), "asset": "SOL", "side": 1, "qty": 1.0, "notional_usd": 100.0,
+                "entry_px": 100.0, "mark_px": 100.0, "stop_px": 90.0, "tp_px": 120.0,
+                "fee_usd": 0.045, "funding_usd": 0.0, "realized_usd": 0.0, "detail": init_det,
+            }
+            # Accrue hourly funding (-0.02)
+            eng_rt._settle_hourly_funding(conn, now, {"SOL": 100.0})
+        # Partial exit TP1 (50% @ 110)
+        eng_rt._partial_exit_rules("SOL", 110.0, now + timedelta(minutes=1), frac=0.5, reason="tp1", move_sl_be=True)
+        # Accrue second hour funding on remaining 0.5 @ 110 (-0.011)
+        with transaction() as conn:
+            eng_rt._settle_hourly_funding(conn, now + timedelta(hours=1), {"SOL": 110.0})
+            eng_rt._snapshot_equity(now + timedelta(hours=1), {"SOL": 110.0})
+
+        # Simulate process crash & restart from Postgres
+        eng_res = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+        eng_res.state = eng_rt.state
+        with transaction() as conn:
+            eng_res.restore(conn)
+        assert "SOL" in eng_res.open_pos
+        eng_res._close_position("SOL", 108.0, now + timedelta(hours=2), reason="tp")
+
+        with transaction() as conn:
+            p_row = conn.execute("SELECT fee_usd, funding_usd, realized_usd, status, qty, detail FROM hl_positions WHERE id = %s", (pid,)).fetchone()
+            tot_intent_fees = float(conn.execute("SELECT COALESCE(sum(fee_usd), 0) AS f FROM hl_order_intents WHERE book = %s", (book,)).fetchone()["f"])
+        assert p_row["status"] == "closed"
+        expected_fees = 0.045 + tot_intent_fees
+        expected_fund = -0.02 - 0.011
+        expected_gross = 0.5 * (110.0 - 100.0) + 0.5 * (108.0 - 100.0)
+        expected_net = expected_gross + expected_fund - expected_fees
+        assert float(p_row["fee_usd"]) == pytest.approx(expected_fees, abs=1e-9)
+        assert float(p_row["funding_usd"]) == pytest.approx(expected_fund, abs=1e-9)
+        assert float(p_row["realized_usd"]) == pytest.approx(expected_net, abs=1e-9)
+        assert eng_res.cash == pytest.approx(1000.0 + expected_net, abs=1e-9)
+        assert eng_res.fees == pytest.approx(expected_fees, abs=1e-9)
+        assert eng_res.funding == pytest.approx(expected_fund, abs=1e-9)
+
+        # Pre-fix legacy open row (missing fee_alloc_settled_usd) survives funding + restart + close without double-counting
+        leg_det = {"trims": [{"qty": 0.4, "px": 110.0, "gross_usd": 4.0, "fee_alloc_usd": 0.04, "trim_fee_usd": 0.02, "fund_alloc_usd": -0.01, "net_usd": 3.93}]}
+        with transaction() as conn:
+            pid_leg = conn.execute(
+                """INSERT INTO hl_positions (
+                    book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                    fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                ) VALUES (%s,'ETH',1,0.6,1200.0,2000.0,2000.0,1900.0,2200.0,0.06,-0.02,3.93,'open','legacy',%s,%s,%s,%s) RETURNING id""",
+                (book, f"leg-{uuid.uuid4().hex[:8]}", now, now + timedelta(days=1), json.dumps(leg_det)),
+            ).fetchone()["id"]
+            eng_leg = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+            eng_leg.state = eng_rt.state
+            eng_leg.restore(conn)
+            eng_leg._settle_hourly_funding(conn, now + timedelta(hours=3), {"ETH": 2000.0})
+            # Restart again BEFORE close -> must not double-count legacy settled sums!
+            eng_leg2 = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+            eng_leg2.state = eng_rt.state
+            eng_leg2.restore(conn)
+        eng_leg2._close_position("ETH", 2010.0, now + timedelta(hours=4), reason="tp")
+        with transaction() as conn:
+            lr = conn.execute("SELECT fee_usd, funding_usd, realized_usd FROM hl_positions WHERE id = %s", (pid_leg,)).fetchone()
+        close_fee_eth = 0.6 * 2010.0 * 0.00045
+        assert float(lr["fee_usd"]) == pytest.approx(0.06 + 0.04 + 0.02 + close_fee_eth, abs=1e-6)
+        assert float(lr["funding_usd"]) == pytest.approx(-0.02 - 0.01, abs=1e-6)
+        assert float(lr["realized_usd"]) == pytest.approx(3.93 + 0.6 * 10.0 - 0.02 - 0.06 - close_fee_eth, abs=1e-6)
+
+        # Dust handling: _partial_exit_rules on $16 position closes full position cleanly (never leaves $8 dust!)
+        eng_d = HyperliquidV2Engine(book=book, capital_usd=1000.0)
+        eng_d.state = eng_rt.state
+        eng_d.fees = 0.01
+        eng_d.cash = 1000.0 - 0.01
+        with transaction() as conn:
+            pid_d = conn.execute(
+                """INSERT INTO hl_positions (
+                    book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                    fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                ) VALUES (%s,'SOL',1,0.16,16.0,100.0,100.0,90.0,120.0,0.01,0.0,0.0,'open','dust',%s,%s,%s,%s) RETURNING id""",
+                (book, f"d-{uuid.uuid4().hex[:8]}", now, now + timedelta(days=1), json.dumps({"trims": [], "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0})),
+            ).fetchone()["id"]
+        eng_d.open_pos["SOL"] = {
+            "id": int(pid_d), "asset": "SOL", "side": 1, "qty": 0.16, "notional_usd": 16.0,
+            "entry_px": 100.0, "mark_px": 100.0, "stop_px": 90.0, "tp_px": 120.0,
+            "fee_usd": 0.01, "funding_usd": 0.0, "realized_usd": 0.0,
+            "detail": {"trims": [], "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0},
+        }
+        eng_d._partial_exit_rules("SOL", 100.0, now + timedelta(minutes=5), frac=0.5, reason="tp1", move_sl_be=True)
+        assert "SOL" not in eng_d.open_pos
+        with transaction() as conn:
+            dr = conn.execute("SELECT status, realized_usd, fee_usd FROM hl_positions WHERE id = %s", (pid_d,)).fetchone()
+        assert dr["status"] == "closed"
+        assert float(dr["fee_usd"]) == pytest.approx(0.01 + 16.0 * 0.00045, abs=1e-9)
+        assert float(dr["realized_usd"]) == pytest.approx(-(0.01 + 16.0 * 0.00045), abs=1e-9)
+
+        # Router allows reduce_only close below $10 MIN_NOTIONAL_USD (and still rejects non-reduceOnly < $10)
+        bad_open = eng_d.router.submit(
+            OrderIntent(book, eng_d.run_id, "SOL", 2, 2, 1, 0.05, 100.0, "Ioc", False, "t", int(now.timestamp() * 1000), seq=900),
+            best_bid=100.0, best_ask=100.0,
+        )
+        assert bad_open["state"] == "rejected"
+        ok_close = eng_d.router.submit(
+            OrderIntent(book, eng_d.run_id, "SOL", 2, 2, -1, 0.05, 100.0, "Ioc", True, "t", int(now.timestamp() * 1000), seq=901),
+            best_bid=100.0, best_ask=100.0,
+        )
+        assert ok_close["state"] == "filled"
+
+        # _rebalance_target_weights upgrades a trim that would leave < $10 dust into a full close
+        eng_d.ws = type("W", (), {"states": {}})()
+        with transaction() as conn:
+            pid_r = conn.execute(
+                """INSERT INTO hl_positions (
+                    book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
+                    fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                ) VALUES (%s,'SOL',1,0.18,18.0,100.0,100.0,90.0,120.0,0.01,0.0,0.0,'open','reb',%s,%s,%s,%s) RETURNING id""",
+                (book, f"r-{uuid.uuid4().hex[:8]}", now, now + timedelta(days=1), json.dumps({"trims": [], "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0})),
+            ).fetchone()["id"]
+        eng_d.open_pos["SOL"] = {
+            "id": int(pid_r), "asset": "SOL", "side": 1, "qty": 0.18, "notional_usd": 18.0,
+            "entry_px": 100.0, "mark_px": 100.0, "stop_px": 90.0, "tp_px": 120.0,
+            "fee_usd": 0.01, "funding_usd": 0.0, "realized_usd": 0.0,
+            "detail": {"trims": [], "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0},
+        }
+        eng_d._rebalance_target_weights(
+            now=now + timedelta(minutes=6), ws_mids={}, mark_mids={"SOL": 100.0}, daily_loss_pct=0.0,
+            target_w={"SOL": 0.005}, sig_h={"SOL": 0.05}, mu_price_bps={"SOL": 10.0},
+            deadband=0.001, strategy="reb", horizon_hours=4.0, max_hold_days=1.0, bars_per_day=6.0, stop_floor=0.02,
+        )
+        assert "SOL" not in eng_d.open_pos
+        with transaction() as conn:
+            rr = conn.execute("SELECT status, exit_reason FROM hl_positions WHERE id = %s", (pid_r,)).fetchone()
+        assert rr["status"] == "closed" and rr["exit_reason"] == "reb_trim_close"
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM hl_markouts WHERE book = %s", (book,))
+            conn.execute("DELETE FROM hl_order_intents WHERE book = %s", (book,))
+            conn.execute("DELETE FROM hl_positions WHERE book = %s", (book,))
+            conn.execute("DELETE FROM hl_equity WHERE book = %s", (book,))
+
+
+def test_hl_v2_start_equity_baseline_and_realized_net(console, monkeypatch):
+    monkeypatch.setattr(config, "HL_ENABLED", True)
+    monkeypatch.setattr(config, "HL_CAPITAL_USD", 2500.0)
+    now = datetime.now(timezone.utc)
+    with transaction() as conn:
+        saved = conn.execute("SELECT * FROM hl_equity WHERE book = %s", (SHADOW_BOOK,)).fetchall()
+        conn.execute("DELETE FROM hl_equity WHERE book = %s", (SHADOW_BOOK,))
+        conn.execute(
+            "INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, unrealized_usd, realized_usd, fee_usd, funding_usd) "
+            "VALUES (%s,%s,1000.0,1000.0,0.0,0.0,0.0,0.0)",
+            (SHADOW_BOOK, now - timedelta(hours=2)),
+        )
+        conn.execute(
+            "INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, unrealized_usd, realized_usd, fee_usd, funding_usd) "
+            "VALUES (%s,%s,1011.34,1006.84,4.50,9.37,2.16,-0.37)",
+            (SHADOW_BOOK, now),
+        )
+    try:
+        ov = console.topic("hl.overview", book=SHADOW_BOOK).json()
+        eq = ov["equity"]
+        assert eq["start_equity_usd"] == pytest.approx(1000.0)
+        assert eq["pnl_total_usd"] == pytest.approx(11.34)
+        assert eq["realized_usd"] == pytest.approx(9.37)
+        assert eq["realized_net_usd"] == pytest.approx(9.37 - 0.37 - 2.16)
+        bs = next(x for x in ov["book_summaries"] if x["book"] == SHADOW_BOOK)
+        assert bs["start_equity_usd"] == pytest.approx(1000.0)
+        assert bs["pnl_total_usd"] == pytest.approx(11.34)
+        assert bs["realized_net_usd"] == pytest.approx(9.37 - 0.37 - 2.16)
+    finally:
+        with transaction() as conn:
+            conn.execute("DELETE FROM hl_equity WHERE book = %s", (SHADOW_BOOK,))
+            for r in saved:
+                conn.execute(
+                    "INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, unrealized_usd, realized_usd, fee_usd, funding_usd, gross_leverage, net_beta, cvar_99_usd, n_open, kill_tier, quota_util) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    (r["book"], r["ts"], r["equity_usd"], r["cash_usd"], r["unrealized_usd"], r["realized_usd"], r["fee_usd"], r["funding_usd"],
+                     r["gross_leverage"], r["net_beta"], r["cvar_99_usd"], r["n_open"], r["kill_tier"], r["quota_util"]),
+                )
+
+
+def test_rules_engine_double_fric_separates_latency_and_uses_signal_close():
+    from fly_trader.hl.rules_engine import ALL_PLAYBOOKS, compute_rules_bundle, replay_rules_slice, train_and_validate_rules
+
+    rng = np.random.default_rng(7)
+    ts = pd.date_range("2025-01-01", periods=320, freq="4h", tz="UTC")
+    parts = []
+    for a, p0 in (("BTC", 50000.0), ("ETH", 3000.0), ("SOL", 150.0), ("DOGE", 0.12)):
+        px = p0 * np.cumprod(1.0 + rng.normal(0.0002, 0.015, len(ts)))
+        op = np.roll(px, 1); op[0] = px[0]
+        hi = np.maximum(op, px) * (1.0 + rng.uniform(0.002, 0.02, len(ts)))
+        lo = np.minimum(op, px) * (1.0 - rng.uniform(0.002, 0.02, len(ts)))
+        parts.append(pd.DataFrame({
+            "ts": ts, "asset": a, "open": op, "high": hi, "low": lo, "close": px,
+            "vol_usd": rng.uniform(5e6, 2e7, len(ts)), "buy_vol_usd": 5e6, "sell_vol_usd": 5e6,
+            "funding_1h": np.zeros(len(ts)),
+        }))
+    panel = pd.concat(parts, ignore_index=True)
+    res = train_and_validate_rules(timeframes=("4h",), holdout_days_htf=15, panel_4h=panel, save_artifact=False, persist_trials=False)
+    m = res["metrics"]
+    assert "double_fric_pnl_usd" in m and "double_fric_2bar_pnl_usd" in m
+    assert "double_fric_pnl_usd" in m["blind_holdout"] and "double_fric_2bar_pnl_usd" in m["blind_holdout"]
+    # At identical latency_bars=1, doubling friction on the dev window strictly reduces PnL whenever trades occur
+    if m["dev_n_trades"] > 0:
+        assert m["double_fric_pnl_usd"] < m["net_pnl_usd"]
+    # Signal-close anchor check: maker limit at latency_bars=2 uses bar sig_gi (gi - 2), not gi - 1
+    from fly_trader.hl.rules_engine import _pivot_ohlcv
+    b = compute_rules_bundle(_pivot_ohlcv(panel), timeframe="4h")
+    r1, d1 = replay_rules_slice(b, 60, len(ts), playbooks=ALL_PLAYBOOKS, use_maker=True, latency_bars=1, friction_mult=1.0)
+    r2, d2 = replay_rules_slice(b, 60, len(ts), playbooks=ALL_PLAYBOOKS, use_maker=True, latency_bars=1, friction_mult=2.0)
+    r_lat2, d_lat2 = replay_rules_slice(b, 60, len(ts), playbooks=ALL_PLAYBOOKS, use_maker=True, latency_bars=2, friction_mult=2.0)
+    assert d1["conservation_err_usd"] < 1e-6 and d2["conservation_err_usd"] < 1e-6 and d_lat2["conservation_err_usd"] < 1e-6
+    if r1.n_trades > 0:
+        assert r2.net_pnl_usd < r1.net_pnl_usd

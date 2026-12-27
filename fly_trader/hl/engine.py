@@ -11,7 +11,8 @@ Runs inside its own supervisor thread (zero latency impact on live memecoin trad
       ``funding_1h`` whenever a WS feed drops — no position can ever freeze unclosable.
     * Incomplete trailing bars are dropped before inference; ``alloc_state`` and ``last_bar_key`` persist in Postgres.
     * Stage 3 receives real per-asset ``mu_price_bps`` (never a hardcoded constant).
-    * Partial trims allocate entry fee/funding pro-rata and preserve exact cumulative ``realized_usd`` + ``detail.trims``.
+    * Partial trims allocate remaining unsettled fee/funding pro-rata while retaining cumulative lifetime
+      ``fee_usd`` / ``funding_usd`` and exact net ``realized_usd`` + ``detail.trims`` on ``hl_positions``.
 """
 from __future__ import annotations
 
@@ -44,7 +45,7 @@ from .reconciler import reconcile_live_account
 from .recorder import DailyParquetRecorder, load_live_4h_panel, load_live_intraday_panel, resample_asset_frame
 from .risk import blended_covariance, check_order_risk, fractional_kelly_weights, portfolio_risk_metrics
 from .router import LocalCancelWatchdog, OrderIntent, OrderRouter
-from .venue import QuotaTracker, VenueState, format_price, format_size, persist_universe, sync_venue_state
+from .venue import MIN_NOTIONAL_USD, QuotaTracker, VenueState, format_price, format_size, persist_universe, sync_venue_state
 from .ws_feed import HLWebSocketFeed
 
 log = logging.getLogger(__name__)
@@ -85,25 +86,65 @@ def _save_ui_json(conn, key: str, payload: dict) -> None:
     )
 
 
+def _parse_pos_detail(pos: dict) -> dict:
+    raw_detail = pos.get("detail")
+    if isinstance(raw_detail, dict):
+        return dict(raw_detail)
+    if isinstance(raw_detail, str) and raw_detail:
+        try:
+            parsed = json.loads(raw_detail)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _position_alloc_state(pos: dict) -> tuple[dict, float, float, float, float, float, float, float]:
+    """Return ``(detail, lifetime_fee, lifetime_fund, fee_alloc_s, fund_alloc_s, trim_fees_s, unsettled_fee, unsettled_fund)``.
+
+    Post-fix rows store cumulative lifetime ``fee_usd``/``funding_usd`` on ``hl_positions`` alongside
+    ``fee_alloc_settled_usd``, ``fund_alloc_settled_usd``, and ``trim_fees_settled_usd`` in ``detail``.
+    Pre-fix rows (missing ``fee_alloc_settled_usd``) stored only unsettled remaining fee/funding on the row,
+    so settled totals are reconstructed from ``detail['trims']`` without double-counting.
+    """
+    detail = _parse_pos_detail(pos)
+    raw_fee = float(pos.get("fee_usd") or 0.0)
+    raw_fund = float(pos.get("funding_usd") or 0.0)
+    if "fee_alloc_settled_usd" in detail:
+        fee_alloc_s = float(detail.get("fee_alloc_settled_usd") or 0.0)
+        fund_alloc_s = float(detail.get("fund_alloc_settled_usd") or 0.0)
+        trim_fees_s = float(detail.get("trim_fees_settled_usd") or 0.0)
+        unsettled_fee = max(0.0, raw_fee - fee_alloc_s - trim_fees_s)
+        unsettled_fund = raw_fund - fund_alloc_s
+        return detail, raw_fee, raw_fund, fee_alloc_s, fund_alloc_s, trim_fees_s, unsettled_fee, unsettled_fund
+    trims = detail.get("trims") or []
+    fee_alloc_s = sum(float(t.get("fee_alloc_usd") or 0.0) for t in trims if isinstance(t, dict))
+    fund_alloc_s = sum(float(t.get("fund_alloc_usd") or 0.0) for t in trims if isinstance(t, dict))
+    trim_fees_s = sum(float(t.get("trim_fee_usd") or 0.0) for t in trims if isinstance(t, dict))
+    unsettled_fee = max(0.0, raw_fee)
+    unsettled_fund = raw_fund
+    lifetime_fee = raw_fee + fee_alloc_s + trim_fees_s
+    lifetime_fund = raw_fund + fund_alloc_s
+    return detail, lifetime_fee, lifetime_fund, fee_alloc_s, fund_alloc_s, trim_fees_s, unsettled_fee, unsettled_fund
+
+
 def _apply_partial_trim_accounting(pos: dict, f_qty: float, ex_px: float, ex_fee: float, now: datetime) -> tuple[float, float, dict]:
-    """Allocate entry fee & accrued funding pro-rata on partial trim so ``hl_positions`` matches lifetime PnL."""
+    """Allocate remaining unsettled fee/funding pro-rata on partial trim while preserving cumulative lifetime totals."""
+    detail, lifetime_fee, lifetime_fund, fee_alloc_s, fund_alloc_s, trim_fees_s, unsettled_fee, unsettled_fund = _position_alloc_state(pos)
     old_q = max(float(pos["qty"]), 1e-12)
     trim_frac = min(1.0, max(0.0, float(f_qty) / old_q))
-    old_fee = float(pos.get("fee_usd") or 0.0)
-    old_fund = float(pos.get("funding_usd") or 0.0)
     prev_real = float(pos.get("realized_usd") or 0.0)
-    fee_alloc = old_fee * trim_frac
-    fund_alloc = old_fund * trim_frac
+    fee_alloc = unsettled_fee * trim_frac
+    fund_alloc = unsettled_fund * trim_frac
     gross = int(pos["side"]) * float(f_qty) * (float(ex_px) - float(pos["entry_px"]))
     trim_net = gross + fund_alloc - fee_alloc - float(ex_fee)
     rem_qty = max(0.0, old_q - float(f_qty))
+    new_lifetime_fee = lifetime_fee + float(ex_fee)
     pos["qty"] = rem_qty
     pos["notional_usd"] = rem_qty * float(ex_px)
-    pos["fee_usd"] = max(0.0, old_fee - fee_alloc)
-    pos["funding_usd"] = old_fund - fund_alloc
+    pos["fee_usd"] = new_lifetime_fee
+    pos["funding_usd"] = lifetime_fund
     pos["realized_usd"] = prev_real + trim_net
-    raw_detail = pos.get("detail")
-    detail = dict(raw_detail) if isinstance(raw_detail, dict) else (json.loads(raw_detail) if isinstance(raw_detail, str) and raw_detail else {})
     trims = list(detail.get("trims") or [])
     trims.append({
         "ts": now.isoformat(),
@@ -116,7 +157,10 @@ def _apply_partial_trim_accounting(pos: dict, f_qty: float, ex_px: float, ex_fee
         "net_usd": round(trim_net, 6),
     })
     detail["trims"] = trims[-50:]
-    detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or old_fee) + float(ex_fee), 6)
+    detail["fee_alloc_settled_usd"] = fee_alloc_s + fee_alloc
+    detail["fund_alloc_settled_usd"] = fund_alloc_s + fund_alloc
+    detail["trim_fees_settled_usd"] = trim_fees_s + float(ex_fee)
+    detail["fees_total_usd"] = round(new_lifetime_fee, 6)
     pos["detail"] = detail
     return gross, rem_qty, detail
 
@@ -186,7 +230,7 @@ class HyperliquidV2Engine:
         reset_ts = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
         self._last_rail_reset_ts = reset_ts
         eq = conn.execute(
-            "SELECT ts, cash_usd, realized_usd, fee_usd, funding_usd, kill_tier, net_beta, cvar_99_usd "
+            "SELECT ts, equity_usd, cash_usd, realized_usd, fee_usd, funding_usd, kill_tier, net_beta, cvar_99_usd "
             "FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1",
             (self.book,),
         ).fetchone()
@@ -203,6 +247,19 @@ class HyperliquidV2Engine:
                 log.info("hl_engine[%s] skipped stale pre-reset kill_tier=%s (reset at %s)", self.book, eq["kill_tier"], reset_ts)
             else:
                 self.kill.tier = int(eq["kill_tier"] or 0)
+        today_utc = datetime.now(timezone.utc).date()
+        day_start_utc = datetime(today_utc.year, today_utc.month, today_utc.day, tzinfo=timezone.utc)
+        day_eq = conn.execute(
+            "SELECT equity_usd FROM hl_equity WHERE book = %s AND ts >= %s ORDER BY ts ASC LIMIT 1",
+            (self.book, day_start_utc),
+        ).fetchone()
+        if day_eq and day_eq.get("equity_usd") is not None and math.isfinite(float(day_eq["equity_usd"])) and float(day_eq["equity_usd"]) > 0:
+            self.day_start_eq = float(day_eq["equity_usd"])
+        elif eq and eq.get("equity_usd") is not None and math.isfinite(float(eq["equity_usd"])) and float(eq["equity_usd"]) > 0:
+            self.day_start_eq = float(eq["equity_usd"])
+        else:
+            self.day_start_eq = self.cap
+        self.last_day = today_utc
         rows = conn.execute(
             "SELECT * FROM hl_positions WHERE book = %s AND status = 'open' ORDER BY opened_at DESC, id DESC",
             (self.book,),
@@ -683,13 +740,17 @@ class HyperliquidV2Engine:
                 due_at = now + timedelta(minutes=self.model.horizon_bars * bar_minutes)
                 self.fees += f_fee
                 self.cash -= f_fee
+                init_detail = {
+                    "fees_total_usd": round(f_fee, 6), "trims": [],
+                    "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
+                }
                 with transaction() as conn:
                     pid = conn.execute(
                         """INSERT INTO hl_positions (
                             book, asset, side, qty, notional_usd, entry_px, mark_px, stop_px, tp_px,
-                            fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,0,'open','hl_v2_combo',%s,%s,%s) RETURNING id""",
-                        (self.book, a, ed.side, f_qty, f_qty * f_px, f_px, f_px, stop_px, tp_px, f_fee, res["cloid"], now, due_at),
+                            fee_usd, funding_usd, realized_usd, status, strategy, entry_cloid, opened_at, due_at, detail
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,0,'open','hl_v2_combo',%s,%s,%s,%s) RETURNING id""",
+                        (self.book, a, ed.side, f_qty, f_qty * f_px, f_px, f_px, stop_px, tp_px, f_fee, res["cloid"], now, due_at, json.dumps(init_detail)),
                     ).fetchone()["id"]
                     record_markout_fill(
                         conn, cloid=res["cloid"], book=self.book, asset=a, side=ed.side,
@@ -699,7 +760,7 @@ class HyperliquidV2Engine:
                 self.open_pos[a] = {
                     "id": int(pid), "asset": a, "side": ed.side, "qty": f_qty, "notional_usd": f_qty * f_px,
                     "entry_px": f_px, "mark_px": f_px, "stop_px": stop_px, "tp_px": tp_px,
-                    "fee_usd": f_fee, "funding_usd": 0.0, "realized_usd": 0.0, "detail": {"fees_total_usd": f_fee},
+                    "fee_usd": f_fee, "funding_usd": 0.0, "realized_usd": 0.0, "detail": init_detail,
                     "entry_cloid": res["cloid"], "due_at": due_at,
                 }
 
@@ -753,8 +814,13 @@ class HyperliquidV2Engine:
                 if not mid:
                     continue
                 spec = self.state.assets[a]
-                trim_qty = format_size(min(float(pos["qty"]), abs(dw) * eq / mid), spec.sz_decimals)
-                if trim_qty <= 0 or trim_qty * mid < 10.0:
+                cur_qty = float(pos["qty"])
+                trim_qty = format_size(min(cur_qty, abs(dw) * eq / mid), spec.sz_decimals)
+                rem_est = max(0.0, cur_qty - trim_qty)
+                if cur_qty > 0 and (rem_est <= 1e-12 or rem_est * mid < MIN_NOTIONAL_USD):
+                    self._close_position(a, mid, now, reason=f"{strategy}_trim_close")
+                    continue
+                if trim_qty <= 0 or trim_qty * mid < MIN_NOTIONAL_USD:
                     continue
                 lim_px = format_price(mid * (1.002 if side > 0 else 0.998), spec.sz_decimals, rounding="up" if side > 0 else "down")
                 intent = OrderIntent(
@@ -776,7 +842,7 @@ class HyperliquidV2Engine:
                     self.realized += gross
                     self.fees += ex_fee
                     self.cash += gross - ex_fee
-                    if rem_qty <= 1e-12 or rem_qty * ex_px < 10.0:
+                    if rem_qty <= 1e-12:
                         with transaction() as conn:
                             conn.execute(
                                 "UPDATE hl_positions SET status='closed', qty=0, exit_px=%s, mark_px=%s, fee_usd=%s, "
@@ -803,6 +869,10 @@ class HyperliquidV2Engine:
                                 qty=f_qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
                                 modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy=f"{strategy}_trim", fill_ts=now,
                             )
+                        if rem_qty * ex_px < MIN_NOTIONAL_USD:
+                            log.warning("hl_engine[%s] trim left < $%.0f dust on %s (%.8g @ %.6g); closing via reduceOnly",
+                                        self.book, MIN_NOTIONAL_USD, a, rem_qty, ex_px)
+                            self._close_position(a, ex_px, now, reason=f"{strategy}_trim_dust")
                 continue
 
             # Risk-increasing entries STRICTLY require a fresh WS mid & live WS book state
@@ -876,7 +946,10 @@ class HyperliquidV2Engine:
                 self.cash -= f_fee
                 if pos is None:
                     due_at = now + timedelta(days=max_hold_days)
-                    init_detail = {"fees_total_usd": f_fee, "trims": []}
+                    init_detail = {
+                        "fees_total_usd": round(f_fee, 6), "trims": [],
+                        "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
+                    }
                     with transaction() as conn:
                         pid = conn.execute(
                             """INSERT INTO hl_positions (
@@ -905,10 +978,11 @@ class HyperliquidV2Engine:
                     pos["qty"] = new_q
                     pos["entry_px"] = avg_ep
                     pos["notional_usd"] = new_q * f_px
+                    detail = _parse_pos_detail(pos)
+                    prev_total = float(detail.get("fees_total_usd") if detail.get("fees_total_usd") is not None else float(pos.get("fee_usd") or 0.0))
                     pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + f_fee
                     pos["stop_px"] = stop_px
-                    detail = dict(pos.get("detail") or {}) if isinstance(pos.get("detail"), dict) else {}
-                    detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or 0.0) + f_fee, 6)
+                    detail["fees_total_usd"] = round(prev_total + f_fee, 6)
                     pos["detail"] = detail
                     with transaction() as conn:
                         conn.execute(
@@ -1024,6 +1098,7 @@ class HyperliquidV2Engine:
             self.cash -= f_fee
             detail = {
                 "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
+                "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
                 "playbook": meta["playbook"], "entry_reasons": meta["entry_reasons"],
                 "tp1_px": meta["tp1_px"], "tp2_px": meta["tp2_px"], "tp1_hit": False, "tp2_hit": False,
                 "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px, "atr7": meta["atr7"], "checklist": meta.get("checklist") or {},
@@ -1060,8 +1135,13 @@ class HyperliquidV2Engine:
             return
         spec = self.state.assets[asset]
         side = -int(pos["side"])
-        q_part = format_size(float(pos["qty"]) * frac, spec.sz_decimals)
-        if q_part <= 0 or q_part * mid < 10.0:
+        cur_qty = float(pos["qty"])
+        q_part = format_size(cur_qty * frac, spec.sz_decimals)
+        rem_est = max(0.0, cur_qty - q_part)
+        if cur_qty > 0 and (rem_est <= 1e-12 or rem_est * mid < MIN_NOTIONAL_USD):
+            self._close_position(asset, mid, now, reason=reason)
+            return
+        if q_part <= 0 or q_part * mid < MIN_NOTIONAL_USD:
             return
         lim_px = format_price(mid * (1.002 if side > 0 else 0.998), spec.sz_decimals, rounding="up" if side > 0 else "down")
         intent = OrderIntent(
@@ -1095,14 +1175,12 @@ class HyperliquidV2Engine:
         self.cash += gross - ex_fee
         pos["detail"] = detail
         with transaction() as conn:
-            if rem_qty <= 1e-12 or rem_qty * ex_px < 10.0:
+            if rem_qty <= 1e-12:
                 conn.execute(
                     "UPDATE hl_positions SET status='closed', qty=0, exit_px=%s, mark_px=%s, fee_usd=%s, funding_usd=%s, "
                     "realized_usd=%s, exit_reason=%s, exit_cloid=%s, closed_at=%s, detail=%s WHERE id=%s",
                     (ex_px, ex_px, pos["fee_usd"], pos["funding_usd"], pos["realized_usd"], reason, res["cloid"], now, json.dumps(detail), pos["id"]),
                 )
-                self._on_fly_position_closed(asset, pos, float(pos["realized_usd"]), now, reason)
-                del self.open_pos[asset]
             else:
                 conn.execute(
                     "UPDATE hl_positions SET qty=%s, notional_usd=%s, mark_px=%s, stop_px=%s, fee_usd=%s, "
@@ -1114,6 +1192,13 @@ class HyperliquidV2Engine:
                 qty=f_qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
                 modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy=f"rules_{reason}", fill_ts=now,
             )
+        if rem_qty <= 1e-12:
+            self._on_fly_position_closed(asset, pos, float(pos["realized_usd"]), now, reason)
+            del self.open_pos[asset]
+        elif rem_qty * ex_px < MIN_NOTIONAL_USD:
+            log.warning("hl_engine[%s] rules_%s left < $%.0f dust on %s (%.8g @ %.6g); closing via reduceOnly",
+                        self.book, reason, MIN_NOTIONAL_USD, asset, rem_qty, ex_px)
+            self._close_position(asset, ex_px, now, reason=f"{reason}_dust")
 
     def _evaluate_rules_step(self, now: datetime, ws_mids: dict[str, float], mark_mids: dict[str, float], daily_loss_pct: float) -> None:
         """Run deterministic Go/No-Go checklists, exits, runner trails, winner-only AOC, and maker-first Alo entries."""
@@ -1185,11 +1270,12 @@ class HyperliquidV2Engine:
                             f_q = float(res.get("filled_qty") or add_q)
                             f_fee = float(res.get("fee_usd") or 0.0)
                             old_q = float(pos["qty"])
+                            prev_total = float(detail.get("fees_total_usd") if detail.get("fees_total_usd") is not None else float(pos.get("fee_usd") or 0.0))
                             pos["entry_px"] = (float(pos["entry_px"]) * old_q + f_px * f_q) / (old_q + f_q)
                             pos["qty"] = old_q + f_q
                             pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + f_fee
                             detail["aoc_added"] = True
-                            detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or 0.0) + f_fee, 6)
+                            detail["fees_total_usd"] = round(prev_total + f_fee, 6)
                             pos["detail"] = detail
                             self.fees += f_fee
                             self.cash -= f_fee
@@ -1256,6 +1342,7 @@ class HyperliquidV2Engine:
                 gross_now += (f_qty * f_px) / eq
                 detail = {
                     "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
+                    "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
                     "playbook": d["playbook"], "entry_reasons": d["entry_reasons"],
                     "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]), "tp1_hit": False, "tp2_hit": False,
                     "aoc_added": False, "orig_qty": f_qty, "atr7": float(d["atr7"]), "checklist": d["checklist"],
@@ -1376,11 +1463,12 @@ class HyperliquidV2Engine:
                             f_q = float(res.get("filled_qty") or add_q)
                             f_fee = float(res.get("fee_usd") or 0.0)
                             old_q = float(pos["qty"])
+                            prev_total = float(detail.get("fees_total_usd") if detail.get("fees_total_usd") is not None else float(pos.get("fee_usd") or 0.0))
                             pos["entry_px"] = (float(pos["entry_px"]) * old_q + f_px * f_q) / (old_q + f_q)
                             pos["qty"] = old_q + f_q
                             pos["fee_usd"] = float(pos.get("fee_usd") or 0.0) + f_fee
                             detail["aoc_added"] = True
-                            detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or 0.0) + f_fee, 6)
+                            detail["fees_total_usd"] = round(prev_total + f_fee, 6)
                             pos["detail"] = detail
                             self.fees += f_fee
                             self.cash -= f_fee
@@ -1456,6 +1544,7 @@ class HyperliquidV2Engine:
                 gross_now += (f_qty * f_px) / eq
                 detail = {
                     "rules_managed": True, "fly_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
+                    "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
                     "playbook": d["channel"], "channel": d["channel"], "scored_ts": meta["bar_ts"],
                     "entry_reasons": d["entry_reasons"], "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
                     "tp1_hit": False, "tp2_hit": False, "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px,
@@ -1508,21 +1597,49 @@ class HyperliquidV2Engine:
         if res.get("state") != "filled":
             return
         ex_px = float(res.get("avg_fill_px") or mid)
+        f_qty = float(res.get("filled_qty") or qty)
         ex_fee = float(res.get("fee_usd") or 0.0)
+        if f_qty < qty - 1e-12:
+            gross, rem_qty, detail = _apply_partial_trim_accounting(pos, f_qty, ex_px, ex_fee, now)
+            self.realized += gross
+            self.fees += ex_fee
+            self.cash += gross - ex_fee
+            with transaction() as conn:
+                conn.execute(
+                    "UPDATE hl_positions SET qty=%s, notional_usd=%s, mark_px=%s, fee_usd=%s, "
+                    "funding_usd=%s, realized_usd=%s, detail=%s WHERE id=%s",
+                    (rem_qty, rem_qty * ex_px, ex_px, pos["fee_usd"], pos["funding_usd"],
+                     pos["realized_usd"], json.dumps(detail), pos["id"]),
+                )
+                record_markout_fill(
+                    conn, cloid=res["cloid"], book=self.book, asset=asset, side=side,
+                    qty=f_qty, fill_px=ex_px, decision_mid=mid, fee_usd=ex_fee,
+                    modeled_cost_bps=self.state.account.taker_fee * 1e4, strategy=f"close_{reason}_partial", fill_ts=now,
+                )
+            log.warning("hl_engine[%s] partial close on %s (%s): filled %.8g of %.8g, %.8g remaining",
+                        self.book, asset, reason, f_qty, qty, rem_qty)
+            return
+        detail, lifetime_fee, lifetime_fund, fee_alloc_s, fund_alloc_s, trim_fees_s, unsettled_fee, unsettled_fund = _position_alloc_state(pos)
         gross = int(pos["side"]) * qty * (ex_px - float(pos["entry_px"]))
-        rem_fee = float(pos.get("fee_usd") or 0.0) + ex_fee
+        total_fee = lifetime_fee + ex_fee
         prev_real = float(pos.get("realized_usd") or 0.0)
-        net_lifetime = prev_real + gross + float(pos.get("funding_usd") or 0.0) - rem_fee
-        detail = dict(pos.get("detail") or {}) if isinstance(pos.get("detail"), dict) else {}
-        detail["fees_total_usd"] = round(float(detail.get("fees_total_usd") or float(pos.get("fee_usd") or 0.0)) + ex_fee, 6)
+        net_lifetime = prev_real + gross + unsettled_fund - unsettled_fee - ex_fee
+        detail["fee_alloc_settled_usd"] = fee_alloc_s + unsettled_fee
+        detail["fund_alloc_settled_usd"] = fund_alloc_s + unsettled_fund
+        detail["trim_fees_settled_usd"] = trim_fees_s + ex_fee
+        detail["fees_total_usd"] = round(total_fee, 6)
+        pos["fee_usd"] = total_fee
+        pos["funding_usd"] = lifetime_fund
+        pos["realized_usd"] = net_lifetime
+        pos["detail"] = detail
         self.realized += gross
         self.fees += ex_fee
         self.cash += gross - ex_fee
         with transaction() as conn:
             conn.execute(
-                """UPDATE hl_positions SET status='closed', exit_px=%s, mark_px=%s, fee_usd=%s, realized_usd=%s,
+                """UPDATE hl_positions SET status='closed', exit_px=%s, mark_px=%s, fee_usd=%s, funding_usd=%s, realized_usd=%s,
                    exit_reason=%s, exit_cloid=%s, closed_at=%s, detail=%s WHERE id=%s""",
-                (ex_px, ex_px, rem_fee, net_lifetime, reason, res["cloid"], now, json.dumps(detail), pos["id"]),
+                (ex_px, ex_px, total_fee, lifetime_fund, net_lifetime, reason, res["cloid"], now, json.dumps(detail), pos["id"]),
             )
             record_markout_fill(
                 conn, cloid=res["cloid"], book=self.book, asset=asset, side=side,

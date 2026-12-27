@@ -106,6 +106,22 @@ def test_rh_withdrawals_and_payouts_are_not_losses(ledger_rows):
     assert m["start"] == pytest.approx(0.2) and m["realized"] == pytest.approx(0.005)
 
 
+def test_rh_post_start_deposits_are_subtracted_not_counted_as_profit(ledger_rows):
+    """Post-start top-ups (ts > start_ts) are excluded from realized PnL; the reconciler's opening-balance row
+    is never subtracted even if its timestamp falls after the first wealth mark."""
+    _mark(RH.live_book, -91001, 0.20)  # ts = 2100-01-01 00:41 UTC (abs(-91001) % 60 == 41)
+    _mark(RH.live_book, -91002, 0.24)  # ts = 2100-01-01 00:42 UTC; +0.10 top-up, -0.06 unknown_outbound loss => true realized = -0.06
+    with transaction() as c:
+        c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: opening balance')",
+                  (datetime(2100, 1, 1, 0, 41, 30, tzinfo=timezone.utc), int(round(0.20 * 1e18))))
+        c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: unexplained increase')",
+                  (datetime(2100, 1, 1, 0, 41, 45, tzinfo=timezone.utc), int(round(0.10 * 1e18))))
+        c.execute("INSERT INTO rh_wallet_flows (ts, direction, kind, wei, note) VALUES (%s, 'out', 'unknown_outbound', %s, 'reconciler')",
+                  (datetime(2100, 1, 1, 0, 41, 50, tzinfo=timezone.utc), int(round(0.06 * 1e18))))
+    m = wallets.money(RH)
+    assert m["start"] == pytest.approx(0.20) and m["realized"] == pytest.approx(-0.06)
+
+
 def test_rh_a_base_lot_is_held_at_its_basis(ledger_rows):
     """A sale that left a base token: the money is the wallet's until it is swapped back, at what it cost."""
     _flow("in", "deposit", 0.2)
