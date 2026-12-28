@@ -14,7 +14,7 @@ from ...agent import rising_clean
 from ...agent.selector_session import pinned_snapshot
 from ...db.connection import transaction
 from ...db.queries import q, q1
-from ...ops import wallets
+from ...ops import book_stats, wallets
 from .. import runtime
 from ..cache import ttl_cache
 from ..hub import ActionError, action, topic
@@ -102,24 +102,23 @@ def summary(params: dict) -> dict:
     history, realized P&L cumulative over the last 180 trades). A live book's capital and realized P&L are its wallet's
     (ops/wallets.money), so they hold what the trade ledger never sees."""
     mk = market_param(params); s = system_state(mk); live = bool(s.get("live_wallet", s["live_money"])); BOOK = s["money_book"]; u = mk.unit
-    money = wallets.money(mk) if live else None
-    cap = money["start"] if money else mk.capital()
-    w = q1("SELECT wealth, exposure, n_open, drawdown FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (BOOK,)) or {}
-    c = q1("SELECT count(*) AS n, sum(realized_sol) AS pnl, count(*) FILTER (WHERE realized_sol > 0) AS wins FROM positions WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'aborted'", (BOOK,)) or {}
+    with transaction() as conn:
+        ms = book_stats.money_summary(conn, mk, BOOK, live=live)
+    cap = ms["capital"]
     spark = [float(r["wealth"]) for r in marks([BOOK], points=180) if r["wealth"] is not None]      # the book since it started, thinned
     peak, dd_spark = 0.0, []
     for x in spark:                         # drawdown below the running peak, on the same points
         peak = max(peak, x); dd_spark.append(1 - x / peak if peak > 0 else 0.0)
-    trades = [float(r["realized_sol"] or 0) for r in q("SELECT realized_sol FROM positions WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'aborted' ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 180", (BOOK,))][::-1]
-    pnl = money["realized"] if money else c.get("pnl")
-    pnl_since_start = money["pnl_since_start"] if money else ((float(w["wealth"]) - cap) if w.get("wealth") is not None else None)
+    trades = [float(r["realized_sol"] or 0) for r in q(f"SELECT realized_sol FROM positions WHERE book = %s AND {book_stats.CLOSED_FILTER} ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 180", (BOOK,))][::-1]
+    pnl = ms["realized"]
+    pnl_since_start = ms["pnl_since_start"]
     base = float(pnl or 0) - sum(trades); pnl_spark = []
     for r in trades:                        # cumulative realized P&L, ending at the total
         base += r; pnl_spark.append(base)
-    return {"market": market_info(mk), "narrative": narrative(s), "marked": bool(w), "wealth": w.get("wealth"), "exposure": w.get("exposure"),
-            "n_open": int(w.get("n_open") or 0), "drawdown": w.get("drawdown"), "capital": cap, "closed": int(c.get("n") or 0), "pnl": pnl,
-            "pnl_since_start": pnl_since_start,
-            "wins": int(c.get("wins") or 0), "spark": spark, "pnl_spark": pnl_spark, "dd_spark": dd_spark, "live": live, "book": BOOK,
+    return {"market": market_info(mk), "narrative": narrative(s), "marked": ms["marked"], "wealth": ms["wealth"], "exposure": ms["exposure"],
+            "n_open": ms["n_open"], "open_cost": ms["open_cost"], "drawdown": ms["drawdown"], "capital": cap, "closed": ms["closed"], "pnl": pnl,
+            "closed_pnl": ms["closed_pnl"], "pnl_since_start": pnl_since_start,
+            "wins": ms["wins"], "win_rate": ms["win_rate"], "spark": spark, "pnl_spark": pnl_spark, "dd_spark": dd_spark, "live": live, "book": BOOK,
             "label": "Live wealth" if live else "Paper wealth",
             "reconcile": s.get("reconcile"),
             "wealth_help": (f"The bot wallet: {u} plus open positions net of exit costs; started at {cap:g} {u}." if live
@@ -152,32 +151,24 @@ def race(params: dict) -> dict:
     rows = marks(books, days=30)
     if not rows and not _fly_running(fly):
         return {"hidden": True, "unit": u}
-    now = datetime.now(timezone.utc); days = config.HANDOVER_DAYS
-    rs = fly.get("race_started_at")                          # the fly's own race clock (a paper reset does not restart the race)
-    start = datetime.fromtimestamp(float(rs), timezone.utc) if rs else (q1("SELECT min(ts) AS t FROM wealth_marks WHERE book = %s", (mk.fly_book,)) or {}).get("t")
+    now = datetime.now(timezone.utc); now_ts = now.timestamp()
     with transaction() as conn:
-        review = handover.last_review(conn, mk.chain)
-    since = now - timedelta(days=days) if days > 0 else (start or now - timedelta(days=14))
-    if start is not None:
-        since = max(since, start)
-    if review and review.get("window_from"):
-        since = max(since, datetime.fromtimestamp(float(review["window_from"]), timezone.utc))
-    pnl = {r["book"]: r for r in q("SELECT book, COALESCE(sum(realized_sol), 0) AS pnl, COALESCE(sum(cost_sol), 0) AS cost, count(*) AS n FROM positions "
-                                   "WHERE book = ANY(%s) AND status = 'closed' AND closed_at >= %s AND cost_sol > 0 AND COALESCE(forced_exit_kind, '') <> 'aborted' "
-                                   "GROUP BY book", (books, since))}
+        rc = handover.race_context(conn, mk, fly, now=now_ts, include_live=True)
+        since = rc["since"]
+        daily_rows = handover.daily_pnl(conn, books, since)
+    days = rc["days"]; race_started_at = rc["race_started_at"]; review = rc["review"]; pnl = rc["tally"]
     n_days = max(1, min(15, int((now - since).total_seconds() // 86400) + 1))
     dates = [(now - timedelta(days=n_days - 1 - i)).date() for i in range(n_days)]; daily = {b: [0.0] * n_days for b in books}   # each day's realized P&L (bar sparks)
-    for r in q("SELECT book, (closed_at AT TIME ZONE 'UTC')::date AS d, sum(realized_sol) AS pnl FROM positions WHERE book = ANY(%s) AND status = 'closed' "
-               "AND closed_at >= %s AND COALESCE(forced_exit_kind, '') <> 'aborted' GROUP BY 1, 2", (books, since)):
+    for r in daily_rows:
         if r["d"] in dates:
             daily[r["book"]][dates.index(r["d"])] = float(r["pnl"] or 0)
     span = f"{days} days" if days > 0 and since <= now - timedelta(days=days) + timedelta(minutes=5) else "since"     # the page adds the start in local time
     success = caption = None
-    lead = "the fly" if ho else "the selector"
+    lead = "the fly" if rc["fly_leads"] else "the selector"
     if review and review.get("lead"):
         fr, sr = review.get("fly_return"), review.get("selector_return")
         tally = (f": the fly {100 * float(fr):+.2f} % per {u} staked vs the selector's {100 * float(sr):+.2f} %" if fr is not None and sr is not None else "")
-        caption = (f"{lead[0].upper() + lead[1:]} leads, re-checked every {config.SEAT_REVIEW_HOURS:g} h on return per {u} staked over the window "
+        caption = (f"{lead[0].upper() + lead[1:]} leads, re-checked every {rc['review_hours']:g} h on return per {u} staked over the window "
                    f"(last check {ago(review.get('at_iso'))}{tally}). Both paper books trade throughout; the wallet trades the leader's decisions.")
     elif ho:
         live_env = f"{mk.chain.upper()}_LIVE_ENABLED" if mk.chain != "sol" else "LIVE_ENABLED"
@@ -185,17 +176,15 @@ def race(params: dict) -> dict:
                    f"over {ho.get('days')} days. " + ("It trades the bot wallet; its paper book is the mirror." if s["live_money"]
                                                       else f"Live trading waits for {live_env}=1, the live prerequisites and a funded wallet."))
     else:
-        raced = (now - start).total_seconds() / 86400 if start else 0.0
-        min_race = max(0.0, float(config.HANDOVER_MIN_RACE_DAYS))
+        raced = rc["eval"]["raced_days"]
+        min_race = rc["min_race_days"]
         wait = f" after {min_race:g} day{'s' if min_race != 1 else ''} of racing" if min_race > 0 else ""
         caption = (f"The fly takes the lead when it returns more per {u} staked than the selector over the last {days} days, with at least "
-                   f"{config.HANDOVER_MIN_TRADES} trades{wait}" + (f" · racing for {raced:.1f} days." if start else " · the race starts when the fly first trades."))
+                   f"{rc['min_trades']} trades{wait}" + (f" · racing for {raced:.1f} days." if race_started_at is not None else " · the race starts when the fly first trades."))
     titles = ((mk.selector_book, f"Selector · {span}"), (mk.fly_book, f"Fly · {span}")) + (((mk.live_book, f"Live · {span}"),) if ho or s["live_money"] or s.get("live_wallet") else ())
-    def ret(b):
-        r = pnl.get(b) or {}
-        return float(r["pnl"]) / float(r["cost"]) if r and float(r.get("cost") or 0) > 0 else None
-    return {"hidden": False, "unit": u, "handover": bool(ho), "success": success, "caption": caption, "since": since.isoformat(),
-            "metrics": [{"book": b, "title": t, "pnl": (pnl.get(b) or {}).get("pnl"), "n": int((pnl.get(b) or {}).get("n") or 0), "ret": ret(b), "daily": daily[b]}
+    return {"hidden": False, "unit": u, "handover": bool(rc["fly_leads"]), "success": success, "caption": caption, "since": since.isoformat(),
+            "metrics": [{"book": b, "title": t, "pnl": (pnl.get(b) or {}).get("pnl"), "n": int((pnl.get(b) or {}).get("n") or 0),
+                         "ret": (pnl[b]["ret"] if (pnl.get(b) or {}).get("cost", 0) > 0 else None), "daily": daily[b]}
                         for b, t in titles],
             "days": dates,
             "series": _series(rows, books)}
@@ -209,17 +198,8 @@ def achievements(params: dict) -> dict:
     ``torch`` at module load time."""
     from ...agent import handover
     from ...train import fly_replay, fly_selector
-    mk = market_param(params); s = system_state(mk); ho = s["handover"]; fly = s["fly"]; u = mk.unit
+    mk = market_param(params); s = system_state(mk); fly = s["fly"]; u = mk.unit
     now = datetime.now(timezone.utc); now_ts = now.timestamp()
-    days = config.HANDOVER_DAYS
-    min_race_days = max(0.0, float(config.HANDOVER_MIN_RACE_DAYS))
-    min_trades = config.HANDOVER_MIN_TRADES
-    beat_selector = config.HANDOVER_BEAT_SELECTOR
-    review_h = config.SEAT_REVIEW_HOURS
-    rs_raw = fly.get("race_started_at")
-    race_started_at = float(rs_raw) if rs_raw is not None else None
-    fly_leads = bool(ho)
-    fly_running = _fly_running(fly)
     replay_v = fly_replay.verdict(mk.chain)
     if replay_v:
         replay_ok, replay_why = handover.chain_passed(replay_v, mk.chain)
@@ -227,7 +207,7 @@ def achievements(params: dict) -> dict:
     else:
         replay_ok, replay_detail = False, "not run on current defs"
     with transaction() as conn:
-        review = handover.last_review(conn, mk.chain)
+        rc = handover.race_context(conn, mk, fly, now=now_ts, include_live=False)
         boot = fly_selector.latest_deployable(conn, chain=mk.chain)
         boot_why = None
         if boot is None:
@@ -242,12 +222,11 @@ def achievements(params: dict) -> dict:
                     break
             if not boot_why:
                 boot_why = "no bootstrap trained"
-        since_s = handover.window_since(now_ts, race_started_at, (review or {}).get("window_from"), days)
-        since = datetime.fromtimestamp(since_s, timezone.utc)
-        tally = handover.tally_books(conn, mk.fly_book, mk.selector_book, since)
-    fb, sb = tally[mk.fly_book], tally[mk.selector_book]
-    ev = handover.evaluate(now_ts, race_started_at, fb["pnl"], fb["cost"], fb["n"], sb["pnl"], sb["cost"], sb["n"], fly_leads,
-                           days=days, min_race_days=min_race_days, min_trades=min_trades, beat_selector=beat_selector)
+    days = rc["days"]; min_race_days = rc["min_race_days"]; min_trades = rc["min_trades"]
+    beat_selector = rc["beat_selector"]; review_h = rc["review_hours"]
+    race_started_at = rc["race_started_at"]; review = rc["review"]; fly_leads = rc["fly_leads"]
+    fly_running = _fly_running(fly)
+    since = rc["since"]; fb, sb = rc["tally"][mk.fly_book], rc["tally"][mk.selector_book]; ev = rc["eval"]
     win_label = "whole race" if days <= 0 else f"last {days} days"
     if min_race_days <= 0:
         holdout_detail = "no wait" if race_started_at is not None else "race not started"
@@ -257,15 +236,21 @@ def achievements(params: dict) -> dict:
         holdout_detail = f"{ev['raced_days'] * 24:.1f} / {min_race_days * 24:g} h"
     else:
         holdout_detail = f"{ev['raced_days']:.1f} / {min_race_days:g} d"
+    tie_pp = 100 * handover.SEAT_TIE
+    diff_pp = 100 * ev["raw_gap"]
     if fb["n"] == 0:
         perf_detail = "no closed fly trades"
     elif sb["n"] == 0:
         perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs 0.00% (0 sel)"
     elif ev["gap"] == 0.0:
-        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% (tie ≤ {100 * handover.SEAT_TIE:.2f} pp)"
+        note = "tie holds seat" if fly_leads else ("tie qualifies" if not beat_selector else f"needs > {tie_pp:.2f} pp")
+        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% ({diff_pp:+.2f} pp · {note})"
+    elif ev["gap"] < 0.0 and fly_leads:
+        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% ({diff_pp:+.2f} pp · will lose seat)"
     else:
-        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% ({100 * ev['raw_gap']:+.2f} pp)"
-    tie_rule = f"more than {100 * handover.SEAT_TIE:.2f} pp ahead" if beat_selector else f"tied within {100 * handover.SEAT_TIE:.2f} pp or ahead"
+        perf_detail = f"{100 * ev['fly_ret']:+.2f}% vs {100 * ev['sel_ret']:+.2f}% ({diff_pp:+.2f} pp)"
+    tie_rule = (f"within the {tie_pp:.2f} pp tie band or ahead (holder keeps seat on a tie)" if fly_leads
+                else f"more than {tie_pp:.2f} pp ahead" if beat_selector else f"tied within {tie_pp:.2f} pp or ahead")
     gates = [
         {
             "key": "replay",

@@ -102,15 +102,19 @@ def verdict(params: dict) -> dict:
 def wallet(params: dict) -> dict:
     if off := _off():
         return off
+    from ...ops.book_stats import latest_mark, open_summary
+    from ...db.connection import transaction
     wm = q1("SELECT ts, native_wei, consistent FROM rh_wallet_marks ORDER BY ts DESC LIMIT 1") or {}
-    w = q1("SELECT wealth, exposure, n_open, drawdown FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (RH.live_book,)) or {}
+    with transaction() as conn:
+        w = latest_mark(conn, RH.live_book) or {}
+        o = open_summary(conn, RH.live_book)
     spark = q("SELECT ts, wealth FROM (SELECT ts, wealth FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180) w ORDER BY ts", (RH.live_book,))
     lots = q("""SELECT l.asset, a.symbol, l.qty_raw::text AS qty_raw, l.basis_eth, l.source, l.position_id, l.opened_at FROM rh_base_lots l
                 LEFT JOIN rh_assets a ON a.asset = l.asset WHERE l.status = 'open' ORDER BY l.id""")
     addr = config.RH_BOT_ADDRESS or None
     return {"enabled": True, "book": RH.live_book, "address": addr, "address_url": explorer("address", addr) if addr else None,
             "reconciled": bool(wm), "marked_at": wm.get("ts"), "native_eth": int(wm["native_wei"]) / 1e18 if wm.get("native_wei") is not None else None,
-            "wealth": w.get("wealth"), "n_open": int(w.get("n_open") or 0), "consistent": bool(wm.get("consistent", True)), "lots": lots,
+            "wealth": w.get("wealth"), "n_open": o["n"], "consistent": bool(wm.get("consistent", True)), "lots": lots,
             "spark": [float(r["wealth"]) for r in spark if r["wealth"] is not None]}
 
 
@@ -211,15 +215,19 @@ def ely_verdict(params: dict) -> dict:
 def ely_wallet(params: dict) -> dict:
     if off := _ely_off():
         return off
+    from ...ops.book_stats import latest_mark, open_summary
+    from ...db.connection import transaction
     wm = q1("SELECT ts, native_wei, consistent FROM ely_wallet_marks ORDER BY ts DESC LIMIT 1") or {}
-    w = q1("SELECT wealth, exposure, n_open, drawdown FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (ELY.live_book,)) or {}
+    with transaction() as conn:
+        w = latest_mark(conn, ELY.live_book) or {}
+        o = open_summary(conn, ELY.live_book)
     spark = q("SELECT ts, wealth FROM (SELECT ts, wealth FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180) w ORDER BY ts", (ELY.live_book,))
     lots = q("""SELECT l.asset, a.symbol, l.qty_raw::text AS qty_raw, l.basis_hype AS basis_eth, l.source, l.position_id, l.opened_at FROM ely_base_lots l
                 LEFT JOIN ely_assets a ON a.asset = l.asset WHERE l.status = 'open' ORDER BY l.id""")
     addr = config.ELY_BOT_ADDRESS or None
     return {"enabled": True, "book": ELY.live_book, "address": addr, "address_url": _ely_explorer("address", addr) if addr else None,
             "reconciled": bool(wm), "marked_at": wm.get("ts"), "native_eth": int(wm["native_wei"]) / 1e18 if wm.get("native_wei") is not None else None,
-            "wealth": w.get("wealth"), "n_open": int(w.get("n_open") or 0), "consistent": bool(wm.get("consistent", True)), "lots": lots,
+            "wealth": w.get("wealth"), "n_open": o["n"], "consistent": bool(wm.get("consistent", True)), "lots": lots,
             "spark": [float(r["wealth"]) for r in spark if r["wealth"] is not None]}
 
 

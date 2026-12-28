@@ -5,6 +5,14 @@ ships signed releases built from this development line.
 
 ## Unreleased
 
+### Fixed
+
+- **Single source of truth for UI stats & tie-retention consistency (`fly_trader/ops/book_stats.py`, `fly_trader/agent/handover.py`, `fly_trader/ui/api/{overview,trades,rh,inspector}.py`, `fly_trader/ops/wallets.py`, `console/src/pages/Overview.tsx`, `CLAUDE.md`):**
+  - Added canonical `fly_trader/ops/book_stats.py` (`CLOSED_FILTER`, `latest_mark()`, `open_summary()`, `closed_summary()`, `money_summary()`) and wired `overview.summary`, `trades.summary`, `trades.closed`, `rh.wallet`, `ely.wallet`, and `wallets._positions` through it so open counts, exposure, win rate, realized P&L, and `pnl_since_start` never diverge across pages.
+  - Added `handover.tally_book()`, `daily_pnl()` (adding `cost_sol > 0` so `sum(daily) == pnl`), and `race_context()`, wiring both `overview.race` and `overview.achievements` to the exact same race window and tallies (dropping `overview.race`'s stale `wealth_marks` race-start fallback).
+  - Fixed `handover.evaluate()` so an incumbent holding the seat inside the `0.25 pp` tie band reports `beats_ok=True` (`tie holds seat`, matching `lead="fly"` instead of showing red `PENDING` under green `SEAT HELD`). Added `Seat held · at risk` badge when an incumbent falls behind beyond the tie band.
+  - Documented the permanent single-source-of-truth rule in `CLAUDE.md`.
+
 ### Added & improved
 
 - **Overview `Fly Achievements` gate box (`console/src/pages/Overview.tsx`, `console/src/theme/brand.css`, `fly_trader/ui/api/overview.py`, `fly_trader/agent/handover.py`):**

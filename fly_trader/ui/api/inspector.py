@@ -192,7 +192,7 @@ def token(params: dict) -> dict:
         f["amount"] = (f["sol_delta_lamports"] or 0) / 1e9; f["fee"] = (f["fee_lamports"] or 0) / 1e9
         f["source"] = "simulated" if f["verified_by"] == "model" else f["verified_by"]
         f["tx_url"] = explorer(chain, "tx", f["signature"]) if f["signature"] and f["book"].startswith("live") else None
-    closed = [p for p in positions if p["status"] != "open"]
+    closed = [p for p in positions if p["status"] == "closed" and (p.get("forced_exit_kind") or "") != "aborted"]
     return {"chain": chain, "chain_name": m.name, "unit": m.unit, "mint": mint, "label": labels([mint]).get(mint, mint[:6] + "…"),
             "symbol": meta.get("symbol"), "name": meta.get("name"), "graduated_at": meta.get("graduated_at"), "creator": meta.get("creator"),
             "explorer": explorer(chain, "address", mint), "books": {"selector": m.selector_book, "fly": m.fly_book, "live": m.live_book},

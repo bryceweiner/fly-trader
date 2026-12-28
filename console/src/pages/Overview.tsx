@@ -26,8 +26,10 @@ type Summary = {
   capital: number
   closed: number
   pnl: number | null
+  closed_pnl?: number | null
   pnl_since_start?: number | null
   wins: number
+  win_rate?: number | null
   spark: number[]
   pnl_spark: number[]
   dd_spark: number[]
@@ -100,7 +102,9 @@ function AchievementsPanel() {
           {(d) => {
             if (d.hidden) return null
             const badge = d.seat_held
-              ? { text: 'Seat held', color: 'green', icon: 'bx-check-circle' }
+              ? (d.eligible
+                  ? { text: 'Seat held', color: 'green', icon: 'bx-check-circle' }
+                  : { text: 'Seat held · at risk', color: 'orange', icon: 'bx-error' })
               : d.eligible
                 ? { text: 'Eligible · next review', color: 'green', icon: 'bx-time' }
                 : { text: `${d.cleared}/${d.total} cleared`, color: 'red', icon: 'bx-x-circle' }
@@ -142,12 +146,12 @@ function SummaryPanel() {
   return (
     <Loaded state={s} height={150}>
       {(d) => {
-        const u = d.market.unit, winRate = d.closed ? d.wins / d.closed : null
+        const u = d.market.unit, winRate = d.win_rate ?? null
         return (
           <>
             <WidgetGrid>
               <Widget label={d.label} icon="wealth" value={amount(d.wealth, u)} color={d.live ? 'magenta' : null} help={d.wealth_help} spark={d.spark.length > 1 ? d.spark : null}
-                delta={d.pnl_since_start != null ? `${signed(d.pnl_since_start, 4)} ${u} since start` : (d.wealth !== null ? `${signed(d.wealth - d.capital, 4)} ${u} since start` : null)} />
+                delta={d.pnl_since_start != null ? `${signed(d.pnl_since_start, 4)} ${u} since start` : null} />
               <Widget label="Realized P&L" icon="pnl" value={amount(d.pnl, u, 4, true)} help={d.live ? 'The wallet now, with open positions at cost, minus the starting amount.' : 'Closed trades, after fees and price impact.'}
                 spark={d.pnl_spark.length > 1 ? d.pnl_spark : null} />
               <Widget label="Closed trades" icon="count" value={int(d.closed)} delta={winRate !== null ? `${Math.round(winRate * 100)}% winners` : null} tone="off"

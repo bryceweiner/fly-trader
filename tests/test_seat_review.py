@@ -76,6 +76,12 @@ def test_a_tie_keeps_the_fly_when_it_leads(clean):
     _trades("paper_fly", [0.02, 0.02, 0.02], NOW - timedelta(days=2)); _trades("paper_selector", [0.02, 0.02, 0.0205], NOW - timedelta(days=2))
     seat, r = _review(s, NOW)                                           # 20.00 % vs 20.17 % per SOL staked: within the tie band
     assert seat and r["lead"] == "fly" and not r["changed"]
+    ev_inc = handover.evaluate(NOW.timestamp(), s.race_started_at, 0.06, 0.3, 3, 0.0605, 0.3, 3, True,
+                               days=14, min_race_days=1.0, min_trades=3, beat_selector=True)
+    ev_ch = handover.evaluate(NOW.timestamp(), s.race_started_at, 0.06, 0.3, 3, 0.0605, 0.3, 3, False,
+                              days=14, min_race_days=1.0, min_trades=3, beat_selector=True)
+    assert ev_inc["beats_ok"] is True and ev_inc["lead"] == "fly"
+    assert ev_ch["beats_ok"] is False and ev_ch["lead"] == "selector"
 
 
 def test_the_richer_books_bigger_stakes_do_not_decide_the_seat(clean):

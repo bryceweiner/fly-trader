@@ -97,12 +97,13 @@ def money(spec) -> dict | None:
 
 def _positions(book: str) -> dict:
     """The live book's open positions, valued at its last wealth mark (net of exit cost), or at cost before any mark."""
+    from .book_stats import latest_mark, open_summary
     with transaction() as conn:
-        r = conn.execute("SELECT count(*) AS n, COALESCE(sum(cost_sol), 0) AS cost FROM positions WHERE book = %s AND status = 'open'", (book,)).fetchone()
-        m = conn.execute("SELECT ts, positions_value FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (book,)).fetchone() if r["n"] else None
+        r = open_summary(conn, book)
+        m = latest_mark(conn, book) if r["n"] else None
     if m is None or m["positions_value"] is None:
-        return {"n_open": int(r["n"]), "positions": float(r["cost"]), "marked_at": None}
-    return {"n_open": int(r["n"]), "positions": float(m["positions_value"]), "marked_at": m["ts"]}
+        return {"n_open": r["n"], "positions": r["cost"], "marked_at": None}
+    return {"n_open": r["n"], "positions": float(m["positions_value"]), "marked_at": m["ts"]}
 
 
 def summary(chain: str) -> dict:

@@ -16,6 +16,17 @@ own independent selector, `FlyNet` bootstrap, and `fly_replay` strictly on its o
 shared selector or shared `FlyNet`, and never let one chain load or pin a snapshot trained for another chain. See
 `docs/ML_AGENT_GUARDRAILS.md` §5.0.
 
+## Single source of truth for all calculations and UI statistics
+
+Every statistic displayed anywhere in the UI — per book, per chain, and when totalled across chains on Home/Overview — MUST
+come from one canonical backend helper, never re-queried or recomputed separately in individual API topics or React components:
+- Per-book/chain memecoin metrics (`wealth`, `exposure`, `drawdown`, `n_open`, `open_cost`, `closed`, `wins`, `win_rate`,
+  `avg_ret`, `closed_pnl`, `realized`, `pnl_since_start`): `fly_trader/ops/book_stats.py` (with `CLOSED_FILTER`).
+- Live wallet money (`start`, `realized`, `pnl_since_start`): `fly_trader/ops/wallets.py:money()`.
+- Seat review, race window, tie band, daily race bars, and Fly Achievements gates: `fly_trader/agent/handover.py`
+  (`window_since`, `tally_book`, `tally_books`, `daily_pnl`, `evaluate`, `race_context`).
+- Cross-chain totals must sum the exact facet values produced by those helpers.
+
 ## No second-order issues when fixing or deploying code
 
 Before restarting services, bumping versions, or applying a fix, audit EVERY downstream consequence on the running live system:

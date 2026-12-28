@@ -127,14 +127,20 @@ def test_summary_metrics_follow_the_selector_book(console):
                  (-81003, "paper_selector", "2100-01-01 00:02+00", 5.3, 0.25, 2, 0.0123)]
         now = datetime.now(timezone.utc)
         pos = [{"book": "paper_selector", "mint": MINT_A, "status": "closed", "realized_sol": 0.2, "cost_sol": 0.5, "closed_at": now},
-               {"book": "paper_selector", "mint": MINT_B, "status": "closed", "realized_sol": -0.05, "cost_sol": 0.5, "closed_at": now}]
+               {"book": "paper_selector", "mint": MINT_B, "status": "closed", "realized_sol": -0.05, "cost_sol": 0.5, "closed_at": now},
+               {"book": "paper_selector", "mint": "OPENmint1", "status": "open", "cost_sol": 0.15, "opened_at": now},
+               {"book": "paper_selector", "mint": "OPENmint2", "status": "open", "cost_sol": 0.10, "opened_at": now}]
         with seeded(marks, pos):
             d = _ok(console.topic("overview.summary", chain="sol"))
+            t = _ok(console.topic("trades.summary", chain="sol", book="paper_selector"))
     cap = markets.SOL.capital()
     assert d["market"]["chain"] == "sol" and d["market"]["unit"] == "SOL" and d["capital"] == cap
     assert d["narrative"] == "**The trading engine is stopped.** Start the trading engine on the Processes page to trade."
     assert d["marked"] and d["wealth"] == 5.3 and d["exposure"] == 0.25 and d["n_open"] == 2 and d["drawdown"] == pytest.approx(0.0123)
     assert d["closed"] == base["closed"] + 2 and d["wins"] == base["wins"] + 1 and d["pnl"] == pytest.approx((base["pnl"] or 0) + 0.15)
+    assert d["win_rate"] == pytest.approx(d["wins"] / d["closed"])
+    assert (t["metrics"]["n"], t["metrics"]["wins"], t["metrics"]["open"], t["metrics"]["open_cost"]) == (d["closed"], d["wins"], d["n_open"], pytest.approx(d["open_cost"]))
+    assert t["metrics"]["win_rate"] == pytest.approx(d["win_rate"]) and t["metrics"]["realized"] == pytest.approx(d["pnl"])
     assert d["spark"][-1] == 5.3 and len(d["spark"]) <= 180 and len(d["dd_spark"]) == len(d["spark"])
     assert d["pnl_spark"][-2:] == pytest.approx([d["pnl"] + 0.05, d["pnl"]])            # cumulative, ending at the total (the −0.05 trade closed last)
     assert d["wealth_help"] == f"Started at {cap:g} SOL; open positions valued net of exit costs."
@@ -176,7 +182,7 @@ def test_race_hidden_racing_and_handed_over(console, monkeypatch):
         pos = [{"book": b, "mint": m, "status": "closed", "realized_sol": r, "cost_sol": 0.5, "closed_at": now - timedelta(days=2)}
                for b, m, r in (("paper_selector", MINT_A, 0.4), ("paper_fly", MINT_A, 0.1), ("paper_fly", MINT_B, 0.1), ("paper_fly", "OLDmint", 9.0))]
         pos[-1]["closed_at"] = now - timedelta(days=20)                                    # outside the 14 days
-        with seeded(marks, pos):
+        with seeded(marks, pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}):
             d = _ok(console.topic("overview.race", chain="sol"))
             with setting("handover", {"at": (now - timedelta(hours=3)).isoformat(), "fly_pnl_sol": 0.5, "selector_pnl_sol": 0.25, "days": 14}):
                 h = _ok(console.topic("overview.race", chain="sol"))
@@ -261,11 +267,45 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
         with quiet(), seeded([], pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
                 setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", review):
             d2 = _ok(console.topic("overview.achievements", chain="sol"))
+            r2 = _ok(console.topic("overview.race", chain="sol"))
         g2 = {g["key"]: g for g in d2["gates"]}
         assert d2["eligible"] is True and d2["cleared"] == 6 and d2["seat_held"] is False and d2["review_due"] is False
         assert g2["bootstrap"]["passed"] is True and f"#{missing_id}" in g2["bootstrap"]["detail"]
         assert g2["holdout"]["passed"] is True and g2["trades"]["passed"] is True and g2["trades"]["detail"] == "2 / 2"
         assert g2["performance"]["passed"] is True and "+15.00% vs +4.00%" in g2["performance"]["detail"]
+        # overview.race and overview.achievements share one single source of truth
+        rm2 = {m["book"]: m for m in r2["metrics"]}
+        assert r2["since"] == d2["since"] and rm2["paper_fly"]["n"] == 2 and sum(rm2["paper_fly"]["daily"]) == pytest.approx(rm2["paper_fly"]["pnl"])
+
+        # Tie within 0.25 pp: challenger CANNOT take seat (red), incumbent KEEPS seat (green)
+        tie_pos = [
+            {"book": "paper_fly", "mint": MINT_A, "status": "closed", "realized_sol": 0.0327, "cost_sol": 1.0, "closed_at": now - timedelta(hours=4)},
+            {"book": "paper_fly", "mint": MINT_B, "status": "closed", "realized_sol": 0.0327, "cost_sol": 1.0, "closed_at": now - timedelta(hours=3)},
+            {"book": "paper_selector", "mint": MINT_A, "status": "closed", "realized_sol": 0.0320, "cost_sol": 1.0, "closed_at": now - timedelta(hours=4)},
+        ]
+        with quiet(), seeded([], tie_pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
+                setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", review):
+            dt_ch = _ok(console.topic("overview.achievements", chain="sol"))
+        with quiet(), seeded([], tie_pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
+                setting("fly_replay", pass_verdict), setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), setting("handover_review", review):
+            dt_inc = _ok(console.topic("overview.achievements", chain="sol"))
+        g_ch = {g["key"]: g for g in dt_ch["gates"]}
+        g_inc = {g["key"]: g for g in dt_inc["gates"]}
+        assert dt_ch["eligible"] is False and g_ch["performance"]["passed"] is False and "needs > 0.25 pp" in g_ch["performance"]["detail"]
+        assert dt_inc["seat_held"] is True and dt_inc["eligible"] is True and g_inc["performance"]["passed"] is True and "tie holds seat" in g_inc["performance"]["detail"]
+
+        # Incumbent behind beyond tie band -> red "will lose seat"
+        lose_pos = [
+            {"book": "paper_fly", "mint": MINT_A, "status": "closed", "realized_sol": 0.01, "cost_sol": 1.0, "closed_at": now - timedelta(hours=4)},
+            {"book": "paper_fly", "mint": MINT_B, "status": "closed", "realized_sol": 0.01, "cost_sol": 1.0, "closed_at": now - timedelta(hours=3)},
+            {"book": "paper_selector", "mint": MINT_A, "status": "closed", "realized_sol": 0.05, "cost_sol": 1.0, "closed_at": now - timedelta(hours=4)},
+        ]
+        with quiet(), seeded([], lose_pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
+                setting("fly_replay", pass_verdict), setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), setting("handover_review", review):
+            dt_lose = _ok(console.topic("overview.achievements", chain="sol"))
+        g_lose = {g["key"]: g for g in dt_lose["gates"]}
+        assert dt_lose["seat_held"] is True and dt_lose["eligible"] is False
+        assert g_lose["performance"]["passed"] is False and "will lose seat" in g_lose["performance"]["detail"]
 
         # Seat held + RH isolation (no RH replay/bootstrap/trades seeded)
         with quiet(), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \

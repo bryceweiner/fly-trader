@@ -31,7 +31,10 @@ def chain_passed(v: dict, chain: str) -> tuple[bool, str]:
 
 def window_since(now: float, race_started_at: float | None, window_from: float | None, days: int) -> float:
     """Start of the rolling seat-review window (epoch seconds), never before this race or ``window_from``."""
-    base = race_started_at if (days <= 0 and race_started_at is not None) else now - max(0, days) * 86400.0
+    if days <= 0:
+        base = race_started_at if race_started_at is not None else now - 14 * 86400.0
+    else:
+        base = now - days * 86400.0
     if race_started_at is not None:
         base = max(base, race_started_at)
     if window_from:
@@ -39,25 +42,36 @@ def window_since(now: float, race_started_at: float | None, window_from: float |
     return base
 
 
+def tally_book(conn, book: str, since: datetime) -> dict:
+    """Closed non-aborted cost-weighted return inputs for one book since ``since`` (same filter as seat review)."""
+    from ..ops.book_stats import closed_summary
+    s = closed_summary(conn, book, since=since, require_positive_cost=True)
+    return {"pnl": float(s["pnl"] or 0.0), "cost": s["cost"], "n": s["n"], "ret": float(s["ret"] or 0.0)}
+
+
 def tally_books(conn, fly_book: str, sel_book: str, since: datetime) -> dict:
     """Closed non-aborted cost-weighted return inputs for a chain's fly and selector books since ``since``."""
-    out = {}
-    for b in (fly_book, sel_book):
-        r = conn.execute(
-            "SELECT COALESCE(sum(realized_sol), 0) AS s, COALESCE(sum(cost_sol), 0) AS c, count(*) AS n "
-            "FROM positions WHERE book = %s AND status = 'closed' AND closed_at >= %s "
-            "AND cost_sol > 0 AND COALESCE(forced_exit_kind, '') <> 'aborted'",
-            (b, since),
-        ).fetchone()
-        pnl, cost, n = float(r["s"]), float(r["c"]), int(r["n"])
-        out[b] = {"pnl": pnl, "cost": cost, "n": n, "ret": pnl / cost if cost > 0 else 0.0}
-    return out
+    return {b: tally_book(conn, b, since) for b in (fly_book, sel_book)}
+
+
+def daily_pnl(conn, books: list[str], since: datetime) -> list[dict]:
+    """Per-day realized P&L across ``books`` using the exact seat-review filter so ``sum(daily) == pnl``."""
+    from ..ops.book_stats import CLOSED_FILTER
+    return conn.execute(
+        f"SELECT book, (closed_at AT TIME ZONE 'UTC')::date AS d, COALESCE(sum(realized_sol), 0) AS pnl "
+        f"FROM positions WHERE book = ANY(%s) AND {CLOSED_FILTER} AND closed_at >= %s AND cost_sol > 0 "
+        f"GROUP BY 1, 2",
+        (books, since),
+    ).fetchall()
 
 
 def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost: float, n_fly: int,
              sel_pnl: float, sel_cost: float, n_sel: int, fly_leads: bool, *,
              days: int, min_race_days: float, min_trades: int, beat_selector: bool, tie: float = SEAT_TIE) -> dict:
-    """Evaluate every seat-eligibility gate and the review outcome using one canonical rule."""
+    """Evaluate every seat-eligibility gate and the review outcome using one canonical rule.
+
+    A challenger needs ``gap > 0`` (or ``gap == 0`` when ``beat_selector`` is False) to take the seat; an incumbent
+    retains the seat on a tie (``gap == 0``), so ``beats_ok`` reflects retention when ``fly_leads`` is True."""
     min_race = max(0.0, float(min_race_days))
     fly_ret = fly_pnl / fly_cost if fly_cost > 0 else 0.0
     sel_ret = sel_pnl / sel_cost if sel_cost > 0 else 0.0
@@ -71,7 +85,7 @@ def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost
         raced_days = max(0.0, elapsed / 86400.0)
         raced = elapsed >= min_race * 86400.0
     trades_ok = n_fly >= min_trades
-    beats_ok = n_fly > 0 and (gap > 0 or (gap == 0 and not beat_selector))
+    beats_ok = n_fly > 0 and (gap > 0 or (gap == 0 and (fly_leads or not beat_selector)))
     fly_ahead = raced and trades_ok and (gap > 0 or (gap == 0 and not beat_selector))
     lead = "fly" if fly_ahead else "selector" if gap < 0 else ("fly" if fly_leads else "selector")
     return {
@@ -90,6 +104,39 @@ def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost
         "days": days,
         "n_fly": n_fly,
         "n_sel": n_sel,
+    }
+
+
+def race_context(conn, mk, fly: dict, *, now: float, include_live: bool = False) -> dict:
+    """Single canonical race snapshot shared by ``overview.race`` and ``overview.achievements``."""
+    from datetime import timezone
+    from .. import config
+    rs_raw = fly.get("race_started_at")
+    race_started_at = float(rs_raw) if rs_raw is not None else None
+    review = last_review(conn, mk.chain)
+    fly_leads = state(conn, mk.chain) is not None
+    days = config.HANDOVER_DAYS
+    min_race_days = max(0.0, float(config.HANDOVER_MIN_RACE_DAYS))
+    since_s = window_since(now, race_started_at, (review or {}).get("window_from"), days)
+    since = datetime.fromtimestamp(since_s, timezone.utc)
+    books = [mk.selector_book, mk.fly_book] + ([mk.live_book] if include_live else [])
+    tally = {b: tally_book(conn, b, since) for b in books}
+    fb, sb = tally[mk.fly_book], tally[mk.selector_book]
+    ev = evaluate(now, race_started_at, fb["pnl"], fb["cost"], fb["n"], sb["pnl"], sb["cost"], sb["n"], fly_leads,
+                  days=days, min_race_days=min_race_days, min_trades=config.HANDOVER_MIN_TRADES,
+                  beat_selector=config.HANDOVER_BEAT_SELECTOR, tie=SEAT_TIE)
+    return {
+        "race_started_at": race_started_at,
+        "review": review,
+        "fly_leads": fly_leads,
+        "days": days,
+        "min_race_days": min_race_days,
+        "min_trades": config.HANDOVER_MIN_TRADES,
+        "beat_selector": config.HANDOVER_BEAT_SELECTOR,
+        "review_hours": config.SEAT_REVIEW_HOURS,
+        "since": since,
+        "tally": tally,
+        "eval": ev,
     }
 
 
