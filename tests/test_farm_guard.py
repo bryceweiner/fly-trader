@@ -242,6 +242,55 @@ def test_usd_conversion_and_stale_rejection(db_conn):
         db_conn.commit()
 
 
+def test_stable_native_px_multi_stable_and_memoized_lookup(db_conn, monkeypatch):
+    """Direct per-asset PK lookups preserve multi-stable latest-row semantics and memoize per minute boundary."""
+    from fly_trader.evm import prices as evm_prices
+
+    st1 = "0x00000000000000000000000000000000000000a1"
+    st2 = "0x00000000000000000000000000000000000000a2"
+    t0 = int(T0)
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM rh_base_prices WHERE asset IN (%s, %s)", (st1, st2))
+        cur.execute("DELETE FROM rh_assets WHERE asset IN (%s, %s)", (st1, st2))
+        cur.execute("INSERT INTO rh_assets (asset, symbol, class, decimals) VALUES (%s, 'S1', 'stable', 6), (%s, 'S2', 'stable', 6)", (st1, st2))
+        cur.execute(
+            "INSERT INTO rh_base_prices (asset, ts, price_eth, price_usd, n_obs, stale) VALUES "
+            "(%s, to_timestamp(%s), 0.0005, 1.0, 1, false), (%s, to_timestamp(%s), 0.0004, 1.0, 1, false)",
+            (st1, t0, st2, t0 + 60),
+        )
+    db_conn.commit()
+    try:
+        assert evm_prices.stable_native_px(db_conn, "rh_assets", "rh_base_prices", "price_eth", t0 + 120, stable_assets=[st1, st2]) == pytest.approx(0.0004)
+        assert evm_prices.stable_native_px(db_conn, "rh_assets", "rh_base_prices", "price_eth", t0 + 120) == pytest.approx(0.0004)
+        assert evm_prices.stable_native_px(db_conn, "rh_assets", "rh_base_prices", "price_eth", t0 + 120, stable_assets=()) is None
+        # If the newest row across stablecoins is marked stale, return None instead of falling back to an older mark.
+        with db_conn.cursor() as cur:
+            cur.execute("UPDATE rh_base_prices SET stale = true WHERE asset = %s", (st2,))
+        db_conn.commit()
+        assert evm_prices.stable_native_px(db_conn, "rh_assets", "rh_base_prices", "price_eth", t0 + 120, stable_assets=[st1, st2]) is None
+
+        # make_stable_px_fn caches per minute boundary t_s.
+        calls = []
+        orig = evm_prices.stable_native_px
+
+        def spy(*args, **kw):
+            calls.append(args[4])
+            return orig(*args, **kw)
+
+        monkeypatch.setattr(evm_prices, "stable_native_px", spy)
+        assert evm_prices.make_stable_px_fn(db_conn, "rh_assets", "rh_base_prices", "price_eth", []) is None
+        fn = evm_prices.make_stable_px_fn(db_conn, "rh_assets", "rh_base_prices", "price_eth", [st1])
+        assert fn(t0 + 60) == pytest.approx(0.0005)
+        assert fn(t0 + 60) == pytest.approx(0.0005)
+        assert fn(t0 + 120) == pytest.approx(0.0005)
+        assert calls == [t0 + 60, t0 + 120]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM rh_base_prices WHERE asset IN (%s, %s)", (st1, st2))
+            cur.execute("DELETE FROM rh_assets WHERE asset IN (%s, %s)", (st1, st2))
+        db_conn.commit()
+
+
 def test_stack_cache_key_includes_farm_guard_and_rq0_is_intraday_causal(tmp_path, monkeypatch):
     from fly_trader.train import strategies
 

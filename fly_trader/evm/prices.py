@@ -143,24 +143,74 @@ def usd_from_native(price_native, stable_native, *, is_stable: bool = False) -> 
     return val if math.isfinite(val) and val > 0.0 else None
 
 
-def stable_native_px(conn, assets_tbl: str, prices_tbl: str, price_col: str, ts_epoch: float, stale_s: float = STALE_S) -> float | None:
-    """Latest non-stale ``class = 'stable'`` native-per-USD mark at or before ``ts_epoch`` (None if absent or stale)."""
-    r = conn.execute(
-        f"SELECT EXTRACT(EPOCH FROM b.ts) AS ts_s, b.{price_col} AS px, b.stale "
-        f"FROM {prices_tbl} b JOIN {assets_tbl} a ON a.asset = b.asset "
-        f"WHERE a.class = 'stable' AND b.ts <= to_timestamp(%s) AND b.{price_col} IS NOT NULL "
-        f"ORDER BY b.ts DESC LIMIT 1",
-        (ts_epoch,),
-    ).fetchone()
-    if r is None or r["px"] is None or bool(r["stale"]):
+def stable_native_px(
+    conn,
+    assets_tbl: str,
+    prices_tbl: str,
+    price_col: str,
+    ts_epoch: float,
+    stale_s: float = STALE_S,
+    *,
+    stable_assets: list[str] | tuple[str, ...] | None = None,
+) -> float | None:
+    """Latest non-stale ``class = 'stable'`` native-per-USD mark at or before ``ts_epoch`` (None if absent or stale).
+
+    Filters directly on ``asset = %s`` (instead of joining ``assets_tbl``) so Postgres uses the ``(asset, ts)`` primary
+    key via a backward index scan (~0.2 ms vs >1,100 ms bitmap scan + sort on multi-million-row price tables).
+    """
+    assets = (
+        list(stable_assets)
+        if stable_assets is not None
+        else [r["asset"] for r in conn.execute(f"SELECT asset FROM {assets_tbl} WHERE class = 'stable' ORDER BY asset").fetchall()]
+    )
+    if not assets:
         return None
-    if ts_epoch - float(r["ts_s"]) > stale_s:
+    best = None
+    best_ts = None
+    for sa in assets:
+        r = conn.execute(
+            f"SELECT EXTRACT(EPOCH FROM ts) AS ts_s, {price_col} AS px, stale "
+            f"FROM {prices_tbl} "
+            f"WHERE asset = %s AND ts <= to_timestamp(%s) AND {price_col} IS NOT NULL "
+            f"ORDER BY ts DESC LIMIT 1",
+            (sa, ts_epoch),
+        ).fetchone()
+        if r is None:
+            continue
+        r_ts = float(r["ts_s"])
+        if best is None or r_ts > best_ts:
+            best = r
+            best_ts = r_ts
+    if best is None or best["px"] is None or bool(best["stale"]):
+        return None
+    if ts_epoch - best_ts > stale_s:
         return None
     try:
-        px = float(r["px"])
+        px = float(best["px"])
     except (TypeError, ValueError):
         return None
     return px if math.isfinite(px) and px > 0.0 else None
+
+
+def make_stable_px_fn(
+    conn,
+    assets_tbl: str,
+    prices_tbl: str,
+    price_col: str,
+    stable_assets: list[str] | tuple[str, ...],
+):
+    """Per-transaction memoized ``stable_native_px`` keyed by minute boundary ``t_s`` (call after writing stable rows)."""
+    if not stable_assets:
+        return None
+    assets = tuple(stable_assets)
+    cache: dict[float, float | None] = {}
+
+    def _lookup(t_s: float) -> float | None:
+        if t_s not in cache:
+            cache[t_s] = stable_native_px(conn, assets_tbl, prices_tbl, price_col, t_s, stable_assets=assets)
+        return cache[t_s]
+
+    return _lookup
 
 
 def scan_asset(conn, rpc, spec: EvmChainSpec, asset: str, hops: list[dict], lo: int, hi: int, state: dict, times, logs_by_hop: dict | None = None,
@@ -265,13 +315,20 @@ def run_once(spec: EvmChainSpec, max_ranges: int = 1, rpc=None) -> dict:
             if blocks:
                 ts.update(blocktime.times(rpc, lo, hi, blocks))
             with transaction() as conn:
-                sr = conn.execute(f"SELECT asset FROM {a_tbl} WHERE class = 'stable' ORDER BY asset LIMIT 1").fetchone()
-                st_asset = sr["asset"] if sr else None
+                st_assets = [r["asset"] for r in conn.execute(f"SELECT asset FROM {a_tbl} WHERE class = 'stable' ORDER BY asset").fetchall()]
+                st_asset = st_assets[0] if st_assets else None
+                st_set = {x.lower() for x in st_assets}
                 # Write stablecoin marks before non-stable assets so same-range USD conversions see fresh marks.
-                ordered = sorted(group, key=lambda x: (0 if st_asset and x["asset"].lower() == st_asset.lower() else 1, x["asset"]))
+                ordered = sorted(group, key=lambda x: (0 if x["asset"].lower() in st_set else 1, x["asset"]))
                 p_tbl, p_col = spec.t("base_prices"), f"price_{spec.u}"
-                spx_fn = (lambda t_s: stable_native_px(conn, a_tbl, p_tbl, p_col, t_s)) if st_asset else None
+                spx_cached = make_stable_px_fn(conn, a_tbl, p_tbl, p_col, st_assets)
                 for a in ordered:
+                    # Secondary stablecoins run uncached so they never freeze a pre-write lookup for non-stable assets.
+                    spx_fn = (
+                        (lambda t_s: stable_native_px(conn, a_tbl, p_tbl, p_col, t_s, stable_assets=st_assets))
+                        if (a["asset"].lower() in st_set and spx_cached is not None)
+                        else spx_cached
+                    )
                     n = scan_asset(conn, rpc, spec, a["asset"], a["hops"], a["at"] + 1, hi, a["state"], lambda bs: {b: ts[b] for b in bs}, logs,
                                    stable_asset=st_asset, stable_px_fn=spx_fn)
                     a["at"] = hi; a["rng"] = scan.grow(rng)

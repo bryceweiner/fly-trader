@@ -251,12 +251,20 @@ def run_once(max_ranges: int = 1, rpc=None) -> dict:
             if blocks:
                 ts.update(blocktime.times(rpc, lo, hi, blocks))
             with transaction() as conn:
-                from ..evm.prices import stable_native_px
-                sr = conn.execute("SELECT asset FROM rh_assets WHERE class = 'stable' ORDER BY asset LIMIT 1").fetchone()
-                st_asset = sr["asset"] if sr else None
-                ordered = sorted(group, key=lambda x: (0 if st_asset and x["asset"].lower() == st_asset.lower() else 1, x["asset"]))
-                spx_fn = (lambda t_s: stable_native_px(conn, "rh_assets", "rh_base_prices", "price_eth", t_s)) if st_asset else None
+                from ..evm.prices import make_stable_px_fn, stable_native_px
+                st_assets = [r["asset"] for r in conn.execute("SELECT asset FROM rh_assets WHERE class = 'stable' ORDER BY asset").fetchall()]
+                st_asset = st_assets[0] if st_assets else None
+                st_set = {x.lower() for x in st_assets}
+                # Write stablecoin marks before non-stable assets so same-range USD conversions see fresh marks.
+                ordered = sorted(group, key=lambda x: (0 if x["asset"].lower() in st_set else 1, x["asset"]))
+                spx_cached = make_stable_px_fn(conn, "rh_assets", "rh_base_prices", "price_eth", st_assets)
                 for a in ordered:
+                    # Secondary stablecoins run uncached so they never freeze a pre-write lookup for non-stable assets.
+                    spx_fn = (
+                        (lambda t_s: stable_native_px(conn, "rh_assets", "rh_base_prices", "price_eth", t_s, stable_assets=st_assets))
+                        if (a["asset"].lower() in st_set and spx_cached is not None)
+                        else spx_cached
+                    )
                     n = scan_asset(conn, rpc, a["asset"], a["hops"], a["at"] + 1, hi, a["state"], lambda bs: {b: ts[b] for b in bs}, logs,
                                    stable_asset=st_asset, stable_px_fn=spx_fn)
                     a["at"] = hi; a["rng"] = scan.grow(rng)
