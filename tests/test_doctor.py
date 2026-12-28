@@ -214,3 +214,66 @@ def test_probe_providers_and_run_doctor_offline(tmp_path, monkeypatch):
     assert probed["probe:alchemy_rh"]["status"] == "ok"
     assert probed["probe:ely_rpc"]["status"] == "error"
     assert "mismatch" in probed["probe:ely_rpc"]["message"]
+
+
+def test_live_money_status_requires_zero_open_live_and_zero_inflight_and_fails_closed():
+    class _GroupConn:
+        def __init__(self, tables: set[str], pos_rows: list[dict] | None = None, hl_rows: list[dict] | None = None, counts: dict[str, int] | None = None):
+            self.tables = tables
+            self.pos_rows = pos_rows or []
+            self.hl_rows = hl_rows or []
+            self.counts = counts or {}
+
+        def execute(self, sql: str, params=None):
+            s = sql.strip().lower()
+            if "to_regclass" in s:
+                tbl = params[0].split(".")[-1]
+                return _FakeCursor([{"r": tbl if tbl in self.tables else None}])
+            if "from positions" in s:
+                assert "group by book" in s
+                live_set = set(params[0])
+                grouped: dict[str, int] = {}
+                for r in self.pos_rows:
+                    if r["book"] in live_set:
+                        grouped[r["book"]] = grouped.get(r["book"], 0) + 1
+                return _FakeCursor([{"book": b, "n": n} for b, n in grouped.items()])
+            if "from hl_positions" in s:
+                assert "group by book" in s
+                live_set = set(params[0])
+                grouped = {}
+                for r in self.hl_rows:
+                    if r["book"] in live_set:
+                        grouped[r["book"]] = grouped.get(r["book"], 0) + 1
+                return _FakeCursor([{"book": b, "n": n} for b, n in grouped.items()])
+            for tbl in ("orders", "rh_intents", "rh_txs", "ely_intents", "ely_txs", "hl_order_intents"):
+                if f"from {tbl}" in s:
+                    return _FakeCursor([{"n": self.counts.get(tbl, 0)}])
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+    tables = {"positions", "hl_positions", "orders", "rh_intents", "ely_txs", "hl_order_intents"}
+
+    # Paper-only open positions do NOT block auto-replay.
+    flat = doctor.live_money_status(conn=_GroupConn(tables, pos_rows=[{"book": "paper_fly"}, {"book": "paper_selector"}], hl_rows=[{"book": "shadow_hl_v2"}]))
+    assert flat["flat"] is True and flat["open_live"] == 0 and flat["unknown_state"] is False
+
+    # Any open live position (even far from exit) blocks auto-replay.
+    busy_pos = doctor.live_money_status(conn=_GroupConn(tables, pos_rows=[{"book": "live"}], hl_rows=[{"book": "live_hl_v2"}]))
+    assert busy_pos["flat"] is False and busy_pos["open_live"] == 2
+    assert busy_pos["open_by_book"] == {"live": 1, "live_hl_v2": 1}
+    assert "live (1)" in busy_pos["reason"] and "live_hl_v2 (1)" in busy_pos["reason"]
+
+    # In-flight orders/intents block auto-replay even when open positions are 0.
+    busy_if = doctor.live_money_status(conn=_GroupConn(tables, counts={"orders": 2, "rh_intents": 1}))
+    assert busy_if["flat"] is False and busy_if["open_live"] == 0
+    assert {x["kind"] for x in busy_if["in_flight"]} == {"sol_live_orders", "rh_open_intents"}
+    assert "sol_live_orders (2)" in busy_if["reason"]
+
+    # DB errors fail closed and scrub secrets.
+    class _BoomConn:
+        def execute(self, *a, **k):
+            raise RuntimeError("db down token=supersecret999")
+
+    fail = doctor.live_money_status(conn=_BoomConn())
+    assert fail["flat"] is False and fail["unknown_state"] is True
+    assert "supersecret999" not in (fail["error"] or "")
+    assert "supersecret999" not in fail["reason"]

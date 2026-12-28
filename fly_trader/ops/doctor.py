@@ -469,6 +469,93 @@ def _row_to_dict(cur, row) -> dict:
     return dict(zip(cols, row))
 
 
+_INFLIGHT_QUERIES = (
+    ("orders", "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed') AND ts > now() - interval '10 minutes'", "sol_live_orders"),
+    ("rh_intents", "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_open_intents"),
+    ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "rh_pending_txs"),
+    ("ely_intents", "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "ely_open_intents"),
+    ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "ely_pending_txs"),
+    ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'unknown')", "hl_open_intents"),
+)
+
+
+def _live_books() -> set[str]:
+    return {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2"}
+
+
+def _collect_inflight(conn) -> list[dict]:
+    found: list[dict] = []
+    for tbl, sql, label in _INFLIGHT_QUERIES:
+        if not _table_exists(conn, tbl):
+            continue
+        cur = conn.execute(sql)
+        r = _row_to_dict(cur, cur.fetchone())
+        n = int(r.get("n") or 0)
+        if n > 0:
+            found.append({"kind": label, "table": tbl, "count": n})
+    return found
+
+
+def live_money_status(conn=None) -> dict:
+    """Return whether all live money books across every chain are completely flat (fail-closed on DB error).
+
+    Unlike ``check_restart_safety(window_min=60)``, ANY open live position blocks (regardless of time to exit),
+    plus any in-flight live order, intent, or pending transaction.
+    """
+    live_books = sorted(_live_books())
+    out: dict = {
+        "flat": False,
+        "unknown_state": False,
+        "open_live": 0,
+        "open_by_book": {},
+        "in_flight": [],
+        "reason": "",
+        "error": None,
+    }
+
+    def _run_on(c) -> None:
+        for tbl in ("positions", "hl_positions"):
+            if not _table_exists(c, tbl):
+                continue
+            cur = c.execute(
+                f"SELECT book, count(*) AS n FROM {tbl} WHERE status = 'open' AND book = ANY(%s) GROUP BY book",
+                (live_books,),
+            )
+            for raw in cur.fetchall():
+                r = _row_to_dict(cur, raw)
+                n = int(r.get("n") or 0)
+                if n > 0:
+                    b = str(r.get("book") or "")
+                    out["open_by_book"][b] = out["open_by_book"].get(b, 0) + n
+                    out["open_live"] += n
+        out["in_flight"] = _collect_inflight(c)
+
+    try:
+        if conn is not None:
+            _run_on(conn)
+        else:
+            from ..db.connection import transaction
+            with transaction() as c:
+                _run_on(c)
+    except Exception as e:
+        err = f"{type(e).__name__}: {scrub_secrets(str(e))[:200]}"
+        out["unknown_state"] = True
+        out["error"] = err
+        out["reason"] = f"cannot verify live positions ({err})"
+        return out
+
+    reasons: list[str] = []
+    if out["open_by_book"]:
+        parts = ", ".join(f"{b} ({n})" for b, n in sorted(out["open_by_book"].items()))
+        reasons.append(f"open live positions: {parts}")
+    if out["in_flight"]:
+        parts = ", ".join(f"{x['kind']} ({x['count']})" for x in out["in_flight"])
+        reasons.append(f"in-flight live orders: {parts}")
+    out["flat"] = not reasons
+    out["reason"] = "; ".join(reasons) if reasons else "no open live money positions or in-flight live orders"
+    return out
+
+
 def check_restart_safety(window_min: int = 60, conn=None, now: datetime | None = None) -> dict:
     """Inspect ALL open positions and in-flight orders/intents across all chains.
 
@@ -479,7 +566,7 @@ def check_restart_safety(window_min: int = 60, conn=None, now: datetime | None =
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
-    live_books = {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2"}
+    live_books = _live_books()
     out = {
         "safe": False,
         "all_safe": False,
@@ -584,22 +671,7 @@ def check_restart_safety(window_min: int = 60, conn=None, now: datetime | None =
                     else:
                         out["safe_paper_open"] += 1
 
-        inflight_queries = [
-            ("orders", "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed') AND ts > now() - interval '10 minutes'", "sol_live_orders"),
-            ("rh_intents", "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_open_intents"),
-            ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "rh_pending_txs"),
-            ("ely_intents", "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "ely_open_intents"),
-            ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "ely_pending_txs"),
-            ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'unknown')", "hl_open_intents"),
-        ]
-        for tbl, sql, label in inflight_queries:
-            if not _table_exists(c, tbl):
-                continue
-            cur = c.execute(sql)
-            r = _row_to_dict(cur, cur.fetchone())
-            n = int(r.get("n") or 0)
-            if n > 0:
-                out["in_flight"].append({"kind": label, "table": tbl, "count": n})
+        out["in_flight"] = _collect_inflight(c)
 
     try:
         if conn is not None:

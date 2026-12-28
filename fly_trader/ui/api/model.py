@@ -174,6 +174,28 @@ def retraining(params: dict) -> dict:
     mk = market_param(params)
     alive, _external = _train_alive(); ps = _pipeline(); tr, _ = setting("training_status"); ho, _ = setting(mk.handover_key)
     stage = ps.get("stage"); running = _training(alive, ps); sel = latest_snapshot("selector", chain=mk.chain); nxt = ps.get("next_run_at")
+    r_wait = (ps.get("replay_waiting") or {}) if isinstance(ps.get("replay_waiting"), dict) else {}
+    r_retry = (ps.get("replay_retry_after") or {}) if isinstance(ps.get("replay_retry_after"), dict) else {}
+    r_err = (ps.get("replay_last_error") or {}) if isinstance(ps.get("replay_last_error"), dict) else {}
+    chain_r_wait = r_wait.get(mk.chain)
+    chain_r_retry = r_retry.get(mk.chain)
+    chain_r_err = r_err.get(mk.chain)
+    waiting_msg = None
+    if stage == "waiting for flat live books" and (chain_r_wait or ps.get("waiting")):
+        waiting_msg = f"{chain_r_wait or ps['waiting']}. Checking again {until(chain_r_retry or ps.get('retry_after'))}."
+    elif stage == "waiting for external job" and (chain_r_wait or ps.get("waiting")):
+        waiting_msg = f"{chain_r_wait or ps['waiting']}. Checking again {until(chain_r_retry or ps.get('retry_after'))}."
+    elif stage == "waiting for data" and chain_r_wait:
+        waiting_msg = f"Auto fly-replay waiting for data: {chain_r_wait}. Checking again {until(chain_r_retry)}."
+    elif stage == "waiting for data" and ps.get("waiting"):
+        waiting_msg = f"Waiting for the training data: {ps['waiting']}. Checking again {until(ps.get('retry_after'))}."
+    elif chain_r_wait:
+        waiting_msg = f"Auto fly-replay waiting: {chain_r_wait}. Checking again {until(chain_r_retry)}."
+    failed_msg = None
+    if stage == "failed" and ps.get("last_error"):
+        failed_msg = f"The last run failed: {ps['last_error']}. Retrying {until(ps.get('retry_after'))}."
+    elif chain_r_err:
+        failed_msg = f"Auto fly-replay failed: {chain_r_err}. Retrying {until(chain_r_retry)}."
     progress = None
     if running and tr.get("step") is not None and tr.get("total"):
         progress = {"value": min(1.0, float(tr["step"]) / max(float(tr["total"]), 1.0)),
@@ -184,9 +206,8 @@ def retraining(params: dict) -> dict:
             "next_run": until(nxt) if nxt else ("as soon as the data is ready" if alive else "—"),
             "latest": {"id": sel["id"], "deployable": is_deployable(sel["meta"], chain=mk.chain), "backtest_line": backtest_line(sel["meta"], chain=mk.chain)} if sel else None,
             "progress": progress,
-            "waiting": (f"Waiting for the training data: {ps['waiting']}. Checking again {until(ps.get('retry_after'))}."
-                        if stage == "waiting for data" and ps.get("waiting") else None),
-            "failed": f"The last run failed: {ps['last_error']}. Retrying {until(ps.get('retry_after'))}." if stage == "failed" and ps.get("last_error") else None}
+            "waiting": waiting_msg,
+            "failed": failed_msg}
 
 
 def _start_trainer() -> bool:

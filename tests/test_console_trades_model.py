@@ -414,3 +414,41 @@ def test_trainer_log(console, monkeypatch):
     assert _get(console, "model.trainer_log") == {"text": "(no log yet)"}
     monkeypatch.setattr(console.sup, "log_tail", lambda name, n=60: f"{name} {n} lines")
     assert _get(console, "model.trainer_log") == {"text": "train 40 lines"}
+
+
+def test_retraining_surfaces_auto_replay_waiting_and_error(console, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    ps = {
+        "stage": "waiting for flat live books",
+        "waiting": "waiting for no open live money positions before sol fly-replay (open live positions: live (1))",
+        "replay_waiting": {"sol": "waiting for no open live money positions before sol fly-replay (open live positions: live (1))"},
+        "replay_retry_after": {"sol": future},
+        "replay_last_error": {"sol": "fly-replay --chain sol exited with status 1"},
+    }
+    monkeypatch.setattr(model, "_pipeline", lambda: ps)
+    console.sup.alive_set.add("train")
+    d = _get(console, "model.retraining")
+    assert "open live positions: live (1)" in (d["waiting"] or "")
+    assert "Checking again" in (d["waiting"] or "") and "—" not in (d["waiting"] or "")
+    assert "Auto fly-replay failed: fly-replay --chain sol exited with status 1" in (d["failed"] or "")
+
+    ps2 = {
+        "stage": "done",
+        "replay_waiting": {"sol": "corpus has 40 day(s); sol replay needs more than 73"},
+        "replay_retry_after": {"sol": future},
+    }
+    monkeypatch.setattr(model, "_pipeline", lambda: ps2)
+    d2 = _get(console, "model.retraining")
+    assert "Auto fly-replay waiting: corpus has 40 day(s)" in (d2["waiting"] or "")
+    assert d2["failed"] is None
+
+    ps3 = {
+        "stage": "waiting for data",
+        "waiting": "corpus has 40 day(s); sol replay needs more than 73",
+        "replay_waiting": {"sol": "corpus has 40 day(s); sol replay needs more than 73"},
+        "replay_retry_after": {"sol": future},
+    }
+    monkeypatch.setattr(model, "_pipeline", lambda: ps3)
+    d3 = _get(console, "model.retraining")
+    assert "Auto fly-replay waiting for data" in (d3["waiting"] or "") and "—" not in (d3["waiting"] or "")

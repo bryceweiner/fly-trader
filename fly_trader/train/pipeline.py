@@ -16,12 +16,19 @@ never halts trading:
      current fly's teacher, OR
    - the 14-day seat review returned the seat to the selector since the fly was bootstrapped.
    Routine refreshes never wipe a healthy fly's learned KC→MBON weights.
+3. **Automatic Fly replay (when no live money positions are open):**
+   When ``config.AUTO_FLY_REPLAY`` is enabled and a chain lacks a replay verdict on the current definitions (or its fly
+   was just re-bootstrapped / replay was requested), runs ``python -m fly_trader fly-replay --chain <c>`` in the same
+   isolated low-priority child process — strictly gated on zero open live money positions and zero in-flight live
+   orders/intents/txs (``ops/doctor.live_money_status``, fail-closed) and corpus readiness. Defers cleanly while live
+   positions are open without delaying selector refreshes, and checks again every ``REPLAY_WAIT_S`` seconds.
 
 A run starts only when the feature build is complete (every day aggregated and built with the current definitions);
 otherwise it waits and checks again every hour. State for the console: ``ui_settings['training_pipeline']``.
 """
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -41,6 +48,7 @@ from ..logging_setup import setup
 log = logging.getLogger(__name__)
 INTERVAL_DAYS = config.TRAIN_INTERVAL_DAYS
 RETRY_S = 3600
+REPLAY_WAIT_S = 300          # poll cadence while auto fly-replay waits for flat live books or an external job
 KEY = "training_pipeline"
 TRAIN_LOCK_KEY = 0x666C795F7472616E  # "fly_tran": one training pipeline worker per database
 MIN_TRAINING_CGROUP_BYTES = 60 * 1024 ** 3  # train-selector peaks ~52 GB (train/decisions.py); refuse inside tight live-service cgroups
@@ -72,6 +80,19 @@ def request_run(fly: bool = False, reason: str | None = None) -> None:
     if fly:
         kv.update(fly_requested=True, fly_reason=reason or "requested")
     _save(**kv)
+
+
+def request_replay(chain: str | None = None, reason: str | None = None) -> None:
+    """Queue an automatic ``fly-replay`` run for ``chain`` (or all enabled chains) once live books are flat."""
+    from .. import markets
+    st = state()
+    needed = dict(st.get("replay_needed_by_chain") or {})
+    retries = dict(st.get("replay_retry_after") or {})
+    targets = [chain] if chain else [m.chain for m in markets.enabled()]
+    for c in targets:
+        needed[c] = reason or "requested"
+        retries.pop(c, None)
+    _save(replay_needed_by_chain=needed, replay_retry_after=retries)
 
 
 def _now() -> datetime:
@@ -179,8 +200,22 @@ def _fly_rebootstrap_reason(chain: str, st: dict, sel_snap: dict | None, fly_sna
     return None
 
 
+def _cmd_targets_chain(cmd: list[str], chain: str) -> bool:
+    """Whether CLI ``cmd`` targets ``chain`` (matches ``--chain``, ``--chains``, or bare all-chain invocations)."""
+    for i, tok in enumerate(cmd):
+        if tok == "--chain" and i + 1 < len(cmd):
+            return cmd[i + 1] == chain
+        if tok.startswith("--chain="):
+            return tok.split("=", 1)[1] == chain
+        if tok == "--chains" and i + 1 < len(cmd):
+            return chain in {x.strip() for x in cmd[i + 1].split(",") if x.strip()}
+        if tok.startswith("--chains="):
+            return chain in {x.strip() for x in tok.split("=", 1)[1].split(",") if x.strip()}
+    return True
+
+
 def _external_training_pids(chain: str) -> list[int]:
-    """Return PIDs of any external CLI ``train-selector`` / ``train-fly-selector`` process already running for ``chain``."""
+    """Return PIDs of any external CLI ``train-selector`` / ``train-fly-selector`` / ``fly-replay`` process running for ``chain``."""
     import psutil
     me = os.getpid()
     found: list[int] = []
@@ -190,13 +225,10 @@ def _external_training_pids(chain: str) -> list[int]:
             if pid == me:
                 continue
             cmd = p.info.get("cmdline") or []
-            if not any(t in ("train-selector", "train-fly-selector") for t in cmd):
+            if not any(t in ("train-selector", "train-fly-selector", "fly-replay") for t in cmd):
                 continue
-            # Match explicit --chain <chain>, or bare train-selector (which trains all enabled chains)
-            if "--chain" in cmd:
-                idx = cmd.index("--chain")
-                if idx + 1 < len(cmd) and cmd[idx + 1] != chain:
-                    continue
+            if not _cmd_targets_chain(cmd, chain):
+                continue
             found.append(pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
             continue
@@ -254,11 +286,12 @@ def acquire_train_lock():
 
 def _spawn_child(cmd: list[str], stop_event: threading.Event | None, *, chain: str, step: str) -> int:
     """Run one slow-loop training step in an isolated nice'd child process so live trading never contends on the GIL."""
-    if any(t in ("train-selector", "train-fly-selector") for t in cmd):
+    if any(t in ("train-selector", "train-fly-selector", "fly-replay") for t in cmd):
         check_training_cgroup(f"{chain} {step}")
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = config.LOG_DIR / f"train_slow_{chain}.log"
     nice_val = int(config.TRAIN_SUBPROCESS_NICE)
+    child_env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
 
     def _lower_priority() -> None:
         try:
@@ -267,7 +300,8 @@ def _spawn_child(cmd: list[str], stop_event: threading.Event | None, *, chain: s
             pass
 
     with open(log_path, "ab") as logf:
-        proc = subprocess.Popen(cmd, cwd=str(config.REPO_ROOT), stdout=logf, stderr=subprocess.STDOUT, preexec_fn=_lower_priority)
+        proc = subprocess.Popen(cmd, cwd=str(config.REPO_ROOT), stdout=logf, stderr=subprocess.STDOUT,
+                                env=child_env, preexec_fn=_lower_priority)
         _save(child_pid=proc.pid, active_chain=chain, stage=f"training {chain} {step} (pid {proc.pid})")
         log.info("[%s] slow-loop %s started in background subprocess pid=%d (nice +%d, log=%s)", chain, step, proc.pid, nice_val, log_path.name)
         try:
@@ -327,6 +361,219 @@ def _safe_current_fly(chain: str) -> dict | None:
         return _current_fly()
 
 
+def _replay_verdict(chain: str) -> dict | None:
+    from . import fly_replay
+    return fly_replay.verdict(chain)
+
+
+def _live_money_flat() -> tuple[bool, str]:
+    from ..ops import doctor
+    st = doctor.live_money_status()
+    return bool(st.get("flat")), str(st.get("reason") or "live position state unknown")
+
+
+def _replay_corpus_ready(chain: str) -> tuple[bool, str]:
+    """Check whether ``chain`` has a current feature corpus long enough for ``fly-replay``."""
+    from . import decisions, fly_replay, mature
+    if chain == "sol":
+        ok, why = mature.build_complete()
+        if not ok:
+            return False, why
+    try:
+        roots = decisions._roots(None, chain=chain)
+    except ValueError as e:
+        return False, str(e)
+    files: list[str] = []
+    stale: list[str] = []
+    for root, _, current in roots:
+        parts = sorted(glob.glob(str(root / "*" / "part.parquet")))
+        files.extend(parts)
+        stale.extend(f for f in parts if not current(f))
+    if not files:
+        return False, f"no mature feature parts for {chain}"
+    if stale:
+        return False, f"{len(stale)} feature part(s) for {chain} need rebuild"
+    n_days = len(files)
+    lead = fly_replay._default_start_day(n_days)
+    if n_days <= lead + 2:
+        return False, f"corpus has {n_days} day(s); {chain} replay needs more than {lead + 2}"
+    return True, f"{n_days} days ready"
+
+
+def _dict_copy(st: dict, key: str) -> dict:
+    v = st.get(key)
+    return dict(v) if isinstance(v, dict) else {}
+
+
+def _replay_in_backoff(st: dict, chain: str, now: datetime) -> bool:
+    raw = _dict_copy(st, "replay_retry_after").get(chain)
+    if not raw:
+        return False
+    try:
+        return now < datetime.fromisoformat(str(raw))
+    except ValueError:
+        return False
+
+
+def _save_replay_map(chain: str, *, waiting: str | None = None, retry_s: float | None = None,
+                     error: str | None = None, clear_error: bool = False, clear_needed: bool = False,
+                     needed: str | None = None, summary: dict | None = None) -> tuple[dict, str | None]:
+    """Update per-chain auto-replay metadata in ``training_pipeline``; returns ``(saved_state, prev_waiting)``."""
+    st = state()
+    wait_map = _dict_copy(st, "replay_waiting")
+    prev_waiting = wait_map.get(chain)
+    retry_map = _dict_copy(st, "replay_retry_after")
+    err_map = _dict_copy(st, "replay_last_error")
+    need_map = _dict_copy(st, "replay_needed_by_chain")
+    by_map = _dict_copy(st, "replay_by_chain")
+    if waiting is None:
+        wait_map.pop(chain, None)
+    else:
+        wait_map[chain] = waiting
+    if retry_s is None:
+        retry_map.pop(chain, None)
+    else:
+        retry_map[chain] = (_now() + timedelta(seconds=retry_s)).isoformat()
+    if clear_error:
+        err_map.pop(chain, None)
+    elif error is not None:
+        err_map[chain] = error[:300]
+    if clear_needed:
+        need_map.pop(chain, None)
+    elif needed is not None:
+        need_map[chain] = needed
+    if summary is not None:
+        by_map[chain] = summary
+    saved = _save(
+        replay_waiting=wait_map,
+        replay_retry_after=retry_map,
+        replay_last_error=err_map,
+        replay_needed_by_chain=need_map,
+        replay_by_chain=by_map,
+    )
+    return saved, prev_waiting
+
+
+def _exec_replay(chain: str, stop_event: threading.Event | None, *, isolated: bool = True) -> dict:
+    if isolated:
+        rc = _spawn_child([sys.executable, "-m", "fly_trader", "fly-replay", "--chain", chain], stop_event, chain=chain, step="fly replay")
+        if stop_event is not None and stop_event.is_set():
+            return {"stopped": True}
+        if rc != 0:
+            raise RuntimeError(f"fly-replay --chain {chain} exited with status {rc} (see logs/train_slow_{chain}.log)")
+        return {"verdict": _replay_verdict(chain)}
+    from . import fly_replay
+    out = fly_replay.main(stop_event=stop_event, chain=chain)
+    if out.get("stopped"):
+        return {"stopped": True}
+    return {"verdict": _replay_verdict(chain) or (out if isinstance(out, dict) and out.get("finished_at") else None)}
+
+
+def _maybe_auto_replay(chain: str, stop_event: threading.Event | None, *, isolated: bool = True, reason: str | None = None) -> dict:
+    """Run ``fly-replay --chain <chain>`` automatically when enabled, corpus is ready, and no live money positions are open."""
+    if not config.AUTO_FLY_REPLAY:
+        return {"skipped": True, "reason": "AUTO_FLY_REPLAY disabled"}
+    prev_v = _replay_verdict(chain)
+    if prev_v is not None and not reason:
+        return {"skipped": True, "verdict": prev_v}
+    prev_at = prev_v.get("finished_at") if isinstance(prev_v, dict) else None
+    ok_c, why_c = _replay_corpus_ready(chain)
+    if not ok_c:
+        _, prev_w = _save_replay_map(chain, waiting=why_c, retry_s=RETRY_S, needed=reason)
+        if prev_w != why_c:
+            log.info("[%s] auto fly-replay waiting for data: %s", chain, why_c)
+            record_event("info", "pipeline", f"[{chain}] auto fly-replay waiting for data: {why_c}", {"chain": chain})
+        return {"deferred": True, "kind": "data", "reason": why_c}
+    if isolated and (pids := _external_training_pids(chain)):
+        why_p = f"external training/replay already running for {chain} (pid {pids[0]})"
+        _, prev_w = _save_replay_map(chain, waiting=why_p, retry_s=REPLAY_WAIT_S, needed=reason)
+        if prev_w != why_p:
+            log.info("[%s] auto fly-replay deferred: %s", chain, why_p)
+        return {"deferred": True, "kind": "busy", "reason": why_p}
+    flat, why_f = _live_money_flat()
+    if not flat:
+        msg = f"waiting for no open live money positions before {chain} fly-replay ({why_f})"
+        _, prev_w = _save_replay_map(chain, waiting=msg, retry_s=REPLAY_WAIT_S, needed=reason)
+        if prev_w != msg:
+            log.info("[%s] %s", chain, msg)
+            record_event("info", "pipeline", f"[{chain}] {msg}", {"chain": chain})
+        return {"deferred": True, "kind": "live_open", "reason": msg}
+    _save_replay_map(chain, waiting=None, retry_s=None, clear_error=True, needed=reason)
+    try:
+        res = _exec_replay(chain, stop_event, isolated=isolated)
+    except psycopg.OperationalError:
+        raise
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"[:240]
+        log.warning("[%s] auto fly-replay failed: %s", chain, err)
+        record_event("warning", "pipeline", f"[{chain}] auto fly-replay failed: {err}", {"chain": chain})
+        _save_replay_map(chain, waiting=None, retry_s=RETRY_S, error=err, needed=reason)
+        return {"error": err}
+    if (stop_event is not None and stop_event.is_set()) or res.get("stopped"):
+        return {"stopped": True}
+    new_v = res.get("verdict")
+    stale_verdict = reason is not None and prev_at is not None and isinstance(new_v, dict) and new_v.get("finished_at") == prev_at
+    if not isinstance(new_v, dict) or stale_verdict:
+        err = f"fly-replay --chain {chain} exited without storing an updated current verdict"
+        log.warning("[%s] %s", chain, err)
+        record_event("warning", "pipeline", f"[{chain}] {err}", {"chain": chain})
+        _save_replay_map(chain, waiting=None, retry_s=RETRY_S, error=err, needed=reason)
+        return {"error": err}
+    summary = {"passed": bool(new_v.get("passed")), "reason": new_v.get("reason"), "finished_at": new_v.get("finished_at")}
+    _save_replay_map(chain, waiting=None, retry_s=None, clear_error=True, clear_needed=True, summary=summary)
+    record_event("info" if summary["passed"] else "warning", "pipeline",
+                 f"[{chain}] auto fly-replay {'passed' if summary['passed'] else 'failed'}: {summary['reason']}",
+                 {"chain": chain, **summary})
+    return {"verdict": new_v}
+
+
+def replay_due_chains(st: dict, now: datetime | None = None) -> list[str]:
+    """Enabled chains that should run automatic ``fly-replay`` now (missing verdict or queued re-bootstrap, outside backoff)."""
+    if not config.AUTO_FLY_REPLAY:
+        return []
+    from .. import markets
+    ref = now or _now()
+    needed = _dict_copy(st, "replay_needed_by_chain")
+    due_chains: list[str] = []
+    for m in markets.enabled():
+        c = m.chain
+        if _replay_in_backoff(st, c, ref):
+            continue
+        if needed.get(c) or _replay_verdict(c) is None:
+            due_chains.append(c)
+    return due_chains
+
+
+def run_pending_replays(chains: list[str], stop_event: threading.Event | None = None, *, isolated: bool | None = None) -> dict:
+    """Run queued or missing ``fly-replay`` verdicts between scheduled selector refreshes, strictly when live books are flat."""
+    use_sub = SUBPROCESS if isolated is None else bool(isolated)
+    st = state()
+    needed = _dict_copy(st, "replay_needed_by_chain")
+    results: dict[str, dict] = {}
+    deferred_kind: str | None = None
+    deferred_msg: str | None = None
+    for c in chains:
+        if stop_event is not None and stop_event.is_set():
+            _save(stage="stopped", child_pid=None, active_chain=None)
+            return {"stopped": True, "chains": results}
+        r = _maybe_auto_replay(c, stop_event, isolated=use_sub, reason=needed.get(c))
+        results[c] = r
+        if r.get("stopped"):
+            _save(stage="stopped", child_pid=None, active_chain=None)
+            return {"stopped": True, "chains": results}
+        if r.get("deferred") and deferred_msg is None:
+            deferred_kind = r.get("kind")
+            deferred_msg = r.get("reason")
+    if deferred_msg is not None:
+        stage = {"live_open": "waiting for flat live books", "data": "waiting for data"}.get(deferred_kind or "", "waiting for external job")
+        _save(stage=stage, waiting=deferred_msg, child_pid=None, active_chain=None)
+    else:
+        cur_stage = str(state().get("stage") or "")
+        if cur_stage.startswith(("waiting for flat live books", "waiting for data", "waiting for external job", "training ")):
+            _save(stage="done", waiting=None, child_pid=None, active_chain=None)
+    return {"chains": results}
+
+
 def run(stop_event: threading.Event | None = None, *, isolated: bool | None = None) -> dict:
     """Execute one per-chain slow-loop refresh across all enabled chains.
 
@@ -382,11 +629,19 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
                     fly_by_chain[c] = boot.get("snapshot_id")
                     if c == "sol" or len(chains) == 1:
                         fly_snapshot = boot.get("snapshot_id")
+                    if config.AUTO_FLY_REPLAY:
+                        _save_replay_map(c, retry_s=None, needed=why_fly)
                 except (RuntimeError, ValueError) as e:
                     if c == "sol" and len(chains) == 1:
                         raise
                     log.warning("[%s] fly bootstrap skipped: %s", c, e)
                     record_event("warning", "pipeline", f"[{c}] fly bootstrap skipped: {e}", {"chain": c, "reason": str(e)})
+            if config.AUTO_FLY_REPLAY:
+                need_reason = _dict_copy(state(), "replay_needed_by_chain").get(c)
+                if need_reason or _replay_verdict(c) is None:
+                    rr = _maybe_auto_replay(c, stop_event, isolated=use_sub, reason=need_reason)
+                    if stop_event is not None and stop_event.is_set() or rr.get("stopped"):
+                        return _save(stage="stopped", child_pid=None, active_chain=None)
         except Exception as e:
             errors[c] = f"{type(e).__name__}: {e}"[:240]
             log.exception("[%s] slow-loop refresh failed", c)
@@ -446,6 +701,16 @@ def _main_loop(stop_event: threading.Event | None = None) -> None:
                 log.exception("training pipeline failed")
                 record_event("error", "pipeline", f"training pipeline failed: {type(e).__name__}: {e}")
                 _save(stage="failed", last_error=f"{type(e).__name__}: {e}"[:300], retry_after=(_now() + timedelta(seconds=RETRY_S)).isoformat())
+        else:
+            try:
+                pending_replays = replay_due_chains(state())
+                if pending_replays:
+                    run_pending_replays(pending_replays, stop_event)
+            except psycopg.OperationalError as e:
+                log.warning("training pipeline transient database error running auto fly-replay (%s: %s); retrying in 30s", type(e).__name__, e)
+            except Exception as e:
+                log.exception("auto fly-replay scheduler failed")
+                record_event("error", "pipeline", f"auto fly-replay scheduler failed: {type(e).__name__}: {e}")
         if stop_event is not None:
             stop_event.wait(30.0)
         else:
