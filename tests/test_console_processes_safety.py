@@ -23,6 +23,7 @@ def _fresh(monkeypatch):
     from fly_trader.ui.api import safety
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", ""); monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
     monkeypatch.setattr(config, "RH_SPOT_ENABLED", False); monkeypatch.setattr(config, "HL_SPOT_ENABLED", False)
+    monkeypatch.setattr(config, "HL_ENABLED", False)
     safety.wallet_summary.cache_clear(); safety.withdraw_limits.cache_clear()
     safety._WD_USED.clear(); safety._WD_INFLIGHT.clear()
     yield

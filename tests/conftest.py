@@ -8,8 +8,14 @@ for _name in ("BOT_PRIVATE_KEY", "BOT_PRIVATE_KEY_FILE", "RH_BOT_PRIVATE_KEY", "
     os.environ[_name] = ""                                                         # (or signer) never load (empty = unset; .env never overrides)
 for _name in ("RH_RPC_URL_TX", "ELY_RPC_URL_TX", "ALCHEMY_API_KEY", "QUICKNODE_RH_API_URL", "QUICKNODE_RH_API_KEY"):   # no test reaches the real transaction endpoint
     os.environ[_name] = ""
-for _name in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "ELY_LIVE_ENABLED", "KALSHI_LIVE_ENABLED", "LIVE_WITHOUT_HANDOVER", "RH_ROTATOR_LIVE"):   # nor runs with the operator's
+for _name in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "RH_MR_LIVE_ENABLED", "RH_SPOT_LIVE_ENABLED",
+              "ELY_LIVE_ENABLED", "KALSHI_LIVE_ENABLED", "HL_LIVE_ENABLED", "PERPS_LIVE_ENABLED",
+              "LIVE_WITHOUT_HANDOVER", "RH_ROTATOR_LIVE"):   # nor runs with the operator's
     os.environ[_name] = "0"                                                                   # live switches from .env
+for _name in ("RH_SPOT_BOT_PRIVATE_KEY", "HL_PRIVATE_KEY", "HL_SPOT_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY", "KALSHI_PRIVATE_KEY_PATH",
+              "HL_ENABLED", "PERPS_ENABLED", "SIGNALS_ENABLED", "RH_ENABLED", "ELY_ENABLED",
+              "RH_SPOT_ENABLED", "HL_SPOT_ENABLED", "HL_SPOT_MR_ENABLED", "RH_MR_ENABLED"):   # nor HL/Spot keys or feature-enable overrides from .env
+    os.environ[_name] = ""
 os.environ["RH_CAPITAL_ETH"] = ""      # empty = the code's pinned default, not the operator's wallet balance (load_dotenv never overrides)
 os.environ["ELY_CAPITAL_HYPE"] = ""
 os.environ["KELLY_FRACTION"] = ""      # and the code's default stake, not the operator's

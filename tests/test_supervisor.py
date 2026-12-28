@@ -96,15 +96,17 @@ def test_rh_stream_autostarts_with_an_autostart_row_from_before_robinhood_chain(
     db_conn.commit()
     try:
         monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "ELY_ENABLED", False)
-        monkeypatch.setattr(config, "HL_SPOT_ENABLED", False)
+        monkeypatch.setattr(config, "HL_ENABLED", False); monkeypatch.setattr(config, "HL_SPOT_ENABLED", False)
         assert set(S.Supervisor().autostart()) == {"pumpstream", "runner", "rh_stream"}
         started.clear(); monkeypatch.setattr(config, "RH_ENABLED", False)
         assert set(S.Supervisor().autostart()) == {"pumpstream", "runner"}
         started.clear(); monkeypatch.setattr(config, "ELY_ENABLED", True)
         assert set(S.Supervisor().autostart()) == {"pumpstream", "runner", "ely_stream"}
-        started.clear(); monkeypatch.setattr(config, "HL_SPOT_ENABLED", True)
+        started.clear(); monkeypatch.setattr(config, "HL_ENABLED", True)
+        assert set(S.Supervisor().autostart()) == {"pumpstream", "runner", "ely_stream", "hl_engine"}
+        started.clear(); monkeypatch.setattr(config, "HL_ENABLED", False); monkeypatch.setattr(config, "HL_SPOT_ENABLED", True)
         assert set(S.Supervisor().autostart()) == {"pumpstream", "runner", "ely_stream", "hl_spot_stream"}
-        assert hk_calls == [False, False, False, False]
+        assert hk_calls == [False, False, False, False, False]
     finally:
         with db_conn.cursor() as cur:
             cur.execute("DELETE FROM ui_settings WHERE key = 'autostart'")
