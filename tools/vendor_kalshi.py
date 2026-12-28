@@ -1,6 +1,6 @@
 """Vendor better_bot's Kalshi client stack into ``fly_trader/kalshi/vendor/`` verbatim, minus the sports sections.
 
-    .venv/bin/python tools/vendor_kalshi.py [--source /Users/bryce/Documents/code/better_bot/code] [--check]
+    .venv/bin/python tools/vendor_kalshi.py [--source $BETTER_BOT_SOURCE] [--check]
 
 Every file is copied line for line; the only edits are the removal of whole top-level (or class-level) definitions named
 in ``DROP`` — the sports-league matching, abbreviation sync and per-event odds lookups that need better_bot's ESPN tables
@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import sys
 from pathlib import Path
 
-DEFAULT_SOURCE = Path("/Users/bryce/Documents/code/better_bot/code")
+DEFAULT_SOURCE: Path | None = Path(os.environ["BETTER_BOT_SOURCE"]) if os.environ.get("BETTER_BOT_SOURCE") else None
 DEST = Path(__file__).resolve().parents[1] / "fly_trader" / "kalshi" / "vendor"
 
 FILES = ("kalshi_client.py", "book_sizing.py", "venue_register.py", "venue_kalshi.py", "kalshi_stream.py")
@@ -86,6 +87,8 @@ def render(source: Path) -> dict[str, str]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(); ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE); ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
+    if a.source is None:
+        raise SystemExit("pass --source or set BETTER_BOT_SOURCE")
     files = render(a.source)
     if a.check:
         bad = [n for n, t in files.items() if not (DEST / n).exists() or (DEST / n).read_text() != t]

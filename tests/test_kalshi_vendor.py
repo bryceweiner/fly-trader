@@ -17,7 +17,7 @@ def _script():
 
 def test_vendored_files_match_a_fresh_strip():
     mod = _script()
-    if not mod.DEFAULT_SOURCE.exists():
+    if mod.DEFAULT_SOURCE is None or not mod.DEFAULT_SOURCE.exists():
         pytest.skip("better_bot source not available")
     for name, text in mod.render(mod.DEFAULT_SOURCE).items():
         assert (mod.DEST / name).read_text() == text, name

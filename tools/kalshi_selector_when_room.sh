@@ -6,7 +6,7 @@ exit 1
 # 45) for ten consecutive minutes. If the run ends without saving a new snapshot (the memory guard stopped it because another
 # job filled the machine), wait for room again and retry, up to $4 attempts (default 6); each retry resumes from the
 # walk-forward cache.
-cd /Users/bryce/Documents/code/fly-trader
+cd "$(dirname "$0")/.."
 DAYS=${1:-all}; HOLD=${2:-90}; NEED=${3:-45}; TRIES=${4:-6}
 last() { .venv/bin/python -c "
 from fly_trader.db.connection import transaction

@@ -5,7 +5,7 @@ exit 1
 # Detached Kalshi selector run ($1 days or "all", $2 holdout days) with a memory guard: every 10 s it logs the process's true
 # footprint (macOS `footprint`, which counts compressed pages; ps RSS does not) and system free memory, and stops the run if
 # free memory falls below 15 % or the footprint exceeds 70 GB — losing a run beats a watchdog reboot (2026-10-06).
-cd /Users/bryce/Documents/code/fly-trader
+cd "$(dirname "$0")/.."
 DAYS=${1:-120}; TAG=$(date -u +%Y%m%dT%H%M)
 OUT=logs/kalshi_selector_$TAG.out; MEM=logs/kalshi_selector_$TAG.mem
 nohup .venv/bin/python -m fly_trader kalshi-train-selector $( [ "$DAYS" = all ] || echo --days $DAYS ) --holdout-days ${2:-21} > $OUT 2>&1 &

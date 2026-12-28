@@ -5,7 +5,7 @@ exit 1
 # After a Kalshi selector run newer than snapshot $1 (default 156): if that selector is deployable, bootstrap the visual fly
 # from it on the full history, with the same memory guard as tools/kalshi_selector_run.sh (true footprint; stop below 15 %
 # free or above 70 GB).
-cd /Users/bryce/Documents/code/fly-trader
+cd "$(dirname "$0")/.."
 PY=.venv/bin/python; AFTER=${1:-156}
 until $PY -c "
 from fly_trader.db.connection import transaction
