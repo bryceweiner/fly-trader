@@ -595,9 +595,64 @@ def test_engine_ws_startup_grace_and_reset_restore():
     # HL app-level pong & subscriptionResponse are ignored cleanly without degrading book state
     from fly_trader.hl.ws_feed import HLWebSocketFeed
     f_pong = HLWebSocketFeed(["BTC"])
-    f_pong._handle_hl_msg({"channel": "pong"}, 1000.0)
-    f_pong._handle_hl_msg({"channel": "subscriptionResponse", "data": {}}, 1001.0)
+    assert f_pong._handle_hl_msg({"channel": "pong"}, 1000.0) is False
+    assert f_pong._handle_hl_msg({"channel": "subscriptionResponse", "data": {}}, 1001.0) is False
+    assert f_pong._handle_hl_msg({"channel": "bbo", "data": {"coin": "BTC", "time": 1002.0, "bbo": [{"px": "50000", "sz": "1"}, {"px": "50001", "sz": "1"}]}}, 1002.0) is True
     assert f_pong.states["BTC"].degraded is False
+
+    # Idle-stream and pong-only watchdogs force reconnect & re-subscribe on silent sockets
+    import asyncio, json as _json, sys as _sys, types as _types
+
+    def _run_watchdog_case(pong_only: bool) -> tuple[int, int, int]:
+        feed = HLWebSocketFeed(["BTC"], idle_reconnect_s=0.12, data_reconnect_s=0.25)
+        conns = [0]
+
+        class _FakeWS:
+            def __init__(self, idx: int):
+                self.idx = idx
+                self._q: asyncio.Queue[str] = asyncio.Queue()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def send(self, raw: str):
+                pkt = _json.loads(raw)
+                if pong_only and pkt.get("method") == "ping":
+                    await self._q.put(_json.dumps({"channel": "pong"}))
+
+            async def recv(self) -> str:
+                if self.idx == 1:
+                    if pong_only:
+                        return await self._q.get()
+                    await asyncio.sleep(5.0)
+                feed._stop.set()
+                return _json.dumps({"channel": "bbo", "data": {"coin": "BTC", "time": 2000.0, "bbo": [{"px": "50000", "sz": "1"}, {"px": "50001", "sz": "1"}]}})
+
+        def _fake_connect(*_a, **_kw):
+            conns[0] += 1
+            return _FakeWS(conns[0])
+
+        orig_ws_mod = _sys.modules.get("websockets")
+        fake_mod = _types.SimpleNamespace(connect=_fake_connect)
+        _sys.modules["websockets"] = fake_mod
+        try:
+            async def _go():
+                await asyncio.wait_for(feed._hl_loop(), timeout=5.0)
+            asyncio.run(_go())
+        finally:
+            if orig_ws_mod is not None:
+                _sys.modules["websockets"] = orig_ws_mod
+            else:
+                _sys.modules.pop("websockets", None)
+        return conns[0], feed.idle_reconnects, feed.reconnects
+
+    c1, idle1, rec1 = _run_watchdog_case(pong_only=False)
+    assert c1 >= 2 and idle1 >= 1 and rec1 >= 1
+    c2, idle2, rec2 = _run_watchdog_case(pong_only=True)
+    assert c2 >= 2 and idle2 >= 1 and rec2 >= 1
 
     # restore() skips stale pre-reset kill_tier in hl_equity when circuit 5 was reset afterwards
     book = f"shadow_test_{uuid.uuid4().hex[:6]}"

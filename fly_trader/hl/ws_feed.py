@@ -31,7 +31,10 @@ log = logging.getLogger(__name__)
 WS_OPEN_TIMEOUT_S = 20.0
 WS_PING_INTERVAL_S = 30.0
 WS_PING_TIMEOUT_S = 45.0
-HL_APP_PING_INTERVAL_S = 25.0
+WS_SEND_TIMEOUT_S = 5.0
+HL_APP_PING_INTERVAL_S = 15.0
+HL_IDLE_RECONNECT_S = 20.0
+HL_DATA_RECONNECT_S = 30.0
 WS_MAX_BACKOFF_S = 10.0
 
 
@@ -275,6 +278,8 @@ class HLWebSocketFeed:
         hl_api_url: str | None = None,
         wallet: str | None = None,
         stale_ms: float | None = None,
+        idle_reconnect_s: float = HL_IDLE_RECONNECT_S,
+        data_reconnect_s: float = HL_DATA_RECONNECT_S,
         on_trade: Callable[[TradeTick], None] | None = None,
         on_l2: Callable[[str, AssetBookState], None] | None = None,
         on_user_event: Callable[[str, dict], None] | None = None,
@@ -287,6 +292,8 @@ class HLWebSocketFeed:
         self.hl_api_url = hl_api_url or config.HL_API_URL
         self.wallet = (wallet if wallet is not None else config.HL_WALLET_ADDRESS).strip()
         self.stale_ms = float(config.HL_STALE_MS if stale_ms is None else stale_ms)
+        self.idle_reconnect_s = max(0.05, float(idle_reconnect_s))
+        self.data_reconnect_s = max(self.idle_reconnect_s, float(data_reconnect_s))
         self.on_trade = on_trade
         self.on_l2 = on_l2
         self.on_user_event = on_user_event
@@ -300,6 +307,7 @@ class HLWebSocketFeed:
         self.connected_hl = False
         self.connected_cex: dict[str, bool] = {}
         self.reconnects = 0
+        self.idle_reconnects = 0
         self._lock = threading.Lock()
         self._asset_locks: dict[str, threading.Lock] = {a: threading.Lock() for a in self.assets}
         self._rebuild_inflight: set[str] = set()
@@ -478,8 +486,10 @@ class HLWebSocketFeed:
                     max_size=4 * 1024 * 1024,
                 ) as ws:
                     self.connected_hl = True
-                    got_msg = False
+                    got_data = False
                     last_app_ping = time.monotonic()
+                    last_msg_mono = last_app_ping
+                    last_data_mono = last_app_ping
                     with self._lock:
                         cur_assets = list(self.assets)
                         self._hl_pending_subs.clear()
@@ -500,10 +510,18 @@ class HLWebSocketFeed:
                     for a in cur_assets:
                         wire_coin = self._hl_coin(a)
                         for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
-                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}}))
+                            await asyncio.wait_for(
+                                ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}})),
+                                timeout=WS_SEND_TIMEOUT_S,
+                            )
                     if self.wallet:
                         for typ in ("orderUpdates", "userFills", "userFundings"):
-                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "user": self.wallet}}))
+                            await asyncio.wait_for(
+                                ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "user": self.wallet}})),
+                                timeout=WS_SEND_TIMEOUT_S,
+                            )
+                    recv_timeout = min(2.0, max(0.05, self.idle_reconnect_s * 0.25))
+                    ping_interval = min(HL_APP_PING_INTERVAL_S, max(0.05, self.idle_reconnect_s * 0.5))
                     while not self._stop.is_set():
                         with self._lock:
                             pending = list(self._hl_pending_subs)
@@ -511,48 +529,78 @@ class HLWebSocketFeed:
                             self._hl_pending_subs.clear()
                             self._hl_pending_unsubs.clear()
                         for a in unsubs:
-                            for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
-                                await ws.send(json.dumps({"method": "unsubscribe", "subscription": {"type": typ, "coin": a}}))
-                        for a in pending:
                             wire_coin = self._hl_coin(a)
                             for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
-                                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}}))
+                                await asyncio.wait_for(
+                                    ws.send(json.dumps({"method": "unsubscribe", "subscription": {"type": typ, "coin": wire_coin}})),
+                                    timeout=WS_SEND_TIMEOUT_S,
+                                )
+                            if a in cur_assets:
+                                cur_assets.remove(a)
+                        if pending:
+                            had_assets = bool(cur_assets)
+                            for a in pending:
+                                wire_coin = self._hl_coin(a)
+                                for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
+                                    await asyncio.wait_for(
+                                        ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}})),
+                                        timeout=WS_SEND_TIMEOUT_S,
+                                    )
+                                if a not in cur_assets:
+                                    cur_assets.append(a)
+                            if not had_assets:
+                                last_data_mono = time.monotonic()
                         now_m = time.monotonic()
-                        if (now_m - last_app_ping) >= HL_APP_PING_INTERVAL_S:
-                            await ws.send(json.dumps({"method": "ping"}))
+                        if (now_m - last_msg_mono) >= self.idle_reconnect_s:
+                            self.idle_reconnects += 1
+                            raise TimeoutError(f"Hyperliquid WS idle for {now_m - last_msg_mono:.1f}s (no frames); forcing reconnect")
+                        if cur_assets and (now_m - last_data_mono) >= self.data_reconnect_s:
+                            self.idle_reconnects += 1
+                            raise TimeoutError(f"Hyperliquid WS market data silent for {now_m - last_data_mono:.1f}s; forcing reconnect")
+                        if (now_m - last_app_ping) >= ping_interval:
+                            await asyncio.wait_for(ws.send(json.dumps({"method": "ping"})), timeout=WS_SEND_TIMEOUT_S)
                             last_app_ping = now_m
                         try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                            raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
                         except asyncio.TimeoutError:
                             continue
-                        if not got_msg:
-                            got_msg = True
-                            backoff = 1.0
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError as e:
+                            log.warning("hl_ws ignoring non-JSON HL frame: %s", e)
+                            continue
+                        recv_mono = time.monotonic()
+                        last_msg_mono = recv_mono
                         recv_ms = time.time() * 1000.0
-                        recv_mono = time.monotonic() * 1000.0
-                        msg = json.loads(raw)
-                        self._handle_hl_msg(msg, recv_ms, recv_mono_ms=recv_mono)
+                        is_data = self._handle_hl_msg(msg, recv_ms, recv_mono_ms=recv_mono * 1000.0)
+                        if is_data:
+                            last_data_mono = recv_mono
+                            if not got_data:
+                                got_data = True
+                                backoff = 1.0
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                self.connected_hl = False
                 self.reconnects += 1
                 log.warning("hl_ws Hyperliquid error (retry in %.1fs): %s", backoff, e)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, WS_MAX_BACKOFF_S)
+            finally:
+                self.connected_hl = False
         self.connected_hl = False
 
-    def _handle_hl_msg(self, msg: dict, recv_ms: float, *, recv_mono_ms: float | None = None) -> None:
+    def _handle_hl_msg(self, msg: dict, recv_ms: float, *, recv_mono_ms: float | None = None) -> bool:
+        """Process one HL WS frame; returns ``True`` only for matched market-data updates."""
         ch = msg.get("channel")
         if ch in ("pong", "subscriptionResponse"):
-            return
+            return False
         data = msg.get("data")
         mono = (time.monotonic() * 1000.0) if recv_mono_ms is None else float(recv_mono_ms)
         if ch == "l2Book" and isinstance(data, dict):
             a = str(data.get("coin") or "").upper()
             st = self.states.get(a)
             if not st:
-                return
+                return False
             lvls = data.get("levels") or [[], []]
             bids = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[0]]
             asks = [(_f(x["px"], 0.0), _f(x["sz"], 0.0)) for x in lvls[1]]
@@ -564,6 +612,7 @@ class HLWebSocketFeed:
                 self._schedule_rebuild_l2(a)
             elif self.on_l2:
                 self.on_l2(a, st)
+            return True
         elif ch == "bbo" and isinstance(data, dict):
             a = str(data.get("coin") or "").upper()
             st = self.states.get(a)
@@ -579,7 +628,10 @@ class HLWebSocketFeed:
                     if self.on_gap:
                         self.on_gap(a, st.degraded_reason or "bbo gap")
                     self._schedule_rebuild_l2(a)
+                return True
+            return False
         elif ch == "trades" and isinstance(data, list):
+            saw_data = False
             for t in data:
                 a = str(t.get("coin") or "").upper()
                 st = self.states.get(a)
@@ -594,8 +646,10 @@ class HLWebSocketFeed:
                     ex_ts_ms=_f(t.get("time"), recv_ms), recv_ts_ms=recv_ms, tid=int(t.get("tid") or 0),
                 )
                 st.recent_trades.append(tick)
+                saw_data = True
                 if self.on_trade:
                     self.on_trade(tick)
+            return saw_data
         elif ch == "activeAssetCtx" and isinstance(data, dict):
             a = str(data.get("coin") or "").upper()
             st = self.states.get(a)
@@ -609,8 +663,12 @@ class HLWebSocketFeed:
                 if math.isfinite(prem):
                     st.premium_bps = prem * 1e4
                 st.day_ntl_vlm = _f(ctx.get("dayNtlVlm"), st.day_ntl_vlm)
+                return True
+            return False
         elif ch in ("orderUpdates", "userFills", "userFundings") and self.on_user_event:
             self.on_user_event(ch, data if isinstance(data, dict) else {"items": data})
+            return False
+        return False
 
     async def _binance_loop(self) -> None:
         import websockets
