@@ -267,16 +267,21 @@ def results(params: dict) -> dict:
 
 # ---------------------------------------------------------------- The plastic fly
 def _fly_bootstrap(chain: str = "sol") -> dict | None:
-    """The newest bootstrap on the current fly definitions for ``chain``, with its network diagnostics and whether it may trade."""
+    """The newest bootstrap on the current fly definitions for ``chain``, with its network diagnostics and whether it may race in paper."""
     from ...train import fly_selector
     for r in q("SELECT id, ts, note FROM brain_snapshots WHERE kind = 'fly_selector' ORDER BY id DESC LIMIT 20"):
         m = parse_note(r["note"])
         if fly_selector.is_current(m, chain=chain):
-            d = m.get("diagnostics") or {}; ok, why = fly_selector.deployable(m, chain=chain)
-            return {"id": r["id"], "ts": r["ts"], "ok": ok, "version": (m.get("data") or {}).get("fly"),
+            d = m.get("diagnostics") or {}
+            ok_paper, why_paper = fly_selector.paper_admissible(m, chain=chain)
+            ok_dep, why_dep = fly_selector.deployable(m, chain=chain)
+            status_line = (f"May race in paper: {why_dep}." if ok_dep
+                           else f"May race in paper: {why_paper} (7d calibration: {why_dep})." if ok_paper
+                           else f"May not race: {why_paper}.")
+            return {"id": r["id"], "ts": r["ts"], "ok": ok_paper, "version": (m.get("data") or {}).get("fly"),
                     "text": (f"the mushroom body carries {pct(d.get('mbon_share'), 0, False)} of the score, {pct(d.get('mbon_saturated'), 0, False)} of MBONs saturated, "
                              f"{pct(d.get('kc_active'), 0, False)} of Kenyon cells active, slope {d.get('slope') or 0:.2f} against its teacher. "
-                             + ("May trade: " if ok else "May not trade: ") + why + ".")}
+                             + status_line)}
     return None
 
 
@@ -370,9 +375,10 @@ def history(params: dict) -> dict:
     for r in snaps:
         m = parse_note(r["note"]); wf = m.get("walk_forward") or m.get("fly") or {}; rb = m.get("random_baseline") or m.get("random") or {}
         data = m.get("data") or {}
-        sel = r["kind"] == "selector"; ok = is_current(m) if sel else fly_selector.is_current(m)
-        ver = data.get("selector") if sel else data.get("fly")
         ch = m.get("chain") or data.get("chain") or ("shared" if str(data.get("selector") or "").startswith("multi-") else "sol")
+        ver_ch = ch if ch in markets.MARKETS else None
+        sel = r["kind"] == "selector"; ok = is_current(m, chain=ver_ch) if sel else fly_selector.is_current(m, chain=ver_ch)
+        ver = data.get("selector") if sel else data.get("fly")
         if not sel:
             cal = m.get("calibration") or {}
             wf, rb = {"n": cal.get("trades"), "mean": cal.get("mean")}, {}
@@ -380,7 +386,7 @@ def history(params: dict) -> dict:
                      "saved": r["ts"], "data": "current" if ok else "outdated",
                      "trades": wf.get("n") if ok else None, "mean": (wf["mean"] * 100) if ok and wf.get("mean") is not None else None,
                      "random": (rb["mean"] * 100) if ok and rb.get("mean") is not None else None, "pf": wf.get("pf") if ok else None,
-                     "deployed": (bool(m.get("deployable")) if sel else fly_selector.deployable(m)[0]) if ok else None, "in_use": r["id"] in in_use})
+                     "deployed": (bool(m.get("deployable")) if sel else fly_selector.paper_admissible(m, chain=ver_ch)[0]) if ok else None, "in_use": r["id"] in in_use})
     return {"rows": rows}
 
 

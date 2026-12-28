@@ -703,3 +703,77 @@ def test_selector_book_live_first_executes_before_paper_and_respects_handover(mo
     sb.after_minute(ctx)
     assert events == ["plan_minute", "book_minute"]
     assert written[-1]["live_trading"] is False
+
+
+def test_fly_paper_racing_admission_and_default_plasticity(tmp_path, db_conn, monkeypatch):
+    """Any current, network-healthy (gates_ok=True) fly bootstrap may enter the paper race against its chain's
+    selector even without a passed historical replay or positive 7-day calibration week; strategies missing from
+    a replay verdict receive conservative online plasticity defaults rather than being frozen at alpha=0."""
+    from fly_trader.agent import fly_session
+    from fly_trader.db.connection import transaction
+    from fly_trader.train import fly_replay, fly_selector
+
+    sol_bad_cal = {"chain": "sol", "data": fly_selector.fly_version("sol"), "gates_ok": True,
+                   "calibration": {"trades": 12, "mean": -0.05}}
+    sol_bad_net = {"chain": "sol", "data": fly_selector.fly_version("sol"), "gates_ok": False,
+                   "gate_failures": ["MBONs saturated"]}
+    rh_healthy = {"chain": "rh", "data": fly_selector.fly_version("rh"), "gates_ok": True,
+                  "calibration": {"trades": 8, "mean": -0.02}}
+    assert fly_selector.deployable(sol_bad_cal, chain="sol")[0] is False
+    assert fly_selector.paper_admissible(sol_bad_cal, chain="sol")[0] is True
+    assert fly_selector.paper_admissible(sol_bad_net, chain="sol")[0] is False
+    assert fly_selector.paper_admissible(sol_bad_cal, chain="rh")[0] is False
+    assert fly_selector.paper_admissible(rh_healthy, chain="rh")[0] is True
+
+    d_alpha, d_hl = fly_session.DEFAULT_PLASTIC_ALPHA, fly_session.DEFAULT_PLASTIC_HALF_LIFE_DAYS
+    assert fly_session.FlyBook._chain_cfg(None, "sol", ["ev", "whale_capitulation"]) == {
+        "ev": (d_alpha, d_hl), "whale_capitulation": (d_alpha, d_hl),
+    }
+    assert fly_session.FlyBook._chain_cfg({}, "rh", ["ev_tb"]) == {"ev_tb": (d_alpha, d_hl)}
+    partial_verdict = {
+        "chains": {
+            "sol": {
+                "passed": False,
+                "per_strategy": {
+                    "whale_capitulation": {"alpha": 1e-3, "chosen": {"half_life_days": 1.0}},
+                    "capitulation": {"alpha": 0.0, "half_life_days": None},
+                },
+            }
+        }
+    }
+    assert fly_session.FlyBook._chain_cfg(partial_verdict, "sol", ["ev", "whale_capitulation", "capitulation"]) == {
+        "ev": (d_alpha, d_hl),
+        "whale_capitulation": (1e-3, 1.0),
+        "capitulation": (0.0, None),
+    }
+
+    sol_f = tmp_path / "fly_sol.pt"; sol_f.write_bytes(b"sol")
+    rh_f = tmp_path / "fly_rh.pt"; rh_f.write_bytes(b"rh")
+    sids = []
+    try:
+        with transaction() as conn:
+            sids.append(int(conn.execute(
+                "INSERT INTO brain_snapshots (path, sha256, kind, note) VALUES (%s,%s,'fly_selector',%s) RETURNING id",
+                (str(sol_f), "ps1", json.dumps(sol_bad_cal)),
+            ).fetchone()["id"]))
+            sids.append(int(conn.execute(
+                "INSERT INTO brain_snapshots (path, sha256, kind, note) VALUES (%s,%s,'fly_selector',%s) RETURNING id",
+                (str(rh_f), "pr1", json.dumps(rh_healthy)),
+            ).fetchone()["id"]))
+            assert fly_selector.latest_deployable(conn, chain="sol") is None
+            assert fly_selector.latest_paper_admissible(conn, chain="sol")["id"] == sids[0]
+            assert fly_selector.latest_paper_admissible(conn, chain="rh")["id"] == sids[1]
+
+        created = []
+        monkeypatch.setattr(fly_replay, "verdict", lambda chain=None: ({"passed": False, "chains": {"sol": {"passed": False}}} if chain == "sol" else None))
+        monkeypatch.setattr(fly_session, "FlyBook", lambda boot, v, live=False, chain="sol", brain=None: created.append((boot["id"], v, chain)) or SimpleNamespace(boot_id=boot["id"], chain=chain))
+        fb_sol, why_sol = fly_session.try_start(live=True, chain="sol")
+        fb_rh, why_rh = fly_session.try_start(live=True, chain="rh")
+        assert why_sol == "ok" and fb_sol.boot_id == sids[0]
+        assert why_rh == "ok" and fb_rh.boot_id == sids[1]
+        assert created[0][0] == sids[0] and created[0][2] == "sol"
+        assert created[1][0] == sids[1] and created[1][1] == {} and created[1][2] == "rh"
+    finally:
+        with transaction() as conn:
+            if sids:
+                conn.execute("DELETE FROM brain_snapshots WHERE id = ANY(%s)", (sids,))

@@ -59,7 +59,7 @@ def narrative(s: dict) -> str:
             lines.append("**The plastic fly** " + ("holds the seat" if s["handover"] else "races the selector on its own paper book")
                          + f": it buys at a predicted {pct(fly.get('line'), 1)} and learns every minute from each scored token's realized return, two hours later.")
     elif s.get("runner") and m:
-        lines.append(f"**The plastic fly** is not trading yet ({fly.get('detail') or 'waiting for its replay'}).")
+        lines.append(f"**The plastic fly** is not racing yet ({fly.get('detail') or 'waiting for a healthy fly bootstrap'}).")
     else:
         lines.append(f"**{s['trading_why']}** Start the trading engine on the Processes page to trade.")
     if s["training"]:
@@ -194,21 +194,15 @@ def race(params: dict) -> dict:
 def achievements(params: dict) -> dict:
     """Every gate this chain's plastic fly must clear before it is eligible to take the live seat.
 
-    Uses ``agent/handover`` helpers so the UI matches ``FlyBook._handover_check`` and ``try_start`` without importing
-    ``torch`` at module load time."""
+    Uses ``agent/handover.window_since``, ``tally_books``, and ``evaluate`` so the UI matches ``FlyBook._handover_check``
+    and ``try_start`` without importing ``torch`` at module load time."""
     from ...agent import handover
-    from ...train import fly_replay, fly_selector
+    from ...train import fly_selector
     mk = market_param(params); s = system_state(mk); fly = s["fly"]; u = mk.unit
     now = datetime.now(timezone.utc); now_ts = now.timestamp()
-    replay_v = fly_replay.verdict(mk.chain)
-    if replay_v:
-        replay_ok, replay_why = handover.chain_passed(replay_v, mk.chain)
-        replay_detail = "passed" if replay_ok else (replay_why or "failed")
-    else:
-        replay_ok, replay_detail = False, "not run on current defs"
     with transaction() as conn:
         rc = handover.race_context(conn, mk, fly, now=now_ts, include_live=False)
-        boot = fly_selector.latest_deployable(conn, chain=mk.chain)
+        boot = fly_selector.latest_paper_admissible(conn, chain=mk.chain)
         boot_why = None
         if boot is None:
             for r in conn.execute("SELECT path, note FROM brain_snapshots WHERE kind = 'fly_selector' ORDER BY id DESC LIMIT 30").fetchall():
@@ -217,7 +211,7 @@ def achievements(params: dict) -> dict:
                 except ValueError:
                     continue
                 if meta.get("chain", "sol") == mk.chain:
-                    ok, why = fly_selector.deployable(meta, chain=mk.chain)
+                    ok, why = fly_selector.paper_admissible(meta, chain=mk.chain)
                     boot_why = "bootstrap file missing" if ok and not Path(r["path"]).exists() else why
                     break
             if not boot_why:
@@ -253,20 +247,12 @@ def achievements(params: dict) -> dict:
                 else f"more than {tie_pp:.2f} pp ahead" if beat_selector else f"tied within {tie_pp:.2f} pp or ahead")
     gates = [
         {
-            "key": "replay",
-            "label": "Replay passed",
-            "icon": "history",
-            "passed": replay_ok,
-            "detail": replay_detail,
-            "help": "Historical fly replay must pass on this chain's current definitions before the fly starts trading.",
-        },
-        {
             "key": "bootstrap",
-            "label": "Deployable bootstrap",
+            "label": "Healthy bootstrap",
             "icon": "neurology",
             "passed": boot is not None,
-            "detail": f"#{boot['id']} · deployable" if boot is not None else boot_why,
-            "help": "Current definitions, healthy network gates, and positive calibration/out-of-sample evidence.",
+            "detail": f"#{boot['id']} · gates ok" if boot is not None else boot_why,
+            "help": "Current definitions and healthy network gates (MBON variance share, saturation, teacher slope).",
         },
         {
             "key": "racing",

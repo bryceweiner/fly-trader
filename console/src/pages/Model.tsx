@@ -554,9 +554,9 @@ function Replay({ f }: { f: FlyData }) {
   const r = f.replay
   if (!r) {
     return (
-      <Card title="Replay" icon="bx-rewind">
+      <Card title="Replay" icon="bx-rewind" sub="automatic historical tuning & verification">
         <Callout kind="info">
-          <Md text="The replay has not run on the current definitions. It is the proof required before the fly trades: `fly-trader fly-replay` bootstraps a fly, lets it learn over months of history without retraining, and judges it." />
+          No historical replay has run on the current definitions yet. It runs automatically on startup (or when the Trainer is running) once enough history is built and no live money positions are open. Until then, any healthy fly bootstrap still races the selector in paper using conservative learning defaults — the selector keeps the live seat until the fly beats it.
         </Callout>
       </Card>
     )
@@ -565,7 +565,7 @@ function Replay({ f }: { f: FlyData }) {
   return (
     <div className="row g-4">
       <div className="col-12 col-xl-8">
-        <Card title="Replay" icon="bx-rewind" sub="the proof required before the fly trades">
+        <Card title="Replay" icon="bx-rewind" sub="historical tuning & verification for the plastic fly">
           <Callout kind={r.passed ? 'success' : 'warning'} icon={r.passed ? 'bxs-check-circle' : 'block'}>Replay {r.passed ? 'passed' : 'failed'}: {r.reason ?? '—'}</Callout>
           <Metrics min={290}>
             <Metric label="Replay trades" value={r.n == null ? '—' : int(r.n)} icon="count" help="Trades on the evaluation half of the replay." />

@@ -60,6 +60,8 @@ class Supervisor:
         self.stopped_at: dict[str, datetime] = {}
         self.errors: dict[str, str] = {}
         self.row_ids: dict[str, int] = {}
+        self.housekeeping_stop = threading.Event()
+        self.housekeeping_thread: threading.Thread | None = None
         self.autostarted = False
         self.pid = os.getpid()
         setup("console")
@@ -172,6 +174,7 @@ class Supervisor:
         return not still
 
     def stop_all(self) -> None:
+        self.housekeeping_stop.set()
         for n in WORKERS:
             if self.alive(n):
                 self.stops[n].set()
@@ -179,6 +182,15 @@ class Supervisor:
             t = self.threads.get(n)
             if t and t.is_alive():
                 t.join(120)
+        if self.housekeeping_thread and self.housekeeping_thread.is_alive():
+            self.housekeeping_thread.join(20)
+
+    def _start_housekeeping(self, *, train_active: bool) -> None:
+        from . import housekeeping
+        if self.housekeeping_thread and self.housekeeping_thread.is_alive():
+            return
+        self.housekeeping_stop.clear()
+        self.housekeeping_thread = housekeeping.start_background(self.housekeeping_stop, train_active=train_active)
 
     def autostart(self) -> list[str]:
         self.autostarted = True          # process-level: the console runs autostart once, not once per browser tab
@@ -203,6 +215,11 @@ class Supervisor:
                         started.append(n)
                 except Exception as e:
                     log.warning("autostart %s: %s", n, scrub(str(e)))
+        try:
+            train_active = self.alive("train") or ("train" in self.external())
+            self._start_housekeeping(train_active=train_active)
+        except Exception as e:
+            log.warning("startup housekeeping launch failed: %s", scrub(str(e)))
         return started
 
     def log_tail(self, name: str, n: int = 60) -> str:

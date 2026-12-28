@@ -1,9 +1,12 @@
 """The plastic fly: trading its own book (``paper_fly``) on the minute engine and learning from the market every minute.
 
-It starts once the fly design passed its replay (``train/fly_replay.verdict``, current definitions) and a deployable
-bootstrap exists (``train/fly_selector.latest_deployable``); the replay's chosen configuration (α, half-life) is the
-learning rate and forgetting of its mushroom body (``brain/plastic.py``). Each minute (agent/minute_engine.py), live money
-first (CLAUDE.md): ``on_minute`` runs before any other book's minute, ``after_minute`` once every chain's live orders are out.
+It starts racing in paper as soon as a current, network-healthy bootstrap exists (``train/fly_selector.latest_paper_admissible``):
+the deployed selector holds the live seat by default, and the fly earns the live seat only by beating the selector over
+``HANDOVER_DAYS`` and ``HANDOVER_MIN_TRADES`` (``_handover_check``). When a replay verdict exists for a strategy
+(``train/fly_replay.verdict``), its chosen configuration (α, half-life) sets that strategy's mushroom-body learning rate
+and forgetting; otherwise conservative online defaults (``DEFAULT_PLASTIC_ALPHA``, ``DEFAULT_PLASTIC_HALF_LIFE_DAYS``)
+apply. Each minute (agent/minute_engine.py), live money first (CLAUDE.md): the seat holder's ``on_minute`` runs before
+any paper book, and ``after_minute`` runs once every chain's live orders are out.
 
 1. bars: minute start, open, close and exit cost of every traded mint with a pending tag feed the label resolver;
 2. scoring: with the teacher gate on, ``on_minute`` takes the teacher's decision from one pass of its stack and the fly
@@ -131,20 +134,22 @@ def resolve_label(bars: list, t: float, horizon_s: float) -> float | None:
 chain_passed = handover.chain_passed
 
 
+DEFAULT_PLASTIC_ALPHA = 1e-4              # conservative fallback learning rate when replay has not tuned a strategy yet
+DEFAULT_PLASTIC_HALF_LIFE_DAYS = 7.0      # conservative fallback forgetting half-life (days)
+
+
 def try_start(live: bool = False, chain: str = "sol", brain: "FlyBook | None" = None) -> tuple["FlyBook | None", str]:
-    """A FlyBook for ``chain`` when its own fly may trade there, else (None, why).
+    """A FlyBook for ``chain`` when a current, network-healthy bootstrap exists so it can race the selector in paper,
+    else (None, why). The selector holds the live seat by default and the fly can only earn live money by beating it in
+    the live handover race, so a missing or non-passing historical replay does not block paper racing; when a replay
+    verdict exists its tuned (alpha, half-life) per strategy are still used, else conservative online defaults apply.
     Permanent multi-chain rule (2026-12-08): each chain loads its own replay verdict and its own FlyNet bootstrap."""
     from ..train import fly_replay
-    v = fly_replay.verdict(chain)
-    if not v:
-        return None, f"the {markets.for_chain(chain).name} fly's replay has not run on the current definitions (fly-trader fly-replay --chain {chain})"
-    ok, why = chain_passed(v, chain)
-    if not ok:
-        return None, f"the fly's replay did not pass on {markets.for_chain(chain).name}: {why}"
     with transaction() as conn:
-        boot = fly_selector.latest_deployable(conn, chain=chain)
+        boot = fly_selector.latest_paper_admissible(conn, chain=chain)
     if boot is None:
-        return None, f"no deployable {markets.for_chain(chain).name} fly bootstrap (fly-trader train-fly-selector --chain {chain})"
+        return None, f"no current healthy {markets.for_chain(chain).name} fly bootstrap yet — once history is ready, the Trainer creates one automatically"
+    v = fly_replay.verdict(chain) or {}
     try:
         return FlyBook(boot, v, live=live, chain=chain, brain=brain), "ok"
     except Exception as e:
@@ -207,16 +212,37 @@ class FlyBook:
         return True
 
     @staticmethod
-    def _chain_cfg(verdict: dict, chain: str, names: list[str]) -> dict[str, tuple[float, float | None]]:
+    def _chain_cfg(verdict: dict | None, chain: str, names: list[str]) -> dict[str, tuple[float, float | None]]:
         """Resolve per-strategy (alpha, half_life_days) for ``chain`` from its own chain verdict first (so a chain
-        that fell back to frozen runs alpha=0 while another chain may run plastic), else legacy top-level verdict."""
-        ch_v = (verdict.get("chains") or {}).get(chain) or {}
-        per = ch_v.get("per_strategy") or verdict.get("per_strategy")
-        if not per:
-            a = ch_v.get("alpha") if "alpha" in ch_v else verdict.get("alpha", 0.0)
-            h = ch_v.get("half_life_days") if "half_life_days" in ch_v else verdict.get("half_life_days")
-            per = {names[0]: {"alpha": a, "half_life_days": h}}
-        return {k: (float((per.get(k) or {}).get("alpha") or 0.0), (per.get(k) or {}).get("half_life_days")) for k in names}
+        that fell back to frozen runs alpha=0 while another chain may run plastic), else legacy top-level verdict,
+        falling back to conservative online plasticity ``(DEFAULT_PLASTIC_ALPHA, DEFAULT_PLASTIC_HALF_LIFE_DAYS)``
+        whenever no replay verdict exists or a strategy was not covered by the replay."""
+        v = verdict or {}
+        ch_v = (v.get("chains") or {}).get(chain) or {}
+        per = ch_v.get("per_strategy") or v.get("per_strategy")
+        if isinstance(per, dict) and per:
+            out: dict[str, tuple[float, float | None]] = {}
+            for k in names:
+                entry = per.get(k)
+                if isinstance(entry, dict) and "alpha" in entry:
+                    a = float(entry["alpha"] or 0.0)
+                    if "half_life_days" in entry:
+                        hl = entry["half_life_days"]
+                    elif a > 0.0 and isinstance(entry.get("chosen"), dict):
+                        hl = entry["chosen"].get("half_life_days")
+                    else:
+                        hl = None
+                    out[k] = (a, hl)
+                else:
+                    out[k] = (DEFAULT_PLASTIC_ALPHA, DEFAULT_PLASTIC_HALF_LIFE_DAYS)
+            return out
+        if "alpha" in ch_v:
+            a, h = float(ch_v["alpha"] or 0.0), ch_v.get("half_life_days")
+        elif "alpha" in v:
+            a, h = float(v["alpha"] or 0.0), v.get("half_life_days")
+        else:
+            a, h = DEFAULT_PLASTIC_ALPHA, DEFAULT_PLASTIC_HALF_LIFE_DAYS
+        return {k: (a, h) for k in names}
 
     def _load_bootstrap(self, boot: dict | None) -> None:
         b = self.brain
@@ -527,10 +553,9 @@ class FlyBook:
         gate = self._follow_deployed()                   # a new deployed selector: the gate follows it, the fly stays
         from ..train import fly_replay
         with transaction() as conn:
-            boot = fly_selector.latest_deployable(conn, chain=self.chain)
-        v = fly_replay.verdict(self.chain)
-        ok = bool(v and chain_passed(v, self.chain)[0])
-        if boot is None or v is None or not ok or int(boot["id"]) == self.boot_id:
+            boot = fly_selector.latest_paper_admissible(conn, chain=self.chain)
+        v = fly_replay.verdict(self.chain) or {}
+        if boot is None or int(boot["id"]) == self.boot_id:
             return gate
         old = self.boot_id; self.verdict = v
         self._write_state()
