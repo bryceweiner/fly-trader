@@ -148,7 +148,7 @@ class TieredKillSwitch:
         orphan_leg: bool = False,
         ws_degraded: bool = False,
     ) -> list[tuple[str, int, float, float, str]]:
-        """Update detectors and escalate ``self.tier`` conservatively; returns newly triggered drift events."""
+        """Update detectors and escalate conservatively; returns newly triggered drift events."""
         events: list[tuple[str, int, float, float, str]] = []
         if not ws_degraded:
             self._emitted.discard("ws_gap")
