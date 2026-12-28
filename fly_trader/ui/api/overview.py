@@ -157,8 +157,8 @@ def race(params: dict) -> dict:
         since = rc["since"]
         daily_rows = handover.daily_pnl(conn, books, since)
     days = rc["days"]; race_started_at = rc["race_started_at"]; review = rc["review"]; pnl = rc["tally"]
-    n_days = max(1, min(15, int((now - since).total_seconds() // 86400) + 1))
-    dates = [(now - timedelta(days=n_days - 1 - i)).date() for i in range(n_days)]; daily = {b: [0.0] * n_days for b in books}   # each day's realized P&L (bar sparks)
+    n_days = max(1, min(15, (now.date() - since.date()).days + 1))
+    dates = [now.date() - timedelta(days=n_days - 1 - i) for i in range(n_days)]; daily = {b: [0.0] * n_days for b in books}   # each UTC calendar day's realized P&L (bar sparks)
     for r in daily_rows:
         if r["d"] in dates:
             daily[r["book"]][dates.index(r["d"])] = float(r["pnl"] or 0)

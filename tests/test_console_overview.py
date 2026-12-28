@@ -209,6 +209,14 @@ def test_race_hidden_racing_and_handed_over(console, monkeypatch):
     assert all(x["title"].startswith(("Selector · since", "Fly · since", "Live · since")) for x in w["metrics"])
     assert wm["paper_selector"]["n"] <= base.get("paper_selector", {}).get("n", 0) and wm["paper_fly"]["n"] <= base.get("paper_fly", {}).get("n", 0)
     assert len(w["days"]) == 2 and all(len(x["daily"]) == 2 for x in w["metrics"])
+    # Regression: a window spanning 13d22h crosses 15 UTC calendar days (partial start day included)
+    span_since = now - timedelta(days=13, hours=22)
+    span_pos = [{"book": "paper_fly", "mint": "SPANmint1", "status": "closed", "realized_sol": 0.123, "cost_sol": 1.0,
+                 "closed_at": span_since + timedelta(minutes=5)}]
+    with quiet(), seeded([], span_pos), setting("fly_status", {"stage": "trading", "race_started_at": span_since.timestamp()}), setting("handover_review", None):
+        sp = _ok(console.topic("overview.race", chain="sol"))
+    spm = {x["book"]: x for x in sp["metrics"]}
+    assert sum(spm["paper_fly"]["daily"]) == pytest.approx(spm["paper_fly"]["pnl"])
     assert h["success"] == ("The fly took the selector's seat 3.0 h ago: +0.5 SOL vs +0.25 SOL over 14 days. "
                             "Live trading waits for LIVE_ENABLED=1, the live prerequisites and a funded wallet.")
 
