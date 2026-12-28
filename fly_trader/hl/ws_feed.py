@@ -79,6 +79,7 @@ class AssetBookState:
     hl_recv_ts_ms: float = 0.0
     hl_recv_mono_ms: float | None = None
     hl_last_seq_ms: float = 0.0
+    hl_bbo_last_seq_ms: float = 0.0
     _rebuild_epoch: int = 0
     mark_px: float = float("nan")
     oracle_px: float = float("nan")
@@ -101,6 +102,7 @@ class AssetBookState:
         self.prev_bids = []
         self.prev_asks = []
         self.hl_last_seq_ms = 0.0
+        self.hl_bbo_last_seq_ms = 0.0
         self.hl_recv_mono_ms = None
         self.degraded = True
         self.degraded_reason = "reconnecting; awaiting fresh l2Book"
@@ -133,17 +135,19 @@ class AssetBookState:
             self.degraded = True
             self.degraded_reason = f"HL l2Book ts regression ({ex_ts_ms:.0f} < {self.hl_last_seq_ms:.0f})"
             return False
-        self.prev_bids = [] if is_rest_rebuild else self.bids
-        self.prev_asks = [] if is_rest_rebuild else self.asks
+        clear_reconn = (not is_rest_rebuild) and (self.degraded_reason == "reconnecting; awaiting fresh l2Book")
+        self.prev_bids = [] if (is_rest_rebuild or clear_reconn) else self.bids
+        self.prev_asks = [] if (is_rest_rebuild or clear_reconn) else self.asks
         self.bids, self.asks = b, a
         self.hl_ex_ts_ms = float(ex_ts_ms)
         self.hl_recv_ts_ms = float(recv_ts_ms)
         self.hl_recv_mono_ms = float(recv_mono_ms) if recv_mono_ms is not None else self.hl_recv_mono_ms
         self.hl_last_seq_ms = float(ex_ts_ms)
         self._rebuild_epoch += 1
-        if is_rest_rebuild:
+        if is_rest_rebuild or clear_reconn:
             self.degraded = False
             self.degraded_reason = None
+            self.hl_bbo_last_seq_ms = 0.0
         return True
 
     def update_bbo(
@@ -161,11 +165,14 @@ class AssetBookState:
             self.degraded = True
             self.degraded_reason = "invalid or crossed HL bbo"
             return False
-        if self.hl_last_seq_ms > 0 and ex_ts_ms < self.hl_last_seq_ms:
+        if self.hl_bbo_last_seq_ms > 0 and ex_ts_ms < self.hl_bbo_last_seq_ms:
             self.seq_gaps += 1
             self.degraded = True
-            self.degraded_reason = f"HL bbo ts regression ({ex_ts_ms:.0f} < {self.hl_last_seq_ms:.0f})"
+            self.degraded_reason = f"HL bbo ts regression ({ex_ts_ms:.0f} < {self.hl_bbo_last_seq_ms:.0f})"
             return False
+        self.hl_bbo_last_seq_ms = float(ex_ts_ms)
+        if self.hl_last_seq_ms > 0 and ex_ts_ms < self.hl_last_seq_ms:
+            return True  # ignore older cross-channel bbo without overwriting newer l2Book touch or latching degraded
         if self.bids:
             self.prev_bids = list(self.bids)
             self.bids[0] = (bid, bid_sz)
@@ -176,10 +183,9 @@ class AssetBookState:
             self.asks[0] = (ask, ask_sz)
         else:
             self.asks = [(ask, ask_sz)]
-        self.hl_ex_ts_ms = float(ex_ts_ms)
+        self.hl_ex_ts_ms = max(self.hl_ex_ts_ms, float(ex_ts_ms))
         self.hl_recv_ts_ms = float(recv_ts_ms)
         self.hl_recv_mono_ms = float(recv_mono_ms) if recv_mono_ms is not None else self.hl_recv_mono_ms
-        self.hl_last_seq_ms = float(ex_ts_ms)
         self._rebuild_epoch += 1
         return True
 
@@ -495,13 +501,13 @@ class HLWebSocketFeed:
                         self._hl_pending_subs.clear()
                         self._hl_pending_unsubs.clear()
                         is_reconn = self.reconnects > 0
+                    reconn_at: float | None = None
                     if is_reconn:
                         for a in cur_assets:
                             st = self.states.get(a)
                             if st is not None:
                                 with self._get_asset_lock(a):
                                     st.reset_for_reconnect()
-                                self._schedule_rebuild_l2(a)
                         if self.on_reconnect:
                             try:
                                 self.on_reconnect()
@@ -514,6 +520,8 @@ class HLWebSocketFeed:
                                 ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}})),
                                 timeout=WS_SEND_TIMEOUT_S,
                             )
+                    if is_reconn:
+                        reconn_at = time.monotonic()
                     if self.wallet:
                         for typ in ("orderUpdates", "userFills", "userFundings"):
                             await asyncio.wait_for(
@@ -560,6 +568,17 @@ class HLWebSocketFeed:
                         if (now_m - last_app_ping) >= ping_interval:
                             await asyncio.wait_for(ws.send(json.dumps({"method": "ping"})), timeout=WS_SEND_TIMEOUT_S)
                             last_app_ping = now_m
+                        # Retry REST L2 rebuild for any still-degraded book (deferring fresh reconnects to WS l2Book push first)
+                        reconn_grace_s = max(self.stale_ms / 1000.0, 5.0)
+                        for a_deg in list(cur_assets):
+                            st_deg = self.states.get(a_deg)
+                            if st_deg is None or not st_deg.degraded:
+                                continue
+                            if st_deg.degraded_reason == "reconnecting; awaiting fresh l2Book":
+                                if reconn_at is not None and (now_m - reconn_at) >= reconn_grace_s:
+                                    self._schedule_rebuild_l2(a_deg)
+                            else:
+                                self._schedule_rebuild_l2(a_deg)
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
                         except asyncio.TimeoutError:

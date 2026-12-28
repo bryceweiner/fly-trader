@@ -654,6 +654,19 @@ def test_engine_ws_startup_grace_and_reset_restore():
     c2, idle2, rec2 = _run_watchdog_case(pong_only=True)
     assert c2 >= 2 and idle2 >= 1 and rec2 >= 1
 
+    # Reconnect reset clears on a valid full WS l2Book snapshot, while seq regression stays degraded until REST rebuild
+    st_r = f_pong.states["BTC"]
+    st_r.reset_for_reconnect()
+    assert st_r.degraded is True
+    assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 5000.0, 5000.0) is True
+    assert st_r.degraded is False and st_r.degraded_reason is None
+    assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 4999.0, 5001.0) is False
+    assert st_r.degraded is True
+    assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 5002.0, 5002.0) is True
+    assert st_r.degraded is True  # seq regression still requires REST rebuild
+    assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 5003.0, 5003.0, is_rest_rebuild=True) is True
+    assert st_r.degraded is False
+
     # restore() skips stale pre-reset kill_tier in hl_equity when circuit 5 was reset afterwards
     book = f"shadow_test_{uuid.uuid4().hex[:6]}"
     t_old = datetime.now(timezone.utc) - timedelta(minutes=10)
