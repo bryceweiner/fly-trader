@@ -1,6 +1,6 @@
 // What the system is doing, as Dashtreme colour static widgets (fly_trader/ui/state.py status_rows, pushed every second):
 // paper or live, trading or not, which model, the fly, training, whether the feed is current. A memecoin page shows its
-// chain's row, a system page one widget per market.
+// chain's row, Spot pages show RH/HL Spot, Perps pages show Perps (Hyperliquid), a system page one widget per market.
 import { useLocation } from 'react-router'
 import { useApp } from '../context'
 import { useTopic } from '../lib/hooks'
@@ -19,8 +19,10 @@ function Tile({ w }: { w: StatusWidget }) {
   return w.help ? <Tip text={w.help}>{tile}</Tip> : tile
 }
 
-/** Which row a route shows: /rh → rh, /ely → ely, memecoin pages → the chosen chain, system pages → all. */
-export function rowFor(path: string, chain: string): string | 'all' {
+/** Which row a route shows: /perps and /hyperliquid → hyperliquid, /spot* → spot_rh|spot_hl, /rh → rh, /ely → ely, memecoin pages → the chosen chain, home & system pages → all. */
+export function rowFor(path: string, chain: string, spotChain: string = 'rh'): string | 'all' {
+  if (path.startsWith('/perps') || path.startsWith('/hyperliquid')) return 'hyperliquid'
+  if (path.startsWith('/spot')) return spotChain === 'hl' ? 'spot_hl' : 'spot_rh'
   if (path.startsWith('/rh')) return 'rh'
   if (path.startsWith('/ely')) return 'ely'
   if (path === '/' || path.startsWith('/trades')) return chain
@@ -29,11 +31,11 @@ export function rowFor(path: string, chain: string): string | 'all' {
 }
 
 export function StatusWidgets() {
-  const { chain } = useApp()
+  const { chain, spotChain } = useApp()
   const loc = useLocation()
   const { rows, error } = useStatusRows()
   if (!rows) return error ? <Callout kind="error">Status unavailable: {error}</Callout> : <div className="status-widgets"><div className="skeleton" style={{ height: 84 }} /></div>
-  const want = rowFor(loc.pathname, chain)
+  const want = rowFor(loc.pathname, chain, spotChain)
   if (want === 'all') {
     return (
       <div className="status-widgets">

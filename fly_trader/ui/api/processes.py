@@ -25,7 +25,7 @@ from .. import runtime, security
 from ..hub import ActionError, TopicError, action, topic
 from ..state import ROLE_LABEL, WORKER_INFO, WORKER_TYPE, jv, worker_order
 
-GROUPS = ("memecoins", "hyperliquid", "system")      # the menu's section order
+GROUPS = ("memecoins", "spot", "perps", "system")      # the menu's section order
 LEVELS = ("info", "warning", "error")
 ENGINES = ("runner", "kalshi_runner", "hl_engine")                          # a Safety reset must never run under them (safety.no_reset)
 STOP_NOTE = {   # what stopping costs, beyond "it finishes its current step first"
@@ -33,6 +33,7 @@ STOP_NOTE = {   # what stopping costs, beyond "it finishes its current step firs
     "pumpstream": "Without it the Solana feed goes stale within 3 minutes and the trading engine holds: no Solana entries or exits until it runs again.",
     "rh_stream": "Without it the Robinhood Chain feed goes stale within 3 minutes and the engine's Robinhood books hold: no entries or exits there until it runs again.",
     "ely_stream": "Without it the Elysium feed goes stale within 3 minutes and the engine's Elysium books hold: no entries or exits there until it runs again.",
+    "hl_spot_stream": "Stopping pauses Hyperliquid Spot WebSocket Parquet collection and universe snapshot refreshes.",
     "hl_engine": "Stopping cancels resting Hyperliquid v2 orders and pauses the WS feed, Parquet recorder, drift monitor, and reconciler; open exchange positions stay open.",
 }
 _AUTOSTART = threading.Lock()                              # the autostart map is read-modify-written: one writer at a time

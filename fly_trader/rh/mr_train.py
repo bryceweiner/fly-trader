@@ -1,16 +1,17 @@
 """Walk-forward trainer for the Robinhood Chain 1-hour mean-reversion track (``fly-trader rh-train-mr``).
 
 Evaluates all ``STRAT_SPECS`` × ``SL_CANDIDATES`` (default ``0.0, 0.25, 0.35``) strictly on the selection window
-(``< split_day``) using exact per-mint ``quote_class`` multihop costs and causal 1m execution, selects the best
-Bonferroni-adjusted candidate, and tests that single winner ONCE on the blind holdout (``>= split_day``).
-Also computes diagnostic rows at ``stop_loss_frac = 0.05`` (never selectable unless ``--allow-sl-5`` is passed).
-Saves a SHA-256-verified JSON artifact under ``data/brain/rh_mr/`` and records a ``brain_snapshots`` row
-(``kind='rh_mr_1h'``).
+(``< split_day``) using exact per-mint ``quote_class`` multihop costs and causal 1m execution. For each strategy
+independently, picks its best stop-loss strictly on DEV and evaluates it on the blind holdout (``>= split_day``)
+with Bonferroni correction on both DEV trials and tested strategies. Also computes diagnostic rows at
+``stop_loss_frac = 0.05`` (never selectable unless ``--allow-sl-5`` is passed). Saves a SHA-256-verified JSON
+artifact under ``data/brain/rh_mr/`` and records a ``brain_snapshots`` row (``kind='rh_mr_1h'``).
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -123,18 +124,55 @@ def train(
     # Selection strictly on DEV (zero holdout leakage!)
     def _sel_key(c: dict) -> tuple:
         d = c["dev"]
-        t_val = d["t"] if d["t"] is not None else -1e9
+        t_val = d["t"] if (d["t"] is not None and math.isfinite(d["t"])) else -1e9
         dev_ok = (d["n"] >= 80 and d["days"] >= 20 and d["clip_bp"] > 0.0 and d["pf"] >= 1.15
-                  and d["p"] is not None and d["p"] <= 0.05 / max(1, n_trials))
+                  and d["p"] is not None and math.isfinite(d["p"]) and d["p"] <= 0.05 / max(1, n_trials))
         return (bool(dev_ok), float(t_val), float(d["clip_bp"]))
 
-    best = max(candidates, key=_sel_key)
-    deployable, reason = mr_1h.check_rh_mr_gate(best["dev"], best["holdout"], n_trials=n_trials)
-    # Also ensure capped concurrency holds up when max_positions > 0; record transparently
-    capped_ok = True
-    if max_pos > 0 and best["holdout_capped"]["clip_bp"] <= 0.0:
-        capped_ok = False
-        reason = f"{reason}; note: capped(max_pos={max_pos}) holdout clip={best['holdout_capped']['clip_bp']:+.1f}bp"
+    n_holdout_strats = len(mr_1h.STRAT_SPECS)
+    per_strategy: dict[str, dict] = {}
+    for sname in mr_1h.STRAT_SPECS:
+        strat_cands = [c for c in candidates if c["strategy"] == sname]
+        best_s = max(strat_cands, key=_sel_key)
+        dep_s, reason_s = mr_1h.check_per_strategy_gate(
+            best_s["dev"],
+            best_s["holdout"],
+            n_dev_trials=n_trials,
+            n_holdout_strats=n_holdout_strats,
+        )
+        # Require positive blind-holdout performance under the live concurrency cap when max_positions > 0
+        capped_ok_s = True
+        cap_bp = best_s["holdout_capped"]["clip_bp"]
+        if max_pos > 0 and (not math.isfinite(cap_bp) or cap_bp <= 0.0):
+            capped_ok_s = False
+            dep_s = False
+            reason_s = f"{reason_s}; failed capped(max_pos={max_pos}) holdout clip={cap_bp:+.1f}bp"
+        per_strategy[sname] = {
+            "strategy": sname,
+            "stop_loss_frac": best_s["stop_loss_frac"],
+            "max_hold_h": mr_1h.STRAT_SPECS[sname].max_hold_h,
+            "deployable": bool(dep_s),
+            "capped_holdout_positive": bool(capped_ok_s),
+            "reason": reason_s,
+            "dev": best_s["dev"],
+            "holdout": best_s["holdout"],
+            "holdout_capped": best_s["holdout_capped"],
+            "holdout_5x_size": best_s["holdout_5x_size"],
+        }
+
+    # Rank strictly by DEV t-stat (tie-break: DEV clip_bp) — never rank passing strategies by holdout!
+    def _rank_key(entry: dict) -> tuple:
+        d = entry["dev"]
+        t_val = d["t"] if (d["t"] is not None and math.isfinite(d["t"])) else -1e9
+        return (float(t_val), float(d["clip_bp"]))
+
+    passing = [v for v in per_strategy.values() if v["deployable"]]
+    if passing:
+        selected = dict(max(passing, key=_rank_key))
+        selected["deployable"] = True
+    else:
+        selected = dict(max(per_strategy.values(), key=_rank_key))
+        selected["deployable"] = False
 
     dv = mr_1h.data_version()
     payload = {
@@ -148,19 +186,10 @@ def train(
                    "fee_hurdle_mult": float(config.RH_MR_FEE_HURDLE_MULT),
                    "min_resq_sol_eq": float(config.RH_MR_MIN_RESQ_SOL_EQ),
                    "min_vol15_sol_eq": float(config.RH_MR_MIN_VOL15_SOL_EQ),
-                   "n_trials": n_trials},
-        "selected": {
-            "strategy": best["strategy"],
-            "stop_loss_frac": best["stop_loss_frac"],
-            "max_hold_h": mr_1h.STRAT_SPECS[best["strategy"]].max_hold_h,
-            "deployable": bool(deployable),
-            "capped_holdout_positive": bool(capped_ok),
-            "reason": reason,
-            "dev": best["dev"],
-            "holdout": best["holdout"],
-            "holdout_capped": best["holdout_capped"],
-            "holdout_5x_size": best["holdout_5x_size"],
-        },
+                   "n_trials": n_trials,
+                   "n_holdout_strats": n_holdout_strats},
+        "per_strategy": per_strategy,
+        "selected": selected,
         "candidates": candidates,
         "diagnostics": diagnostics,
         "elapsed_s": round(time.time() - t0, 2),
@@ -171,21 +200,36 @@ def train(
     art_sha = None
     if save:
         art_path, art_sha = mr_1h.save_artifact(payload)
+        note_per_strategy = {
+            s: {
+                "sl": v["stop_loss_frac"],
+                "deployable": v["deployable"],
+                "dev_bp": v["dev"]["clip_bp"],
+                "dev_pf": v["dev"]["pf"],
+                "dev_p": v["dev"]["p"],
+                "hld_bp": v["holdout"]["clip_bp"],
+                "hld_pf": v["holdout"]["pf"],
+                "hld_p": v["holdout"]["p"],
+                "reason": v["reason"],
+            }
+            for s, v in per_strategy.items()
+        }
         note = {
             "chain": "rh",
             "data_version": dv,
-            "deployable": bool(deployable),
-            "strategy": best["strategy"],
-            "stop_loss_frac": best["stop_loss_frac"],
-            "reason": reason,
-            "dev_clip_bp": best["dev"]["clip_bp"],
-            "dev_pf": best["dev"]["pf"],
-            "dev_p": best["dev"]["p"],
-            "holdout_clip_bp": best["holdout"]["clip_bp"],
-            "holdout_pf": best["holdout"]["pf"],
-            "holdout_p": best["holdout"]["p"],
+            "deployable": bool(selected["deployable"]),
+            "strategy": selected["strategy"],
+            "stop_loss_frac": selected["stop_loss_frac"],
+            "reason": selected["reason"],
+            "dev_clip_bp": selected["dev"]["clip_bp"],
+            "dev_pf": selected["dev"]["pf"],
+            "dev_p": selected["dev"]["p"],
+            "holdout_clip_bp": selected["holdout"]["clip_bp"],
+            "holdout_pf": selected["holdout"]["pf"],
+            "holdout_p": selected["holdout"]["p"],
             "split_day": split_day,
             "last_day": last_day.isoformat(),
+            "per_strategy": note_per_strategy,
         }
         with transaction() as conn:
             row = conn.execute(
@@ -198,5 +242,6 @@ def train(
         payload["artifact_sha256"] = art_sha
 
     log.info("RH MR train done in %.1fs: selected=%s sl=%.2f deployable=%s (%s) snapshot_id=%s",
-             payload["elapsed_s"], best["strategy"], best["stop_loss_frac"], deployable, reason, snapshot_id)
+             payload["elapsed_s"], selected["strategy"], selected["stop_loss_frac"], selected["deployable"],
+             selected["reason"], snapshot_id)
     return payload

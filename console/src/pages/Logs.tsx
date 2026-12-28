@@ -18,6 +18,7 @@ const SIZES = ['200', '500', '1000', '2000', '5000'] as const
 const BUCKETS = 24
 const TITLES: Record<string, string> = {
   runner: 'Trading engine', pumpstream: 'Market feed', train: 'Trainer', replay: 'History archive', discover: 'Token stats', rh_stream: 'Robinhood Chain feed', ely_stream: 'Elysium feed',
+  hl_spot_stream: 'Hyperliquid Spot feed', hl_engine: 'Hyperliquid v2 engine',
   console: 'Console', 'console-observer': 'Observer console',
 }
 

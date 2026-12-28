@@ -1,4 +1,4 @@
-// Unified Hyperliquid Perpetuals v2.1 Execution Contract page (Swing 4h + Intraday 15m MTF OHLC + Live).
+// Unified Perps — Hyperliquid v2.1 Execution Contract page (Swing 4h + Intraday 15m MTF OHLC + Live).
 // Topics & actions: fly_trader/ui/api/hl_v2.py.
 import { useState } from 'react'
 import { useApp } from '../context'
@@ -117,7 +117,7 @@ const BOOK_LABEL: Record<string, string> = {
 function DisabledNotice() {
   return (
     <Callout kind="info">
-      Hyperliquid v2.1 is disabled on this install. Set <code>HL_ENABLED=1</code> in <code>.env</code> and restart the console
+      Perps (Hyperliquid v2.1) is disabled on this install. Set <code>HL_ENABLED=1</code> in <code>.env</code> and restart the console
       to activate the unified WebSocket recorder, validation suite, and execution contract deck (live trading stays default-deny behind <code>HL_LIVE_ENABLED=0</code>).
     </Callout>
   )
@@ -130,7 +130,7 @@ export default function Hyperliquid() {
   const off = meta !== undefined && !meta.hyperliquid
   return (
     <>
-      <PageHead title="Hyperliquid v2" icon="bx-line-chart" chain={false} status={!off}>
+      <PageHead title="Perps — Hyperliquid v2" icon="bx-line-chart" chain={false} status={!off}>
         {!off && (
           <div className="d-flex flex-wrap gap-2">
             {tab !== 'Validation & trials' && (
@@ -191,21 +191,21 @@ function DeckTab({ book }: { book: string }) {
                 color={d.reconcile.ok === false ? 'danger' : 'info'} />
             </WidgetGrid>
 
-            <Card title="Contract controls & book metrics" icon="settings"
-              sub={`Mode: ${d.live_enabled ? 'LIVE enabled' : 'Shadow-live only (HL_LIVE_ENABLED=0)'} · agent key: ${d.agent_key_set ? 'set' : 'unset'} · scheduleCancel: ${st.schedule_cancel ? 'active' : 'local watchdog fallback'}`}
+            <Card title="Perps contract controls & book metrics" icon="settings"
+              sub={`Hyperliquid v2 · Mode: ${d.live_enabled ? 'LIVE enabled' : 'Shadow-live only (HL_LIVE_ENABLED=0)'} · agent key: ${d.agent_key_set ? 'set' : 'unset'} · scheduleCancel: ${st.schedule_cancel ? 'active' : 'local watchdog fallback'}`}
               actions={
                 <div className="d-flex flex-wrap gap-2">
                   <ActionButton label="Sync universe" icon="refresh" name="hl.refresh" variant="light" disabled={restricted} help={rHelp}
-                    confirm={{ title: 'Sync Hyperliquid universe?', body: 'Queries live metaAndAssetCtxs, userFees, and top-N L2 books from /info and saves a universe snapshot (read-only).' }} />
+                    confirm={{ title: 'Sync Perps (Hyperliquid) universe?', body: 'Queries live metaAndAssetCtxs, userFees, and top-N L2 books from /info and saves a universe snapshot (read-only).' }} />
                   <ActionButton label="Reconcile" icon="bx-check-shield" name="hl.reconcile" variant="light" disabled={restricted} help={rHelp}
-                    confirm={{ title: 'Reconcile Hyperliquid account?', body: 'Compares clearinghouseState and openOrders against hl_positions and hl_order_intents (pauses circuit 5 on drift).' }} />
+                    confirm={{ title: 'Reconcile Perps (Hyperliquid) account?', body: 'Compares clearinghouseState and openOrders against hl_positions and hl_order_intents (pauses circuit 5 on drift).' }} />
                   {d.circuit.paused
                     ? <ActionButton label="Resume entries" icon="play" name="hl.resume" variant="primary" disabled={restricted} help={rHelp}
-                        confirm={{ title: 'Resume Hyperliquid v2 entries?', body: 'Clears the pause flag on circuit 5 so eligible models may enter again.' }} />
+                        confirm={{ title: 'Resume Perps (Hyperliquid v2) entries?', body: 'Clears the pause flag on circuit 5 so eligible models may enter again.' }} />
                     : <ActionButton label="Pause entries" icon="pause" name="hl.pause" variant="light" disabled={restricted} help={rHelp}
-                        confirm={{ title: 'Pause Hyperliquid v2 entries?', body: 'Blocks new risk-increasing entries on circuit 5 while keeping reduceOnly exits active.' }} />}
+                        confirm={{ title: 'Pause Perps (Hyperliquid v2) entries?', body: 'Blocks new risk-increasing entries on circuit 5 while keeping reduceOnly exits active.' }} />}
                   <ActionButton label="Reset kill" icon="refresh" name="hl.reset_kill" variant="light" disabled={restricted} help={rHelp}
-                    confirm={{ title: 'Reset Hyperliquid circuit 5?', body: 'Clears the kill switch and failure counter on circuit 5.' }} />
+                    confirm={{ title: 'Reset Perps (Hyperliquid) circuit 5?', body: 'Clears the kill switch and failure counter on circuit 5.' }} />
                   <ActionButton label="Tier-3 flatten" icon="bx-stop-circle" name="hl.flatten" body={{ book }} variant="danger" disabled={restricted} help={rHelp}
                     confirm={{ title: `Flatten ${book}?`, body: 'Pauses circuit 5, cancels resting orders, and submits reduceOnly Ioc closes for every open position on this book.', danger: true }} />
                 </div>
@@ -253,7 +253,7 @@ function DeckTab({ book }: { book: string }) {
             </Card>
 
             {d.book_summaries.length > 0 && (
-              <Card title="All Hyperliquid books (side-by-side)" icon="wallet">
+              <Card title="All Perps (Hyperliquid) books (side-by-side)" icon="wallet">
                 <DataTable rows={d.book_summaries} filename="hl-v2-books" cols={[
                   { key: 'label', label: 'book', render: (r) => <strong>{r.label}</strong> },
                   { key: 'model_family', label: 'model', render: (r) => r.model_id ? `#${r.model_id} ${r.model_family ?? ''}` : 'none' },

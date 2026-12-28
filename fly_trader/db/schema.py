@@ -427,12 +427,14 @@ def ensure_database(url: str | None = None) -> bool:
 
 
 def ddl_fingerprint() -> str:
-    """sha256 of every statement apply_schema runs (the ladder, the idempotent RH/ELY/HL DDL) and SCHEMA_VERSION."""
+    """sha256 of every statement apply_schema runs (the ladder, the idempotent RH/RH_SPOT/ELY/HL/HL_SPOT DDL) and SCHEMA_VERSION."""
     from ..ely import ELY_DDL
     from ..hl.schema import HL_DDL
+    from ..hl_spot.schema import HL_SPOT_DDL
     from ..rh.schema import RH_DDL
+    from ..rh.spot_schema import RH_SPOT_DDL
     h = hashlib.sha256()
-    for stmt in [str(SCHEMA_VERSION), *BASE_DDL, *(x for v in sorted(MIGRATIONS) for x in MIGRATIONS[v]), *RH_DDL, *ELY_DDL, *HL_DDL]:
+    for stmt in [str(SCHEMA_VERSION), *BASE_DDL, *(x for v in sorted(MIGRATIONS) for x in MIGRATIONS[v]), *RH_DDL, *RH_SPOT_DDL, *ELY_DDL, *HL_DDL, *HL_SPOT_DDL]:
         h.update(stmt.encode()); h.update(b"\0")
     return h.hexdigest()
 
@@ -467,11 +469,17 @@ def _apply_all(conn, fp: str) -> int:
         from ..rh.schema import RH_DDL           # idempotent, outside the ladder: the Robinhood Chain market (fly_trader/rh)
         for stmt in RH_DDL:
             cur.execute(stmt)
+        from ..rh.spot_schema import RH_SPOT_DDL # idempotent, outside the ladder: RH spot wallet ledger & spot circuit seeds
+        for stmt in RH_SPOT_DDL:
+            cur.execute(stmt)
         from ..ely import ELY_DDL                # idempotent, outside the ladder: the Elysium L2 market (fly_trader/ely)
         for stmt in ELY_DDL:
             cur.execute(stmt)
         from ..hl.schema import HL_DDL           # idempotent, outside the ladder: Hyperliquid v2.0 contract (fly_trader/hl)
         for stmt in HL_DDL:
+            cur.execute(stmt)
+        from ..hl_spot.schema import HL_SPOT_DDL # idempotent, outside the ladder: Hyperliquid Spot universe & backfill runs
+        for stmt in HL_SPOT_DDL:
             cur.execute(stmt)
         target = max(current, SCHEMA_VERSION)
         cur.execute(

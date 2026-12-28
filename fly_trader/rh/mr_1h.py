@@ -78,7 +78,7 @@ def set_enabled(conn, enabled: bool, *, source: str = "safety") -> bool:
     )
     conn.execute(
         "INSERT INTO circuit_events (kind, detail) VALUES ('rh_mr_toggle', %s)",
-        (json.dumps({"circuit": 3, "enabled": enabled, "source": source}),),
+        (json.dumps({"circuit": 6, "enabled": enabled, "source": source}),),
     )
     return enabled
 
@@ -740,8 +740,11 @@ def summarise_trades(trades: list[dict]) -> dict:
 def check_rh_mr_gate(dev: dict, holdout: dict, *, n_trials: int = 9, min_trades: int = 80,
                      min_days: int = 20, alpha: float = 0.05, min_dev_pf: float = 1.15,
                      min_holdout_pf: float = 1.05) -> tuple[bool, str]:
-    """Market-native RH 1h MR promotion gate (continuous payoff; daily-clustered Student t-test; Bonferroni on selection,
-    single-shot blind holdout). Never borrows Solana's WIN_MIN=0.65 binary-like bar."""
+    """DEPRECATED single-winner-only RH 1h MR promotion gate (use ``check_per_strategy_gate`` for multi-strategy runs).
+
+    Market-native gate (continuous payoff; daily-clustered Student t-test; Bonferroni on selection, single-shot blind
+    holdout). Retained for backwards compatibility only; never borrows Solana's WIN_MIN=0.65 binary-like bar.
+    """
     adj_alpha = float(alpha) / max(1, int(n_trials))
     reasons: list[str] = []
     if dev["n"] < min_trades or dev["days"] < min_days:
@@ -760,6 +763,38 @@ def check_rh_mr_gate(dev: dict, holdout: dict, *, n_trials: int = 9, min_trades:
         reasons.append(f"holdout PF {holdout['pf']:.2f} < {min_holdout_pf:.2f}")
     if holdout["p"] is None or holdout["p"] > alpha:
         reasons.append(f"holdout p={holdout['p']} > {alpha:.2f}")
+    if reasons:
+        return False, "; ".join(reasons)
+    return True, (
+        f"passed (dev {dev['clip_bp']:+.0f}bp PF={dev['pf']:.2f} p={dev['p']:.4f}; "
+        f"holdout {holdout['clip_bp']:+.0f}bp PF={holdout['pf']:.2f} p={holdout['p']:.4f})"
+    )
+
+
+def check_per_strategy_gate(dev: dict, holdout: dict, *, n_dev_trials: int = 9, n_holdout_strats: int = 3,
+                            min_trades: int = 80, min_days: int = 20, alpha: float = 0.05,
+                            min_dev_pf: float = 1.15, min_holdout_pf: float = 1.05) -> tuple[bool, str]:
+    """Independent per-strategy RH 1h MR promotion gate with Bonferroni correction on both DEV selection
+    (``alpha / max(1, n_dev_trials)``) and blind holdout testing (``alpha / max(1, n_holdout_strats)``)."""
+    adj_dev_alpha = float(alpha) / max(1, int(n_dev_trials))
+    adj_holdout_alpha = float(alpha) / max(1, int(n_holdout_strats))
+    reasons: list[str] = []
+    if dev["n"] < min_trades or dev["days"] < min_days:
+        reasons.append(f"dev sample too small (n={dev['n']}, days={dev['days']})")
+    if not math.isfinite(dev["clip_bp"]) or dev["clip_bp"] <= 0.0:
+        reasons.append(f"dev clip mean {dev['clip_bp']:+.1f}bp <= 0")
+    if not math.isfinite(dev["pf"]) or dev["pf"] < min_dev_pf:
+        reasons.append(f"dev PF {dev['pf']:.2f} < {min_dev_pf:.2f}")
+    if dev["p"] is None or not math.isfinite(dev["p"]) or dev["p"] > adj_dev_alpha:
+        reasons.append(f"dev p={dev['p']} > Bonferroni alpha={adj_dev_alpha:.4f}")
+    if holdout["n"] < min_trades or holdout["days"] < min_days:
+        reasons.append(f"holdout sample too small (n={holdout['n']}, days={holdout['days']})")
+    if not math.isfinite(holdout["clip_bp"]) or holdout["clip_bp"] <= 0.0:
+        reasons.append(f"holdout clip mean {holdout['clip_bp']:+.1f}bp <= 0")
+    if not math.isfinite(holdout["pf"]) or holdout["pf"] < min_holdout_pf:
+        reasons.append(f"holdout PF {holdout['pf']:.2f} < {min_holdout_pf:.2f}")
+    if holdout["p"] is None or not math.isfinite(holdout["p"]) or holdout["p"] > adj_holdout_alpha:
+        reasons.append(f"holdout p={holdout['p']} > Bonferroni holdout alpha={adj_holdout_alpha:.4f}")
     if reasons:
         return False, "; ".join(reasons)
     return True, (
@@ -843,3 +878,22 @@ def latest_current(conn, *, require_deployable: bool = True) -> dict | None:
             continue
         return {"id": int(r["id"]), "ts": r["ts"], "path": r["path"], "sha256": r["sha256"], "note": note}
     return None
+
+
+def can_trade_live(conn) -> tuple[bool, str, dict | None]:
+    """Single canonical enforcement of the training-wheels rule for live RH 1h MR trading."""
+    dep = latest_current(conn, require_deployable=True)
+    if dep is None:
+        return (False, "training wheels on: no deployable rh_mr_1h model (paper only)", None)
+    enabled, _src = enabled_state(conn)
+    if not enabled:
+        return (False, "RH 1h MR live toggle is off on Safety (Circuit 6)", dep)
+    return (True, "live allowed", dep)
+
+
+def latest_for_paper(conn) -> tuple[dict | None, bool]:
+    """Return ``(snapshot, is_deployable)`` so ``paper_rh_mr`` can run paper-only forward trials while ``deployable=False``."""
+    dep = latest_current(conn, require_deployable=True)
+    if dep is not None:
+        return dep, True
+    return latest_current(conn, require_deployable=False), False

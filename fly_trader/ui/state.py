@@ -25,10 +25,13 @@ WORKER_INFO = {   # name → (title, icon, what it does, role)
     "rh_stream": ("Robinhood Chain feed", "sensors", "Indexes Pons launches, graduations and Uniswap v4 swaps from Robinhood Chain into 1-minute rows in ETH (backfill from Pons V2, then live). The engine's Robinhood books read these.", "trade"),
     "ely_stream": ("Elysium feed", "sensors", "Indexes Montra launches, graduations and Uniswap v4 swaps from Elysium L2 into 1-minute rows in HYPE (backfill from Montra launch, then live). The engine's Elysium books read these.", "trade"),
     "hl_engine": ("Hyperliquid v2", "bx-line-chart", "Unified Hyperliquid Perpetuals v2.0 contract engine (WS feed, Parquet recorder, alpha/edge/risk, WAL cloid router, markouts, drift monitor & reconciler).", "trade"),
+    "hl_spot_stream": ("Hyperliquid — Spot feed", "sensors", "Streams native Hyperliquid Spot candles, trades, and L2 order books into daily Parquet shards and refreshes spot universe snapshots.", "train"),
 }
-WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins", "hl_engine": "hyperliquid"}
+WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins",
+               "hl_engine": "perps", "hl_spot_stream": "spot"}
 ROLE_LABEL = {"trade": "needed to trade", "train": "needed to train", "optional": "optional"}
 KALSHI_WORKERS = ("kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
+SPOT_WORKERS = ("hl_spot_stream",)
 KALSHI_BOOKS = {"paper_kalshi_taker": "Taker · paper", "paper_kalshi_maker": "Maker · paper", "live_kalshi_taker": "Taker · live", "live_kalshi_maker": "Maker · live"}
 
 
@@ -43,8 +46,8 @@ def kalshi_enabled() -> bool:
 
 def worker_order() -> list[str]:
     from ..ops.supervisor import WORKERS
-    names = ("runner", "pumpstream", "rh_stream", "ely_stream", *(["hl_engine"] if hl_enabled() else []), "train", "replay", "discover")
-    return [n for n in names if n in WORKERS]
+    names = ("runner", "pumpstream", "rh_stream", "ely_stream", "hl_spot_stream", *(["hl_engine"] if hl_enabled() else []), "train", "replay", "discover")
+    return [n for n in names if n in WORKERS and (bool(config.HL_SPOT_ENABLED) or n not in SPOT_WORKERS)]
 
 
 # ---------------------------------------------------------------- formatting (server-side sentences)
@@ -549,11 +552,107 @@ def kalshi_widgets() -> list[dict]:
     return out
 
 
+def rh_spot_widgets() -> list[dict]:
+    """Robinhood Chain Spot (1h mean reversion) status strip row."""
+    from ..rh import mr_1h
+    from ..db.connection import transaction
+    with transaction() as conn:
+        enabled, _src = mr_1h.enabled_state(conn)
+        dep = mr_1h.latest_current(conn, require_deployable=True)
+        latest = dep or mr_1h.latest_current(conn, require_deployable=False)
+        paper_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'paper_rh_mr' AND status = 'open'").fetchone() or {}).get("n") or 0)
+        live_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'live_rh_spot' AND status = 'open'").fetchone() or {}).get("n") or 0)
+    circuit = q1("SELECT kill_switch, entries_paused FROM circuit_state WHERE id = 6") or {}
+    out = []
+    if dep is None:
+        out.append(widget("mode", "Mode", "Training wheels", "orange", "shield", "paper only",
+                          "No deployable rh_mr_1h model yet; RH 1h MR runs paper-only until validation passes."))
+    elif enabled and not config.rh_spot_live_prerequisites_missing():
+        out.append(widget("mode", "Mode", "Live", "red", "payments", f"live_rh_spot · {live_open} open",
+                          "Dedicated RH Spot ETH wallet trades live 1h mean reversion."))
+    else:
+        miss = config.rh_spot_live_prerequisites_missing()
+        out.append(widget("mode", "Mode", "Paper", "blue", "receipt", f"paper_rh_mr · {paper_open} open",
+                          "Live gated: " + (", ".join(miss) if miss else "RH 1h MR toggle is off on Safety (Circuit 6).")))
+    if circuit.get("kill_switch"):
+        out.append(widget("state", "Rails", "Kill switch", "red", "block", "Circuit 6", "RH Spot kill switch is active."))
+    elif circuit.get("entries_paused"):
+        out.append(widget("state", "Rails", "Paused", "orange", "pause", "Circuit 6", "RH Spot new entries paused."))
+    else:
+        out.append(widget("state", "Rails", "Ready" if dep else "Paper trial", "green" if dep else "blue", "check", "Circuit 6"))
+    note = (latest or {}).get("note") or {}
+    out.append(widget("model", "Model", f"#{latest['id']}" if latest else "None", "violet" if dep else "gray", "model_training",
+                      str(note.get("strategy") or ("awaiting train" if not latest else "non-deployable"))))
+    return out
+
+
+def hl_spot_widgets() -> list[dict]:
+    """Hyperliquid Spot status strip row (paper forward tracking / training wheels / collecting + stale-aware WS)."""
+    from ..db.connection import transaction
+    from ..hl_spot import mr_1h
+    st, upd = setting("hl_spot_stream_status")
+    now = datetime.now(timezone.utc)
+    upd_iso = st.get("updated_at")
+    age: float | None = None
+    if upd_iso:
+        try:
+            dt_upd = datetime.fromisoformat(str(upd_iso))
+            if dt_upd.tzinfo is None:
+                dt_upd = dt_upd.replace(tzinfo=timezone.utc)
+            age = max(0.0, (now - dt_upd).total_seconds())
+        except ValueError:
+            age = None
+    elif upd is not None:
+        dt_upd = upd if upd.tzinfo is not None else upd.replace(tzinfo=timezone.utc)
+        age = max(0.0, (now - dt_upd).total_seconds())
+    connected = bool(st.get("connected"))
+    ws = runtime.sup().status()
+    alive = running(ws, "hl_spot_stream")
+    is_up = bool(alive and connected and age is not None and age < 120.0)
+    with transaction() as conn:
+        hl_dep = mr_1h.latest_current(conn, require_deployable=True)
+        hl_latest = hl_dep or mr_1h.latest_current(conn, require_deployable=False)
+        has_pos = conn.execute("SELECT to_regclass('hl_spot_positions') AS t").fetchone()
+        if has_pos and has_pos.get("t"):
+            paper_open = int((conn.execute(
+                "SELECT count(*) AS n FROM hl_spot_positions WHERE book = 'paper_hl_spot' AND status = 'open'"
+            ).fetchone() or {}).get("n") or 0)
+        else:
+            paper_open = 0
+    if hl_latest is not None and hl_dep is None:
+        mode_w = widget("mode", "Mode", "Training wheels", "orange", "shield", f"paper_hl_spot · {paper_open} open",
+                        "No deployable HL Spot model yet; runs paper-only forward tracking (live executor not yet wired).")
+    elif hl_latest is not None and hl_dep is not None:
+        mode_w = widget("mode", "Mode", "Paper", "violet", "receipt", f"paper_hl_spot · {paper_open} open",
+                        "Deployable HL Spot model running on paper_hl_spot (live executor not yet wired).")
+    else:
+        mode_w = widget("mode", "Mode", "Collecting", "blue", "database", "awaiting first model",
+                        "HL Spot streams native candles, trades, and L2 books; model training & paper forward tracking follow.")
+    out = [
+        mode_w,
+        widget("feed", "HL Spot WS", "Live" if is_up else ("Stopped" if not alive else "Stale"),
+               "green" if is_up else ("gray" if not alive else "red"),
+               "sensors", _feed_sub(age), _feed_help(age)),
+    ]
+    if hl_latest is not None:
+        note = hl_latest.get("note") or {}
+        strat = str(note.get("strategy") or "—")
+        tf = note.get("timeframe")
+        sub = f"{tf} · {strat}" if tf else strat
+        out.append(widget("model", "Model", f"#{hl_latest['id']}", "violet" if hl_dep else "gray", "model_training", sub))
+    u_n = st.get("n_pairs")
+    if u_n is not None:
+        out.append(widget("universe", "Pairs", str(u_n), "violet", "layers", "USDC spot pairs"))
+    return out
+
+
 def status_rows() -> list[dict]:
     """Every market's widgets; a market whose state cannot be read says why instead of taking the others down."""
     rows = []
     for key, label, fn, on in (("sol", "Solana", memecoin_widgets, True), ("rh", "Robinhood Chain", rh_widgets, config.RH_ENABLED),
-                               ("ely", "Elysium", ely_widgets, config.ELY_ENABLED)):
+                               ("ely", "Elysium", ely_widgets, config.ELY_ENABLED),
+                               ("spot_rh", "RH Spot", rh_spot_widgets, bool(config.RH_SPOT_ENABLED)),
+                               ("spot_hl", "HL Spot", hl_spot_widgets, bool(config.HL_SPOT_ENABLED))):
         if not on:
             continue
         try:

@@ -22,7 +22,8 @@ SECRET_ENV_NAMES = ("HELIUS_API_KEY", "JUPITER_API_KEY", "BOT_PRIVATE_KEY", "KAL
                     "RH_RPC_URL_BLOCKS", "ENVIO_API_TOKEN", "QUICKNODE_API_KEY",
                     "QUICKNODE_RH_API_KEY", "QUICKNODE_RH_API_URL", "STREAM_RELAY_TOKEN", "ALCHEMY_API_KEY",
                     "ELY_BOT_PRIVATE_KEY", "ELY_RPC_URL", "ELY_RPC_URL_LOGS", "ELY_RPC_URL_TX", "ELY_RPC_URL_BLOCKS",
-                    "HL_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY", "DATABASE_URL")
+                    "RH_SPOT_BOT_PRIVATE_KEY",
+                    "HL_PRIVATE_KEY", "HL_SPOT_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY", "DATABASE_URL")
 
 
 def utcnow() -> datetime:
@@ -438,6 +439,29 @@ RH_MR_FEE_HURDLE_MULT = env_float("RH_MR_FEE_HURDLE_MULT", 3.0, min_val=0.0)
 RH_MR_SIZE_SOL_EQ = env_float("RH_MR_SIZE_SOL_EQ", 0.1, min_val=0.001)                     # position size in SOL-equiv (× RH_ETH_PER_SOL)
 RH_MR_MIN_RESQ_SOL_EQ = env_float("RH_MR_MIN_RESQ_SOL_EQ", 10.0, min_val=0.0)
 RH_MR_MIN_VOL15_SOL_EQ = env_float("RH_MR_MIN_VOL15_SOL_EQ", 5.0, min_val=0.0)
+# RH Spot live wallet settings (separate from live_rh memecoin wallet; trades paper_rh_mr / live_rh_spot).
+RH_SPOT_ENABLED = env_bool("RH_SPOT_ENABLED", True)
+RH_SPOT_LIVE_ENABLED = env_bool("RH_SPOT_LIVE_ENABLED", True)
+RH_SPOT_BOT_ADDRESS = env_str("RH_SPOT_BOT_ADDRESS", "").lower()
+RH_SPOT_FUNDING_ADDRESSES = env_list("RH_SPOT_FUNDING_ADDRESSES", [])
+RH_SPOT_CAPITAL_ETH = env_float("RH_SPOT_CAPITAL_ETH", 0.5, min_val=0.001)
+RH_SPOT_KILL_SWITCH_DRAWDOWN = env_float("RH_SPOT_KILL_SWITCH_DRAWDOWN", 0.30, min_val=0.01, max_val=0.99)
+
+
+def rh_spot_live_prerequisites_missing() -> list[str]:
+    missing = []
+    if not RH_SPOT_LIVE_ENABLED:
+        missing.append("RH_SPOT_LIVE_ENABLED=1")
+    if not env_str("RH_SPOT_BOT_PRIVATE_KEY"):
+        missing.append("RH_SPOT_BOT_PRIVATE_KEY")
+    if not RH_SPOT_BOT_ADDRESS:
+        missing.append("RH_SPOT_BOT_ADDRESS")
+    if RH_SPOT_BOT_ADDRESS and RH_BOT_ADDRESS and RH_SPOT_BOT_ADDRESS.lower() == RH_BOT_ADDRESS.lower():
+        missing.append("RH_SPOT_BOT_ADDRESS must differ from RH_BOT_ADDRESS")
+    for name in ("RH_SPOT_CAPITAL_ETH", "RH_GAS_RESERVE_ETH", "RH_ETH_PER_SOL", "RH_MR_SIZE_SOL_EQ"):
+        if globals()[name] <= 0:
+            missing.append(name)
+    return missing
 RH_V4_BACKFILL_RPM = env_float("RH_V4_BACKFILL_RPM", 30)             # fly-trader rh-v4-backfill's own HyperSync pace (the console keeps its share)
 KYBER_API = env_str("KYBER_API", "https://aggregator-api.kyberswap.com/robinhood/api/v1")
 KYBER_ROUTER = env_str("KYBER_ROUTER", "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5")  # MetaAggregationRouterV2: the only router a built Kyber tx may call
@@ -657,6 +681,28 @@ HL_CLOCK_SKEW_MS = env_float("HL_CLOCK_SKEW_MS", 1_000.0)
 HL_TAX_DRAG = env_float("HL_TAX_DRAG", 0.0)                         # optional reporting/hurdle parameter only (never deducted from ledger)
 HL_BARS_KEEP_DAYS = env_int("HL_BARS_KEEP_DAYS", 45)
 HL_MACRO_BLACKOUT_UTC = tuple(s.strip() for s in env_str("HL_MACRO_BLACKOUT_UTC", "").split(",") if s.strip())
+# ---- Hyperliquid Spot (fly_trader/hl_spot; separate circuit & wallet from perps) ----
+HL_SPOT_ENABLED = env_bool("HL_SPOT_ENABLED", True)
+HL_SPOT_WALLET_ADDRESS = env_str("HL_SPOT_WALLET_ADDRESS", "")
+HL_SPOT_PRIVATE_KEY = env_str("HL_SPOT_PRIVATE_KEY", "")
+HL_SPOT_KILL_SWITCH_DRAWDOWN = env_float("HL_SPOT_KILL_SWITCH_DRAWDOWN", 0.25, min_val=0.01, max_val=0.99)
+HL_SPOT_MIN_DAY_VOL_USD = env_float("HL_SPOT_MIN_DAY_VOL_USD", 10_000.0, min_val=0.0)
+HL_SPOT_MAX_STREAM_PAIRS = env_int("HL_SPOT_MAX_STREAM_PAIRS", 40, min_val=1, max_val=200)
+HL_SPOT_SYNC_INTERVAL_S = env_float("HL_SPOT_SYNC_INTERVAL_S", 900.0, min_val=60.0)
+HL_SPOT_CAPITAL_USD = env_float("HL_SPOT_CAPITAL_USD", 1000.0, min_val=50.0)
+HL_SPOT_MR_ENABLED = env_bool("HL_SPOT_MR_ENABLED", False)
+HL_SPOT_MR_MAX_POSITIONS = env_int("HL_SPOT_MR_MAX_POSITIONS", 6, min_val=1, max_val=30)
+HL_SPOT_MR_RISK_BUDGET = env_float("HL_SPOT_MR_RISK_BUDGET", 0.003, min_val=0.0005, max_val=0.05)
+HL_SPOT_MR_TOP_N = env_int("HL_SPOT_MR_TOP_N", 12, min_val=5, max_val=30)
+HL_SPOT_MR_MIN_VOL24_USD = env_float("HL_SPOT_MR_MIN_VOL24_USD", 100_000.0, min_val=0.0)
+HL_SPOT_MR_MIN_ACTIVE_H24 = env_int("HL_SPOT_MR_MIN_ACTIVE_H24", 18, min_val=1, max_val=24)
+HL_SPOT_MR_MIN_TRADES24 = env_int("HL_SPOT_MR_MIN_TRADES24", 50, min_val=0)
+HL_SPOT_MR_FEE_HURDLE_MULT = env_float("HL_SPOT_MR_FEE_HURDLE_MULT", 1.5, min_val=1.0)
+HL_SPOT_MR_MAX_LIVE_SPREAD_BPS = env_float("HL_SPOT_MR_MAX_LIVE_SPREAD_BPS", 100.0, min_val=1.0, max_val=500.0)
+HL_SPOT_MR_SL_COOLDOWN_BARS = env_int("HL_SPOT_MR_SL_COOLDOWN_BARS", 6, min_val=0, max_val=72)
+HL_SPOT_MR_STOP_LOSS_FRAC = env_float("HL_SPOT_MR_STOP_LOSS_FRAC", 0.0, min_val=0.0, max_val=0.95)
+HL_SPOT_MR_SL_GAP_PENALTY_BPS = env_float("HL_SPOT_MR_SL_GAP_PENALTY_BPS", 10.0, min_val=0.0, max_val=200.0)
+HL_SPOT_MR_IMPACT_ETA = env_float("HL_SPOT_MR_IMPACT_ETA", 0.10, min_val=0.0, max_val=2.0)
 CONSOLE_TRUST_PROXY = env_bool("CONSOLE_TRUST_PROXY", False)
 FLOW_LAG_S = env_float("FLOW_LAG_S", 180.0, min_val=0.0)
 MAX_DAILY_NOTIONAL_SOL = env_float("MAX_DAILY_NOTIONAL_SOL", 0.0, min_val=0.0)

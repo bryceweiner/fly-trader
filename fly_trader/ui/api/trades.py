@@ -24,7 +24,8 @@ def _book(params: dict, mk: markets.MarketSpec) -> str:
     while live money trades, else the paper book in the seat) — the Streamlit page reset its remembered book the same way
     when the chain changed under it."""
     b = params.get("book")
-    if not isinstance(b, str) or not b or len(b) > 64 or markets.for_book(b) is not mk:
+    excluded = set(mk.extra_books) | set(mk.extra_live_books)
+    if not isinstance(b, str) or not b or len(b) > 64 or b in excluded or markets.for_book(b) is not mk:
         return system_state(mk)["money_book"]
     return b
 
@@ -35,7 +36,8 @@ def books(params: dict) -> dict:
     positions or fills that belongs to this chain (replay_* test books count as Solana's)."""
     mk = market_param(params)
     seen = [r["book"] for r in q("SELECT DISTINCT book FROM positions UNION SELECT DISTINCT book FROM fills ORDER BY 1")]
-    out = list(mk.books) + [b for b in seen if b not in mk.books and markets.for_book(b) is mk]
+    excluded = set(mk.extra_books) | set(mk.extra_live_books)
+    out = list(mk.books) + [b for b in seen if b not in mk.books and b not in excluded and markets.for_book(b) is mk]
     s = system_state(mk); live = bool(s.get("live_wallet", s["live_money"]))     # the page opens on the money's book: live wallet, else the seat's paper book
     return {"chain": mk.chain, "unit": mk.unit, "books": out, "default": s["money_book"], "live": live,
             "help": f"{mk.selector_book} is the selector's paper book, {mk.fly_book} the fly's, {mk.live_book} the bot wallet; amounts in {mk.unit}."}

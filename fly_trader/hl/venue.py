@@ -297,6 +297,29 @@ def select_liquid_universe(
     return sorted(selected)
 
 
+def _retry_after_s(resp: httpx.Response | None) -> float | None:
+    """Parse HTTP ``Retry-After`` seconds header, bounded to ``[1.0, 90.0]``."""
+    if resp is None:
+        return None
+    raw = resp.headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(1.0, min(90.0, float(raw)))
+    except ValueError:
+        return None
+
+
+def _sleep_interruptible(seconds: float, stop_event: threading.Event | None) -> bool:
+    """Sleep up to ``seconds``; return True if interrupted by ``stop_event``."""
+    if seconds <= 0:
+        return bool(stop_event is not None and stop_event.is_set())
+    if stop_event is not None:
+        return stop_event.wait(seconds)
+    time.sleep(seconds)
+    return False
+
+
 def _post_json(
     cli: httpx.Client,
     url: str,
@@ -306,11 +329,16 @@ def _post_json(
     retries: int = 3,
     backoff_s: float = 0.75,
     label: str = "",
+    stop_event: threading.Event | None = None,
 ):
-    """POST to Hyperliquid ``/info`` with bounded retries on transport/429/5xx/null JSON responses."""
+    """POST to Hyperliquid ``/info`` with bounded retries on transport/418/429/5xx/null JSON responses."""
     tag = label or str(payload.get("type") or "info")
     last_err: Exception | None = None
-    for attempt in range(max(1, int(retries))):
+    max_attempts = max(1, int(retries))
+    for attempt in range(max_attempts):
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError(f"hyperliquid /info {tag} interrupted by stop_event")
+        retry_after: float | None = None
         try:
             resp = cli.post(url, json=payload)
             resp.raise_for_status()
@@ -324,14 +352,18 @@ def _post_json(
             return data
         except httpx.HTTPStatusError as e:
             last_err = e
-            if e.response is not None and e.response.status_code != 429 and e.response.status_code < 500:
+            status = e.response.status_code if e.response is not None else 0
+            if status not in (418, 429) and status < 500:
                 raise
+            retry_after = _retry_after_s(e.response)
         except (httpx.TransportError, ValueError) as e:
             last_err = e
-        if attempt + 1 < max(1, int(retries)):
-            time.sleep(backoff_s * (2 ** attempt))
+        if attempt + 1 < max_attempts:
+            wait_s = retry_after if retry_after is not None else (backoff_s * (2 ** attempt))
+            if _sleep_interruptible(wait_s, stop_event):
+                raise RuntimeError(f"hyperliquid /info {tag} interrupted by stop_event")
     assert last_err is not None
-    raise RuntimeError(f"hyperliquid /info {tag} failed after {max(1, int(retries))} attempts: {last_err}") from last_err
+    raise RuntimeError(f"hyperliquid /info {tag} failed after {max_attempts} attempts: {last_err}") from last_err
 
 
 def sync_venue_state(

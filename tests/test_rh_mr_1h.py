@@ -239,18 +239,18 @@ def test_rh_mr_book_db_entry_stop_loss_and_target_exit(db_conn, monkeypatch):
             conn.execute("DELETE FROM rh_minutes WHERE mint = %s", (mint,))
             conn.execute("DELETE FROM ui_settings WHERE key = %s", (mr_1h.ENABLED_KEY,))
             conn.execute("DELETE FROM circuit_events WHERE kind = 'rh_mr_toggle'")
-            conn.execute("UPDATE circuit_state SET kill_switch = false, entries_paused = false WHERE id = 3")
+            conn.execute("UPDATE circuit_state SET kill_switch = false, entries_paused = false WHERE id IN (3, 6)")
 
     _wipe()
     try:
-        # Default must be OFF
+        # Default must be OFF (live toggle); paper_rh_mr still runs continuously in shadow/paper mode
         assert config.RH_MR_ENABLED is False
         with transaction() as conn:
             assert mr_1h.enabled_state(conn) == (False, "default")
             assert mr_1h.is_enabled(conn) is False
 
         monkeypatch.setattr(config, "RH_MR_STOP_LOSS_FRAC", 0.05)
-        monkeypatch.setattr(config, "RH_CAPITAL_ETH", 5.0)
+        monkeypatch.setattr(config, "RH_SPOT_CAPITAL_ETH", 5.0)
         monkeypatch.setattr(config, "TAKE_PROFIT_X", 0.0)
         art = {"kind": mr_1h.SNAPSHOT_KIND, "selected": {"strategy": "rsi2_no_trend", "stop_loss_frac": 0.0}}
         snap = {"id": 999, "path": "/tmp/fake.json", "sha256": "0" * 64}
@@ -280,24 +280,19 @@ def test_rh_mr_book_db_entry_stop_loss_and_target_exit(db_conn, monkeypatch):
             )
 
         with transaction() as conn:
-            # While OFF (default), pending entry is dropped and nothing opens
-            r_off = book.on_minute(_ctx(conn, sig_end + 120, 1e-5))
-            assert r_off["entered"] == 0 and book.pending_entries == {}
-            mr_1h.set_enabled(conn, True, source="test")
-            assert mr_1h.enabled_state(conn) == (True, "ui")
-            book.pending_entries[mint] = {
-                "sig_end": sig_end, "expire_s": sig_end + 3660, "dist": 0.12, "rt_est": 0.03, "quote_class": "stock",
-            }
             # At 12:01:00 (t_start == sig_end == 12:00:00), must wait 1 minute for sig_end + 60
             r0 = book.on_minute(_ctx(conn, sig_end + 60, 1e-5))
             assert r0["entered"] == 0
-            # At 12:02:00 (t_start == sig_end + 60 == 12:01:00), enters and persists stop_loss_frac=0.05
+            # While live toggle is OFF (training wheels / paper-only), paper_rh_mr enters at sig_end + 120
             r1 = book.on_minute(_ctx(conn, sig_end + 120, 1e-5))
             assert r1["entered"] == 1
+            assert ledger.open_positions(conn, "live_rh_spot") == []
             opens = ledger.open_positions(conn, book_name)
             assert len(opens) == 1
             assert math.isclose(float(opens[0]["stop_loss_frac"]), 0.05, rel_tol=1e-12)
-            # Turning OFF while a position is open must still let protective exits fire
+            # Turning live toggle ON then OFF while a position is open must still let protective exits fire
+            mr_1h.set_enabled(conn, True, source="test")
+            assert mr_1h.enabled_state(conn) == (True, "ui")
             mr_1h.set_enabled(conn, False, source="test")
             # At 12:03:00, drop 6% -> triggers stop_loss exit
             r2 = book.on_minute(_ctx(conn, sig_end + 180, 0.94e-5))
@@ -339,6 +334,7 @@ def test_safety_rh_mr_toggle_and_remote_restriction(db_conn, monkeypatch):
     assert "safety.rh_mr" not in REMOTE_ALLOWED_ACTIONS
     monkeypatch.setattr(runtime, "sup", lambda: object())
     monkeypatch.setattr(config, "RH_ENABLED", True)
+    monkeypatch.setattr(config, "RH_SPOT_ENABLED", True)
 
     def _wipe():
         with transaction() as conn:
@@ -347,17 +343,32 @@ def test_safety_rh_mr_toggle_and_remote_restriction(db_conn, monkeypatch):
 
     _wipe()
     try:
+        # While no deployable model exists, training wheels lock the toggle ON button with HTTP 409
+        monkeypatch.setattr(mr_1h, "latest_current", lambda conn, require_deployable=False: None)
         panel0 = safety.rails_panel({})
-        rh0 = next(c for c in panel0["circuits"] if c["id"] == 3)
+        assert "rh_mr" not in next(c for c in panel0["circuits"] if c["id"] == 3)
+        rh0 = next(c for c in panel0["circuits"] if c["id"] == 6)
         assert rh0["rh_mr"]["enabled"] is False
         assert rh0["rh_mr"]["source"] == "default"
+        assert rh0["rh_mr"]["deployable"] is False
+        assert rh0["rh_mr"]["training_wheels"] is True
         # Non-bool rejected
         with pytest.raises(ActionError):
             safety.rh_mr_toggle({"enabled": "yes"})
-        # Enable -> persists and appears in rails_panel
+        # Enabling while training wheels are on is refused with HTTP 409
+        with pytest.raises(ActionError) as exc_tw:
+            safety.rh_mr_toggle({"enabled": True})
+        assert exc_tw.value.status == 409 and "Training wheels" in str(exc_tw.value)
+
+        # Once a deployable snapshot exists, Circuit 6 unlocks and allows Enable / Disable (still OFF by default)
+        dep_row = {"id": 42, "note": {"strategy": "rsi2_no_trend", "stop_loss_frac": 0.0, "reason": "passed"}}
+        monkeypatch.setattr(mr_1h, "latest_current", lambda conn, require_deployable=False: dep_row)
+        panel_u = safety.rails_panel({})
+        rh_u = next(c for c in panel_u["circuits"] if c["id"] == 6)
+        assert rh_u["rh_mr"]["deployable"] is True and rh_u["rh_mr"]["training_wheels"] is False
         res_on = safety.rh_mr_toggle({"enabled": True})
-        assert res_on["enabled"] is True
-        rh1 = next(c for c in safety.rails_panel({})["circuits"] if c["id"] == 3)
+        assert res_on["enabled"] is True and res_on["deployable"] is True
+        rh1 = next(c for c in safety.rails_panel({})["circuits"] if c["id"] == 6)
         assert rh1["rh_mr"]["enabled"] is True and rh1["rh_mr"]["source"] == "ui"
         # Duplicate rejected
         with pytest.raises(ActionError):
@@ -365,7 +376,7 @@ def test_safety_rh_mr_toggle_and_remote_restriction(db_conn, monkeypatch):
         # Disable -> persists
         res_off = safety.rh_mr_toggle({"enabled": False})
         assert res_off["enabled"] is False
-        rh2 = next(c for c in safety.rails_panel({})["circuits"] if c["id"] == 3)
+        rh2 = next(c for c in safety.rails_panel({})["circuits"] if c["id"] == 6)
         assert rh2["rh_mr"]["enabled"] is False and rh2["rh_mr"]["source"] == "ui"
     finally:
         _wipe()

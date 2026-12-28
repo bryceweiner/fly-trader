@@ -9,6 +9,7 @@ most once. Every other guard the page shows by disabling a button (a tripped swi
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -25,21 +26,54 @@ from ...ops import wallets
 from .. import runtime
 from ..cache import ttl_cache
 from ..hub import ActionError, TopicError, action, topic
-from ..state import amount, kalshi_enabled, runs_elsewhere, usd
+from ..state import amount, hl_enabled, kalshi_enabled, runs_elsewhere, usd
 
-BASE_UNITS = {"sol": config.LAMPORTS_PER_SOL, "rh": 10 ** 18, "ely": 10 ** 18}
-PRICE_SOURCE = {"sol": "Jupiter", "rh": "KyberSwap ETH→USDG", "ely": "KyberSwap HYPE→USDC"}
-NO_WALLET = {"sol": "No wallet yet: run `fly-trader wallet new`, then fund it with SOL.",
-             "rh": "No wallet yet: run `fly-trader rh-wallet new`, then fund it with ETH on Robinhood Chain.",
-             "ely": "No wallet yet: run `fly-trader ely-wallet new`, then fund it with HYPE on Elysium."}
+log = logging.getLogger(__name__)
+
+BASE_UNITS = {"sol": config.LAMPORTS_PER_SOL, "rh": 10 ** 18, "rh_spot": 10 ** 18, "ely": 10 ** 18}
+PRICE_SOURCE = {
+    "sol": "Jupiter",
+    "rh": "KyberSwap ETH→USDG",
+    "rh_spot": "KyberSwap ETH→USDG",
+    "ely": "KyberSwap HYPE→USDC",
+    "hyperliquid": "Hyperliquid L1",
+    "hl_spot": "Hyperliquid Spot",
+}
+NO_WALLET = {
+    "sol": "No wallet yet: run `fly-trader wallet new`, then fund it with SOL.",
+    "rh": "No wallet yet: run `fly-trader rh-wallet new`, then fund it with ETH on Robinhood Chain.",
+    "rh_spot": "No Robinhood Chain — Spot bot wallet yet. Set RH_SPOT_BOT_ADDRESS / RH_SPOT_BOT_PRIVATE_KEY in .env (distinct from RH Memecoins), then fund it with ETH.",
+    "ely": "No wallet yet: run `fly-trader ely-wallet new`, then fund it with HYPE on Elysium.",
+    "hyperliquid": "No dedicated Hyperliquid Perps wallet yet. Set HL_WALLET_ADDRESS / HL_PRIVATE_KEY in .env (distinct from Elysium/RH/Spot), then deposit USDC on Hyperliquid.",
+    "hl_spot": "No dedicated Hyperliquid Spot wallet yet. Set HL_SPOT_WALLET_ADDRESS / HL_SPOT_PRIVATE_KEY in .env (distinct from Perps/Elysium/RH/RH Spot), then deposit USDC on Hyperliquid.",
+}
 CIRCUITS = {   # id → (section, card title, what it guards)
     rails.SOLANA_CIRCUIT: ("Memecoins", "Trading rails", "Solana memecoin"),
-    rails.RH_CIRCUIT: ("Robinhood Chain memecoins", "Robinhood Chain trading rails", "Robinhood Chain memecoin"),
+    rails.RH_CIRCUIT: ("Robinhood Chain — Memecoins", "Robinhood Chain Memecoins trading rails", "Robinhood Chain memecoin"),
     rails.ELY_CIRCUIT: ("Elysium memecoins", "Elysium trading rails", "Elysium memecoin"),
     rails.KALSHI_CIRCUIT: ("Prediction markets", "Kalshi trading rails", "Kalshi"),
+    rails.HYPERLIQUID_CIRCUIT: ("Hyperliquid — Perps", "Hyperliquid Perps trading rails", "Hyperliquid perp"),
+    rails.RH_SPOT_CIRCUIT: ("Robinhood Chain — Spot", "Robinhood Chain Spot trading rails", "Robinhood Chain spot"),
+    rails.HL_SPOT_CIRCUIT: ("Hyperliquid — Spot", "Hyperliquid Spot trading rails", "Hyperliquid spot"),
 }
-CIRCUIT_CHAIN = {rails.SOLANA_CIRCUIT: "sol", rails.RH_CIRCUIT: "rh", rails.ELY_CIRCUIT: "ely", rails.KALSHI_CIRCUIT: "kalshi"}
-CIRCUIT_NAME = {rails.SOLANA_CIRCUIT: "Solana", rails.RH_CIRCUIT: "Robinhood Chain", rails.ELY_CIRCUIT: "Elysium", rails.KALSHI_CIRCUIT: "Kalshi"}
+CIRCUIT_CHAIN = {
+    rails.SOLANA_CIRCUIT: "sol",
+    rails.RH_CIRCUIT: "rh",
+    rails.ELY_CIRCUIT: "ely",
+    rails.KALSHI_CIRCUIT: "kalshi",
+    rails.HYPERLIQUID_CIRCUIT: "hyperliquid",
+    rails.RH_SPOT_CIRCUIT: "rh_spot",
+    rails.HL_SPOT_CIRCUIT: "hl_spot",
+}
+CIRCUIT_NAME = {
+    rails.SOLANA_CIRCUIT: "Solana",
+    rails.RH_CIRCUIT: "Robinhood Chain — Memecoins",
+    rails.ELY_CIRCUIT: "Elysium",
+    rails.KALSHI_CIRCUIT: "Kalshi",
+    rails.HYPERLIQUID_CIRCUIT: "Hyperliquid — Perps",
+    rails.RH_SPOT_CIRCUIT: "Robinhood Chain — Spot",
+    rails.HL_SPOT_CIRCUIT: "Hyperliquid — Spot",
+}
 _WD = threading.Lock()                     # guards the two sets below
 _WD_INFLIGHT: set[str] = set()             # chains with a withdrawal being sent right now
 _WD_USED: OrderedDict[str, None] = OrderedDict()     # dialog openings that already sent (one withdrawal per opening)
@@ -91,8 +125,25 @@ def short(a: str | None) -> str:
     return f"{a[:6]}…{a[-4:]}" if a else "—"
 
 
+def _has_open_rh_spot() -> bool:
+    """True if any live RH Spot position or unsettled intent/tx is active (keeps Circuit 6 & wallet visible even if disabled)."""
+    return live_first.has_open_rh_spot()
+
+
+def _show_rh_spot() -> bool:
+    return bool((config.RH_ENABLED and config.RH_SPOT_ENABLED) or _has_open_rh_spot())
+
+
 def _chains() -> list[str]:
-    return [m.chain for m in markets.enabled()]
+    return [m.chain for m in markets.enabled()] + (["rh_spot"] if _show_rh_spot() else [])
+
+
+def _chain_meta(c: str) -> tuple[str, str]:
+    """Return ``(display_name, unit)`` for any withdrawable wallet chain (including ``rh_spot``)."""
+    if c == "rh_spot":
+        return "Robinhood Chain — Spot", "ETH"
+    spec = markets.MARKETS[c]
+    return spec.name, spec.unit
 
 
 def _chain(params: dict, in_action: bool = False) -> str:
@@ -127,15 +178,133 @@ def _blockers(chain: str) -> list[str]:
     return out
 
 
+@ttl_cache(20)
+def hl_wallet_summary(addr: str) -> dict:
+    """Read-only live Hyperliquid clearinghouse & spot USDC balance snapshot for ``addr`` (zero keys needed)."""
+    out = {"chain": "hyperliquid", "unit": "USDC", "address": addr or None, "native": None, "error": None,
+           "n_open": 0, "positions": 0.0, "marked_at": None, "price_usd": 1.0, "price_at": None,
+           "native_usd": None, "positions_usd": 0.0, "total_usd": None,
+           "perp_equity_usd": None, "perp_withdrawable_usd": None, "spot_usdc_free": None, "open_orders": 0}
+    if not addr:
+        return out
+    try:
+        import httpx
+        url = config.HL_API_URL
+        with httpx.Client(timeout=8.0) as cli:
+            chs = cli.post(url, json={"type": "clearinghouseState", "user": addr}).json() or {}
+            ms = chs.get("marginSummary") or {}
+            perp_eq = float(ms.get("accountValue") or 0.0)
+            perp_wd = float(chs.get("withdrawable") or 0.0)
+            aps = [p for p in (chs.get("assetPositions") or []) if abs(float(((p.get("position") or {}).get("szi")) or 0.0)) > 1e-12]
+            pos_ntl = sum(abs(float(((p.get("position") or {}).get("positionValue")) or 0.0)) for p in aps)
+            schs = cli.post(url, json={"type": "spotClearinghouseState", "user": addr}).json() or {}
+            spot_usdc = 0.0
+            for b in schs.get("balances") or []:
+                if str(b.get("coin") or "").upper() == "USDC":
+                    spot_usdc = max(0.0, float(b.get("total") or 0.0) - float(b.get("hold") or 0.0))
+            oo = cli.post(url, json={"type": "openOrders", "user": addr}).json() or []
+        free_usdc = perp_wd + spot_usdc
+        tot_usd = perp_eq + spot_usdc
+        out.update(
+            native=free_usdc, native_usd=free_usdc, positions=pos_ntl, positions_usd=pos_ntl, total_usd=tot_usd,
+            n_open=len(aps), perp_equity_usd=perp_eq, perp_withdrawable_usd=perp_wd,
+            spot_usdc_free=spot_usdc, open_orders=len(oo) if isinstance(oo, list) else 0,
+        )
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {scrub(str(e))[:200]}"
+    return out
+
+
+@ttl_cache(20)
+def hl_spot_wallet_summary(addr: str) -> dict:
+    """Read-only live Hyperliquid Spot balance & holdings snapshot for ``addr`` (zero keys needed)."""
+    out = {
+        "chain": "hl_spot", "unit": "USDC", "address": addr or None, "native": None, "error": None,
+        "n_open": 0, "positions": 0.0, "marked_at": None, "price_usd": 1.0, "price_at": None,
+        "native_usd": None, "positions_usd": 0.0, "total_usd": None,
+        "spot_usdc_free": None, "spot_tokens_usd": 0.0, "spot_token_count": 0,
+        "spot_holdings": [], "open_orders": 0,
+    }
+    if not addr:
+        return out
+    try:
+        import httpx
+        from ...hl_spot.venue import parse_spot_meta_and_ctxs
+        url = config.HL_API_URL
+        with httpx.Client(timeout=8.0) as cli:
+            r_schs = cli.post(url, json={"type": "spotClearinghouseState", "user": addr})
+            r_schs.raise_for_status()
+            schs = r_schs.json()
+            if not isinstance(schs, dict):
+                raise ValueError(f"unexpected spotClearinghouseState payload: {type(schs).__name__}")
+            r_smac = cli.post(url, json={"type": "spotMetaAndAssetCtxs"})
+            r_smac.raise_for_status()
+            smac = r_smac.json()
+            if not isinstance(smac, list):
+                raise ValueError(f"unexpected spotMetaAndAssetCtxs payload: {type(smac).__name__}")
+            r_oo = cli.post(url, json={"type": "openOrders", "user": addr})
+            r_oo.raise_for_status()
+            oo = r_oo.json()
+            if not isinstance(oo, list):
+                raise ValueError(f"unexpected openOrders payload: {type(oo).__name__}")
+        token_px: dict[str, float] = {"USDC": 1.0}
+        parsed = parse_spot_meta_and_ctxs(smac)
+        for spec in parsed.values():
+            px = spec.mid_px if (math.isfinite(spec.mid_px) and spec.mid_px > 0) else spec.mark_px
+            if math.isfinite(px) and px > 0:
+                token_px[spec.base_token.upper()] = px
+        usdc_free = 0.0
+        usdc_total = 0.0
+        tokens_usd = 0.0
+        holdings = []
+        for b in schs.get("balances") or []:
+            if not isinstance(b, dict):
+                continue
+            coin = str(b.get("coin") or "").upper()
+            try:
+                tot = float(b.get("total") or 0.0)
+                hold = float(b.get("hold") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(tot) or tot <= 1e-12:
+                continue
+            hold = max(0.0, hold) if math.isfinite(hold) else 0.0
+            px = token_px.get(coin)
+            val_usd = (tot * px) if (px is not None) else 0.0
+            if coin == "USDC":
+                usdc_total = tot
+                usdc_free = max(0.0, tot - hold)
+            else:
+                tokens_usd += val_usd
+            holdings.append({"coin": coin, "total": tot, "hold": hold, "usd": val_usd if px is not None else None})
+        holdings.sort(key=lambda h: (-(h["usd"] if h["usd"] is not None else -1.0), -h["total"]))
+        non_usdc = [h for h in holdings if h["coin"] != "USDC"]
+        tot_usd = usdc_total + tokens_usd
+        n_orders = len(oo)
+        out.update(
+            native=usdc_free, native_usd=usdc_free,
+            positions=tokens_usd, positions_usd=tokens_usd,
+            total_usd=tot_usd, n_open=len(non_usdc),
+            spot_usdc_free=usdc_free, spot_tokens_usd=tokens_usd,
+            spot_token_count=len(non_usdc), spot_holdings=holdings[:10],
+            open_orders=n_orders,
+        )
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {scrub(str(e))[:200]}"
+    return out
+
+
 # ---------------------------------------------------------------- wallets
 @topic("safety.wallets", every=30)
 def wallets_panel(params: dict) -> dict:
-    """One column per enabled chain: the balance in USD (live RPC reads, cached 15 s), what blocks a withdrawal, the history."""
+    """One column per enabled chain (plus RH Spot, Hyperliquid Perps, and HL Spot when enabled): balances in USD, withdrawals & history."""
     out = []
     for m in markets.enabled():
         c = m.chain; w = wallet_summary(c); addr = wallets.address(c)
-        row = {"chain": c, "name": m.name, "unit": m.unit, "price_source": PRICE_SOURCE[c], "no_wallet": NO_WALLET[c], "setting": wallets.SETTINGS[c],
+        name = "Robinhood Chain — Memecoins" if c == "rh" else m.name
+        row = {"chain": c, "name": name, "unit": m.unit, "price_source": PRICE_SOURCE[c], "no_wallet": NO_WALLET[c], "setting": wallets.SETTINGS[c],
                "summary": w, "explorer": wallets.explorer(c, "address", w["address"]) if w.get("address") else None, "address": addr,
+               "can_create": False, "can_withdraw": True, "shares_elysium": False, "shares_wallet": None,
                "blockers": [], "history": [], "events": []}
         if addr:
             row["blockers"] = _blockers(c)
@@ -143,14 +312,70 @@ def wallets_panel(params: dict) -> dict:
             if c == "sol":
                 row["events"] = q("SELECT ts, kind, pubkey FROM wallet_events ORDER BY id DESC LIMIT 20")
         out.append(row)
-    return {"chains": out}
+    if _show_rh_spot():
+        c = "rh_spot"; w = wallet_summary(c); addr = wallets.address(c)
+        rh_addr = (config.RH_BOT_ADDRESS or "").strip().lower()
+        shares_rh = bool(addr and rh_addr and addr.lower() == rh_addr)
+        row = {
+            "chain": c, "name": "Robinhood Chain — Spot", "unit": "ETH", "price_source": PRICE_SOURCE[c],
+            "no_wallet": NO_WALLET[c], "setting": wallets.SETTINGS[c],
+            "summary": w, "explorer": wallets.explorer(c, "address", w["address"]) if w.get("address") else None,
+            "address": addr, "can_create": False, "can_withdraw": True,
+            "shares_elysium": False,
+            "shares_wallet": "Matches RH_BOT_ADDRESS (Memecoins wallet): RH Spot must use a separate wallet." if shares_rh else None,
+            "blockers": [], "history": [], "events": [],
+        }
+        if addr:
+            row["blockers"] = _blockers(c)
+            row["history"] = [{**h, "tx_url": wallets.explorer(c, "tx", h["tx"]) if h.get("tx") else None} for h in wallets.history(c, addr)]
+        out.append(row)
+    if hl_enabled():
+        hl_addr = (config.HL_WALLET_ADDRESS or "").strip() or None
+        ely_addr = (config.ELY_BOT_ADDRESS or "").strip().lower()
+        shares_ely = bool(hl_addr and ely_addr and hl_addr.lower() == ely_addr)
+        w = hl_wallet_summary(hl_addr or "")
+        hl_blockers = []
+        if not config.HL_PRIVATE_KEY:
+            hl_blockers.append("HL_PRIVATE_KEY not set")
+        hl_blockers.append("withdrawals from Hyperliquid L1 use the Hyperliquid bridge UI (manual for security)")
+        out.append({
+            "chain": "hyperliquid", "name": "Hyperliquid — Perps", "unit": "USDC", "price_source": PRICE_SOURCE["hyperliquid"],
+            "no_wallet": NO_WALLET["hyperliquid"], "setting": "HL_WALLET_ADDRESS",
+            "summary": w, "explorer": f"https://app.hyperliquid.xyz/explorer/address/{hl_addr}" if hl_addr else None,
+            "address": hl_addr, "can_create": False, "can_withdraw": False, "shares_elysium": shares_ely,
+            "shares_wallet": "Matches ELY_BOT_ADDRESS: Hyperliquid Perps must use a separate wallet." if shares_ely else None,
+            "blockers": hl_blockers if hl_addr else [], "history": [], "events": [],
+        })
+    if config.HL_SPOT_ENABLED:
+        hls_addr = (config.HL_SPOT_WALLET_ADDRESS or "").strip() or None
+        other_addrs = {
+            "Hyperliquid Perps": (config.HL_WALLET_ADDRESS or "").strip().lower(),
+            "Elysium": (config.ELY_BOT_ADDRESS or "").strip().lower(),
+            "RH Memecoins": (config.RH_BOT_ADDRESS or "").strip().lower(),
+            "RH Spot": (config.RH_SPOT_BOT_ADDRESS or "").strip().lower(),
+        }
+        collides = [lbl for lbl, a in other_addrs.items() if hls_addr and a and hls_addr.lower() == a]
+        w = hl_spot_wallet_summary(hls_addr or "")
+        hls_blockers = []
+        if not config.HL_SPOT_PRIVATE_KEY:
+            hls_blockers.append("HL_SPOT_PRIVATE_KEY not set")
+        hls_blockers.append("withdrawals from Hyperliquid L1 use the Hyperliquid bridge UI (manual for security)")
+        out.append({
+            "chain": "hl_spot", "name": "Hyperliquid — Spot", "unit": "USDC", "price_source": PRICE_SOURCE["hl_spot"],
+            "no_wallet": NO_WALLET["hl_spot"], "setting": "HL_SPOT_WALLET_ADDRESS",
+            "summary": w, "explorer": f"https://app.hyperliquid.xyz/explorer/address/{hls_addr}" if hls_addr else None,
+            "address": hls_addr, "can_create": False, "can_withdraw": False, "shares_elysium": "Elysium" in collides,
+            "shares_wallet": (f"Address collides with {', '.join(collides)}: HL Spot must use a dedicated wallet." if collides else None),
+            "blockers": hls_blockers if hls_addr else [], "history": [], "events": [],
+        })
+    return {"chains": out, "observer": _observer()}
 
 
 @topic("safety.withdraw_plan", every=10)
 def withdraw_plan(params: dict) -> dict:
     """The withdraw dialog's form, read-only (it signs nothing): the destinations, fresh limits (cached 10 s), and what a click
     would send — or why not. ``to`` defaults to the first destination; ``all`` is everything withdrawable, else ``amount``."""
-    c = _chain(params); unit, base = markets.MARKETS[c].unit, BASE_UNITS[c]
+    c = _chain(params); _name, unit = _chain_meta(c); base = BASE_UNITS[c]
     dests = wallets.destinations(c)
     out = {"chain": c, "unit": unit, "setting": wallets.SETTINGS[c], "destinations": dests, "blockers": _blockers(c),
            "step": 0.01 if c == "sol" else 0.001, "to": None, "error": None}
@@ -185,7 +410,7 @@ def _send(chain: str, amt: float | None, to: str) -> dict:
     """wallets.withdraw, its refusals (nothing was sent) and any other failure (the outcome is unknown) as a result."""
     try:
         return wallets.withdraw(chain, amt, to)
-    except wallets.REFUSALS as e:
+    except wallets.refusal_types(chain) as e:
         return {"status": "refused", "error": scrub(str(e))[:500]}
     except Exception as e:                                             # noqa: BLE001 — shown; whether it went out is unknown
         return {"status": "error", "error": scrub(f"{type(e).__name__}: {e}")[:500]}
@@ -200,7 +425,7 @@ def withdraw(body: dict) -> dict:
     """Send real money from a bot wallet to one of the operator's own wallets: ``{chain, to, amount}`` or ``{chain, to, all: true}``,
     with ``opening`` (the dialog's id: one withdrawal per opening). Refusals before anything is signed are 409s; once
     wallets.withdraw is called, every outcome is a result (confirmed / pending / expired / failed / refused / error)."""
-    c = _chain(body, in_action=True); spec = markets.MARKETS[c]
+    c = _chain(body, in_action=True); c_name, c_unit = _chain_meta(c)
     opening = body.get("opening")
     if not isinstance(opening, str) or not 8 <= len(opening) <= 80:
         raise ActionError("a withdrawal needs its dialog's opening id", 400)
@@ -222,7 +447,7 @@ def withdraw(body: dict) -> dict:
         if opening in _WD_USED:
             raise ActionError("This withdraw window already sent one withdrawal: close it and open a new one to send another.")
         if c in _WD_INFLIGHT:
-            raise ActionError(f"A withdrawal from the {spec.name} wallet is already in flight: wait for its outcome before sending another.")
+            raise ActionError(f"A withdrawal from the {c_name} wallet is already in flight: wait for its outcome before sending another.")
         _claim_opening(opening)
         _WD_INFLIGHT.add(c); _WD_USED[opening] = None
         while len(_WD_USED) > _WD_USED_MAX:
@@ -244,21 +469,24 @@ def withdraw(body: dict) -> dict:
     err_txt = scrub(str(r["error"]))[:500] if r.get("error") else None
     res = {"status": status, "error": err_txt or (None if status != "error" else f"unexpected outcome {r.get('status')!r}"),
            "tx": r.get("tx"), "tx_url": wallets.explorer(c, "tx", r["tx"]) if r.get("tx") else None, "amount": r.get("amount"),
-           "to": r.get("to") or to, "to_short": short(r.get("to") or to), "unit": spec.unit}
+           "to": r.get("to") or to, "to_short": short(r.get("to") or to), "unit": c_unit}
     return {"message": RESULT_MESSAGE.get(status, "Whether the withdrawal went out is unknown"), "result": res}
 
 
 # ---------------------------------------------------------------- rails
 def _circuits() -> list[int]:
-    """The circuits this install trades: Solana always, RH when RH_ENABLED, Elysium when ELY_ENABLED, Kalshi once set up."""
+    """The circuits this install trades: Solana always, RH/Elysium/RH Spot/HL Spot/Hyperliquid Perps when enabled (or open live_rh_spot)."""
     return ([rails.SOLANA_CIRCUIT]
             + ([rails.RH_CIRCUIT] if config.RH_ENABLED else [])
             + ([rails.ELY_CIRCUIT] if config.ELY_ENABLED else [])
-            + ([rails.KALSHI_CIRCUIT] if kalshi_enabled() else []))
+            + ([rails.KALSHI_CIRCUIT] if kalshi_enabled() else [])
+            + ([rails.HYPERLIQUID_CIRCUIT] if hl_enabled() else [])
+            + ([rails.RH_SPOT_CIRCUIT] if _show_rh_spot() else [])
+            + ([rails.HL_SPOT_CIRCUIT] if config.HL_SPOT_ENABLED else []))
 
 
 def _in_circuit(book: str, cid: int) -> bool:
-    """A halted paper book's circuit: Kalshi books on 2, Robinhood Chain books on 3, every other book on 1."""
+    """A halted paper book's circuit: RH spot on 6, HL spot on 7, Kalshi on 2, RH on 3, Elysium on 4, Hyperliquid/perps on 5, every other book on 1."""
     return rails.circuit_for_book(book) == cid
 
 
@@ -271,6 +499,13 @@ def _open_live_count(cid: int) -> int:
     try:
         if cid == rails.KALSHI_CIRCUIT:
             r = q1("SELECT count(*) AS n FROM kalshi_positions WHERE book LIKE 'live_kalshi%%' AND status = 'open'")
+        elif cid == rails.HYPERLIQUID_CIRCUIT:
+            r = q1("SELECT count(*) AS n FROM hl_positions WHERE book = 'live_hl_v2' AND status = 'open'")
+        elif cid == rails.HL_SPOT_CIRCUIT:
+            exists = q1("SELECT to_regclass('hl_spot_positions') AS t")
+            if not exists or not exists.get("t"):
+                return 0
+            r = q1("SELECT count(*) AS n FROM hl_spot_positions WHERE book = 'live_hl_spot' AND status = 'open'")
         else:
             r = q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (LIVE_BOOK[cid][0],))
         return int((r or {}).get("n") or 0)
@@ -284,17 +519,62 @@ def _rh_mr_status() -> dict:
         enabled, source = mr_1h.enabled_state(conn)
         dep = mr_1h.latest_current(conn, require_deployable=True)
         latest = dep or mr_1h.latest_current(conn, require_deployable=False)
-        n_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'paper_rh_mr' AND status = 'open'").fetchone() or {}).get("n") or 0)
+        paper_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'paper_rh_mr' AND status = 'open'").fetchone() or {}).get("n") or 0)
+        live_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'live_rh_spot' AND status = 'open'").fetchone() or {}).get("n") or 0)
     note = (latest or {}).get("note") or {}
     return {
         "enabled": bool(enabled),
         "source": source,
         "deployable": dep is not None,
-        "open_positions": n_open,
+        "training_wheels": dep is None,
+        "paper_open_positions": paper_open,
+        "live_open_positions": live_open,
+        "open_positions": paper_open + live_open,
         "strategy": note.get("strategy"),
         "stop_loss_frac": note.get("stop_loss_frac"),
         "snapshot_id": (latest or {}).get("id"),
         "reason": note.get("reason"),
+        "per_strategy": note.get("per_strategy"),
+    }
+
+
+def _hl_spot_mr_status() -> dict:
+    from ...hl_spot import mr_1h
+    with transaction() as conn:
+        enabled, source = mr_1h.enabled_state(conn)
+        dep = mr_1h.latest_current(conn, require_deployable=True)
+        latest = dep or mr_1h.latest_current(conn, require_deployable=False)
+        has_pos = conn.execute("SELECT to_regclass('hl_spot_positions') AS t").fetchone()
+        if has_pos and has_pos.get("t"):
+            paper_open = int((conn.execute("SELECT count(*) AS n FROM hl_spot_positions WHERE book = 'paper_hl_spot' AND status = 'open'").fetchone() or {}).get("n") or 0)
+            live_open = int((conn.execute("SELECT count(*) AS n FROM hl_spot_positions WHERE book = 'live_hl_spot' AND status = 'open'").fetchone() or {}).get("n") or 0)
+        else:
+            paper_open = 0
+            live_open = 0
+        st_row = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (mr_1h.STATUS_KEY,)).fetchone()
+    note = (latest or {}).get("note") or {}
+    st_val = mr_1h._note_dict(st_row["value"]) if (st_row and st_row.get("value") is not None) else {}
+    waiting_for_model = (
+        st_val["waiting_for_model"]
+        if isinstance(st_val.get("waiting_for_model"), bool)
+        else (latest is None)
+    )
+    return {
+        "enabled": bool(enabled),
+        "source": source,
+        "deployable": dep is not None,
+        "training_wheels": dep is None,
+        "live_executor_wired": False,
+        "paper_open_positions": paper_open,
+        "live_open_positions": live_open,
+        "open_positions": paper_open + live_open,
+        "strategy": note.get("strategy"),
+        "stop_loss_frac": note.get("stop_loss_frac"),
+        "snapshot_id": (latest or {}).get("id"),
+        "reason": note.get("reason"),
+        "per_strategy": note.get("per_strategy"),
+        "waiting_for_model": waiting_for_model,
+        "warm_pairs": st_val.get("warm_pairs"),
     }
 
 
@@ -312,18 +592,28 @@ def rails_panel(params: dict) -> dict:
         item = {"id": cid, "chain": CIRCUIT_CHAIN[cid], "network": CIRCUIT_NAME[cid], "section": section, "title": title, "scope": scope,
                 "kill_switch": ks, "kill_reason": kr, "drawdown_kill": rails.is_drawdown_kill(st),
                 "tripped": bool(c.get("tripped")), "fail_count": int(c.get("fail_count") or 0), "entries_paused": bool(c.get("entries_paused")),
-                "open_live": _open_live_count(cid), "can_liquidate": cid != rails.KALSHI_CIRCUIT,
+                "open_live": _open_live_count(cid),
+                "can_liquidate": cid not in (rails.KALSHI_CIRCUIT, rails.HYPERLIQUID_CIRCUIT, rails.RH_SPOT_CIRCUIT, rails.HL_SPOT_CIRCUIT),
                 "halted": [b for b in halted if _in_circuit(b["book"], cid)],
                 "drawdown_limit": float(pol["limit"]), "drawdown_default": float(pol["default"]),
                 "drawdown_custom": pol["custom_limit"], "drawdown_ignored": bool(pol["ignore"])}
-        if cid == rails.RH_CIRCUIT:
+        if cid == rails.RH_SPOT_CIRCUIT:
             item["rh_mr"] = _rh_mr_status()
+        elif cid == rails.HL_SPOT_CIRCUIT:
+            item["hl_spot_mr"] = _hl_spot_mr_status()
         out.append(item)
     return {"circuits": out, "observer": _observer()}
 
 
-LIVE_BOOK = {rails.SOLANA_CIRCUIT: ("live", "SOL"), rails.RH_CIRCUIT: ("live_rh", "ETH"),
-             rails.ELY_CIRCUIT: ("live_ely", "HYPE"), rails.KALSHI_CIRCUIT: ("live_kalshi", "USD")}
+LIVE_BOOK = {
+    rails.SOLANA_CIRCUIT: ("live", "SOL"),
+    rails.RH_CIRCUIT: ("live_rh", "ETH"),
+    rails.ELY_CIRCUIT: ("live_ely", "HYPE"),
+    rails.KALSHI_CIRCUIT: ("live_kalshi", "USD"),
+    rails.HYPERLIQUID_CIRCUIT: ("shadow_hl_v2", "USD"),
+    rails.RH_SPOT_CIRCUIT: ("live_rh_spot", "ETH"),
+    rails.HL_SPOT_CIRCUIT: ("live_hl_spot", "USD"),
+}
 
 
 @topic("safety.live_books", every=30)
@@ -333,11 +623,98 @@ def live_books(params: dict) -> dict:
     cids = _circuits(); pols = _drawdown_policies(cids); out = []
     for cid in cids:
         book, unit = LIVE_BOOK[cid]; pol = pols[cid]
-        marks = q("SELECT ts, wealth, peak, drawdown, n_open FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180", (book,))[::-1]
-        last = marks[-1] if marks else {}
+        if cid == rails.HYPERLIQUID_CIRCUIT:
+            hl_book = "live_hl_v2" if (config.HL_LIVE_ENABLED and config.HL_WALLET_ADDRESS and config.HL_PRIVATE_KEY) else "shadow_hl_v2"
+            pm = q("SELECT ts, equity_usd AS wealth, n_open FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 180", (hl_book,))[::-1]
+            peak = 0.0
+            marks = []
+            for m in pm:
+                eq = float(m["wealth"]) if m["wealth"] is not None else None
+                if eq is not None:
+                    peak = max(peak, eq)
+                dd = (peak - eq) / peak if (eq is not None and peak > 0) else None
+                marks.append({"ts": m["ts"], "wealth": eq, "peak": peak or None, "drawdown": dd, "n_open": m["n_open"]})
+            last = marks[-1] if marks else {}
+            note = f"Unified paper equity ({hl_book}) while HL_LIVE_ENABLED=0." if not config.HL_LIVE_ENABLED else None
+            book = hl_book
+        elif cid == rails.HL_SPOT_CIRCUIT:
+            from ...hl_spot import mr_1h
+            with transaction() as conn:
+                mr_en, _mr_src = mr_1h.enabled_state(conn)
+                mr_dep = mr_1h.latest_current(conn, require_deployable=True)
+                has_eq_row = conn.execute("SELECT to_regclass('hl_spot_equity') AS t").fetchone()
+                has_eq = bool(has_eq_row and has_eq_row.get("t"))
+                live_has_rows = False
+                if has_eq:
+                    lr = conn.execute("SELECT 1 FROM hl_spot_equity WHERE book = 'live_hl_spot' LIMIT 1").fetchone()
+                    live_has_rows = bool(lr)
+                is_live_hl = bool(
+                    config.HL_SPOT_WALLET_ADDRESS
+                    and config.HL_SPOT_PRIVATE_KEY
+                    and mr_en
+                    and mr_dep is not None
+                    and live_has_rows
+                )
+                hl_spot_book = "live_hl_spot" if is_live_hl else "paper_hl_spot"
+                rebase_at = rails.book_rebase_at(conn, hl_spot_book) if has_eq else None
+                pm = (
+                    conn.execute(
+                        "SELECT id, ts, equity_usd, peak_usd, drawdown, n_open "
+                        "FROM hl_spot_equity WHERE book = %s ORDER BY ts DESC, id DESC LIMIT 180",
+                        (hl_spot_book,),
+                    ).fetchall()[::-1]
+                    if has_eq
+                    else []
+                )
+                prior_rebase_peak = 0.0
+                if has_eq and rebase_at is not None and pm and pm[0].get("ts") is not None:
+                    pr = conn.execute(
+                        "SELECT COALESCE(MAX(equity_usd), 0.0) AS pk FROM hl_spot_equity "
+                        "WHERE book = %s AND ts > %s AND (ts < %s OR (ts = %s AND id < %s))",
+                        (hl_spot_book, rebase_at, pm[0]["ts"], pm[0]["ts"], pm[0]["id"]),
+                    ).fetchone()
+                    prior_rebase_peak = float(pr["pk"] or 0.0) if (pr and math.isfinite(float(pr["pk"] or 0.0))) else 0.0
+            marks = []
+            run_peak = prior_rebase_peak if rebase_at is not None else 0.0
+            for m in pm:
+                eq = float(m["equity_usd"]) if (m["equity_usd"] is not None and math.isfinite(float(m["equity_usd"]))) else None
+                pk_raw = float(m["peak_usd"]) if (m["peak_usd"] is not None and math.isfinite(float(m["peak_usd"]))) else None
+                m_ts = m.get("ts")
+                if rebase_at is not None:
+                    if m_ts is not None and m_ts > rebase_at:
+                        if eq is not None:
+                            run_peak = max(run_peak, eq)
+                        pk = run_peak if run_peak > 0 else eq
+                        dd = ((pk - eq) / pk) if (eq is not None and pk is not None and pk > 0) else None
+                    else:
+                        if m is pm[-1] and eq is not None:
+                            pk = eq
+                            dd = 0.0
+                        else:
+                            pk = pk_raw if (pk_raw is not None and pk_raw > 0) else eq
+                            dd = float(m["drawdown"]) if (m["drawdown"] is not None and math.isfinite(float(m["drawdown"]))) else None
+                else:
+                    if eq is not None:
+                        run_peak = max(run_peak, eq)
+                    pk = pk_raw if (pk_raw is not None and pk_raw > 0) else (run_peak or None)
+                    dd_raw = float(m["drawdown"]) if (m["drawdown"] is not None and math.isfinite(float(m["drawdown"]))) else None
+                    dd = dd_raw if dd_raw is not None else (((pk - eq) / pk) if (eq is not None and pk is not None and pk > 0) else None)
+                marks.append({"ts": m_ts, "wealth": eq, "peak": pk, "drawdown": dd, "n_open": m["n_open"]})
+            last = marks[-1] if marks else {}
+            if is_live_hl:
+                note = None
+            elif mr_dep is None:
+                note = f"Paper equity ({hl_spot_book}) — training wheels on (no deployable hl_spot_mr_1h model yet)."
+            else:
+                note = f"Paper equity ({hl_spot_book}) — live HL Spot order executor is not wired yet (paper-only forward tracking)."
+            book = hl_spot_book
+        else:
+            marks = q("SELECT ts, wealth, peak, drawdown, n_open FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180", (book,))[::-1]
+            last = marks[-1] if marks else {}
+            note = None
         out.append({"id": cid, "book": book, "unit": unit, "limit": float(pol["limit"]), "ignored": bool(pol["ignore"]),
                     "wealth": last.get("wealth"), "peak": last.get("peak"),
-                    "drawdown": last.get("drawdown"), "ts": last.get("ts"), "n_open": last.get("n_open"),
+                    "drawdown": last.get("drawdown"), "ts": last.get("ts"), "n_open": last.get("n_open"), "note": note,
                     "series": [[m["ts"], m["wealth"]] for m in marks if m["wealth"] is not None]})
     return {"books": out}
 
@@ -398,23 +775,61 @@ def entries(body: dict) -> dict:
 
 @action("safety.rh_mr")
 def rh_mr_toggle(body: dict) -> dict:
-    """Enable or disable Robinhood Chain 1-hour mean-reversion trading (``paper_rh_mr``). Loopback-only, off by default."""
+    """Enable or disable Robinhood Chain 1-hour mean-reversion live trading (Circuit 6). Training wheels refuse enabling
+    when no deployable ``rh_mr_1h`` model exists."""
     _hosting("toggle Robinhood Chain 1h mean reversion")
     enabled = body.get("enabled")
     if not isinstance(enabled, bool):
         raise ActionError("enabled must be true or false", 400)
     from ...rh import mr_1h
     with _RAILS, transaction() as conn:
+        dep = mr_1h.latest_current(conn, require_deployable=True)
+        if enabled and dep is None:
+            raise ActionError(
+                "Training wheels are on: no deployable rh_mr_1h model yet. RH 1h MR runs paper-only until a model passes validation.",
+                409,
+            )
         cur, _src = mr_1h.enabled_state(conn)
         if cur == enabled:
             raise ActionError("RH 1h mean reversion is already enabled." if enabled else "RH 1h mean reversion is already disabled.")
         mr_1h.set_enabled(conn, enabled, source="safety")
-        dep = mr_1h.latest_current(conn, require_deployable=True)
     record_event("info", "rh_mr", f"RH 1h mean reversion {'enabled' if enabled else 'disabled'} from Safety page",
                  {"enabled": enabled, "deployable": dep is not None})
-    if enabled and dep is None:
-        return {"message": "RH 1h mean reversion enabled (waiting for a deployable rh_mr_1h snapshot before opening trades).", "enabled": True, "deployable": False}
     return {"message": "RH 1h mean reversion enabled." if enabled else "RH 1h mean reversion disabled (open positions still exit on schedule).",
+            "enabled": enabled, "deployable": dep is not None}
+
+
+@action("safety.hl_spot_mr")
+def hl_spot_mr_toggle(body: dict) -> dict:
+    """Enable or disable Hyperliquid Spot MR live trading (Circuit 7). Refuses enabling while training wheels are on
+    AND while live HL Spot order execution is not wired yet."""
+    _hosting("toggle HL Spot 1h MR")
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ActionError("enabled must be true or false", 400)
+    from ...hl_spot import mr_1h
+    with _RAILS, transaction() as conn:
+        dep = mr_1h.latest_current(conn, require_deployable=True)
+        if enabled and dep is None:
+            raise ActionError(
+                "Training wheels are on: no deployable hl_spot_mr_1h model yet. HL Spot 1h MR runs paper-only until a model passes validation.",
+                409,
+            )
+        if enabled:
+            raise ActionError(
+                "Live HL Spot order execution is not wired yet (paper-only forward tracking runs automatically on paper_hl_spot).",
+                409,
+            )
+        cur, _src = mr_1h.enabled_state(conn)
+        if cur == enabled:
+            raise ActionError(
+                "HL Spot 1h MR is already disabled.",
+                409,
+            )
+        mr_1h.set_enabled(conn, enabled, source="safety")
+    record_event("info", "hl_spot_mr", "HL Spot 1h MR disabled from Safety page",
+                 {"enabled": enabled, "deployable": dep is not None})
+    return {"message": "HL Spot 1h MR disabled (open positions still exit on schedule).",
             "enabled": enabled, "deployable": dep is not None}
 
 
@@ -453,7 +868,7 @@ def network_trading(body: dict) -> dict:
 
     record_event("warning", "safety", f"emergency stop on {name}", {"circuit": cid, "chain": chain, "liquidate": liquidate})
     sold = 0; errors: list[str] = []
-    if liquidate and cid != rails.KALSHI_CIRCUIT:
+    if liquidate and cid not in (rails.KALSHI_CIRCUIT, rails.HYPERLIQUID_CIRCUIT, rails.RH_SPOT_CIRCUIT, rails.HL_SPOT_CIRCUIT):
         book = LIVE_BOOK[cid][0]
         pids = [int(r["id"]) for r in q("SELECT id FROM positions WHERE book = %s AND status = 'open' ORDER BY id", (book,))]
         for pid in pids:
@@ -593,8 +1008,8 @@ def _rh_settings(pol: dict) -> list[dict]:
     mr = _rh_mr_status()
     return _rows([("Money", mv if not missing else "paper; live gated: " + ", ".join(missing), mm),
                   ("RH_LIVE_ENABLED", "1" if config.RH_LIVE_ENABLED else "0", "On by default: trades the Robinhood Chain wallet live whenever configured and funded (set 0 or Stop above to turn off)."),
-                  ("1h mean reversion", ("enabled" if mr["enabled"] else "off") + ("" if mr["deployable"] else " (no deployable snapshot)"),
-                   "Off by default; toggle live in the Robinhood Chain trading rails card above (paper_rh_mr)."),
+                  ("1h mean reversion", ("enabled" if mr["enabled"] else "off") + (" (training wheels: paper only)" if mr["training_wheels"] else ""),
+                   "Managed on the Robinhood Chain — Spot card (Circuit 6)."),
                   ("Chain", f"{config.RH_EXPECTED_CHAIN_ID}" + (" (testnet)" if config.RH_TESTNET else ""), "The guard refuses any other chain id."),
                   ("Bot address", config.RH_BOT_ADDRESS or "not set", "RH_BOT_PRIVATE_KEY must derive to it."),
                   ("Starting capital", f"{config.RH_CAPITAL_ETH:g} ETH", "The RH paper books start here."),
@@ -639,17 +1054,76 @@ def _kalshi_settings(pol: dict) -> list[dict]:
                   ("Fees", f"taker {config.KALSHI_FEE_FACTOR:g} · maker {config.KALSHI_MAKER_FEE_FACTOR:g} (× series multiplier × p(1−p))", "The vendored fee model.")])
 
 
+def _hyperliquid_settings(pol: dict) -> list[dict]:
+    hl_addr = (config.HL_WALLET_ADDRESS or "").strip()
+    has_key = bool((config.HL_PRIVATE_KEY or "").strip())
+    return _rows([
+        ("Money", "live enabled" if (config.HL_LIVE_ENABLED and hl_addr and has_key) else "paper only (default-deny)",
+         "Unified Hyperliquid v2.0 execution contract (shadow_hl_v2 / live_hl_v2); live requires HL_LIVE_ENABLED=1, delegated agent key, and deployable CPCV model."),
+        ("HL_ENABLED / HL_LIVE_ENABLED", f"{'1' if config.HL_ENABLED else '0'} / {'1' if config.HL_LIVE_ENABLED else '0'}",
+         "Controls Hyperliquid v2 page, status strip, and hl_engine worker."),
+        ("Dedicated wallet", hl_addr or "not created yet", "Distinct secp256k1 wallet for Hyperliquid (use a delegated API/agent wallet for signing)."),
+        ("API agent key", "configured" if has_key else "not set", "HL_PRIVATE_KEY stays strictly inside .env (chmod 0600)."),
+        ("Capital cap", f"${config.HL_CAPITAL_USD:g}", "Portfolio capital cap for fractional Kelly sizing."),
+        ("Max gross leverage", f"{config.HL_MAX_GROSS_LEV:g}×", "Gross notional leverage cap across the unified HL v2 portfolio."),
+        ("SaR gate", f"{config.HL_MAX_SAR_BPS:g} bps", "Forward LOB Slippage-at-Risk cap halting risk-increasing entries."),
+        ("Daily loss kill", _dd_value(pol), "Tier-3 hard kill & circuit 5 drawdown limit."),
+    ])
+
+
+def _rh_spot_settings(pol: dict) -> list[dict]:
+    missing = config.rh_spot_live_prerequisites_missing()
+    mr = _rh_mr_status()
+    return _rows([
+        ("Money", "live eligible" if (mr["deployable"] and mr["enabled"] and not missing) else ("paper only (training wheels)" if mr["training_wheels"] else "paper; live gated: " + (", ".join(missing) or "toggle off")),
+         "Dedicated RH Spot wallet (live_rh_spot) trades 1h mean reversion only after a deployable rh_mr_1h model passes validation."),
+        ("RH_SPOT_LIVE_ENABLED", "1" if config.RH_SPOT_LIVE_ENABLED else "0", "Allows live ETH trades on the dedicated RH Spot wallet (Circuit 6)."),
+        ("RH Spot bot address", config.RH_SPOT_BOT_ADDRESS or "not created yet", "Must differ strictly from RH_BOT_ADDRESS."),
+        ("Capital cap", f"{config.RH_SPOT_CAPITAL_ETH:g} ETH", "Starting bankroll cap for RH Spot."),
+        ("Trade size", f"{config.RH_MR_SIZE_SOL_EQ:g} SOL-eq", "Fixed notional size per 1h MR trade (× RH_ETH_PER_SOL)."),
+        ("Max positions", f"{config.RH_MR_MAX_POSITIONS}" if config.RH_MR_MAX_POSITIONS else "uncapped", "Concurrent open RH 1h MR positions."),
+        ("Fee hurdle", f"{config.RH_MR_FEE_HURDLE_MULT:g} × RT", "Causal distance-to-target hurdle over modeled round-trip costs."),
+        ("Drawdown halt", _dd_value(pol), "Circuit 6 drawdown halt on live_rh_spot and paper_rh_mr."),
+    ])
+
+
+def _hl_spot_settings(pol: dict) -> list[dict]:
+    hls_addr = (config.HL_SPOT_WALLET_ADDRESS or "").strip()
+    has_key = bool((config.HL_SPOT_PRIVATE_KEY or "").strip())
+    return _rows([
+        ("Money", "paper forward tracking (live executor not yet wired)", "Hyperliquid Spot runs paper forward tracking on paper_hl_spot; live USDC order execution is not wired yet."),
+        ("HL_SPOT_ENABLED", "1" if config.HL_SPOT_ENABLED else "0", "Controls Spot page (HL tab), status strip, Circuit 7, and hl_spot_stream worker."),
+        ("HL_SPOT_CAPITAL_USD", f"${config.HL_SPOT_CAPITAL_USD:,.2f}", "Starting bankroll cap for paper_hl_spot."),
+        ("HL_SPOT_MR_TOP_N", f"{config.HL_SPOT_MR_TOP_N}", "Causal Top-K majors cap ranked by trailing 24h USD volume."),
+        ("HL_SPOT_MR_MIN_VOL24_USD", f"${config.HL_SPOT_MR_MIN_VOL24_USD:,.0f}", "Minimum trailing 24h notional USD volume for strategy eligibility."),
+        ("HL_SPOT_MR_MAX_POSITIONS", f"{config.HL_SPOT_MR_MAX_POSITIONS}", "Maximum concurrent open HL Spot paper positions."),
+        ("HL_SPOT_MR_RISK_BUDGET", f"{config.HL_SPOT_MR_RISK_BUDGET * 100:.2f}%", "Per-trade inverse-ATR risk budget as fraction of equity."),
+        ("HL_SPOT_MR_FEE_HURDLE_MULT", f"{config.HL_SPOT_MR_FEE_HURDLE_MULT:g} × RT", "Minimum expected move hurdle over modeled round-trip costs."),
+        ("Dedicated wallet", hls_addr or "not created yet", "Distinct secp256k1 wallet for Hyperliquid Spot (separate from Perps/Elysium/RH/RH Spot)."),
+        ("API agent key", "configured" if has_key else "not set", "HL_SPOT_PRIVATE_KEY stays strictly inside .env (chmod 0600)."),
+        ("Min 24h stream volume", f"${config.HL_SPOT_MIN_DAY_VOL_USD:,.0f}", "Minimum 24h notional volume for USDC spot pair WS subscription."),
+        ("Max stream pairs", f"{config.HL_SPOT_MAX_STREAM_PAIRS}", "Cap on eligible spot pairs subscribed by hl_spot_stream."),
+        ("Drawdown halt", _dd_value(pol), "Circuit 7 drawdown limit."),
+    ])
+
+
 @topic("safety.settings", every=60)
 def settings(params: dict) -> dict:
-    """The mode and limits from config, per trading type (Robinhood Chain when enabled, Kalshi once set up)."""
+    """The mode and limits from config, per trading type."""
     pols = _drawdown_policies(_circuits())
     tables = {"sol": {"title": "Mode and limits", "rows": _sol_settings(pols[rails.SOLANA_CIRCUIT])}}
     if config.RH_ENABLED:
-        tables["rh"] = {"title": "Robinhood Chain mode and limits", "rows": _rh_settings(pols[rails.RH_CIRCUIT])}
+        tables["rh"] = {"title": "Robinhood Chain — Memecoins mode and limits", "rows": _rh_settings(pols[rails.RH_CIRCUIT])}
+    if _show_rh_spot():
+        tables["rh_spot"] = {"title": "Robinhood Chain — Spot mode and limits", "rows": _rh_spot_settings(pols[rails.RH_SPOT_CIRCUIT])}
     if config.ELY_ENABLED:
         tables["ely"] = {"title": "Elysium mode and limits", "rows": _ely_settings(pols[rails.ELY_CIRCUIT])}
     if kalshi_enabled():
         tables["kalshi"] = {"title": "Kalshi mode and limits", "rows": _kalshi_settings(pols[rails.KALSHI_CIRCUIT])}
+    if hl_enabled():
+        tables["hyperliquid"] = {"title": "Hyperliquid — Perps v2 mode and limits", "rows": _hyperliquid_settings(pols[rails.HYPERLIQUID_CIRCUIT])}
+    if config.HL_SPOT_ENABLED:
+        tables["hl_spot"] = {"title": "Hyperliquid — Spot mode and limits", "rows": _hl_spot_settings(pols[rails.HL_SPOT_CIRCUIT])}
     return {"tables": tables, "caption": "Set in the project .env (restart required), except Drawdown halt which applies immediately from Safety."}
 
 

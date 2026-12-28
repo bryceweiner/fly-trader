@@ -530,7 +530,7 @@ class MinuteEngine:
         if idle:
             log.info("evicted %d mint states idle for more than %d h", len(idle), IDLE_EVICT_S // 3600)
 
-    def _take_profits(self, agg: dict, m1_epoch: float, live_books: list) -> None:
+    def _take_profits(self, agg: dict, m1_epoch: float, live_books: list, conn=None) -> None:
         """The wallet's take-profit sales on this minute's closes (agent/live_first.chain_take_profits), the moment the
         minute is read: before its features, the fly's scores and any paper work. Not on a minute traded longer than
         ``ENTRY_MAX_LAG_S`` after its end: its close is old (its paper books take no profit on it either)."""
@@ -545,6 +545,14 @@ class MinuteEngine:
             n = live_first.chain_take_profits(self.spec.chain, m1_epoch, closes, self.live, rid)
             if n:
                 log.info("%s: %d live take-profit sale(s) sent", self.spec.chain, n)
+            if self.spec.chain == "rh" and live_first.mirror_of("rh_spot") is not None and (config.RH_SPOT_ENABLED or live_first.has_open_rh_spot(conn)):
+                spot_rid = next((getattr(b, "run_id", None) for b in self.my_books() if getattr(b, "name", "") == "rh_mr"), rid)
+                n_spot_sl = live_first.chain_stop_losses("rh_spot", m1_epoch, closes, self.live, spot_rid)
+                if n_spot_sl:
+                    log.info("rh_spot: %d live stop-loss sale(s) sent", n_spot_sl)
+                n_spot_tp = live_first.chain_take_profits("rh_spot", m1_epoch, closes, self.live, spot_rid)
+                if n_spot_tp:
+                    log.info("rh_spot: %d live take-profit sale(s) sent", n_spot_tp)
         except Exception as e:
             log.exception("%s: live protective exits failed", self.spec.chain)
             record_event("error", "fly_live" if self.spec.chain == "sol" else f"{self.spec.chain}_live", f"live protective exits failed: {type(e).__name__}: {str(e)[:160]}",
@@ -562,8 +570,9 @@ class MinuteEngine:
             live_first.prefetch(self.spec.chain, self.live, m1_epoch)      # the wallet's balance, read beside the features and scores
         with transaction() as conn:
             agg = self._aggregate(conn, m0, m1)
-            if trade and (live_books or live_first.mirror_of(self.spec.chain) is not None):
-                self._take_profits(agg, m1_epoch, live_books)            # the wallet's sales on these closes first: they need nothing else
+            spot_mirror = self.spec.chain == "rh" and live_first.mirror_of("rh_spot") is not None and (config.RH_SPOT_ENABLED or live_first.has_open_rh_spot(conn))
+            if trade and (live_books or live_first.mirror_of(self.spec.chain) is not None or spot_mirror):
+                self._take_profits(agg, m1_epoch, live_books, conn=conn)            # the wallet's sales on these closes first: they need nothing else
             X, infos, mints, bars = self._minute_rows(conn, agg, m1_epoch)
             ctx = Minute(conn=conn, m0=m0, m1=m1, m1_epoch=m1_epoch, agg=agg, X=X, infos=infos, mints=mints, bars=bars,
                          prices={m: float(a["close"]) for m, a in agg.items()}, resqs={m: a["resq"] for m, a in agg.items()},
@@ -719,14 +728,14 @@ def admit_books(engine: MinuteEngine, live: bool) -> list:
                 new.append(SelectorBook(m.chain, live=True) if live else SelectorBook(m.chain))
             except NoModel as e:
                 _status(m.selector_status_key, {"stage": "waiting for a model", "detail": str(e), "chain": m.chain})
-        if m.chain == "rh" and not engine.has_book("rh_mr") and not any(b.name == "rh_mr" for b in new):
+        if m.chain == "rh" and (config.RH_SPOT_ENABLED or live_first.has_open_rh_spot()) and not engine.has_book("rh_mr") and not any(b.name == "rh_mr" for b in new):
             from ..rh import mr_1h
             from . import rh_mr_session
             with transaction() as conn:
-                mr_on = mr_1h.is_enabled(conn)
-            if mr_on:
+                snap, _dep = mr_1h.latest_for_paper(conn)
+            if snap is not None:
                 try:
-                    new.append(rh_mr_session.RhMrBook())
+                    new.append(rh_mr_session.RhMrBook(live=live))
                 except rh_mr_session.NoMrModel as e:
                     _status("rh_mr_status", {"stage": "waiting for a model", "detail": str(e), "chain": "rh"})
     if not engine.has_book(rising_clean.KIND):
@@ -825,7 +834,11 @@ def main(stop_event: threading.Event | None = None, live: bool = False, check_lo
         e.books = books                                  # the same list object: admission and removal are seen by every engine
     # the wallet's scheduled sales at every boundary from the runner's first second, from their own thread: never behind
     # the books loading or the engine warming up (agent/live_first.py)
-    clock = live_first.LiveClock(books, [m.chain for m in markets.enabled()], live, stop_event).start()
+    clock_chains = [m.chain for m in markets.enabled()]
+    if (config.RH_ENABLED and config.RH_SPOT_ENABLED) or live_first.has_open_rh_spot():
+        if "rh_spot" not in clock_chains:
+            clock_chains.append("rh_spot")
+    clock = live_first.LiveClock(books, clock_chains, live, stop_event).start()
     try:
         while not (stop_event is not None and stop_event.is_set()):
             books += admit_books(lead, live)

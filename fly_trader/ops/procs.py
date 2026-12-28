@@ -26,6 +26,7 @@ WORKERS: dict[str, list[str]] = {
     "rh_stream": ["rh-backfill"],
     "ely_stream": ["ely-stream"],
     "hl_engine": ["hl-run"],
+    "hl_spot_stream": ["hl-spot-stream"],
 }
 PYTHON = str(config.REPO_ROOT / ".venv" / "bin" / "python")
 

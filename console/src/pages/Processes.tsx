@@ -159,6 +159,12 @@ const STATE: Record<WorkerState, { color: WidgetColor; label: string; icon: stri
   stopped: { color: 'dark', label: 'Stopped', icon: 'bx-stop-circle' },
   external: { color: 'info', label: 'Running outside', icon: 'bx-terminal' },
 }
+const GROUP_LABEL: Record<string, string> = {
+  memecoins: 'Memecoins',
+  spot: 'Spot',
+  perps: 'Perps',
+  system: 'System',
+}
 const LEVELS = ['info', 'warning', 'error'] as const
 const LEVEL_PILL: Record<string, string> = { info: 'gray', warning: 'orange', error: 'red', INFO: 'gray', WARNING: 'orange', ERROR: 'red', CRITICAL: 'red', DEBUG: 'gray' }
 const LEVEL_DOT: Record<string, string> = { info: '#8c7fa8', warning: '#ffb020', error: '#ff4d6d' }
@@ -210,7 +216,7 @@ export default function Processes() {
               const up = g.workers.filter((w) => w.state === 'running' || w.state === 'external').length
               return (
                 <section key={g.key} className="mt-4">
-                  <SectionTitle>{g.title} · {up} of {g.workers.length} running</SectionTitle>
+                  <SectionTitle>{GROUP_LABEL[g.key] ?? g.title} · {up} of {g.workers.length} running</SectionTitle>
                   <div className="row g-4">
                     {g.workers.map((w) => <div key={w.name} className="col-12 col-md-6 col-xxl-4"><WorkerCard w={w} observer={d.observer} restricted={restricted} /></div>)}
                   </div>

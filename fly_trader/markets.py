@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from . import config
 
 SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT = 1, 2, 3, 4
+RH_SPOT_CIRCUIT, HL_SPOT_CIRCUIT = 6, 7
 
 # Which chain-scoped rule applies on which chain. A cell is True / False, fixed since the rule's study, or the name of the
 # config setting that decides it, read at call time (an .env change and a test's monkeypatch both reach it): a list of
@@ -86,6 +87,7 @@ class MarketSpec:
     _min_hold_min: str | None = None # config name of minimum walk-forward hold in minutes (0 / None = full hold grid)
     _pf_min: str | None = None       # config name of minimum walk-forward profit factor (0 / None = strategies.PF_MIN)
     extra_books: tuple[str, ...] = () # standalone paper books scoped to this market (e.g. paper_rh_mr)
+    extra_live_books: tuple[str, ...] = () # standalone live books scoped to this market (e.g. live_rh_spot)
 
     @property
     def books(self) -> tuple[str, str, str]:
@@ -171,7 +173,7 @@ RH = MarketSpec(chain="rh", name="Robinhood Chain", unit="ETH", circuit_id=RH_CI
                 _min_position="RH_MIN_POSITION_ETH", _gas_reserve="RH_GAS_RESERVE_ETH", _kill_drawdown="RH_KILL_SWITCH_DRAWDOWN",
                 _kelly_fraction="RH_KELLY_FRACTION", _max_position_fraction="RH_MAX_POSITION_FRACTION", _k="RH_ETH_PER_SOL",
                 replay_key="fly_replay_rh", fly_command_key="fly_command_rh", _train_days="RH_TRAIN_DAYS", _min_hold_min="RH_MIN_HOLD_MIN",
-                _pf_min="RH_PF_MIN", extra_books=("paper_rh_mr",))
+                _pf_min="RH_PF_MIN", extra_books=("paper_rh_mr",), extra_live_books=("live_rh_spot",))
 ELY = MarketSpec(chain="ely", name="Elysium", unit="HYPE", circuit_id=ELY_CIRCUIT, selector_book="paper_ely_selector", fly_book="paper_ely_fly",
                  live_book="live_ely", handover_key="handover_ely", fly_status_key="fly_status_ely", selector_status_key="selector_status_ely",
                  stream_status_key="ely_stream_status", program_label="Montra v4", _capital="ELY_CAPITAL_HYPE", _label_size="ELY_LABEL_SIZE_HYPE",
@@ -195,7 +197,7 @@ def for_chain(chain: str | None) -> MarketSpec:
 def for_book(book: str) -> MarketSpec:
     """The market a book belongs to: an RH book by name, every other (Solana books, replay_* test books) Solana."""
     for m in MARKETS.values():
-        if book in m.books or book in m.extra_books:
+        if book in m.books or book in m.extra_books or book in m.extra_live_books:
             return m
     return SOL
 

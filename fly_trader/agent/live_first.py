@@ -128,6 +128,9 @@ def changed() -> None:
 
 def signing_refused(chain: str) -> str | None:
     """Why the chain's wallet may not sign now (None: it may)."""
+    if chain == "rh_spot":
+        missing = config.rh_spot_live_prerequisites_missing()
+        return ", ".join(missing) if missing else None
     if chain != "sol":
         from .. import evm
         missing = evm.spec_for(chain).live_prerequisites_missing()
@@ -138,7 +141,11 @@ def signing_refused(chain: str) -> str | None:
 
 def trades_live(conn, chain: str, live: bool) -> bool:
     """The chain's wallet trades: the runner may sign (``live``), and the chain's fly holds the seat or
-    LIVE_WITHOUT_HANDOVER says live money trades whoever holds it (the signing gates still apply)."""
+    LIVE_WITHOUT_HANDOVER says live money trades whoever holds it (the signing gates still apply).
+    For ``rh_spot``, already-open positions must always exit even if the live toggle is off; ``RhSpotLiveMirror``
+    enforces ``mr_1h.can_trade_live(conn)`` strictly on entries."""
+    if chain == "rh_spot":
+        return bool(live) and not signing_refused("rh_spot")
     from . import handover
     return bool(live) and (config.LIVE_WITHOUT_HANDOVER or handover.state(conn, chain) is not None)
 
@@ -158,6 +165,10 @@ def mirror(chain: str, horizon_s: float | None = None):
                 from .. import ely
                 m = ely.live_mirror(horizon_s)
                 record_event("info", "ely_live", "the Elysium fly trades the HYPE wallet", {"chain": chain})
+            elif chain == "rh_spot":
+                from ..rh.spot_live import RhSpotLiveMirror
+                m = RhSpotLiveMirror(horizon_s)
+                record_event("info", "rh_spot_live", "RH Spot trades the dedicated ETH wallet", {"chain": chain})
             else:
                 from ..rh.live import RhLiveMirror
                 m = RhLiveMirror(horizon_s)
@@ -173,13 +184,43 @@ def mirror_of(chain: str):
     return _MIRRORS.get(chain)
 
 
+def has_open_rh_spot(conn=None) -> bool:
+    """True when ``live_rh_spot`` has any open position or unsettled ``rh_spot_txs``/``rh_spot_intents`` row.
+
+    Fails safe to ``True`` on transient DB errors so disabling ``RH_SPOT_ENABLED`` never silently orphans live positions.
+    """
+    def _check(c) -> bool:
+        if c.execute("SELECT 1 FROM positions WHERE book = 'live_rh_spot' AND status = 'open' LIMIT 1").fetchone():
+            return True
+        if c.execute("SELECT to_regclass('rh_spot_txs') AS t").fetchone()["t"] is not None:
+            if c.execute("SELECT 1 FROM rh_spot_txs WHERE applied_at IS NULL AND status IN ('signed', 'sent') LIMIT 1").fetchone():
+                return True
+        if c.execute("SELECT to_regclass('rh_spot_intents') AS t").fetchone()["t"] is not None:
+            if c.execute("SELECT 1 FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted') LIMIT 1").fetchone():
+                return True
+        return False
+
+    try:
+        if conn is not None:
+            with conn.transaction():
+                return _check(conn)
+        with transaction() as c:
+            return _check(c)
+    except Exception:
+        log.warning("has_open_rh_spot: DB check failed; assuming open RH Spot exposure to avoid orphaning positions", exc_info=True)
+        return True
+
+
 def chain_exits(chain: str, m1_epoch: float, live: bool, run_id: str | None = None) -> dict | None:
     """The chain's live sales due at the minute boundary ``m1_epoch``, while its wallet trades, from the chain's mirror
-    (made now when the fly has not run a live minute yet: its book may still be loading)."""
+    (made now when the fly has not run a live minute yet: its book may still be loading). For ``rh_spot``, skips
+    eagerly constructing the mirror/executor when no open position or unsettled tx/intent exists."""
     if not live or signing_refused(chain):
         return None
     with transaction() as conn:
         if not trades_live(conn, chain, live):
+            return None
+        if chain == "rh_spot" and mirror_of("rh_spot") is None and not has_open_rh_spot(conn):
             return None
         return mirror(chain).exits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), run_id=run_id)
 
@@ -322,7 +363,10 @@ class LiveClock:
                 raise
 
     def _tick(self, chain: str, m1_epoch: float) -> None:
-        run_id = next((b.run_id for b in list(self.books) if getattr(b, "LIVE", False) and getattr(b, "chain", "sol") == chain), None)
+        if chain == "rh_spot":
+            run_id = next((b.run_id for b in list(self.books) if getattr(b, "name", "") == "rh_mr"), None)
+        else:
+            run_id = next((b.run_id for b in list(self.books) if getattr(b, "LIVE", False) and getattr(b, "chain", "sol") == chain), None)
         try:
             out = chain_exits(chain, m1_epoch, self.live, run_id)
             n = (out or {}).get("exited", 0) + (out or {}).get("liquidated", 0)

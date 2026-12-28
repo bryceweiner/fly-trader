@@ -22,7 +22,24 @@ from ..chain import prices
 # a withdrawal that raises one of these sent nothing
 REFUSALS = (sol_withdraw.WithdrawRefused, SigningRefused, WalletKeyError, rh_withdraw.WithdrawRefused, rh_guard.SigningRefused, FeeTooHigh, SendFailed,
             evm_withdraw.WithdrawRefused, evm_guard.SigningRefused, evm_wallet.FeeTooHigh, evm_wallet.SendFailed)
-SETTINGS = {"sol": "FUNDING_ADDRESSES", "rh": "RH_FUNDING_ADDRESSES", "ely": "ELY_FUNDING_ADDRESSES"}
+SETTINGS = {
+    "sol": "FUNDING_ADDRESSES",
+    "rh": "RH_FUNDING_ADDRESSES",
+    "rh_spot": "RH_SPOT_FUNDING_ADDRESSES",
+    "ely": "ELY_FUNDING_ADDRESSES",
+}
+
+
+def refusal_types(chain: str | None = None) -> tuple[type[BaseException], ...]:
+    """All withdrawal/signing refusal exception classes, lazily including RH Spot."""
+    if chain == "rh_spot":
+        from ..rh import spot_guard, spot_withdraw
+        return REFUSALS + (spot_withdraw.WithdrawRefused, spot_guard.SigningRefused)
+    try:
+        from ..rh import spot_guard, spot_withdraw
+        return REFUSALS + (spot_withdraw.WithdrawRefused, spot_guard.SigningRefused)
+    except ImportError:
+        return REFUSALS
 _HYPE_USD: tuple[float | None, float] = (None, 0.0)
 
 
@@ -58,6 +75,8 @@ def explorer(chain: str, kind: str, value: str) -> str:
 
 def address(chain: str) -> str | None:
     """The bot wallet's address: Solana's from its key (else the last one created), EVM's pinned BOT_ADDRESS."""
+    if chain == "rh_spot":
+        return (config.RH_SPOT_BOT_ADDRESS or "").lower() or None
     if chain != "sol":
         return (evm.spec_for(chain).bot_address() or "").lower() or None
     from ..chain.keys import bot_pubkey
@@ -110,14 +129,15 @@ def summary(chain: str) -> dict:
     """One chain's bot wallet: {chain, unit, address, native, n_open, positions, marked_at, price_usd, price_at, native_usd,
     positions_usd, total_usd, error}. Amounts in the chain's coin; a USD figure is None without a price. Never raises: a
     failed read is ``error``."""
-    spec = MARKETS[chain]
-    out = {"chain": chain, "unit": spec.unit, "address": None, "native": None, "error": None, **_positions(spec.live_book)}
+    unit = "ETH" if chain == "rh_spot" else MARKETS[chain].unit
+    live_book = "live_rh_spot" if chain == "rh_spot" else MARKETS[chain].live_book
+    out = {"chain": chain, "unit": unit, "address": None, "native": None, "error": None, **_positions(live_book)}
     try:
         out["address"] = address(chain)
         if out["address"] and chain == "sol":
             from ..chain.rpc import HttpSolanaRpc
             out["native"] = HttpSolanaRpc().get_balance(out["address"]) / config.LAMPORTS_PER_SOL
-        elif out["address"] and chain == "rh":
+        elif out["address"] and chain in ("rh", "rh_spot"):
             from ..rh.rpc import RhRpc
             out["native"] = RhRpc().get_balance(out["address"]) / rh_withdraw.WEI
         elif out["address"]:
@@ -137,6 +157,9 @@ def destinations(chain: str) -> list[str]:
         return sol_withdraw.destinations()
     if chain == "rh":
         return rh_withdraw.destinations()
+    if chain == "rh_spot":
+        from ..rh import spot_withdraw
+        return spot_withdraw.destinations()
     return evm_withdraw.destinations(evm.spec_for(chain))
 
 
@@ -154,6 +177,16 @@ def withdraw_blockers(chain: str) -> list[str]:
             rh_guard.pinned_key()
         except rh_guard.SigningRefused as e:
             out.append(f"no usable RH key: {e}")
+    elif chain == "rh_spot":
+        from ..rh import spot_guard
+        spot_addr = (config.RH_SPOT_BOT_ADDRESS or "").lower()
+        meme_addr = (config.RH_BOT_ADDRESS or "").lower()
+        if spot_addr and meme_addr and spot_addr == meme_addr:
+            out.append("RH_SPOT_BOT_ADDRESS matches RH_BOT_ADDRESS: spot wallet must be separate from the memecoin wallet")
+        try:
+            spot_guard.pinned_key()
+        except spot_guard.SigningRefused as e:
+            out.append(f"no usable RH Spot key: {e}")
     else:
         try:
             evm_guard.pinned_key(evm.spec_for(chain))
@@ -172,6 +205,9 @@ def limits(chain: str, to: str) -> dict:
         return sol_withdraw.limits(HttpSolanaRpc(), bot_pubkey(), to)
     if chain == "rh":
         return rh_withdraw.limits(rh_withdraw.wallet(to), to.lower())
+    if chain == "rh_spot":
+        from ..rh import spot_withdraw
+        return spot_withdraw.limits(spot_withdraw.wallet(to), to.lower())
     es = evm.spec_for(chain)
     return evm_withdraw.limits(es, evm_withdraw.wallet(es, to), to.lower())
 
@@ -182,18 +218,25 @@ def plan(chain: str, lim: dict, amount: float | None) -> tuple[int, str | None]:
         return sol_withdraw.plan(lim, amount)
     if chain == "rh":
         return rh_withdraw.plan(lim, amount)
+    if chain == "rh_spot":
+        from ..rh import spot_withdraw
+        return spot_withdraw.plan(lim, amount)
     return evm_withdraw.plan(evm.spec_for(chain), lim, amount)
 
 
 def withdraw(chain: str, amount: float | None, to: str) -> dict:
     """Send ``amount`` of the chain's coin (None: everything withdrawable) to ``to``, one of your own wallets. Returns
     {status, tx, amount, to}: status 'confirmed', 'failed' (only the fee moved), 'expired' (nothing moved) or 'pending'
-    (sent, no receipt yet). Raises one of ``REFUSALS`` when nothing was sent."""
+    (sent, no receipt yet). Raises one of ``refusal_types(chain)`` when nothing was sent."""
     if chain == "sol":
         r = sol_withdraw.withdraw(amount, to)
         return {"status": {"failed_on_chain": "failed"}.get(r["status"], r["status"]), "tx": r["signature"],
                 "amount": r["lamports"] / config.LAMPORTS_PER_SOL, "to": to}
-    r = rh_withdraw.withdraw(amount, to) if chain == "rh" else evm_withdraw.withdraw(evm.spec_for(chain), amount, to)
+    if chain == "rh_spot":
+        from ..rh import spot_withdraw
+        r = spot_withdraw.withdraw(amount, to)
+    else:
+        r = rh_withdraw.withdraw(amount, to) if chain == "rh" else evm_withdraw.withdraw(evm.spec_for(chain), amount, to)
     return {"status": {"mined_ok": "confirmed", "reverted": "failed"}.get(r["status"], r["status"]), "tx": r["hash"],
             "amount": r["wei"] / rh_withdraw.WEI, "to": r["to"]}
 
@@ -207,6 +250,9 @@ def history(chain: str, addr: str | None, limit: int = 20) -> list[dict]:
             rows = conn.execute("SELECT ts AS \"when\", (detail->>'sol')::float AS amount, detail->>'to' AS \"to\", detail->>'status' AS status, "
                                 "detail->>'signature' AS tx FROM wallet_events WHERE kind = 'withdrawal' AND pubkey = %s ORDER BY id DESC LIMIT %s",
                                 (addr, limit)).fetchall()
+        elif chain == "rh_spot":
+            rows = conn.execute("SELECT created_at AS \"when\", value_wei / 1e18 AS amount, to_addr AS \"to\", status, hash AS tx FROM rh_spot_txs "
+                                "WHERE kind = 'transfer' AND from_addr = %s ORDER BY id DESC LIMIT %s", (addr.lower(), limit)).fetchall()
         else:
             txs_tbl = evm.spec_for(chain).t("txs")
             rows = conn.execute(f"SELECT created_at AS \"when\", value_wei / 1e18 AS amount, to_addr AS \"to\", status, hash AS tx FROM {txs_tbl} "

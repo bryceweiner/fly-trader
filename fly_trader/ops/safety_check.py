@@ -30,7 +30,7 @@ WORKER_CHAINS: dict[str, set[str]] = {
 }
 
 # Non-trading auxiliary workers whose restart does not interrupt any exit watcher.
-NON_TRADING_WORKERS: frozenset[str] = frozenset({"train", "mature", "signal_stream", "perp_runner"})
+NON_TRADING_WORKERS: frozenset[str] = frozenset({"train", "mature", "signal_stream", "perp_runner", "hl_spot_stream"})
 
 
 def _table_exists(conn, table: str) -> bool:
@@ -89,7 +89,7 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     window_min = int(within_min)
     chains = scoped_chains(workers)
-    live_books = {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2"}
+    live_books = {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2", "live_rh_spot"}
 
     out = {
         "safe": False,
@@ -253,6 +253,12 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
             ("rh", "rh_txs",
              "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL",
              "rh_pending_txs"),
+            ("rh", "rh_spot_intents",
+             "SELECT count(*) AS n FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted')",
+             "rh_spot_open_intents"),
+            ("rh", "rh_spot_txs",
+             "SELECT count(*) AS n FROM rh_spot_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL",
+             "rh_spot_pending_txs"),
             ("ely", "ely_intents",
              "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')",
              "ely_open_intents"),

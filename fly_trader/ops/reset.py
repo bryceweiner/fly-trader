@@ -39,7 +39,7 @@ PRESERVED_BOOKS = (*_MARKET_BOOKS, "paper_rising", "paper_kalshi_taker", "paper_
 _MEME_RACE_KINDS = tuple(k for m in markets.MARKETS.values() for k in (("selector", "fly") if m.chain == "sol" else (f"selector_{m.chain}", f"fly_{m.chain}")))
 RACE_RUN_KINDS = (*_MEME_RACE_KINDS, "rising", "kalshi_fly")
 MODEL_KINDS = ("selector", "fly_selector", "fly_plastic", "kalshi_selector", "kalshi_fly_selector", "kalshi_fly_plastic",
-               "hl_fly_selector", "hl_fly_plastic")
+               "hl_fly_selector", "hl_fly_plastic", "hl_spot_mr_1h", "rh_mr_1h")
 FLY_BOOK, FLY_RUN_KIND = "paper_fly", "fly"
 FLY_BOOKS = tuple(m.fly_book for m in markets.MARKETS.values())
 FLY_RUN_KINDS = tuple("fly" if m.chain == "sol" else f"fly_{m.chain}" for m in markets.MARKETS.values())

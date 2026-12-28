@@ -1,9 +1,13 @@
-"""Standalone Robinhood Chain 1-hour mean-reversion paper book (``paper_rh_mr``).
+"""Standalone Robinhood Chain 1-hour mean-reversion book (``paper_rh_mr`` + optional ``live_rh_spot`` mirror).
 
-Runs beside ``selector_rh`` and ``fly_rh`` inside ``MinuteEngine`` for ``chain == 'rh'`` with ``LIVE = False`` so two
-books never contend for the single ETH wallet. Uses the exact shared ``fly_trader/rh/mr_1h.HourlyBarState`` and
-``paper_trading.EXIT_RULES`` (including configurable ``stop_loss_frac``, ``take_profit_x``, and ``max_hold_h``) plus
-hourly target exits (``close > SMA5`` or ``close >= SMA20``).
+Runs beside ``selector_rh`` and ``fly_rh`` inside ``MinuteEngine`` for ``chain == 'rh'`` using Circuit 6
+(``rails.RH_SPOT_CIRCUIT``) and the dedicated RH Spot wallet (``rh/spot_live.py``) so it never contends with
+``live_rh`` or Circuit 3.
+
+Paper trading (``paper_rh_mr``) runs whenever ``config.RH_SPOT_ENABLED`` is True and a current ``rh_mr_1h`` snapshot
+exists — even while ``deployable=False`` (training wheels on). Live entries on ``live_rh_spot`` are strictly gated by
+``mr_1h.can_trade_live(conn)`` inside ``RhSpotLiveMirror``, while exits (``stop_losses``, ``take_profits``,
+``mr_target_exits``, and hold-timeout/kill-switch ``exits``) continue to manage any already-open live positions.
 """
 from __future__ import annotations
 
@@ -19,15 +23,16 @@ from ..db.connection import transaction
 from ..execution import ledger
 from ..execution.broker_paper import PaperBroker
 from ..rh import mr_1h
-from . import paper_trading, rails
+from . import live_first, paper_trading, rails
 
 log = logging.getLogger(__name__)
 BOOK = "paper_rh_mr"
+LIVE_BOOK = "live_rh_spot"
 WARMUP_HOURS = 72
 
 
 class NoMrModel(RuntimeError):
-    """No current deployable ``rh_mr_1h`` snapshot exists."""
+    """No current ``rh_mr_1h`` snapshot exists."""
 
 
 class RhMrBook:
@@ -35,16 +40,24 @@ class RhMrBook:
     chain = "rh"
     LIVE = False
 
-    def __init__(self, *, snapshot: dict | None = None, artifact: dict | None = None):
+    def __init__(self, *, snapshot: dict | None = None, artifact: dict | None = None, live: bool = False):
         if snapshot is None or artifact is None:
             with transaction() as conn:
-                snap = mr_1h.latest_current(conn, require_deployable=True)
+                snap, is_deployable = mr_1h.latest_for_paper(conn)
             if snap is None:
-                raise NoMrModel("no deployable rh_mr_1h snapshot for current definitions")
+                raise NoMrModel("no current rh_mr_1h snapshot for current definitions")
             snapshot = snap
             artifact = mr_1h.load_verified_artifact(
                 snap["path"], expected_sha256=snap["sha256"], allow_root=config.BRAIN_DIR,
             )
+        else:
+            note = snapshot.get("note") or {}
+            if isinstance(note, str):
+                try:
+                    note = json.loads(note)
+                except Exception:
+                    note = {}
+            is_deployable = bool(note.get("deployable"))
         sel = artifact.get("selected") or {}
         strat = str(sel.get("strategy") or "")
         if strat not in mr_1h.STRAT_SPECS:
@@ -52,6 +65,8 @@ class RhMrBook:
         self.snapshot = snapshot
         self.artifact = artifact
         self.snapshot_id = int(snapshot["id"])
+        self.deployable = bool(is_deployable)
+        self.live_enabled = bool(live)
         self.strategy = strat
         self.spec = mr_1h.STRAT_SPECS[strat]
         self.hold_s = float(self.spec.max_hold_h * 3600)
@@ -83,8 +98,12 @@ class RhMrBook:
                     "INSERT INTO ui_settings (key, value) VALUES ('rh_mr_status', %s) "
                     "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                     (json.dumps({
-                        "stage": "trading",
+                        "stage": "trading" if self.deployable else "paper_only",
                         "book": BOOK,
+                        "live_book": LIVE_BOOK,
+                        "circuit_id": rails.RH_SPOT_CIRCUIT,
+                        "deployable": self.deployable,
+                        "paper_only": not self.deployable,
                         "strategy": self.strategy,
                         "stop_loss_frac": self.stop_loss_frac,
                         "max_hold_h": self.spec.max_hold_h,
@@ -138,18 +157,18 @@ class RhMrBook:
 
     def maybe_reload(self) -> None:
         with transaction() as conn:
-            mr_on = mr_1h.is_enabled(conn)
-            opens_n = len(self.open_mints(conn))
-            snap = mr_1h.latest_current(conn, require_deployable=True) if mr_on else None
-        if not mr_on:
-            if opens_n == 0:
-                self.done = True
-            return
+            open_mints_all = self.open_mints(conn) | {p["mint"] for p in ledger.open_positions(conn, LIVE_BOOK)}
+            opens_n = len(open_mints_all)
+            snap, is_deployable = mr_1h.latest_for_paper(conn) if config.RH_SPOT_ENABLED else (None, False)
         if snap is None:
             if opens_n == 0:
                 self.done = True
             return
         if int(snap["id"]) == self.snapshot_id:
+            if bool(is_deployable) != self.deployable:
+                self.deployable = bool(is_deployable)
+                self.write_startup_status()
+                record_event("info", "rh_mr", f"rh_mr_1h snapshot #{self.snapshot_id} deployable={self.deployable}")
             return
         art = mr_1h.load_verified_artifact(snap["path"], expected_sha256=snap["sha256"], allow_root=config.BRAIN_DIR)
         sel = art.get("selected") or {}
@@ -159,6 +178,7 @@ class RhMrBook:
         self.snapshot = snap
         self.artifact = art
         self.snapshot_id = int(snap["id"])
+        self.deployable = bool(is_deployable)
         self.strategy = strat
         self.spec = mr_1h.STRAT_SPECS[strat]
         self.hold_s = float(self.spec.max_hold_h * 3600)
@@ -166,9 +186,9 @@ class RhMrBook:
         raw_sl = cfg_sl if cfg_sl > 0.0 else float(sel.get("stop_loss_frac") or 0.0)
         self.stop_loss_frac = raw_sl if (0.0 < raw_sl < 1.0) else None
         self.pending_entries.clear()
-        self.pending_exits.clear()
+        self.pending_exits = {m: ts for m, ts in self.pending_exits.items() if m in open_mints_all}
         self.write_startup_status()
-        record_event("info", "rh_mr", f"reloaded rh_mr_1h snapshot #{self.snapshot_id} ({strat}, sl={self.stop_loss_frac})")
+        record_event("info", "rh_mr", f"reloaded rh_mr_1h snapshot #{self.snapshot_id} ({strat}, sl={self.stop_loss_frac}, deployable={self.deployable})")
 
     def finish(self) -> None:
         pass
@@ -191,14 +211,17 @@ class RhMrBook:
         opens = ledger.open_positions(conn, BOOK)
         open_by_mint = {p["mint"]: p for p in opens}
         open_mints = set(open_by_mint)
+        live_opens = ledger.open_positions(conn, LIVE_BOOK)
+        live_open_mints = {p["mint"] for p in live_opens}
+        tracked_open_mints = open_mints | live_open_mints
         if not self._attached:
-            n_w = self._warmup_from_db(conn, m1_epoch, open_mints)
-            log.info("rh_mr: warmed %d minute rows (%dh) for %s (sl=%s)", n_w, WARMUP_HOURS, self.strategy, self.stop_loss_frac)
+            n_w = self._warmup_from_db(conn, m1_epoch, tracked_open_mints)
+            log.info("rh_mr: warmed %d minute rows (%dh) for %s (sl=%s, deployable=%s)", n_w, WARMUP_HOURS, self.strategy, self.stop_loss_frac, self.deployable)
 
         self.beat_no += 1
         beat_id = int(conn.execute(
             "INSERT INTO beats (run_id, ts, beat_no, n_slots_active, notes) VALUES (%s,%s,%s,%s,%s) RETURNING id",
-            (self.run_id, m1, self.beat_no, 0, json.dumps({"book": BOOK, "strategy": self.strategy})),
+            (self.run_id, m1, self.beat_no, 0, json.dumps({"book": BOOK, "strategy": self.strategy, "deployable": self.deployable})),
         ).fetchone()["id"])
 
         # 1. Feed this minute's OHLC candles & emit any closed UTC hour signals (strictly causal)
@@ -221,18 +244,43 @@ class RhMrBook:
                 evals.append(ev)
         evals.extend(self.hourly.finalize_due(m1_epoch))
         for ev in evals:
-            self._record_eval(ev, open_mints)
+            self._record_eval(ev, tracked_open_mints)
 
         # Clean expired pending entries and exits for closed positions
         for m in [m for m, pe in self.pending_entries.items() if ts_s >= pe["expire_s"] or m in open_mints]:
             self.pending_entries.pop(m, None)
-        for m in [m for m in list(self.pending_exits) if m not in open_mints]:
+        for m in [m for m in list(self.pending_exits) if m not in tracked_open_mints]:
             self.pending_exits.pop(m, None)
 
         if not ctx.trade:
             return {"entered": 0, "exited": 0, "warm": True}
 
         # 2. Exits: shared EXIT_RULES (hold, stop_loss, take_profit) + hourly MR target exit
+        live_target_mints: set[str] = set()
+        for lp in live_opens:
+            lm = lp["mint"]
+            if lm in self.pending_exits and ts_s >= self.pending_exits[lm] + 60 and lm in ctx.prices:
+                if (lp.get("decision_ts") or lp["opened_at"]).timestamp() <= self.pending_exits[lm]:
+                    live_target_mints.add(lm)
+
+        live_ok_prereq = self.live_enabled and not live_first.signing_refused("rh_spot")
+        can_live_now, _why_live, _dep = mr_1h.can_trade_live(conn) if live_ok_prereq else (False, "", None)
+        m_live = live_first.mirror_of("rh_spot")
+        if live_ok_prereq and (can_live_now or live_opens) and m_live is None:
+            m_live = live_first.mirror("rh_spot", self.hold_s)
+        elif m_live is not None and self.hold_s:
+            m_live.H = float(self.hold_s)
+
+        if live_ok_prereq and m_live is not None and live_opens:
+            try:
+                m_live.stop_losses(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
+                m_live.take_profits(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
+                if live_target_mints:
+                    m_live.mr_target_exits(conn, m1=m1, targets=live_target_mints, run_id=self.run_id, beat_id=beat_id)
+                m_live.exits(conn, m1=m1, run_id=self.run_id, beat_id=beat_id)
+            except Exception:
+                log.exception("rh_spot: live exits failed on %s", m1.isoformat())
+
         n_exit = 0
         for p in list(opens):
             m = p["mint"]
@@ -248,8 +296,16 @@ class RhMrBook:
             if hit is None and why is None:
                 continue
             px = sell_px or float(p.get("last_mark_price") or p["entry_price"])
+            rq_exit = ctx.resqs.get(m) or ctx.last_resq(m)
             qc = ctx.quote_class(m) if hasattr(ctx, "quote_class") else None
             lbl = ctx.cost_label(m, p.get("program_label"))
+            d_p = p.get("decimals")
+            gross_est = int(p["qty"]) / 10 ** (18 if d_p is None else int(d_p)) * px
+            mr_exit_cost = (
+                gross_est * mr_1h.side_cost_eth(gross_est, rq_exit, px, ctx.fee(m), qc)
+                if (rq_exit and rq_exit > 0 and px > 0)
+                else 0.0
+            )
             reason = (
                 f"stop loss: {px / float(p['entry_price']) - 1:+.0%} (its -{float(p['stop_loss_frac']):.0%} stop)" if why == "stop_loss"
                 else f"took profit: {px / float(p['entry_price']) - 1:+.0%} (its ×{float(p['take_profit_x']):g} line)" if why == "take_profit"
@@ -259,40 +315,48 @@ class RhMrBook:
             did = int(conn.execute(
                 "INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, size_sol, forced, reason, detail) "
                 "VALUES (%s,%s,%s,%s,%s,'rh_mr_exit',%s,false,%s,%s) RETURNING id",
-                (beat_id, self.run_id, m1, m, p["pool"], float(p["cost_sol"]), reason, json.dumps({"book": BOOK, "strategy": self.strategy})),
+                (beat_id, self.run_id, m1, m, p["pool"], float(p["cost_sol"]), reason,
+                 json.dumps({
+                     "book": BOOK, "strategy": self.strategy, "exit_kind": why,
+                     "quote_class": qc, "mr_exit_cost": mr_exit_cost,
+                 })),
             ).fetchone()["id"])
             self.broker.sell(
                 conn, position=p, decision_id=did, price=sell_px,
-                res_quote_sol=ctx.resqs.get(m) or ctx.last_resq(m), mcap_sol=ctx.mcap(m, px),
+                res_quote_sol=rq_exit, mcap_sol=ctx.mcap(m, px),
                 program_label=lbl, pool_fee=ctx.fee(m), quote_class=qc, forced_kind=why, ts=m1,
             )
-            self.pending_exits.pop(m, None)
+            if m not in live_open_mints:
+                self.pending_exits.pop(m, None)
             open_mints.discard(m)
             n_exit += 1
 
-        # 3. Entries: first traded 1m bar >= sig_end + 60, respecting toggle, rails, stale guard, and max_positions
+        # 3. Entries: first traded 1m bar >= sig_end + 60, respecting Circuit 6 rails, stale guard, and max_positions.
+        # Paper trading runs whenever config.RH_SPOT_ENABLED is True (even when deployable=False / training wheels on).
         n_enter = 0
-        mr_on = mr_1h.is_enabled(conn)
-        circuit = rails.load_circuit(conn, self.market.circuit_id)
+        live_entries: list[dict] = []
+        paper_on = bool(config.RH_SPOT_ENABLED)
+        circuit = rails.load_circuit(conn, rails.RH_SPOT_CIRCUIT)
         halted = rails.book_halted(conn, BOOK)
         stale = ctx.lag_s > config.ENTRY_MAX_LAG_S
-        sz_eth = self.size_sol_eq * float(config.RH_ETH_PER_SOL)
+        base_sz_eth = self.size_sol_eq * float(config.RH_ETH_PER_SOL)
         cash = ledger.paper_cash(conn, BOOK)
-        if not mr_on:
+        if not paper_on:
             self.pending_entries.clear()
-        if mr_on and not stale and not circuit.kill_switch and not circuit.entries_paused and not halted:
+        if paper_on and not stale and not circuit.kill_switch and not circuit.entries_paused and not halted:
             for m in sorted(list(self.pending_entries)):
                 if self.max_positions > 0 and len(open_mints) >= self.max_positions:
                     break
                 pe = self.pending_entries[m]
                 if ts_s < pe["sig_end"] + 60 or m not in ctx.agg or m in open_mints:
                     continue
-                if cash < sz_eth or sz_eth <= 0.0:
-                    continue
                 a = ctx.agg[m]
                 px = float(a["close"])
                 rq = a.get("resq")
                 if not (px > 0.0 and rq and float(rq) > 0.0):
+                    continue
+                sz_eth = min(base_sz_eth, float(config.MAX_POOL_SHARE) * float(rq))
+                if sz_eth < float(config.RH_MIN_POSITION_ETH) or cash < sz_eth or sz_eth <= 0.0:
                     continue
                 qc = pe["quote_class"] if pe["quote_class"] is not None else (ctx.quote_class(m) if hasattr(ctx, "quote_class") else None)
                 lbl = ctx.cost_label(m, a.get("program_label") or self.market.program_label)
@@ -310,6 +374,7 @@ class RhMrBook:
                          "stop_loss_frac": self.stop_loss_frac, "take_profit_x": tp_k,
                          "quote_class": qc, "dist": pe["dist"], "rt_est": pe["rt_est"],
                          "sig_end": pe["sig_end"], "mr_snapshot_id": self.snapshot_id,
+                         "deployable": self.deployable,
                      })),
                 ).fetchone()["id"])
                 fill = self.broker.buy(
@@ -321,9 +386,39 @@ class RhMrBook:
                 if not fill.ok:
                     conn.execute("UPDATE decisions SET rail = 'paper_fill', reason = %s WHERE id = %s", (fill.reason, did))
                     continue
+                conn.execute(
+                    "UPDATE decisions SET detail = COALESCE(detail, '{}'::jsonb) || %s::jsonb WHERE id = %s",
+                    (json.dumps({"entry_fee_eth": fill.fee_sol, "quote_class": qc}), did),
+                )
                 cash -= sz_eth
                 open_mints.add(m)
                 n_enter += 1
+                live_entries.append({
+                    "decision_id": did,
+                    "mint": m,
+                    "score": float(pe["dist"]),
+                    "threshold": float(config.RH_MR_FEE_HURDLE_MULT) * float(pe["rt_est"]),
+                    "hold_s": self.hold_s,
+                    "strategy": self.strategy,
+                    "ref_price": float(fill.price),
+                    "take_profit_x": tp_k,
+                    "stop_loss_frac": self.stop_loss_frac,
+                    "quote_class": qc,
+                    "info": {
+                        "pool": a.get("pool"),
+                        "decimals": 18,
+                        "resq": float(rq),
+                        "source": (ctx.engine._meta(conn, m) or {}).get("source") if hasattr(ctx, "engine") else None,
+                    },
+                })
+
+        # Forward new entries (and keep draining/retrying/marking on active minutes) to live_rh_spot.
+        # RhSpotLiveMirror enforces mr_1h.can_trade_live hard gate on every buy and retry.
+        if live_ok_prereq and m_live is not None and (live_entries or m_live.failed or m_live.sent or live_opens):
+            try:
+                m_live.submit_entries(conn, ctx, run_id=self.run_id, beat_id=beat_id, entries=live_entries)
+            except Exception:
+                log.exception("rh_spot: live entry submission failed on %s", m1.isoformat())
 
         # 4. Mark positions & wealth
         ledger.mark_positions(conn, BOOK, ctx.prices, {}, m1)
@@ -352,6 +447,7 @@ class RhMrBook:
             (beat_id, BOOK, m1, cash_now, gross_v - exit_cost, exit_cost, wealth, peak,
              (1.0 - wealth / peak) if peak > 0 else 0.0, exposure, len(opens_now)),
         )
-        rails.check_book_drawdown(conn, BOOK, wealth, peak, drawdown=self.market.kill_drawdown(), unit=self.market.unit)
-        self.hourly.evict_idle(ts_s - 4 * 86400, open_mints)
-        return {"entered": n_enter, "exited": n_exit, "open": len(opens_now), "wealth": wealth}
+        rails.check_book_drawdown(conn, BOOK, wealth, peak, drawdown=float(config.RH_SPOT_KILL_SWITCH_DRAWDOWN), unit=self.market.unit)
+        keep_mints = open_mints | {p["mint"] for p in ledger.open_positions(conn, LIVE_BOOK)}
+        self.hourly.evict_idle(ts_s - 4 * 86400, keep_mints)
+        return {"entered": n_enter, "exited": n_exit, "open": len(opens_now), "wealth": wealth, "deployable": self.deployable}

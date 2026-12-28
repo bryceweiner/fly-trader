@@ -44,10 +44,13 @@ def _entry(name: str):
     if name == "hl_engine":                    # Hyperliquid v2.0 execution contract engine (hl/engine.py)
         from ..hl import engine as hl_engine
         return hl_engine.main
+    if name == "hl_spot_stream":               # Hyperliquid Spot: universe sync, catchup & WS recorder (hl_spot/stream.py)
+        from ..hl_spot import stream as hl_spot_stream
+        return hl_spot_stream.main
     raise KeyError(name)
 
 
-WORKERS = ("discover", "runner", "train", "replay", "pumpstream", "rh_stream", "ely_stream", "hl_engine")
+WORKERS = ("discover", "runner", "train", "replay", "pumpstream", "rh_stream", "ely_stream", "hl_engine", "hl_spot_stream")
 REPLACE_WAIT_S = 20.0        # how long a new console waits for the one it replaces to finish winding down (its workers flush on stop)
 
 
@@ -197,6 +200,8 @@ class Supervisor:
             val["ely_stream"] = True         # an install whose autostart predates Elysium starts its feed with the others
         if "hl_engine" not in val and config.HL_ENABLED:
             val["hl_engine"] = True          # Hyperliquid v2.0 unified engine starts when HL_ENABLED=1
+        if "hl_spot_stream" not in val and config.HL_SPOT_ENABLED:
+            val["hl_spot_stream"] = True     # Hyperliquid Spot feed starts when HL_SPOT_ENABLED=1
         for n in WORKERS:
             if val.get(n) and not self.alive(n):
                 try:

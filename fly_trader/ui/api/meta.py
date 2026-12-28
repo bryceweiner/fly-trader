@@ -115,7 +115,10 @@ def meta(params: dict) -> dict:
     allowed = sorted(REMOTE_ALLOWED_ACTIONS) if restricted else sorted(ACTIONS)
     return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": False, "hyperliquid": hl_enabled(),
             "perp_venue": "hyperliquid", "perp_books": HL_BOOKS, "hl_books": HL_BOOKS, "rh": bool(config.RH_ENABLED),
-            "ely": bool(config.ELY_ENABLED), "markets": [market_info(m) for m in markets.enabled()],
+            "ely": bool(config.ELY_ENABLED),
+            "spot_enabled": bool(config.RH_SPOT_ENABLED or config.HL_SPOT_ENABLED),
+            "spot_chains": [c for c, on in (("rh", config.RH_SPOT_ENABLED), ("hl", config.HL_SPOT_ENABLED)) if on],
+            "markets": [market_info(m) for m in markets.enabled()],
             "kalshi_books": {}, "kalshi_default_book": None,
             "kalshi_segment": None, "kalshi_live": False,
             "remote_restricted": restricted, "allowed_actions": allowed,

@@ -46,7 +46,8 @@ def paper_cash(conn, book: str) -> float:
         (book,),
     ).fetchone()
     from ..markets import for_book
-    return for_book(book).capital() + float(r["realized"]) - float(r["open_cost"])        # the book's own market's capital (SOL / ETH)
+    cap = float(config.RH_SPOT_CAPITAL_ETH) if book == "paper_rh_mr" else for_book(book).capital()
+    return cap + float(r["realized"]) - float(r["open_cost"])        # the book's own market's capital (SOL / ETH)
 
 
 def record_fill(conn, *, order_id: int | None, book: str, mint: str, side: str, token_delta: int,

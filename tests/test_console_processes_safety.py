@@ -22,6 +22,7 @@ def _fresh(monkeypatch):
     """Each test starts with Kalshi dormant, RH off, empty caches and no withdrawal remembered."""
     from fly_trader.ui.api import safety
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", ""); monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
+    monkeypatch.setattr(config, "RH_SPOT_ENABLED", False); monkeypatch.setattr(config, "HL_SPOT_ENABLED", False)
     safety.wallet_summary.cache_clear(); safety.withdraw_limits.cache_clear()
     safety._WD_USED.clear(); safety._WD_INFLIGHT.clear()
     yield
@@ -342,7 +343,7 @@ def test_network_trading_emergency_stop_start_and_optional_liquidation(console, 
         pid = conn.execute("INSERT INTO positions (book, mint, qty, cost_sol, status, opened_at) VALUES ('live_rh', '0xdead', 1, 0.02, 'open', now()) RETURNING id").fetchone()["id"]
     try:
         rails_rows = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
-        assert rails_rows[3]["open_live"] >= 1 and rails_rows[3]["network"] == "Robinhood Chain" and rails_rows[3]["can_liquidate"] is True
+        assert rails_rows[3]["open_live"] >= 1 and rails_rows[3]["network"] == "Robinhood Chain — Memecoins" and rails_rows[3]["can_liquidate"] is True
         r_liq = console.act("safety.network_trading", {"circuit": 3, "active": False, "liquidate": True})
         assert r_liq.status_code == 200 and circuits.get(3)["entries_paused"] is True
         assert ("rh", pid) in sold and r_liq.json()["liquidated"] >= 1
@@ -365,7 +366,7 @@ def test_circuits_and_halts_follow_what_the_install_trades(console, circuits, mo
     assert r.status_code == 400
     monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
     d = {c["id"]: c for c in console.topic("safety.rails").json()["circuits"]}
-    assert list(d) == [1, 3] and d[3]["section"] == "Robinhood Chain memecoins"
+    assert list(d) == [1, 3] and d[3]["section"] == "Robinhood Chain — Memecoins"
     assert [b["book"] for b in d[3]["halted"]] == ["paper_rh_fly"]
     assert console.act("safety.clear_halt", {"circuit": 3, "book": "paper_selector"}).status_code == 400
     assert console.act("safety.clear_halt", {"circuit": 1, "book": "paper_selector"}).status_code == 200

@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useMemo, type ReactNode } from 
 import { useSearchParams } from 'react-router'
 import { useStored, useTopic } from './lib/hooks'
 
+export type SpotChain = 'rh' | 'hl'
 export type Market = { chain: 'sol' | 'rh' | 'ely'; name: string; unit: string; selector_book: string; fly_book: string; live_book: string; books: string[]; capital: number }
 export type Meta = {
   pid: number
@@ -14,6 +15,8 @@ export type Meta = {
   ely?: boolean
   hyperliquid?: boolean
   hl_books?: Record<string, string>
+  spot_enabled?: boolean
+  spot_chains?: SpotChain[]
   markets: Market[]
   kalshi_books: Record<string, string>
   version: string
@@ -35,6 +38,8 @@ type App = {
   chain: Market['chain']
   setChain: (c: Market['chain']) => void
   market: Market | undefined
+  spotChain: SpotChain
+  setSpotChain: (c: SpotChain) => void
   inspect: InspectTarget | null
   openInspector: (t: InspectTarget) => void
   closeInspector: () => void
@@ -67,6 +72,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [params, setParams] = useSearchParams()
   const chain: Market['chain'] = meta?.markets.some((m) => m.chain === stored) ? stored : 'sol'
   const market = meta?.markets.find((m) => m.chain === chain) ?? meta?.markets[0]
+  const [storedSpot, setStoredSpot] = useStored<SpotChain>('spot_chain', 'rh')
+  const spotChains = meta?.spot_chains
+  const spotChain: SpotChain = spotChains && spotChains.length > 0
+    ? (spotChains.includes(storedSpot) ? storedSpot : spotChains[0])
+    : storedSpot
+  const setSpotChain = useCallback((c: SpotChain) => {
+    setStoredSpot(c)
+  }, [setStoredSpot])
   const inspectRaw = params.get('inspect')
   const inspect = useMemo(() => decodeTarget(inspectRaw), [inspectRaw])
   const openInspector = useCallback((t: InspectTarget) => {
@@ -75,8 +88,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const closeInspector = useCallback(() => {
     setParams((p) => { const n = new URLSearchParams(p); n.delete('inspect'); return n })
   }, [setParams])
-  const value = useMemo(() => ({ meta, chain, setChain: setStored, market, inspect, openInspector, closeInspector }),
+  const value = useMemo(() => ({ meta, chain, setChain: setStored, market, spotChain, setSpotChain, inspect, openInspector, closeInspector }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [meta, chain, market, inspect, openInspector, closeInspector])
+    [meta, chain, market, spotChain, setSpotChain, inspect, openInspector, closeInspector])
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

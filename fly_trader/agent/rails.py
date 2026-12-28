@@ -24,9 +24,11 @@ from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
 SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT, HYPERLIQUID_CIRCUIT = 1, 2, 3, 4, 5
-HALF_OPEN = (SOLANA_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT)
+RH_SPOT_CIRCUIT, HL_SPOT_CIRCUIT = 6, 7
+HALF_OPEN = (SOLANA_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT, RH_SPOT_CIRCUIT)
 DRAWDOWN_KEY = {SOLANA_CIRCUIT: "drawdown_sol", KALSHI_CIRCUIT: "drawdown_kalshi", RH_CIRCUIT: "drawdown_rh",
-                ELY_CIRCUIT: "drawdown_ely", HYPERLIQUID_CIRCUIT: "drawdown_hl"}
+                ELY_CIRCUIT: "drawdown_ely", HYPERLIQUID_CIRCUIT: "drawdown_hl",
+                RH_SPOT_CIRCUIT: "drawdown_rh_spot", HL_SPOT_CIRCUIT: "drawdown_hl_spot"}
 DRAWDOWN_MIN, DRAWDOWN_MAX = 0.01, 0.99
 _UNSET = object()
 
@@ -39,13 +41,21 @@ def default_drawdown_limit(circuit_id: int = SOLANA_CIRCUIT) -> float:
         return float(config.ELY_KILL_SWITCH_DRAWDOWN)
     if circuit_id == KALSHI_CIRCUIT:
         return float(config.KALSHI_KILL_SWITCH_DRAWDOWN)
+    if circuit_id == RH_SPOT_CIRCUIT:
+        return float(config.RH_SPOT_KILL_SWITCH_DRAWDOWN)
+    if circuit_id == HL_SPOT_CIRCUIT:
+        return float(config.HL_SPOT_KILL_SWITCH_DRAWDOWN)
     if circuit_id == HYPERLIQUID_CIRCUIT:
         return float(config.HL_DAILY_LOSS_PCT)
     return float(config.KILL_SWITCH_DRAWDOWN)
 
 
 def circuit_for_book(book: str) -> int:
-    """Which circuit owns ``book``: Kalshi on 2, RH on 3, Elysium on 4, Hyperliquid v2 on 5, every other book on 1."""
+    """Which circuit owns ``book``: RH spot on 6, HL spot on 7, Kalshi on 2, RH on 3, Elysium on 4, Hyperliquid/perps on 5, every other book on 1."""
+    if book in ("paper_rh_mr", "live_rh_spot") or "rh_spot" in book or "rh_mr" in book:
+        return RH_SPOT_CIRCUIT
+    if "hl_spot" in book:
+        return HL_SPOT_CIRCUIT
     if "kalshi" in book:
         return KALSHI_CIRCUIT
     if "hl_v2" in book or "perp" in book:

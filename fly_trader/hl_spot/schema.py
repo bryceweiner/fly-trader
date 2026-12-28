@@ -1,0 +1,102 @@
+"""Idempotent Postgres DDL for Hyperliquid Spot (applied outside the version ladder alongside HL_DDL).
+
+Keeping ``HL_SPOT_DDL`` in ``ddl_fingerprint()`` / ``_apply_all()`` avoids colliding with existing ``SCHEMA_VERSION``
+ladders while guaranteeing every table/index exists on startup.
+"""
+from __future__ import annotations
+
+HL_SPOT_DDL: list[str] = [
+    """CREATE TABLE IF NOT EXISTS hl_spot_universe_snapshots (
+        id bigserial PRIMARY KEY,
+        ts timestamptz NOT NULL DEFAULT now(),
+        pair text NOT NULL,
+        hl_coin text NOT NULL,
+        spot_idx int NOT NULL,
+        base_token text NOT NULL,
+        quote_token text NOT NULL,
+        sz_decimals int NOT NULL,
+        wei_decimals int NOT NULL,
+        mark_px double precision,
+        mid_px double precision,
+        prev_day_px double precision,
+        day_ntl_vlm double precision,
+        day_base_vlm double precision,
+        circulating_supply double precision,
+        spread_bps double precision,
+        l2_depth_usd double precision,
+        eligible boolean NOT NULL DEFAULT false,
+        skip_reason text
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_spot_universe_ts_idx ON hl_spot_universe_snapshots (ts DESC)",
+    "CREATE INDEX IF NOT EXISTS hl_spot_universe_pair_ts_idx ON hl_spot_universe_snapshots (pair, ts DESC)",
+    """CREATE TABLE IF NOT EXISTS hl_spot_backfill_runs (
+        id bigserial PRIMARY KEY,
+        started_at timestamptz NOT NULL DEFAULT now(),
+        finished_at timestamptz,
+        status text NOT NULL DEFAULT 'running',
+        intervals text[],
+        n_pairs int NOT NULL DEFAULT 0,
+        n_bars bigint NOT NULL DEFAULT 0,
+        error text,
+        detail jsonb NOT NULL DEFAULT '{}'::jsonb
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_spot_backfill_started_idx ON hl_spot_backfill_runs (started_at DESC)",
+    """CREATE TABLE IF NOT EXISTS hl_spot_positions (
+        id bigserial PRIMARY KEY,
+        book text NOT NULL,
+        pair text NOT NULL,
+        hl_coin text NOT NULL,
+        strategy text NOT NULL,
+        snapshot_id bigint,
+        status text NOT NULL DEFAULT 'open',
+        opened_at timestamptz NOT NULL DEFAULT now(),
+        closed_at timestamptz,
+        entry_px double precision NOT NULL,
+        mark_px double precision,
+        exit_px double precision,
+        qty double precision NOT NULL,
+        notional_usd double precision NOT NULL,
+        entry_fee_usd double precision NOT NULL DEFAULT 0,
+        exit_fee_usd double precision NOT NULL DEFAULT 0,
+        entry_slip_bps double precision,
+        exit_slip_bps double precision,
+        realized_usd double precision,
+        net_ret double precision,
+        stop_loss_frac double precision,
+        hold_s double precision,
+        exit_kind text,
+        detail jsonb NOT NULL DEFAULT '{}'::jsonb
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_spot_positions_book_status_idx ON hl_spot_positions (book, status)",
+    "CREATE INDEX IF NOT EXISTS hl_spot_positions_book_closed_idx ON hl_spot_positions (book, closed_at DESC)",
+    "CREATE INDEX IF NOT EXISTS hl_spot_positions_book_pair_status_idx ON hl_spot_positions (book, pair, status)",
+    """CREATE TABLE IF NOT EXISTS hl_spot_equity (
+        id bigserial PRIMARY KEY,
+        book text NOT NULL,
+        ts timestamptz NOT NULL DEFAULT now(),
+        equity_usd double precision NOT NULL,
+        cash_usd double precision NOT NULL,
+        positions_usd double precision NOT NULL,
+        peak_usd double precision,
+        drawdown double precision,
+        realized_usd double precision NOT NULL DEFAULT 0,
+        fee_usd double precision NOT NULL DEFAULT 0,
+        n_open int NOT NULL DEFAULT 0,
+        detail jsonb NOT NULL DEFAULT '{}'::jsonb
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_spot_equity_book_ts_idx ON hl_spot_equity (book, ts DESC)",
+    """CREATE TABLE IF NOT EXISTS hl_spot_decisions (
+        id bigserial PRIMARY KEY,
+        ts timestamptz NOT NULL DEFAULT now(),
+        book text NOT NULL,
+        pair text NOT NULL,
+        hl_coin text,
+        strategy text,
+        kind text NOT NULL,
+        reason text,
+        detail jsonb NOT NULL DEFAULT '{}'::jsonb
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_spot_decisions_book_ts_idx ON hl_spot_decisions (book, ts DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS hl_spot_positions_open_uniq ON hl_spot_positions (book, pair) WHERE status = 'open'",
+    "INSERT INTO circuit_state (id) VALUES (7) ON CONFLICT DO NOTHING",
+]

@@ -364,6 +364,34 @@ def _cmd_rh_wallet(args):
                           "live_prerequisites_missing": config.rh_live_prerequisites_missing()}, indent=1))
 
 
+def _cmd_rh_spot_wallet(args):
+    """Read-only RH Spot bot wallet printout (address + ETH balance; never prints private key)."""
+    from . import config
+    from .rh import spot_guard
+    from .rh.rpc import RhRpc
+    addr = (config.RH_SPOT_BOT_ADDRESS or "").strip().lower()
+    key_verified = False
+    key_error = None
+    try:
+        _key, derived_addr = spot_guard.pinned_key()
+        del _key
+        addr = derived_addr
+        key_verified = True
+    except spot_guard.SigningRefused as e:
+        key_error = str(e)
+    distinct = bool(addr and (not config.RH_BOT_ADDRESS or addr != config.RH_BOT_ADDRESS.strip().lower()))
+    eth = (RhRpc().get_balance(addr) / 1e18) if addr else None
+    print(json.dumps({
+        "address": addr or None,
+        "eth": eth,
+        "distinct_from_memecoin_wallet": distinct if addr else None,
+        "private_key_configured": bool(config.env_str("RH_SPOT_BOT_PRIVATE_KEY")),
+        "key_verified": key_verified,
+        "key_error": key_error,
+        "live_prerequisites_missing": config.rh_spot_live_prerequisites_missing(),
+    }, indent=1))
+
+
 def _cmd_rh_smoke(args):
     if not args.yes:
         raise SystemExit("rh-smoke sends real Robinhood Chain transactions: pass --yes")
@@ -572,6 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--sample", type=int, default=12); rp.set_defaults(fn=_cmd_rh_probe)
     rw = sub.add_parser("rh-wallet", help="new: create the RH bot key in .env (refuses to replace one); show: its address, ETH and what live trading still needs")
     rw.add_argument("action", choices=["new", "show"]); rw.set_defaults(fn=_cmd_rh_wallet)
+    sub.add_parser("rh-spot-wallet", help="read-only RH Spot bot wallet address, ETH balance, and live prerequisites (never prints private key)").set_defaults(fn=_cmd_rh_spot_wallet)
     rs = sub.add_parser("rh-smoke", help="three tiny real RH round trips (Kyber, v4 fallback, non-ETH quote) booked and reconciled to the wei")
     rs.add_argument("--size", type=float, default=0.002); rs.add_argument("--cap", type=float, default=0.01); rs.add_argument("--yes", action="store_true")
     rs.set_defaults(fn=_cmd_rh_smoke)
@@ -661,6 +690,27 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
     hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
     hf.add_argument("--yes", action="store_true"); hf.set_defaults(fn=_cmd_hl_flatten)
+    hss = sub.add_parser("hl-spot-sync", help="sync Hyperliquid Spot USDC universe from /info (optional L2 depth & DB persist)")
+    hss.add_argument("--l2", action="store_true", help="fetch L2 books for eligible streaming pairs")
+    hss.add_argument("--no-persist", action="store_true", help="do not write snapshot rows to Postgres")
+    hss.set_defaults(fn=_cmd_hl_spot_sync)
+    hsb = sub.add_parser("hl-spot-backfill", help="backfill native Hyperliquid Spot candleSnapshot OHLCV to Parquet")
+    hsb.add_argument("--intervals", default="1h,15m,1m", help="comma-separated intervals (default: 1h,15m,1m)")
+    hsb.add_argument("--pairs", default=None, help="comma-separated pair or hl_coin override (e.g. HYPE/USDC,PURR/USDC)")
+    hsb.add_argument("--min-vol", type=float, default=0.0, help="minimum 24h notional volume USD filter")
+    hsb.add_argument("--max-pairs", type=int, default=None, help="cap number of pairs ranked by 24h volume")
+    hsb.set_defaults(fn=_cmd_hl_spot_backfill)
+    sub.add_parser("hl-spot-stream", help="run the Hyperliquid Spot WS recorder worker (candles_1m, trades, l2)").set_defaults(fn=_cmd_hl_spot_stream)
+    hsm = sub.add_parser("hl-spot-train-mr", help="walk-forward multi-timeframe train Hyperliquid Spot (15m/1h/4h/1d, DSR/NW/2x-fric/15m)")
+    hsm.add_argument("--timeframes", default="15m,1h,4h,1d", help="comma-separated timeframes (default: 15m,1h,4h,1d)")
+    hsm.add_argument("--top-n", type=int, default=None, help="causal Top-K majors cap (default: config.HL_SPOT_MR_TOP_N)")
+    hsm.add_argument("--holdout-days", type=int, default=None, help="override blind holdout length in UTC days (default: timeframe-native)")
+    hsm.add_argument("--max-positions", type=int, default=None, help="max concurrent open positions (default: config.HL_SPOT_MR_MAX_POSITIONS)")
+    hsm.add_argument("--capital", type=float, default=None, help="starting portfolio capital USD (default: config.HL_SPOT_CAPITAL_USD)")
+    hsm.add_argument("--min-vol24", type=float, default=None, help="minimum trailing 24h USD volume (default: config.HL_SPOT_MR_MIN_VOL24_USD)")
+    hsm.add_argument("--allow-sl-5", action="store_true", help="include 0.05 in the selectable stop-loss grid (diagnostic only by default)")
+    hsm.add_argument("--no-save", action="store_true", help="evaluate without writing artifact or brain_snapshots row")
+    hsm.set_defaults(fn=_cmd_hl_spot_train_mr)
     return p
 
 
@@ -913,6 +963,123 @@ def _cmd_hl_flatten(args) -> None:
         eng.restore(conn)
     mids = {a: s.mid_px for a, s in eng.state.assets.items() if _math.isfinite(s.mid_px) and s.mid_px > 0}
     print(_json.dumps({"book": eng.book, "flattened": eng.flatten_all(mids, reason="cli_flatten")}))
+
+
+def _cmd_hl_spot_sync(args) -> None:
+    import math as _math
+    from . import config
+    from .hl_spot.venue import sync_spot_universe
+    l2_n = config.HL_SPOT_MAX_STREAM_PAIRS if args.l2 else 0
+    specs = sync_spot_universe(fetch_l2_top_n=l2_n, persist=not args.no_persist)
+    eligible = sorted((s for s in specs.values() if s.eligible), key=lambda s: (-s.day_ntl_vlm, s.pair))
+    print(json.dumps({
+        "total_usdc_pairs": len(specs),
+        "eligible_count": len(eligible),
+        "persisted": not args.no_persist,
+        "l2_fetched": bool(args.l2),
+        "top_eligible": [
+            {
+                "pair": s.pair,
+                "hl_coin": s.hl_coin,
+                "spot_idx": s.spot_idx,
+                "mark_px": round(s.mark_px, 8) if _math.isfinite(s.mark_px) else None,
+                "day_ntl_vlm": round(s.day_ntl_vlm, 2) if _math.isfinite(s.day_ntl_vlm) else None,
+                "spread_bps": round(s.spread_bps, 2) if _math.isfinite(s.spread_bps) else None,
+                "l2_depth_usd": round(s.l2_depth_usd, 2) if _math.isfinite(s.l2_depth_usd) else None,
+            }
+            for s in eligible[:15]
+        ],
+    }, indent=2))
+
+
+def _cmd_hl_spot_backfill(args) -> None:
+    from .hl_spot.backfill import backfill_spot
+    ivs = tuple(x.strip() for x in args.intervals.split(",") if x.strip())
+    pairs = [x.strip() for x in args.pairs.split(",") if x.strip()] if args.pairs else None
+    out = backfill_spot(intervals=ivs, pairs=pairs, min_day_vol_usd=args.min_vol, max_pairs=args.max_pairs)
+    print(json.dumps(out, indent=2, default=str))
+
+
+def _cmd_hl_spot_stream(args) -> None:
+    from .hl_spot import stream
+    stream.main()
+
+
+def _cmd_hl_spot_train_mr(args) -> None:
+    from .logging_setup import setup
+    from .hl_spot.mr_train import train
+    setup("hl_spot_train_mr")
+    tfs = tuple(t.strip() for t in str(args.timeframes).split(",") if t.strip())
+    out = train(
+        timeframes=tfs,
+        top_n=args.top_n,
+        holdout_days=args.holdout_days,
+        capital_usd=args.capital,
+        max_positions=args.max_positions,
+        min_vol24_usd=args.min_vol24,
+        allow_sl_5=bool(args.allow_sl_5),
+        save=not bool(args.no_save),
+    )
+    by_tf_summary: dict = {}
+    for tf_name, entry in out.get("by_timeframe", {}).items():
+        if not entry.get("available"):
+            by_tf_summary[tf_name] = {"available": False, "reason": entry.get("reason")}
+            continue
+        by_tf_summary[tf_name] = {
+            "available": True,
+            "diagnostic_only": entry.get("diagnostic_only"),
+            "split_day": entry["corpus"]["split_day"],
+            "last_day": entry["corpus"]["last_day"],
+            "n_eff": entry["n_eff"],
+            "dev_winner": entry["dev_winner_strategy"],
+            "strategies": {
+                sname: {
+                    "sl": v["stop_loss_frac"],
+                    "deployable": v["deployable"],
+                    "dev_gate_ok": v.get("dev_gate_ok"),
+                    "reason": v["reason"],
+                    "dev_n": v["dev_trade"]["n"],
+                    "dev_bp": v["dev_trade"]["clip_bp"],
+                    "dev_pf": v["dev_trade"]["pf"],
+                    "dev_ret_pct": v["dev_port"]["net_return_pct"],
+                    "dev_dd_pct": v["dev_port"]["max_dd_pct"],
+                    "nw_t": v["dev_port"]["nw_t"],
+                    "dsr": v["dsr"],
+                    "dev_2x_pct": v["stress_2x"]["dev_port"]["net_return_pct"],
+                    "dev_lat1_bp": v["stress_lat1"]["dev_trade"]["clip_bp"],
+                    "cv_pos": sum(1 for f in v["cv_4fold_purged"] if f.get("net_return_pct", 0.0) > 0.0),
+                    "hld_n": v["hld_trade"]["n"],
+                    "hld_bp": v["hld_trade"]["clip_bp"],
+                    "hld_pf": v["hld_trade"]["pf"],
+                    "hld_p": v["hld_trade"]["p"],
+                    "hld_ret_pct": v["hld_port"]["net_return_pct"],
+                    "hld_dd_pct": v["hld_port"]["max_dd_pct"],
+                    "hld_2x_pct": v["stress_2x"]["hld_port"]["net_return_pct"],
+                    "hld_lat1_pct": v["stress_lat1"]["hld_port"]["net_return_pct"],
+                    "maker_fee_only_hld_pct": v["diag_maker_fee_only_hld"]["hld_port"]["net_return_pct"],
+                    "crash_guard_hld_pct": v["ablation_btc_crash_guard"]["hld_port"]["net_return_pct"],
+                    "xchk_15m": v["crosscheck_15m"],
+                }
+                for sname, v in entry["per_strategy"].items()
+            },
+        }
+    summary = {
+        "snapshot_id": out.get("snapshot_id"),
+        "data_version": out.get("data_version"),
+        "top_n": out["config"]["top_n"],
+        "min_vol24_usd": out["config"]["min_vol24_usd"],
+        "primary_timeframe": out["corpus"]["primary_timeframe"],
+        "selected": {
+            "timeframe": out["selected"]["timeframe"],
+            "strategy": out["selected"]["strategy"],
+            "stop_loss_frac": out["selected"]["stop_loss_frac"],
+            "deployable": out["selected"]["deployable"],
+            "reason": out["selected"]["reason"],
+        },
+        "by_timeframe": by_tf_summary,
+        "elapsed_s": out["elapsed_s"],
+    }
+    print(json.dumps(summary, indent=2, default=str))
 
 
 def main(argv=None) -> int:

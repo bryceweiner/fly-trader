@@ -1,4 +1,4 @@
-// Dashtreme's horizontal layout: the topbar (logo, search, connection, notifications), the primary menu (three dropdown
+// Dashtreme's horizontal layout: the topbar (logo, search, connection, notifications), the primary menu (dropdown
 // groups, an off-canvas panel on phones), the status strip under it on every page, and the footer.
 import { useEffect, useState, type ReactNode } from 'react'
 import { NavLink, useLocation } from 'react-router'
@@ -22,8 +22,14 @@ export const NAV: NavGroup[] = [
     { to: '/rh', label: 'Robinhood Chain', icon: 'link' },
     { to: '/ely', label: 'Elysium', icon: 'link' },
   ] },
-  { label: 'Hyperliquid', icon: 'bx-line-chart', when: (m) => !!m.hyperliquid, items: [
-    { to: '/hyperliquid', label: 'Contract deck v2', icon: 'bx-line-chart' },
+  { label: 'Spot', icon: 'bx-transfer-alt', when: (m) => m.spot_enabled !== false, items: [
+    { to: '/spot', label: 'Overview', icon: 'dashboard' },
+    { to: '/spot/trades', label: 'Trades', icon: 'trades' },
+    { to: '/spot/model', label: 'Model & training', icon: 'psychology' },
+    { to: '/spot/data', label: 'Data pipelines', icon: 'database' },
+  ] },
+  { label: 'Perps', icon: 'bx-line-chart', when: (m) => !!m.hyperliquid, items: [
+    { to: '/perps', label: 'Perps v2', icon: 'bx-line-chart' },
   ] },
   { label: 'System', icon: 'bx-cog', items: [
     { to: '/processes', label: 'Processes', icon: 'settings' },
@@ -59,6 +65,7 @@ function Menu({ open, onClose }: { open: boolean; onClose: () => void }) {
             <ul className="navbar-nav align-items-center flex-grow-1">
               {groups.map((g) => {
                 const active = g.items.some((i) => (i.to === '/' ? loc.pathname === '/' : loc.pathname.startsWith(i.to)))
+                  || (g.label === 'Perps' && loc.pathname.startsWith('/hyperliquid'))
                 return (
                   <li key={g.label} className="nav-item dropdown" onMouseLeave={() => setDrop(null)}>
                     <a className={`nav-link dropdown-toggle dropdown-toggle-nocaret ${active ? 'active' : ''}`} role="button" tabIndex={0}
@@ -70,7 +77,7 @@ function Menu({ open, onClose }: { open: boolean; onClose: () => void }) {
                     <ul className="dropdown-menu" style={drop === g.label ? { display: 'block' } : undefined}>
                       {g.items.map((i) => (
                         <li key={i.to}>
-                          <NavLink to={i.to} end={i.to === '/'} className={({ isActive }) => `dropdown-item ${isActive ? 'active' : ''}`}>
+                          <NavLink to={i.to} end={i.to === '/' || i.to === '/spot'} className={({ isActive }) => `dropdown-item ${isActive ? 'active' : ''}`}>
                             <Icon name={i.icon} />{i.label}
                           </NavLink>
                         </li>

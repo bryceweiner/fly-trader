@@ -14,16 +14,21 @@ import { RadialGauge } from '../components/Charts'
 import { ActionButton, Modal, useFeedback } from '../components/feedback'
 import { PageHead } from '../components/ChainPicker'
 
-type Chain = 'sol' | 'rh' | 'ely'
+type Chain = 'sol' | 'rh' | 'rh_spot' | 'ely' | 'hyperliquid' | 'hl_spot'
+type SpotHolding = { coin: string; total: number; hold: number; usd: number | null }
 type Summary = {
   chain: Chain; unit: string; address: string | null; native: number | null; error: string | null; n_open: number; positions: number
   marked_at: string | null; price_usd: number | null; price_at: string | null; native_usd: number | null; positions_usd: number | null; total_usd: number | null
+  perp_equity_usd?: number | null; perp_withdrawable_usd?: number | null; spot_usdc_free?: number | null; open_orders?: number
+  spot_tokens_usd?: number | null; spot_token_count?: number; spot_holdings?: SpotHolding[]
 }
 type Hist = { when: string; amount: number | null; to: string | null; status: string | null; tx: string | null; tx_url: string | null }
 type WalletEvent = { ts: string; kind: string; pubkey: string | null }
 type WalletChain = {
   chain: Chain; name: string; unit: string; price_source: string; no_wallet: string; setting: string; summary: Summary
-  explorer: string | null; address: string | null; blockers: string[]; history: Hist[]; events: WalletEvent[]
+  explorer: string | null; address: string | null; can_create?: boolean; can_withdraw?: boolean; shares_elysium?: boolean
+  shares_wallet?: boolean | string | null
+  blockers: string[]; history: Hist[]; events: WalletEvent[]
 }
 type Plan = {
   chain: Chain; unit: string; setting: string; destinations: string[]; blockers: string[]; step: number; to: string | null; error: string | null
@@ -33,13 +38,24 @@ type Plan = {
 type ResultStatus = 'confirmed' | 'pending' | 'expired' | 'failed' | 'refused' | 'error'
 type Result = { status: ResultStatus; error?: string | null; tx?: string | null; tx_url?: string | null; amount?: number | null; to?: string | null; to_short?: string; unit?: string }
 type RhMrStatus = {
-  enabled: boolean; source: 'ui' | 'default'; deployable: boolean; open_positions: number
+  enabled: boolean; source: 'ui' | 'default'; deployable: boolean; training_wheels?: boolean
+  paper_open_positions?: number; live_open_positions?: number; open_positions: number
   strategy: string | null; stop_loss_frac: number | null; snapshot_id: number | null; reason: string | null
+  per_strategy?: Record<string, unknown> | null
+}
+type HlSpotMrStatus = {
+  enabled: boolean; source: 'ui' | 'default'; deployable: boolean; training_wheels?: boolean
+  live_executor_wired?: boolean
+  paper_open_positions?: number; live_open_positions?: number; open_positions: number
+  strategy: string | null; stop_loss_frac: number | null; snapshot_id: number | null; reason: string | null
+  per_strategy?: Record<string, unknown> | null
+  waiting_for_model?: boolean; warm_pairs?: number | null
 }
 type Circuit = {
   id: number; chain?: string; network?: string; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; drawdown_kill?: boolean
   tripped: boolean; fail_count: number; entries_paused: boolean; open_live?: number; can_liquidate?: boolean; halted: { book: string; reason: string | null }[]
-  drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean; rh_mr?: RhMrStatus
+  drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean
+  rh_mr?: RhMrStatus; hl_spot_mr?: HlSpotMrStatus
 }
 type SettingRow = { setting: string; value: string; meaning: string }
 type Settings = { tables: Record<string, { title: string; rows: SettingRow[] }>; caption: string }
@@ -51,7 +67,7 @@ type LiveBook = {
   n_open: number | null; note?: string | null; series: [string, number][]
 }
 
-const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 4: 'ely' }
+const SETTINGS_KEY: Record<number, string> = { 1: 'sol', 3: 'rh', 4: 'ely', 5: 'hyperliquid', 6: 'rh_spot', 7: 'hl_spot' }
 
 function fmtPct(frac: number): string {
   const s = (frac * 100).toFixed(1)
@@ -159,15 +175,25 @@ const EVENT_COLS: Col<WalletEvent>[] = [
   { key: 'pubkey', label: 'pubkey', render: (r) => (r.pubkey ? <code>{r.pubkey}</code> : '—') },
 ]
 
+const SPOT_HOLDING_COLS: Col<SpotHolding>[] = [
+  { key: 'coin', label: 'asset', render: (r) => <strong>{r.coin}</strong> },
+  { key: 'total', label: 'total', num: true, render: (r) => num(r.total, 6) },
+  { key: 'hold', label: 'on hold', num: true, render: (r) => num(r.hold, 6) },
+  { key: 'usd', label: 'USD value', num: true, render: (r) => (r.usd == null ? '—' : usd(r.usd)) },
+]
+
 function WalletCard({ c, onWithdraw }: { c: WalletChain; onWithdraw: () => void }) {
   const now = useNow(10000)
   const w = c.summary
   const blocked = c.blockers.length > 0
+  const isHl = c.chain === 'hyperliquid'
+  const isHlSpot = c.chain === 'hl_spot'
+  const canWithdraw = c.can_withdraw !== false && !isHl && !isHlSpot && Boolean(c.address)
   const explorerHref = safeHref(c.explorer)
   const actions = (
     <>
       {explorerHref && <a className="btn btn-sm btn-light" href={explorerHref} target="_blank" rel="noreferrer"><Icon name="external" />Explorer</a>}
-      {c.address && (
+      {canWithdraw && (
         <Tip text={blocked ? c.blockers.join('; ') : undefined}>
           <button type="button" className="btn btn-sm btn-primary" disabled={blocked} onClick={onWithdraw}><Icon name="bx-export" />Withdraw</button>
         </Tip>
@@ -175,29 +201,61 @@ function WalletCard({ c, onWithdraw }: { c: WalletChain; onWithdraw: () => void 
     </>
   )
   return (
-    <Card title={`${c.name} bot wallet`} icon="wallet" actions={actions} className="h-100">
+    <Card title={isHl ? 'Perps — Hyperliquid wallet' : `${c.name} bot wallet`} icon="wallet" actions={actions} className="h-100">
       {!w.address
-        ? <Md className="caption" text={c.no_wallet} />
+        ? <Md className="caption mb-0" text={c.no_wallet} />
         : (
           <>
+            {(c.shares_wallet || c.shares_elysium) && (
+              <Callout kind="warning" icon="warning">
+                {typeof c.shares_wallet === 'string'
+                  ? c.shares_wallet
+                  : `${c.name} currently shares an address with another wallet. Use a dedicated wallet address for clean accounting and key isolation.`}
+              </Callout>
+            )}
             <Address value={w.address} />
             <div className="mt-3">
-              <Metrics min={170}>
-                <Metric label="Balance" value={usd(w.native_usd)} delta={amount(w.native, w.unit)} tone="off" icon="wallet"
-                  help="What the wallet holds in its own coin; this is what can be withdrawn." />
-                <Metric label="In live positions" value={usd(w.positions_usd)} delta={`${amount(w.positions, w.unit)} · ${w.n_open} open`} tone="off" icon="open"
-                  help={"The live book's open positions at its last mark, net of exit cost" + (w.marked_at ? ` (marked ${ago(w.marked_at, now)}).` : '; at cost before the first mark.')} />
-                <Metric label="Total" value={usd(w.total_usd)} delta={amount(w.native === null ? null : w.native + w.positions, w.unit)} tone="off" icon="wealth" />
-              </Metrics>
+              {isHlSpot ? (
+                <Metrics min={155}>
+                  <Metric compact label="USDC free" value={usd(w.spot_usdc_free)} delta="available for spot orders" tone="off" icon="wallet" />
+                  <Metric compact label="Spot tokens" value={usd(w.spot_tokens_usd)} delta={`${int(w.spot_token_count ?? 0)} asset${(w.spot_token_count ?? 0) === 1 ? '' : 's'}`} tone="off" icon="open" />
+                  <Metric compact label="Open orders" value={int(w.open_orders ?? 0)} delta={`total ${usd(w.total_usd)}`} tone="off" icon="receipt" />
+                </Metrics>
+              ) : isHl ? (
+                <Metrics min={155}>
+                  <Metric compact label="Perp equity" value={usd(w.perp_equity_usd)} delta={w.perp_withdrawable_usd !== null && w.perp_withdrawable_usd !== undefined ? `${usd(w.perp_withdrawable_usd)} withdrawable` : null} tone="off" icon="wealth" />
+                  <Metric compact label="Spot free USDC" value={usd(w.spot_usdc_free)} delta="shared L1 spot balance" tone="off" icon="wallet" />
+                  <Metric compact label="Open perp / orders" value={`${int(w.n_open)} / ${int(w.open_orders ?? 0)}`} delta={w.positions_usd ? `${usd(w.positions_usd)} notional` : 'flat'} tone="off" icon="open" />
+                </Metrics>
+              ) : (
+                <Metrics min={155}>
+                  <Metric compact label="Balance" value={usd(w.native_usd)} delta={amount(w.native, w.unit)} tone="off" icon="wallet"
+                    help="What the wallet holds in its own coin; this is what can be withdrawn." />
+                  <Metric compact label="In live positions" value={usd(w.positions_usd)} delta={`${amount(w.positions, w.unit)} · ${w.n_open} open`} tone="off" icon="open"
+                    help={"The live book's open positions at its last mark, net of exit cost" + (w.marked_at ? ` (marked ${ago(w.marked_at, now)}).` : '; at cost before the first mark.')} />
+                  <Metric compact label="Total" value={usd(w.total_usd)} delta={amount(w.native === null ? null : w.native + w.positions, w.unit)} tone="off" icon="wealth" />
+                </Metrics>
+              )}
             </div>
-            <Caption>{w.price_usd ? `1 ${w.unit} = ${usd(w.price_usd)} · ${c.price_source}, ${ago(w.price_at, now)}` : `No ${w.unit}/USD price yet.`}</Caption>
+            <Caption>
+              {isHlSpot
+                ? `Hyperliquid Spot clearinghouse (dedicated wallet, separate from Perps & Elysium) · total ${usd(w.total_usd)}`
+                : isHl
+                  ? `Perps (Hyperliquid L1 clearinghouse, distinct from Spot & Elysium) · total ${usd(w.total_usd)}`
+                  : w.price_usd ? `1 ${w.unit} = ${usd(w.price_usd)} · ${c.price_source}, ${ago(w.price_at, now)}` : `No ${w.unit}/USD price yet.`}
+            </Caption>
             {w.error && <Callout kind="warning">Balance unavailable: {w.error}</Callout>}
+            {isHlSpot && w.spot_holdings && w.spot_holdings.length > 0 && (
+              <Expander title={`Top holdings (${w.spot_holdings.length})`} icon="layers">
+                <DataTable rows={w.spot_holdings} cols={SPOT_HOLDING_COLS} height={280} filename="hl-spot-holdings" search={false} />
+              </Expander>
+            )}
           </>
         )}
       {c.address && (
         <>
           {blocked
-            ? <Callout kind="warning" icon="lock">Withdraw: {c.blockers.join('; ')}.</Callout>
+            ? <Callout kind="warning" icon="lock">{isHlSpot ? 'HL Spot: ' : isHl ? 'Perps (Hyperliquid): ' : 'Withdraw: '}{c.blockers.join('; ')}.</Callout>
             : <Caption>Withdrawals go only to your own wallets ({c.setting} in .env).</Caption>}
           {c.history.length > 0 && (
             <Expander title={`Withdrawals (${c.history.length})`} icon="history">
@@ -602,60 +660,174 @@ function RailsCard({ c, observer, restricted, onStop }: { c: Circuit; observer: 
             } />
         </div>
       </div>
-      {c.id === 3 && c.rh_mr && (
-        <div className="row g-3 mt-1">
-          <div className="col-12">
-            <StateTile
-              label="1h mean reversion"
-              value={c.rh_mr.enabled ? 'Enabled' : 'Off'}
-              delta={
-                [
-                  c.rh_mr.strategy ? `${c.rh_mr.strategy}${c.rh_mr.stop_loss_frac ? ` · ${fmtPct(c.rh_mr.stop_loss_frac)} SL` : ' · no SL'}` : null,
-                  c.rh_mr.deployable ? (c.rh_mr.snapshot_id ? `snapshot #${c.rh_mr.snapshot_id}` : 'deployable') : 'no deployable snapshot',
-                  c.rh_mr.open_positions > 0 ? `${c.rh_mr.open_positions} open` : null,
-                ].filter(Boolean).join(' · ')
-              }
-              icon="bx-line-chart"
-              color={c.rh_mr.enabled ? 'success' : c.rh_mr.open_positions > 0 ? 'warning' : 'dark'}
-              text={
-                <>
-                  Standalone Robinhood Chain 1h mean-reversion paper book (<code>paper_rh_mr</code>) with exact multihop quote-class costs.
-                  Off by default. Turning it off blocks new entries immediately; open positions still exit on schedule.
-                  {!c.rh_mr.deployable && c.rh_mr.reason ? ` Latest gate: ${c.rh_mr.reason}.` : ''}
-                </>
-              }
-              control={
-                <ActionButton
-                  label={c.rh_mr.enabled ? 'Disable 1h MR' : 'Enable 1h MR'}
-                  icon={c.rh_mr.enabled ? 'pause' : 'play'}
-                  name="safety.rh_mr"
-                  variant={c.rh_mr.enabled ? 'light' : 'primary'}
-                  body={{ enabled: !c.rh_mr.enabled }}
-                  disabled={readOnly}
-                  help={readOnly ? lockHelp : c.rh_mr.enabled ? 'Stops new RH 1h MR entries immediately.' : 'Allows RH 1h MR trading when a deployable snapshot is present.'}
-                  confirm={c.rh_mr.enabled
-                    ? {
-                      title: 'Disable RH 1h mean reversion?',
-                      confirmLabel: 'Disable 1h MR',
-                      body: <p className="mb-0">No new <code>paper_rh_mr</code> entries will open; any open positions continue exiting on schedule.</p>,
-                    }
-                    : {
-                      title: 'Enable RH 1h mean reversion?',
-                      confirmLabel: 'Enable 1h MR',
-                      body: (
-                        <p className="mb-0">
-                          {c.rh_mr.deployable
-                            ? <>Allows <code>paper_rh_mr</code> to trade snapshot #{c.rh_mr.snapshot_id} ({c.rh_mr.strategy ?? '1h MR'}).</>
-                            : <>Enables the toggle now. No current <code>rh_mr_1h</code> snapshot is deployable yet, so it will wait without opening trades until one passes.</>}
-                        </p>
-                      ),
-                    }}
-                />
-              }
-            />
+      {c.id === 6 && c.rh_mr && (() => {
+        const mr = c.rh_mr
+        const trainingWheels = Boolean(mr.training_wheels || !mr.deployable)
+        const paperOpen = mr.paper_open_positions ?? mr.open_positions ?? 0
+        const liveOpen = mr.live_open_positions ?? 0
+        const stratLabel = mr.strategy ? `${mr.strategy}${mr.stop_loss_frac ? ` · ${fmtPct(mr.stop_loss_frac)} SL` : ' · no SL'}` : null
+        return (
+          <div className="row g-3 mt-1">
+            <div className="col-12">
+              <StateTile
+                label="1h mean reversion"
+                value={trainingWheels ? 'Paper only' : mr.enabled ? 'Live enabled' : 'Off'}
+                delta={
+                  trainingWheels
+                    ? [
+                        'training wheels on',
+                        stratLabel,
+                        `${int(paperOpen)} paper open`,
+                      ].filter(Boolean).join(' · ')
+                    : [
+                        stratLabel,
+                        mr.snapshot_id ? `snapshot #${mr.snapshot_id}` : 'deployable',
+                        liveOpen > 0 ? `${int(liveOpen)} live open` : null,
+                        paperOpen > 0 ? `${int(paperOpen)} paper open` : null,
+                      ].filter(Boolean).join(' · ')
+                }
+                icon="bx-line-chart"
+                color={trainingWheels ? 'warning' : mr.enabled ? 'success' : liveOpen > 0 ? 'warning' : 'dark'}
+                text={
+                  trainingWheels ? (
+                    <>
+                      Training wheels are on: no deployable <code>rh_mr_1h</code> model yet, so Robinhood Chain Spot runs{' '}
+                      <code>paper_rh_mr</code> only until a model passes validation. Live trading (<code>live_rh_spot</code>) is locked.
+                      {mr.reason ? ` Latest gate: ${mr.reason}.` : ''}
+                    </>
+                  ) : (
+                    <>
+                      Standalone Robinhood Chain 1h mean-reversion trading (<code>live_rh_spot</code> / <code>paper_rh_mr</code>) with exact multihop quote-class costs.
+                      Off by default until enabled. Turning it off blocks new live entries immediately; open positions still exit on schedule.
+                    </>
+                  )
+                }
+                control={
+                  trainingWheels ? (
+                    <ActionButton
+                      label="Enable 1h MR Live"
+                      icon="lock"
+                      name="safety.rh_mr"
+                      variant="light"
+                      body={{ enabled: true }}
+                      disabled={true}
+                      help="Training wheels on: no deployable rh_mr_1h model yet. Live trading is locked until a model passes validation (paper trading runs automatically)."
+                      confirm={{
+                        title: 'Enable 1h MR Live?',
+                        confirmLabel: 'Enable 1h MR Live',
+                        body: <p className="mb-0">Locked while training wheels are active.</p>,
+                      }}
+                    />
+                  ) : (
+                    <ActionButton
+                      label={mr.enabled ? 'Disable 1h MR Live' : 'Enable 1h MR Live'}
+                      icon={mr.enabled ? 'pause' : 'play'}
+                      name="safety.rh_mr"
+                      variant={mr.enabled ? 'light' : 'primary'}
+                      body={{ enabled: !mr.enabled }}
+                      disabled={readOnly}
+                      help={readOnly ? lockHelp : mr.enabled ? 'Stops new live RH 1h MR entries immediately.' : 'Enables live RH Spot 1h MR trading with the validated snapshot.'}
+                      confirm={mr.enabled
+                        ? {
+                          title: 'Disable RH 1h MR Live?',
+                          confirmLabel: 'Disable 1h MR Live',
+                          body: <p className="mb-0">No new <code>live_rh_spot</code> entries will open; any open positions continue exiting on schedule.</p>,
+                        }
+                        : {
+                          title: 'Enable RH 1h MR Live?',
+                          confirmLabel: 'Enable 1h MR Live',
+                          danger: true,
+                          body: (
+                            <p className="mb-0">
+                              Enables live ETH trading on <code>live_rh_spot</code> using validated snapshot #{mr.snapshot_id} ({mr.strategy ?? '1h MR'}).
+                            </p>
+                          ),
+                        }}
+                    />
+                  )
+                }
+              />
+            </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
+      {c.id === 7 && c.hl_spot_mr && (() => {
+        const mr = c.hl_spot_mr
+        const trainingWheels = Boolean(mr.training_wheels || !mr.deployable)
+        const liveWired = Boolean(mr.live_executor_wired)
+        const paperOpen = mr.paper_open_positions ?? mr.open_positions ?? 0
+        const stratLabel = mr.strategy ? `${mr.strategy}${mr.stop_loss_frac ? ` · ${fmtPct(mr.stop_loss_frac)} SL` : ' · no SL'}` : null
+        return (
+          <div className="row g-3 mt-1">
+            <div className="col-12">
+              <StateTile
+                label="HL Spot MR (paper-only)"
+                value={trainingWheels ? 'Paper only' : 'Paper (no live)'}
+                delta={[
+                  trainingWheels ? 'training wheels on' : 'deployable snapshot',
+                  stratLabel,
+                  mr.snapshot_id ? `snapshot #${mr.snapshot_id}` : null,
+                  `${int(paperOpen)} paper open`,
+                  mr.warm_pairs != null ? `${int(mr.warm_pairs)} warm pairs` : null,
+                ].filter(Boolean).join(' · ')}
+                icon="bx-line-chart"
+                color={trainingWheels ? 'warning' : 'dark'}
+                text={
+                  <div className="d-flex flex-column gap-2">
+                    <div>
+                      <Pill color={trainingWheels ? 'orange' : 'blue'}>
+                        {trainingWheels ? 'Training wheels (paper only)' : 'Paper-only forward tracking'}
+                      </Pill>
+                    </div>
+                    <div>
+                      Hyperliquid Spot is currently <strong>paper-only (live HL Spot executor not yet wired)</strong>.{' '}
+                      Forward tracking runs automatically on <code>paper_hl_spot</code>.
+                      {trainingWheels && mr.reason
+                        ? ` Latest gate: ${mr.reason}.`
+                        : trainingWheels && mr.waiting_for_model
+                          ? ' Waiting for first trained snapshot.'
+                          : ''}
+                    </div>
+                  </div>
+                }
+                control={
+                  !liveWired && mr.enabled ? (
+                    <ActionButton
+                      label="Disable HL Spot Live Flag"
+                      icon="pause"
+                      name="safety.hl_spot_mr"
+                      variant="light"
+                      body={{ enabled: false }}
+                      disabled={readOnly}
+                      help={readOnly ? lockHelp : 'Turns off the stale live toggle flag; live execution is not wired yet.'}
+                      confirm={{
+                        title: 'Disable HL Spot live flag?',
+                        confirmLabel: 'Disable flag',
+                        body: <p className="mb-0">Turns off the HL Spot live toggle flag. Paper tracking continues on <code>paper_hl_spot</code>.</p>,
+                      }}
+                    />
+                  ) : (
+                    <ActionButton
+                      label="Enable Live (Unavailable)"
+                      icon="lock"
+                      name="safety.hl_spot_mr"
+                      variant="light"
+                      body={{ enabled: true }}
+                      disabled={true}
+                      help="Paper-only (live HL Spot executor not yet wired). Paper forward tracking runs automatically on paper_hl_spot."
+                      confirm={{
+                        title: 'Enable HL Spot Live?',
+                        confirmLabel: 'Enable Live',
+                        body: <p className="mb-0">Live HL Spot order execution is not wired yet.</p>,
+                      }}
+                    />
+                  )
+                }
+              />
+            </div>
+          </div>
+        )
+      })()}
       <div className="mt-3">
         {c.drawdown_ignored && c.halted.length === 0
           ? <Caption><Icon name="warning" className="me-1" />Drawdown halts are ignored on this network.</Caption>

@@ -12,6 +12,10 @@ import Overview from './pages/Overview'
 import Processes from './pages/Processes'
 import RH, { Elysium } from './pages/RH'
 import Safety from './pages/Safety'
+import SpotData from './pages/SpotData'
+import SpotModel from './pages/SpotModel'
+import SpotOverview from './pages/SpotOverview'
+import SpotTrades from './pages/SpotTrades'
 import Trades from './pages/Trades'
 
 export function App() {
@@ -27,6 +31,11 @@ export function App() {
               <Route path="/data" element={<Data />} />
               <Route path="/rh" element={<RH />} />
               <Route path="/ely" element={<Elysium />} />
+              <Route path="/spot" element={<SpotOverview />} />
+              <Route path="/spot/trades" element={<SpotTrades />} />
+              <Route path="/spot/model" element={<SpotModel />} />
+              <Route path="/spot/data" element={<SpotData />} />
+              <Route path="/perps" element={<Hyperliquid />} />
               <Route path="/hyperliquid" element={<Hyperliquid />} />
               <Route path="/processes" element={<Processes />} />
               <Route path="/safety" element={<Safety />} />
