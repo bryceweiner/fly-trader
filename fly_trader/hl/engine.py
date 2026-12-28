@@ -40,7 +40,7 @@ from .fly import HLFlyModel, R_LABEL_SCALE
 from .fly_session import HLFlySession
 from .intraday import HLV2IntradayModel
 from .rules_engine import BE_FEE_BUFFER, HLV2RulesModel, load_latest_rules
-from .monitor import TieredKillSwitch, persist_drift_event, record_markout_fill, update_due_markouts
+from .monitor import TieredKillSwitch, maybe_auto_resume_ws_pause, persist_drift_event, record_markout_fill, update_due_markouts
 from .reconciler import reconcile_live_account
 from .recorder import DailyParquetRecorder, load_live_4h_panel, load_live_intraday_panel, resample_asset_frame
 from .risk import blended_covariance, check_order_risk, fractional_kelly_weights, portfolio_risk_metrics
@@ -58,6 +58,7 @@ RECONCILE_INTERVAL_S = 60.0
 MODEL_RELOAD_S = 300.0
 WS_STARTUP_GRACE_S = 60.0
 WS_DEGRADE_ESCALATE_S = 120.0
+WS_RECOVER_STABLE_S = 30.0
 
 
 def _state_key(prefix: str, book: str) -> str:
@@ -211,6 +212,7 @@ class HyperliquidV2Engine:
         self._ws_started_at = 0.0
         self._ws_ever_connected = False
         self._ws_degraded_since: float | None = None
+        self._ws_recover_since: float | None = None
         self._ws_hold_logged = False
         self._last_rail_reset_ts: datetime | None = None
         self._bar_vol: dict[str, float] = {}
@@ -246,7 +248,39 @@ class HyperliquidV2Engine:
                 self.kill.reset()
                 log.info("hl_engine[%s] skipped stale pre-reset kill_tier=%s (reset at %s)", self.book, eq["kill_tier"], reset_ts)
             else:
-                self.kill.tier = int(eq["kill_tier"] or 0)
+                restored_tier = int(eq["kill_tier"] or 0)
+                if restored_tier == 2:
+                    t_floor = reset_ts
+                    if t_floor is not None:
+                        has_ws = conn.execute(
+                            "SELECT 1 FROM hl_drift_events WHERE book=%s AND tier>=2 AND detector='ws_gap' AND ts>%s LIMIT 1",
+                            (self.book, t_floor),
+                        ).fetchone()
+                        has_other = conn.execute(
+                            "SELECT 1 FROM hl_drift_events WHERE book=%s AND tier>=2 AND detector<>'ws_gap' AND ts>%s LIMIT 1",
+                            (self.book, t_floor),
+                        ).fetchone()
+                        has_rec = conn.execute(
+                            "SELECT 1 FROM hl_reconcile_events WHERE book=%s AND ok=false AND ts>%s LIMIT 1",
+                            (self.book, t_floor),
+                        ).fetchone()
+                    else:
+                        has_ws = conn.execute(
+                            "SELECT 1 FROM hl_drift_events WHERE book=%s AND tier>=2 AND detector='ws_gap' LIMIT 1",
+                            (self.book,),
+                        ).fetchone()
+                        has_other = conn.execute(
+                            "SELECT 1 FROM hl_drift_events WHERE book=%s AND tier>=2 AND detector<>'ws_gap' LIMIT 1",
+                            (self.book,),
+                        ).fetchone()
+                        has_rec = conn.execute(
+                            "SELECT 1 FROM hl_reconcile_events WHERE book=%s AND ok=false LIMIT 1",
+                            (self.book,),
+                        ).fetchone()
+                    if has_ws is not None and has_other is None and has_rec is None:
+                        restored_tier = 0
+                        log.info("hl_engine[%s] cleared stale transient ws_gap-only kill_tier=2 on restart", self.book)
+                self.kill.tier = restored_tier
         today_utc = datetime.now(timezone.utc).date()
         day_start_utc = datetime(today_utc.year, today_utc.month, today_utc.day, tzinfo=timezone.utc)
         day_eq = conn.execute(
@@ -399,6 +433,7 @@ class HyperliquidV2Engine:
             self._ws_started_at = time.monotonic()
             self._ws_ever_connected = False
             self._ws_degraded_since = None
+            self._ws_recover_since = None
         else:
             self.ws.add_assets(assets, hl_coin_map=self.state.hl_coin_map)
         self._last_uni = time.monotonic()
@@ -421,6 +456,16 @@ class HyperliquidV2Engine:
                 self._ws_hold_logged = True
             return False
         return (mono_now - self._ws_degraded_since) >= WS_DEGRADE_ESCALATE_S
+
+    def _ws_recovered_stable(self, ws_ok: bool, mono_now: float) -> bool:
+        """Return True only after WS remains continuously healthy for ``WS_RECOVER_STABLE_S``."""
+        if not ws_ok:
+            self._ws_recover_since = None
+            return False
+        if self._ws_recover_since is None:
+            self._ws_recover_since = mono_now
+            return False
+        return (mono_now - self._ws_recover_since) >= WS_RECOVER_STABLE_S
 
     def _resolve_mark_mids(self, ws_mids: dict[str, float]) -> dict[str, float]:
         """Merge live WS mids with REST ``VenueState`` fallback strictly for marks/stops/exits (never entries)."""
@@ -529,7 +574,10 @@ class HyperliquidV2Engine:
         now_ms = now.timestamp() * 1000.0
         mark_mids = self._resolve_mark_mids(ws_mids)
         ws_ok, ws_why = self.ws.healthy(now_ms)
-        ws_latched = self._ws_degraded_sustained(ws_ok, ws_why, time.monotonic())
+        mono_now = time.monotonic()
+        ws_latched = self._ws_degraded_sustained(ws_ok, ws_why, mono_now)
+        ws_stable = self._ws_recovered_stable(ws_ok, mono_now)
+        ws_hold_active = ws_latched or (self.kill.ws_hold and not ws_stable)
         with transaction() as conn:
             cur_reset = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
         if cur_reset is not None and (self._last_rail_reset_ts is None or cur_reset > self._last_rail_reset_ts):
@@ -540,7 +588,7 @@ class HyperliquidV2Engine:
         if now.date() != self.last_day:
             cur_eq = self._equity(mark_mids)
             day_ret = (cur_eq - self.day_start_eq) / max(self.day_start_eq, 1.0)
-            events = self.kill.evaluate(daily_ret=day_ret, daily_loss_pct=day_ret, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=ws_latched)
+            events = self.kill.evaluate(daily_ret=day_ret, daily_loss_pct=day_ret, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=ws_hold_active)
             with transaction() as conn:
                 for det, tier, met, thr, msg in events:
                     persist_drift_event(conn, self.book, det, tier, met, thr, msg)
@@ -549,10 +597,13 @@ class HyperliquidV2Engine:
 
         cur_eq = self._equity(mark_mids)
         daily_loss_pct = (cur_eq - self.day_start_eq) / max(self.day_start_eq, 1.0)
-        events = self.kill.evaluate(daily_loss_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=ws_latched)
+        events = self.kill.evaluate(daily_loss_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, ws_degraded=ws_hold_active)
+        auto_resumed = False
         with transaction() as conn:
             for det, tier, met, thr, msg in events:
                 persist_drift_event(conn, self.book, det, tier, met, thr, msg)
+            if ws_stable and not ws_hold_active:
+                auto_resumed = maybe_auto_resume_ws_pause(conn)
             self._settle_hourly_funding(conn, now, mark_mids)
             update_due_markouts(conn, self.book, mark_mids, now)
             # Keep open positions' mark_px fresh even between hourly funding settlements
@@ -563,6 +614,9 @@ class HyperliquidV2Engine:
                     conn.execute("UPDATE hl_positions SET mark_px = %s WHERE id = %s", (mk, pos["id"]))
             hl_rail = rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT)
             paused = bool(hl_rail.entries_paused or hl_rail.kill_switch)
+        if auto_resumed:
+            log.info("hl_engine[%s] auto-resumed circuit 5 after HL WS stayed healthy for %.0fs", self.book, WS_RECOVER_STABLE_S)
+            record_event("info", "rails", "entries auto-resumed after HL WS recovered stably", {"circuit": rails.HYPERLIQUID_CIRCUIT, "book": self.book})
 
         if self.kill.tier >= 3:
             self.flatten_all(mark_mids, reason=self.kill.reason)

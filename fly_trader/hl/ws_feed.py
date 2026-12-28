@@ -28,6 +28,11 @@ from .. import config
 from .venue import lob_metrics
 
 log = logging.getLogger(__name__)
+WS_OPEN_TIMEOUT_S = 20.0
+WS_PING_INTERVAL_S = 30.0
+WS_PING_TIMEOUT_S = 45.0
+HL_APP_PING_INTERVAL_S = 25.0
+WS_MAX_BACKOFF_S = 10.0
 
 
 @dataclass
@@ -316,9 +321,16 @@ class HLWebSocketFeed:
         backoff = 1.0
         while not self._stop.is_set():
             try:
-                async with websockets.connect(self.hl_ws_url, open_timeout=10, ping_interval=20, max_size=4 * 1024 * 1024) as ws:
+                async with websockets.connect(
+                    self.hl_ws_url,
+                    open_timeout=WS_OPEN_TIMEOUT_S,
+                    ping_interval=WS_PING_INTERVAL_S,
+                    ping_timeout=WS_PING_TIMEOUT_S,
+                    max_size=4 * 1024 * 1024,
+                ) as ws:
                     self.connected_hl = True
                     got_msg = False
+                    last_app_ping = time.monotonic()
                     with self._lock:
                         cur_assets = list(self.assets)
                         self._hl_pending_subs.clear()
@@ -337,6 +349,10 @@ class HLWebSocketFeed:
                             wire_coin = self._hl_coin(a)
                             for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):
                                 await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": typ, "coin": wire_coin}}))
+                        now_m = time.monotonic()
+                        if (now_m - last_app_ping) >= HL_APP_PING_INTERVAL_S:
+                            await ws.send(json.dumps({"method": "ping"}))
+                            last_app_ping = now_m
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
@@ -354,11 +370,13 @@ class HLWebSocketFeed:
                 self.reconnects += 1
                 log.warning("hl_ws Hyperliquid error (retry in %.1fs): %s", backoff, e)
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 20.0)
+                backoff = min(backoff * 2.0, WS_MAX_BACKOFF_S)
         self.connected_hl = False
 
     def _handle_hl_msg(self, msg: dict, recv_ms: float) -> None:
         ch = msg.get("channel")
+        if ch in ("pong", "subscriptionResponse"):
+            return
         data = msg.get("data")
         if ch == "l2Book" and isinstance(data, dict):
             a = str(data.get("coin") or "").upper()
@@ -433,7 +451,7 @@ class HLWebSocketFeed:
             )
             url = f"wss://fstream.binance.com/stream?streams={streams}"
             try:
-                async with websockets.connect(url, open_timeout=10, ping_interval=20) as ws:
+                async with websockets.connect(url, open_timeout=WS_OPEN_TIMEOUT_S, ping_interval=WS_PING_INTERVAL_S, ping_timeout=WS_PING_TIMEOUT_S) as ws:
                     self.connected_cex["binance"] = True
                     backoff = 1.0
                     while not self._stop.is_set():
@@ -473,7 +491,7 @@ class HLWebSocketFeed:
                 self.connected_cex["binance"] = False
                 log.debug("hl_ws binance error: %s", e)
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 20.0)
+                backoff = min(backoff * 2.0, WS_MAX_BACKOFF_S)
         self.connected_cex["binance"] = False
 
     async def _bybit_loop(self) -> None:
@@ -486,7 +504,7 @@ class HLWebSocketFeed:
                 my_gen = self._cex_gen
             args = [x for a in cur_assets for x in (f"tickers.{a}USDT", f"allLiquidation.{a}USDT")]
             try:
-                async with websockets.connect("wss://stream.bybit.com/v5/public/linear", open_timeout=10, ping_interval=20) as ws:
+                async with websockets.connect("wss://stream.bybit.com/v5/public/linear", open_timeout=WS_OPEN_TIMEOUT_S, ping_interval=WS_PING_INTERVAL_S, ping_timeout=WS_PING_TIMEOUT_S) as ws:
                     self.connected_cex["bybit"] = True
                     backoff = 1.0
                     for i in range(0, len(args), 10):
@@ -529,7 +547,7 @@ class HLWebSocketFeed:
                 self.connected_cex["bybit"] = False
                 log.debug("hl_ws bybit error: %s", e)
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 20.0)
+                backoff = min(backoff * 2.0, WS_MAX_BACKOFF_S)
         self.connected_cex["bybit"] = False
 
     async def _okx_loop(self) -> None:
@@ -542,7 +560,7 @@ class HLWebSocketFeed:
                 my_gen = self._cex_gen
             args = [{"channel": "tickers", "instId": f"{a}-USDT-SWAP"} for a in cur_assets]
             try:
-                async with websockets.connect("wss://ws.okx.com:8443/ws/v5/public", open_timeout=10, ping_interval=20) as ws:
+                async with websockets.connect("wss://ws.okx.com:8443/ws/v5/public", open_timeout=WS_OPEN_TIMEOUT_S, ping_interval=WS_PING_INTERVAL_S, ping_timeout=WS_PING_TIMEOUT_S) as ws:
                     self.connected_cex["okx"] = True
                     backoff = 1.0
                     await ws.send(json.dumps({"op": "subscribe", "args": args}))
@@ -567,7 +585,7 @@ class HLWebSocketFeed:
                 self.connected_cex["okx"] = False
                 log.debug("hl_ws okx error: %s", e)
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 20.0)
+                backoff = min(backoff * 2.0, WS_MAX_BACKOFF_S)
         self.connected_cex["okx"] = False
 
     async def _coinbase_loop(self) -> None:
@@ -580,7 +598,7 @@ class HLWebSocketFeed:
                 my_gen = self._cex_gen
             products = [f"{a}-USD" for a in cur_assets]
             try:
-                async with websockets.connect("wss://ws-feed.exchange.coinbase.com", open_timeout=10, ping_interval=20) as ws:
+                async with websockets.connect("wss://ws-feed.exchange.coinbase.com", open_timeout=WS_OPEN_TIMEOUT_S, ping_interval=WS_PING_INTERVAL_S, ping_timeout=WS_PING_TIMEOUT_S) as ws:
                     self.connected_cex["coinbase"] = True
                     backoff = 1.0
                     await ws.send(json.dumps({"type": "subscribe", "product_ids": products, "channels": ["ticker"]}))
@@ -606,5 +624,5 @@ class HLWebSocketFeed:
                 self.connected_cex["coinbase"] = False
                 log.debug("hl_ws coinbase error: %s", e)
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 20.0)
+                backoff = min(backoff * 2.0, WS_MAX_BACKOFF_S)
         self.connected_cex["coinbase"] = False
