@@ -174,6 +174,28 @@ def retraining(params: dict) -> dict:
     mk = market_param(params)
     alive, _external = _train_alive(); ps = _pipeline(); tr, _ = setting("training_status"); ho, _ = setting(mk.handover_key)
     stage = ps.get("stage"); running = _training(alive, ps); sel = latest_snapshot("selector", chain=mk.chain); nxt = ps.get("next_run_at")
+    r_wait = (ps.get("replay_waiting") or {}) if isinstance(ps.get("replay_waiting"), dict) else {}
+    r_retry = (ps.get("replay_retry_after") or {}) if isinstance(ps.get("replay_retry_after"), dict) else {}
+    r_err = (ps.get("replay_last_error") or {}) if isinstance(ps.get("replay_last_error"), dict) else {}
+    chain_r_wait = r_wait.get(mk.chain)
+    chain_r_retry = r_retry.get(mk.chain)
+    chain_r_err = r_err.get(mk.chain)
+    waiting_msg = None
+    if stage == "waiting for flat live books" and (chain_r_wait or ps.get("waiting")):
+        waiting_msg = f"{chain_r_wait or ps['waiting']}. Checking again {until(chain_r_retry or ps.get('retry_after'))}."
+    elif stage == "waiting for external job" and (chain_r_wait or ps.get("waiting")):
+        waiting_msg = f"{chain_r_wait or ps['waiting']}. Checking again {until(chain_r_retry or ps.get('retry_after'))}."
+    elif stage == "waiting for data" and chain_r_wait:
+        waiting_msg = f"Auto fly-replay waiting for data: {chain_r_wait}. Checking again {until(chain_r_retry)}."
+    elif stage == "waiting for data" and ps.get("waiting"):
+        waiting_msg = f"Waiting for the training data: {ps['waiting']}. Checking again {until(ps.get('retry_after'))}."
+    elif chain_r_wait:
+        waiting_msg = f"Auto fly-replay waiting: {chain_r_wait}. Checking again {until(chain_r_retry)}."
+    failed_msg = None
+    if stage == "failed" and ps.get("last_error"):
+        failed_msg = f"The last run failed: {ps['last_error']}. Retrying {until(ps.get('retry_after'))}."
+    elif chain_r_err:
+        failed_msg = f"Auto fly-replay failed: {chain_r_err}. Retrying {until(chain_r_retry)}."
     progress = None
     if running and tr.get("step") is not None and tr.get("total"):
         progress = {"value": min(1.0, float(tr["step"]) / max(float(tr["total"]), 1.0)),
@@ -184,9 +206,8 @@ def retraining(params: dict) -> dict:
             "next_run": until(nxt) if nxt else ("as soon as the data is ready" if alive else "—"),
             "latest": {"id": sel["id"], "deployable": is_deployable(sel["meta"], chain=mk.chain), "backtest_line": backtest_line(sel["meta"], chain=mk.chain)} if sel else None,
             "progress": progress,
-            "waiting": (f"Waiting for the training data: {ps['waiting']}. Checking again {until(ps.get('retry_after'))}."
-                        if stage == "waiting for data" and ps.get("waiting") else None),
-            "failed": f"The last run failed: {ps['last_error']}. Retrying {until(ps.get('retry_after'))}." if stage == "failed" and ps.get("last_error") else None}
+            "waiting": waiting_msg,
+            "failed": failed_msg}
 
 
 def _start_trainer() -> bool:
@@ -246,16 +267,21 @@ def results(params: dict) -> dict:
 
 # ---------------------------------------------------------------- The plastic fly
 def _fly_bootstrap(chain: str = "sol") -> dict | None:
-    """The newest bootstrap on the current fly definitions for ``chain``, with its network diagnostics and whether it may trade."""
+    """The newest bootstrap on the current fly definitions for ``chain``, with its network diagnostics and whether it may race in paper."""
     from ...train import fly_selector
     for r in q("SELECT id, ts, note FROM brain_snapshots WHERE kind = 'fly_selector' ORDER BY id DESC LIMIT 20"):
         m = parse_note(r["note"])
         if fly_selector.is_current(m, chain=chain):
-            d = m.get("diagnostics") or {}; ok, why = fly_selector.deployable(m, chain=chain)
-            return {"id": r["id"], "ts": r["ts"], "ok": ok, "version": (m.get("data") or {}).get("fly"),
+            d = m.get("diagnostics") or {}
+            ok_paper, why_paper = fly_selector.paper_admissible(m, chain=chain)
+            ok_dep, why_dep = fly_selector.deployable(m, chain=chain)
+            status_line = (f"May race in paper: {why_dep}." if ok_dep
+                           else f"May race in paper: {why_paper} (7d calibration: {why_dep})." if ok_paper
+                           else f"May not race: {why_paper}.")
+            return {"id": r["id"], "ts": r["ts"], "ok": ok_paper, "version": (m.get("data") or {}).get("fly"),
                     "text": (f"the mushroom body carries {pct(d.get('mbon_share'), 0, False)} of the score, {pct(d.get('mbon_saturated'), 0, False)} of MBONs saturated, "
                              f"{pct(d.get('kc_active'), 0, False)} of Kenyon cells active, slope {d.get('slope') or 0:.2f} against its teacher. "
-                             + ("May trade: " if ok else "May not trade: ") + why + ".")}
+                             + status_line)}
     return None
 
 
@@ -349,9 +375,10 @@ def history(params: dict) -> dict:
     for r in snaps:
         m = parse_note(r["note"]); wf = m.get("walk_forward") or m.get("fly") or {}; rb = m.get("random_baseline") or m.get("random") or {}
         data = m.get("data") or {}
-        sel = r["kind"] == "selector"; ok = is_current(m) if sel else fly_selector.is_current(m)
-        ver = data.get("selector") if sel else data.get("fly")
         ch = m.get("chain") or data.get("chain") or ("shared" if str(data.get("selector") or "").startswith("multi-") else "sol")
+        ver_ch = ch if ch in markets.MARKETS else None
+        sel = r["kind"] == "selector"; ok = is_current(m, chain=ver_ch) if sel else fly_selector.is_current(m, chain=ver_ch)
+        ver = data.get("selector") if sel else data.get("fly")
         if not sel:
             cal = m.get("calibration") or {}
             wf, rb = {"n": cal.get("trades"), "mean": cal.get("mean")}, {}
@@ -359,7 +386,7 @@ def history(params: dict) -> dict:
                      "saved": r["ts"], "data": "current" if ok else "outdated",
                      "trades": wf.get("n") if ok else None, "mean": (wf["mean"] * 100) if ok and wf.get("mean") is not None else None,
                      "random": (rb["mean"] * 100) if ok and rb.get("mean") is not None else None, "pf": wf.get("pf") if ok else None,
-                     "deployed": (bool(m.get("deployable")) if sel else fly_selector.deployable(m)[0]) if ok else None, "in_use": r["id"] in in_use})
+                     "deployed": (bool(m.get("deployable")) if sel else fly_selector.paper_admissible(m, chain=ver_ch)[0]) if ok else None, "in_use": r["id"] in in_use})
     return {"rows": rows}
 
 

@@ -173,6 +173,7 @@ RH_PF_MIN = env_float("RH_PF_MIN", 0.0)
 ELY_PF_MIN = env_float("ELY_PF_MIN", 0.0)
 TRAIN_INTERVAL_DAYS = max(1, env_int("TRAIN_INTERVAL_DAYS", 14))     # slow loop cadence per chain (runs even after handover)
 TRAIN_SUBPROCESS_NICE = env_int("TRAIN_SUBPROCESS_NICE", 10)         # low CPU priority for isolated training subprocesses
+AUTO_FLY_REPLAY = env_bool("AUTO_FLY_REPLAY", True)                  # auto-run fly-replay when a chain lacks a current verdict and live books are flat
 EXECUTABILITY_MAX_IMPACT = env_float("EXECUTABILITY_MAX_IMPACT", 0.30)
 SLIPPAGE_ENTRY_BPS = env_int("SLIPPAGE_ENTRY_BPS", 150)
 SLIPPAGE_EXIT_BPS = env_int("SLIPPAGE_EXIT_BPS", 300)

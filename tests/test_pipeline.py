@@ -29,9 +29,10 @@ def test_run_waits_for_the_feature_build(monkeypatch):
         pipeline.run()
 
 
-def _patched_run(monkeypatch, saved, current_fly, *, sel_meta=None, teacher_meta=None, review=None):
+def _patched_run(monkeypatch, saved, current_fly, *, sel_meta=None, teacher_meta=None, review=None, auto_replay=False):
     from fly_trader import config
     monkeypatch.setattr(config, "RH_ENABLED", False); monkeypatch.setattr(config, "ELY_ENABLED", False)
+    monkeypatch.setattr(config, "AUTO_FLY_REPLAY", auto_replay)
     calls = []
     monkeypatch.setattr(mature, "build_complete", lambda: (True, "ok"))
     monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
@@ -158,3 +159,166 @@ def test_build_complete_needs_every_feature_day(tmp_path, monkeypatch):
     assert mature.build_complete()[0]
     mature.write_part(t, tmp_path / "feat" / "2026-09-02" / "part.parquet", mature.FEATURE_VERSION)    # built before the aggregation stamp
     assert not mature.build_complete()[0]
+
+
+def test_cmd_targets_chain_handles_chain_chains_and_bare():
+    assert pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay"], "sol")
+    assert pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay", "--chain", "sol"], "sol")
+    assert not pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay", "--chain", "rh"], "sol")
+    assert pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay", "--chain=rh"], "rh")
+    assert not pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay", "--chain=rh"], "sol")
+    assert pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay", "--chains", "sol,rh"], "rh")
+    assert not pipeline._cmd_targets_chain(["python", "-m", "fly_trader", "fly-replay", "--chains=rh,ely"], "sol")
+
+
+def test_replay_due_chains_respects_config_verdict_needed_and_backoff(monkeypatch):
+    from fly_trader import config, markets
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(markets, "enabled", lambda: (markets.SOL, markets.RH))
+    verdicts = {"sol": None, "rh": {"passed": True, "finished_at": "2026-12-20T00:00:00+00:00"}}
+    monkeypatch.setattr(pipeline, "_replay_verdict", lambda c: verdicts[c])
+
+    monkeypatch.setattr(config, "AUTO_FLY_REPLAY", False)
+    assert pipeline.replay_due_chains({}, now=now) == []
+
+    monkeypatch.setattr(config, "AUTO_FLY_REPLAY", True)
+    assert pipeline.replay_due_chains({}, now=now) == ["sol"]
+    assert pipeline.replay_due_chains({"replay_retry_after": {"sol": (now + timedelta(minutes=5)).isoformat()}}, now=now) == []
+    assert pipeline.replay_due_chains({"replay_retry_after": {"sol": (now - timedelta(minutes=1)).isoformat()}}, now=now) == ["sol"]
+    assert pipeline.replay_due_chains({"replay_retry_after": {"sol": "not-a-timestamp"}}, now=now) == ["sol"]
+    assert pipeline.replay_due_chains({"replay_needed_by_chain": {"rh": "selector strategy/features changed"}}, now=now) == ["sol", "rh"]
+
+
+def test_maybe_auto_replay_defers_when_live_open_and_runs_when_flat(monkeypatch):
+    import threading
+    from fly_trader import config
+    saved: dict = {}
+    events: list = []
+    calls: list = []
+    monkeypatch.setattr(config, "AUTO_FLY_REPLAY", True)
+    monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
+    monkeypatch.setattr(pipeline, "_save", lambda **kv: saved.update(kv) or dict(saved))
+    monkeypatch.setattr(pipeline, "record_event", lambda lvl, src, msg, detail=None: events.append((lvl, msg)))
+    monkeypatch.setattr(pipeline, "_replay_verdict", lambda c: None)
+    monkeypatch.setattr(pipeline, "_replay_corpus_ready", lambda c: (True, "120 days ready"))
+    monkeypatch.setattr(pipeline, "_external_training_pids", lambda c: [])
+    monkeypatch.setattr(pipeline, "_live_money_flat", lambda: (False, "open live positions: live (1)"))
+    monkeypatch.setattr(pipeline, "_exec_replay", lambda c, stop_event=None, isolated=True: calls.append((c, isolated)) or {
+        "verdict": {"passed": True, "reason": "ok", "finished_at": "2026-12-28T12:00:00+00:00"},
+    })
+
+    # Deferred while live position is open; repeated defer with same message does not spam events
+    r1 = pipeline._maybe_auto_replay("sol", None, isolated=True, reason="no verdict")
+    r2 = pipeline._maybe_auto_replay("sol", None, isolated=True, reason="no verdict")
+    assert r1["deferred"] is True and r1["kind"] == "live_open" and r2["deferred"] is True
+    assert calls == [] and len(events) == 1
+    assert saved["replay_needed_by_chain"]["sol"] == "no verdict"
+    assert "open live positions: live (1)" in saved["replay_waiting"]["sol"]
+    assert "sol" in saved["replay_retry_after"]
+
+    # Once live books go flat, replay runs and clears waiting/needed/retry_after
+    monkeypatch.setattr(pipeline, "_live_money_flat", lambda: (True, "flat"))
+    r3 = pipeline._maybe_auto_replay("sol", None, isolated=True, reason="no verdict")
+    assert r3["verdict"]["passed"] is True and calls == [("sol", True)]
+    assert "sol" not in saved["replay_waiting"] and "sol" not in saved["replay_needed_by_chain"]
+    assert "sol" not in saved["replay_retry_after"] and saved["replay_by_chain"]["sol"]["passed"] is True
+
+    # Stop event preserves needed flag without recording an error
+    saved["replay_needed_by_chain"]["sol"] = "re-bootstrap"
+    monkeypatch.setattr(pipeline, "_exec_replay", lambda c, stop_event=None, isolated=True: {"stopped": True})
+    ev = threading.Event(); ev.set()
+    r4 = pipeline._maybe_auto_replay("sol", ev, isolated=True, reason="re-bootstrap")
+    assert r4["stopped"] is True and saved["replay_needed_by_chain"]["sol"] == "re-bootstrap" and "sol" not in saved["replay_last_error"]
+
+
+def test_maybe_auto_replay_handles_corpus_busy_crash_and_stale_verdict(monkeypatch):
+    from fly_trader import config
+    saved: dict = {}
+    monkeypatch.setattr(config, "AUTO_FLY_REPLAY", True)
+    monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
+    monkeypatch.setattr(pipeline, "_save", lambda **kv: saved.update(kv) or dict(saved))
+    monkeypatch.setattr(pipeline, "record_event", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline, "_replay_verdict", lambda c: {"passed": False, "finished_at": "2026-12-01T00:00:00+00:00"})
+
+    # Insufficient corpus defers
+    monkeypatch.setattr(pipeline, "_replay_corpus_ready", lambda c: (False, "corpus has 40 day(s); sol replay needs more than 73"))
+    r_data = pipeline._maybe_auto_replay("sol", None, reason="re-bootstrap")
+    assert r_data["deferred"] is True and r_data["kind"] == "data" and "40 day(s)" in saved["replay_waiting"]["sol"]
+
+    # External pid defers
+    monkeypatch.setattr(pipeline, "_replay_corpus_ready", lambda c: (True, "ok"))
+    monkeypatch.setattr(pipeline, "_external_training_pids", lambda c: [4242])
+    r_busy = pipeline._maybe_auto_replay("sol", None, isolated=True, reason="re-bootstrap")
+    assert r_busy["deferred"] is True and r_busy["kind"] == "busy" and "4242" in saved["replay_waiting"]["sol"]
+
+    # Unchanged finished_at when forced -> treated as error + backoff
+    monkeypatch.setattr(pipeline, "_external_training_pids", lambda c: [])
+    monkeypatch.setattr(pipeline, "_live_money_flat", lambda: (True, "flat"))
+    monkeypatch.setattr(pipeline, "_exec_replay", lambda *a, **k: {"verdict": {"passed": False, "finished_at": "2026-12-01T00:00:00+00:00"}})
+    r_stale = pipeline._maybe_auto_replay("sol", None, reason="re-bootstrap")
+    assert "without storing an updated current verdict" in r_stale["error"] and "sol" in saved["replay_last_error"] and "sol" in saved["replay_retry_after"]
+
+    # Subprocess crash -> records error + backoff
+    def _boom(*a, **k):
+        raise RuntimeError("fly-replay --chain sol exited with status 1")
+
+    monkeypatch.setattr(pipeline, "_exec_replay", _boom)
+    r_err = pipeline._maybe_auto_replay("sol", None, reason="re-bootstrap")
+    assert "exited with status 1" in r_err["error"] and "sol" in saved["replay_last_error"]
+
+
+def test_run_and_pending_replays_coordinate_without_blocking_selector(monkeypatch):
+    # 1. pipeline.run() with live position open: selector + fly complete, stage=done, replay deferred & queued
+    saved: dict = {}
+    calls = _patched_run(monkeypatch, saved, current_fly=None, auto_replay=True)
+    monkeypatch.setattr(pipeline, "_replay_verdict", lambda c: None)
+    monkeypatch.setattr(pipeline, "_replay_corpus_ready", lambda c: (True, "ok"))
+    monkeypatch.setattr(pipeline, "_live_money_flat", lambda: (False, "open live positions: live (1)"))
+    monkeypatch.setattr(pipeline, "_exec_replay", lambda c, stop_event=None, isolated=True: calls.append(("replay", c, isolated)) or {
+        "verdict": {"passed": True, "reason": "ok", "finished_at": "2026-12-28T12:00:00+00:00"},
+    })
+
+    out = pipeline.run()
+    assert calls == [("selector", "sol", True), ("fly", "sol", True)]
+    assert out["stage"] == "done" and "next_run_at" in out
+    assert out["replay_needed_by_chain"]["sol"] == "no current fly bootstrap"
+    assert "sol" in out["replay_waiting"] and out.get("retry_after") is None
+
+    # 2. Between scheduled selector refreshes, run_pending_replays keeps stage='waiting for flat live books' without touching top-level retry_after
+    r_def = pipeline.run_pending_replays(["sol"], isolated=True)
+    assert r_def["chains"]["sol"]["deferred"] is True
+    assert saved["stage"] == "waiting for flat live books" and saved.get("retry_after") is None
+
+    # 3. Once live books go flat, run_pending_replays executes replay and resets stage='done'
+    monkeypatch.setattr(pipeline, "_live_money_flat", lambda: (True, "flat"))
+    r_ok = pipeline.run_pending_replays(["sol"], isolated=True)
+    assert r_ok["chains"]["sol"]["verdict"]["passed"] is True
+    assert calls == [("selector", "sol", True), ("fly", "sol", True), ("replay", "sol", True)]
+    assert saved["stage"] == "done" and saved["waiting"] is None and not saved["replay_needed_by_chain"]
+
+
+def test_request_replay_and_corpus_ready(tmp_path, monkeypatch):
+    from fly_trader import markets
+    from fly_trader.train import decisions
+    saved: dict = {"replay_retry_after": {"sol": "2099-01-01T00:00:00+00:00"}}
+    monkeypatch.setattr(markets, "enabled", lambda: (markets.SOL,))
+    monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
+    monkeypatch.setattr(pipeline, "_save", lambda **kv: saved.update(kv) or dict(saved))
+    pipeline.request_replay(reason="manual queue")
+    assert saved["replay_needed_by_chain"] == {"sol": "manual queue"}
+    assert saved["replay_retry_after"] == {}
+
+    monkeypatch.setattr(mature, "build_complete", lambda: (True, "ok"))
+    monkeypatch.setattr(decisions, "_roots", lambda feature_dir, chain=None: [(tmp_path, "sol", lambda p: True)])
+    for i in range(40):
+        d = tmp_path / f"2026-09-{i + 1:02d}"
+        d.mkdir()
+        (d / "part.parquet").write_bytes(b"")
+    ok, why = pipeline._replay_corpus_ready("sol")
+    assert not ok and "corpus has 40 day(s)" in why
+    for i in range(40, 74):
+        d = tmp_path / f"2026-10-{i - 39:02d}"
+        d.mkdir()
+        (d / "part.parquet").write_bytes(b"")
+    ok2, why2 = pipeline._replay_corpus_ready("sol")
+    assert ok2 and "74 days ready" in why2

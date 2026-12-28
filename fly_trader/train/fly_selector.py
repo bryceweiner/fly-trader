@@ -1297,6 +1297,31 @@ def latest_deployable(conn, kind: str = "fly_selector", version: dict | None = N
     return None
 
 
+def paper_admissible(meta: dict | None, version: dict | None = None, chain: str | None = None) -> tuple[bool, str]:
+    """Whether a memecoin bootstrap may enter the paper race against its chain's selector: current definitions and
+    healthy network gates (MBON variance share, saturation, teacher slope). Because the deployed selector holds the
+    live seat by default and the fly can only take live money by beating the selector over ``HANDOVER_DAYS`` and
+    ``HANDOVER_MIN_TRADES`` in live paper trading, a healthy bootstrap is not blocked from paper racing by a noisy
+    7-day calibration week or a short-window historical replay p-value."""
+    if not is_current(meta, version, chain=chain):
+        return False, "trained on other definitions"
+    if not meta.get("gates_ok"):
+        return False, "; ".join(meta.get("gate_failures") or ["network gates failed"])
+    return True, "network gates passed; racing selector in paper to earn the live seat"
+
+
+def latest_paper_admissible(conn, kind: str = "fly_selector", version: dict | None = None, chain: str | None = None) -> dict | None:
+    """The newest current, network-healthy bootstrap that may race in paper for ``chain``, or None."""
+    for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC", (kind,)).fetchall():
+        try:
+            meta = json.loads(r["note"] or "{}")
+        except ValueError:
+            continue
+        if paper_admissible(meta, version, chain=chain)[0] and Path(r["path"]).exists():
+            return {**dict(r), "meta": meta}
+    return None
+
+
 def _bootstrap_chain(chain: str, days: int | None = None, epochs: int | None = None, stop_event: threading.Event | None = None) -> dict:
     """Bootstrap an independent FlyNet strictly for ``chain`` on its own corpus and taught by its own selector."""
     from .. import markets

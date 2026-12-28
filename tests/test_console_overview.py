@@ -232,10 +232,8 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
     now = datetime.now(timezone.utc)
     fake_boot = tmp_path / "fly_sol.pt"
     fake_boot.write_bytes(b"pt")
-    good_meta = {"chain": "sol", "gates_ok": True, "calibration": {"trades": 20, "mean": 0.05}, "data": fly_selector.fly_version("sol")}
+    good_meta = {"chain": "sol", "gates_ok": True, "data": fly_selector.fly_version("sol")}
     bad_meta = {"chain": "sol", "gates_ok": False, "gate_failures": ["low mbon share"], "data": fly_selector.fly_version("sol")}
-    pass_verdict = {"data": fly_selector.verdict_version("sol"), "passed": True, "chains": {"sol": {"passed": True}}}
-    fail_verdict = {"data": fly_selector.verdict_version("sol"), "passed": False, "chains": {"sol": {"passed": False, "reason": "edge p too high"}}}
     with transaction() as conn:
         run_id = str(uuid.uuid4())
         conn.execute("INSERT INTO runs (run_id, kind, config, status) VALUES (%s, 'fly_selector', '{}', 'done')", (run_id,))
@@ -244,11 +242,10 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
             (run_id, str(tmp_path / "missing.pt"), json.dumps(good_meta)),
         ).fetchone()["id"]
     try:
-        with quiet(), setting("fly_status", {}), setting("fly_replay", fail_verdict), setting("handover", None), setting("handover_review", None):
+        with quiet(), setting("fly_status", {}), setting("handover", None), setting("handover_review", None):
             d0 = _ok(console.topic("overview.achievements", chain="sol"))
         g0 = {g["key"]: g for g in d0["gates"]}
-        assert d0["cleared"] == 0 and d0["total"] == 6 and d0["eligible"] is False and d0["seat_held"] is False
-        assert g0["replay"]["passed"] is False and g0["replay"]["detail"] == "edge p too high"
+        assert d0["cleared"] == 0 and d0["total"] == 5 and d0["eligible"] is False and d0["seat_held"] is False
         assert g0["bootstrap"]["passed"] is False and g0["bootstrap"]["detail"] == "bootstrap file missing"
         assert g0["racing"]["passed"] is False and g0["holdout"]["passed"] is False
         assert g0["trades"]["passed"] is False and g0["performance"]["passed"] is False
@@ -257,10 +254,10 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
             conn.execute("UPDATE brain_snapshots SET path = %s, note = %s WHERE id = %s",
                          (str(fake_boot), json.dumps(bad_meta), missing_id))
         with quiet(), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(hours=12)).timestamp()}), \
-                setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", None):
+                setting("handover", None), setting("handover_review", None):
             d1 = _ok(console.topic("overview.achievements", chain="sol"))
         g1 = {g["key"]: g for g in d1["gates"]}
-        assert g1["replay"]["passed"] is True and g1["bootstrap"]["passed"] is False and "low mbon share" in g1["bootstrap"]["detail"]
+        assert g1["bootstrap"]["passed"] is False and "low mbon share" in g1["bootstrap"]["detail"]
         assert g1["racing"]["passed"] is True and g1["holdout"]["passed"] is False and "12." in g1["holdout"]["detail"]
 
         with transaction() as conn:
@@ -273,11 +270,11 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
         review = {"at": (now - timedelta(hours=1)).timestamp(), "at_iso": (now - timedelta(hours=1)).isoformat(), "lead": "selector",
                   "window_from": (now - timedelta(days=2)).timestamp()}
         with quiet(), seeded([], pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
-                setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", review):
+                setting("handover", None), setting("handover_review", review):
             d2 = _ok(console.topic("overview.achievements", chain="sol"))
             r2 = _ok(console.topic("overview.race", chain="sol"))
         g2 = {g["key"]: g for g in d2["gates"]}
-        assert d2["eligible"] is True and d2["cleared"] == 6 and d2["seat_held"] is False and d2["review_due"] is False
+        assert d2["eligible"] is True and d2["cleared"] == 5 and d2["seat_held"] is False and d2["review_due"] is False
         assert g2["bootstrap"]["passed"] is True and f"#{missing_id}" in g2["bootstrap"]["detail"]
         assert g2["holdout"]["passed"] is True and g2["trades"]["passed"] is True and g2["trades"]["detail"] == "2 / 2"
         assert g2["performance"]["passed"] is True and "+15.00% vs +4.00%" in g2["performance"]["detail"]
@@ -292,10 +289,10 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
             {"book": "paper_selector", "mint": MINT_A, "status": "closed", "realized_sol": 0.0320, "cost_sol": 1.0, "closed_at": now - timedelta(hours=4)},
         ]
         with quiet(), seeded([], tie_pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
-                setting("fly_replay", pass_verdict), setting("handover", None), setting("handover_review", review):
+                setting("handover", None), setting("handover_review", review):
             dt_ch = _ok(console.topic("overview.achievements", chain="sol"))
         with quiet(), seeded([], tie_pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
-                setting("fly_replay", pass_verdict), setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), setting("handover_review", review):
+                setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), setting("handover_review", review):
             dt_inc = _ok(console.topic("overview.achievements", chain="sol"))
         g_ch = {g["key"]: g for g in dt_ch["gates"]}
         g_inc = {g["key"]: g for g in dt_inc["gates"]}
@@ -309,22 +306,22 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
             {"book": "paper_selector", "mint": MINT_A, "status": "closed", "realized_sol": 0.05, "cost_sol": 1.0, "closed_at": now - timedelta(hours=4)},
         ]
         with quiet(), seeded([], lose_pos), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
-                setting("fly_replay", pass_verdict), setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), setting("handover_review", review):
+                setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), setting("handover_review", review):
             dt_lose = _ok(console.topic("overview.achievements", chain="sol"))
         g_lose = {g["key"]: g for g in dt_lose["gates"]}
         assert dt_lose["seat_held"] is True and dt_lose["eligible"] is False
         assert g_lose["performance"]["passed"] is False and "will lose seat" in g_lose["performance"]["detail"]
 
-        # Seat held + RH isolation (no RH replay/bootstrap/trades seeded)
+        # Seat held + RH isolation (no RH bootstrap/trades seeded)
         with quiet(), setting("fly_status", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
-                setting("fly_replay", pass_verdict), setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), \
+                setting("handover", {"at": now.isoformat(), "bootstrap": missing_id}), \
                 setting("fly_status_rh", {"stage": "trading", "race_started_at": (now - timedelta(days=3)).timestamp()}), \
-                setting("fly_replay_rh", None), setting("handover_rh", None), setting("handover_rh_review", None):
+                setting("handover_rh", None), setting("handover_rh_review", None):
             d3 = _ok(console.topic("overview.achievements", chain="sol"))
             drh = _ok(console.topic("overview.achievements", chain="rh"))
         assert d3["seat_held"] is True
         grh = {g["key"]: g for g in drh["gates"]}
-        assert drh["seat_held"] is False and grh["replay"]["passed"] is False and grh["bootstrap"]["passed"] is False and grh["trades"]["detail"] == "0 / 2"
+        assert drh["seat_held"] is False and grh["bootstrap"]["passed"] is False and grh["trades"]["detail"] == "0 / 2"
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM brain_snapshots WHERE id = %s", (missing_id,))
