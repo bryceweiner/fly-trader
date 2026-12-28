@@ -55,12 +55,21 @@ def _head(rpc) -> int:
 
 
 def _spawn_low_prio(cmd: list[str]):
-    def _nice():
+    nice = ["/usr/bin/nice", "-n", "19"] if os.path.exists("/usr/bin/nice") else []
+    return subprocess.Popen([*nice, *cmd], stdout=subprocess.DEVNULL)
+
+
+def _orders_pending(spec: EvmChainSpec) -> bool:
+    from ..agent import live_first
+    for chain in ("sol", "rh", spec.chain):
+        m = live_first.mirror_of(chain)
+        q = getattr(m, "ex", None) or getattr(m, "worker", None)
         try:
-            os.nice(15)
-        except OSError:
-            pass
-    return subprocess.Popen(cmd, preexec_fn=_nice, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if q is not None and q.pending():
+                return True
+        except Exception:
+            return True
+    return False
 
 
 def corpus_apart(spec: EvmChainSpec) -> dict:
@@ -68,6 +77,10 @@ def corpus_apart(spec: EvmChainSpec) -> dict:
     p = s["corpus_proc"]
     if p is not None and p.poll() is None:
         return {"running": True}
+    if p is not None:
+        s["corpus_proc"] = None
+        if p.returncode:
+            log.warning("%s corpus child %d exited %d", spec.chain, p.pid, p.returncode)
     if not corpus.due(spec):
         return {"due": False}
     s["corpus_proc"] = _spawn_low_prio([sys.executable, "-m", "fly_trader", f"{spec.chain}-build-corpus"])
@@ -79,7 +92,13 @@ def facts_apart(spec: EvmChainSpec) -> None:
         return
     s = _st(spec)
     p = s["facts_proc"]
-    if (p is not None and p.poll() is None) or time.monotonic() - s["facts_at"] < FACTS_EVERY_S:
+    if p is not None and p.poll() is None:
+        return
+    if p is not None:
+        s["facts_proc"] = None
+        if p.returncode:
+            log.warning("%s v4 facts child %d exited %d", spec.chain, p.pid, p.returncode)
+    if time.monotonic() - s["facts_at"] < FACTS_EVERY_S:
         return
     s["facts_at"] = time.monotonic()
     s["facts_proc"] = _spawn_low_prio([sys.executable, "-m", "fly_trader", f"{spec.chain}-v4-facts"])
@@ -151,12 +170,16 @@ def main(spec: EvmChainSpec, stop_event: threading.Event | None = None) -> None:
         )
     while not stop.is_set():
         try:
+            from ..agent import live_first
             out = one_pass(spec, rpc)
             if out.get("mode") == "live" and spec.v4_enabled():
-                cur_m = int(time.time() // 60)
-                if cur_m != s["v4_min"] and (time.time() % 60.0) >= 20.0:
+                t_now = time.time()
+                cur_m = int(t_now // 60)
+                through = int((out.get("minutes") or {}).get("through") or 0)
+                if (cur_m != s["v4_min"] and live_first.mid_minute(t_now) and through >= cur_m * 60
+                        and not prefetch.hypersync_down(spec) and not _orders_pending(spec)):
                     s["v4_min"] = cur_m
-                    v4_universe.slot(spec, deadline=time.time() + 10.0)
+                    v4_universe.slot(spec, deadline=cur_m * 60 + live_first.MID_MINUTE[1])
                     facts_apart(spec)
             stop.wait(_wait_s(spec, out))
         except Exception as e:

@@ -60,7 +60,7 @@ def two_chains(tmp_path, monkeypatch):
 
 
 def test_both_chains_one_set(two_chains):
-    ds = decisions.build(days=None, horizon_min=30, holds=[30])
+    ds = decisions.build(days=None, horizon_min=30, holds=[30], allow_pooled=True)
     ch = ds.chains()
     assert set(ch) == {"sol", "rh"} and set(ds.mint[ch == "rh"]) == {"0xaaa"}             # the shallow RH pool is gated out like a 9-SOL pool
     c = {n: ds.X[:, ds.cols.index(n)] for n in decisions.CHAIN_COLS}
@@ -72,7 +72,7 @@ def test_both_chains_one_set(two_chains):
 
 
 def test_rh_labels_pay_the_pons_costs_at_rh_sizes(two_chains, monkeypatch):
-    ds = decisions.build(days=None, horizon_min=30, holds=[30])
+    ds = decisions.build(days=None, horizon_min=30, holds=[30], allow_pooled=True)
     ch = ds.chains()
     # the same price path on both chains: the RH label differs only by its costs (Pons fee model at RH sizes)
     sol_r, rh_r = np.nanmedian(ds.fwd[ch == "sol"]), np.nanmedian(ds.fwd[ch == "rh"])

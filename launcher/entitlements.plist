@@ -2,12 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Required for PyInstaller + Python + PySide6 hardened runtime notarization -->
-    <key>com.apple.security.cs.allow-jit</key>
-    <true/>
+    <!-- Minimal hardened-runtime entitlement for PyInstaller + Python + PySide6 main executable.
+         disable-library-validation and allow-jit are intentionally omitted. -->
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-    <true/>
-    <key>com.apple.security.cs.disable-library-validation</key>
     <true/>
 </dict>
 </plist>

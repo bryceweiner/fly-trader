@@ -41,6 +41,8 @@ def _is_native(t: str) -> bool:
 
 def plan_swap(spec: EvmChainSpec, account: str, token_in: str, token_out: str, amount_in: int, slippage_bps: float, *,
               kyber: K.Kyber | None = None, rpc=None, pool: dict | None = None) -> Plan:
+    if isinstance(amount_in, bool) or not isinstance(amount_in, int) or amount_in <= 0:
+        raise ValueError("amount_in must be a positive integer")
     kin = K.NATIVE if _is_native(token_in) else token_in.lower()
     kout = K.NATIVE if _is_native(token_out) else token_out.lower()
     kerr = None
@@ -49,6 +51,8 @@ def plan_swap(spec: EvmChainSpec, account: str, token_in: str, token_out: str, a
         route = ky.get_route(kin, kout, amount_in)
         built = ky.build_route(route, account, slippage_bps)
         exp = int(built["amountOut"]); mn = K.decode_desc(built["data"])["minReturnAmount"]
+        if exp <= 0 or mn <= 0:
+            raise K.KyberError("refusing the swap: non-positive output or minReturnAmount")
         approvals = [] if kin == K.NATIVE else [(kin, spec.kyber_router(), amount_in)]
         return Plan("atomic_kyber", kin, kout, amount_in, exp, mn,
                     Call(spec.kyber_router(), bytes.fromhex(built["data"][2:]), int(built.get("transactionValue") or 0)),
@@ -61,15 +65,23 @@ def plan_swap(spec: EvmChainSpec, account: str, token_in: str, token_out: str, a
     tin = U.ZERO if _is_native(token_in) else token_in.lower()
     tout = U.ZERO if _is_native(token_out) else token_out.lower()
     if spec.adapter is not None:
-        alt = spec.adapter.fallback_swap_plan(rpc, pool, account, tin, tout, amount_in, slippage_bps, spec)
+        try:
+            alt = spec.adapter.fallback_swap_plan(rpc, pool, account, tin, tout, amount_in, slippage_bps, spec)
+        except ValueError as e:
+            raise NoRoute(f"KyberSwap: {kerr}; adapter fallback refused: {e}") from None
         if alt is not None:
             return alt
     key = U.pool_key(pool["currency0"], pool["currency1"], pool.get("fee", 0), pool.get("tick_spacing", 200), pool.get("hooks"))
     if {tin, tout} != {key[0], key[1]}:
         raise NoRoute(f"KyberSwap: {kerr}; the v4 fallback swaps within one pool only ({tin}->{tout} is not its pair)")
-    exp, gas = U.quote(rpc, spec, key, tin, amount_in)
-    mn = K.min_received(exp, slippage_bps)
-    data, value = U.swap_calldata(key, tin, amount_in, mn, has_hop_price=spec.ur_has_hop_price)
+    try:
+        exp, gas = U.quote(rpc, spec, key, tin, amount_in)
+        mn = K.min_received(exp, slippage_bps)
+        if exp <= 0 or mn <= 0:
+            raise ValueError("non-positive v4 quote or min_out")
+        data, value = U.swap_calldata(key, tin, amount_in, mn, has_hop_price=spec.ur_has_hop_price)
+    except ValueError as e:
+        raise NoRoute(f"KyberSwap: {kerr}; v4 fallback refused: {e}") from None
     approvals, pre = [], []
     if tin != U.ZERO:
         approvals = [(tin, spec.permit2(), amount_in)]

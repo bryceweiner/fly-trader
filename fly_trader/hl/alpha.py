@@ -17,6 +17,7 @@ net Sharpe (never an unthresholded ``sign(pred)`` proxy), and stamps ``deployabl
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -260,6 +261,79 @@ class HLV2AlphaModel:
         return mu_bps, side, p_meta
 
 
+def load_verified_hl_artifact(row: dict, expected_type: type) -> object | None:
+    """Verify ``BRAIN_DIR`` containment and DB ``sha256`` BEFORE invoking ``joblib.load``."""
+    raw_path = row.get("artifact_path") or ""
+    want_sha = str(row.get("sha256") or "").strip().lower()
+    if not raw_path or not want_sha:
+        log.warning("hl_model #%s missing artifact_path or sha256; refusing unsafe load", row.get("id"))
+        return None
+    p = Path(raw_path)
+    if not p.is_file():
+        return None
+    try:
+        base = config.BRAIN_DIR.resolve()
+        resolved = p.resolve()
+        if not resolved.is_relative_to(base):
+            log.error("hl_model #%s path %s escapes BRAIN_DIR %s; refusing load", row.get("id"), resolved, base)
+            return None
+        actual_sha = hashlib.sha256(resolved.read_bytes()).hexdigest().lower()
+        if not hmac.compare_digest(actual_sha, want_sha):
+            log.error("hl_model #%s sha256 mismatch (expected %s, got %s); refusing load", row.get("id"), want_sha, actual_sha)
+            return None
+        obj = joblib.load(resolved)
+        if not isinstance(obj, expected_type):
+            log.warning("hl_model #%s unexpected type %s (expected %s)", row.get("id"), type(obj).__name__, expected_type.__name__)
+            return None
+        return obj
+    except Exception as e:
+        log.warning("failed verified load of hl_model #%s: %s", row.get("id"), e)
+        return None
+
+
+def cumulative_neff_with_trials(conn, *, data_version: str, cur_neff: float, cur_returns: np.ndarray) -> float:
+    """Combine current grid ``N_eff`` with historical ``hl_trials`` rows sharing ``data_version``."""
+    rows = conn.execute(
+        "SELECT daily_returns, neff_at_eval FROM hl_trials WHERE data_version = %s ORDER BY id DESC LIMIT 400",
+        (data_version,),
+    ).fetchall()
+    if not rows:
+        return float(max(1.0, cur_neff))
+    prior_series: list[np.ndarray] = []
+    min_len = cur_returns.shape[0] if cur_returns.ndim == 2 else 0
+    for r in rows:
+        dr = r.get("daily_returns")
+        if isinstance(dr, str):
+            try:
+                dr = json.loads(dr)
+            except Exception:
+                dr = None
+        if isinstance(dr, list) and len(dr) >= 5:
+            arr = np.asarray(dr, dtype=np.float64)
+            if np.all(np.isfinite(arr)):
+                prior_series.append(arr)
+    if prior_series and cur_returns.ndim == 2 and min_len >= 5:
+        use_len = min(min_len, min(len(a) for a in prior_series[-60:]))
+        if use_len >= 5:
+            cols = [a[-use_len:] for a in prior_series[-60:]] + [cur_returns[-use_len:, j] for j in range(cur_returns.shape[1])]
+            return float(max(cur_neff, effective_trial_count(np.column_stack(cols))))
+    # Fallback when historical return lengths don't overlap cleanly: count distinct prior trials conservatively
+    return float(max(cur_neff, cur_neff + len(rows)))
+
+
+def _oof_meta_p_min(ctx_m: np.ndarray, y_m: np.ndarray, *, lo: float = 0.50, hi: float = 0.65, q_lvl: float = 0.45) -> tuple[LogisticRegression, float]:
+    """Compute ``p_min`` from chronological out-of-fold probabilities, then refit final meta-labeler on all rows."""
+    split = int(len(y_m) * 0.70)
+    if split >= 80 and (len(y_m) - split) >= 30 and len(np.unique(y_m[:split])) == 2:
+        oof_clf = LogisticRegression(C=0.5, max_iter=500).fit(ctx_m[:split], y_m[:split])
+        oof_probs = oof_clf.predict_proba(ctx_m[split:])[:, 1]
+        p_min = float(np.clip(np.quantile(oof_probs, q_lvl), lo, hi))
+    else:
+        p_min = 0.55
+    final_clf = LogisticRegression(C=0.5, max_iter=500).fit(ctx_m, y_m)
+    return final_clf, p_min
+
+
 def _fit_orthogonal_ridge(X_tr: np.ndarray, y_tr: np.ndarray, ridge_lambda: float = 1.0) -> tuple[RobustZScaler, np.ndarray, float]:
     """Fit fold-locked Ledoit-Wolf whitened Ridge with sample-size-invariant ``alpha = ridge_lambda * N``.
 
@@ -423,8 +497,12 @@ def train_and_validate(
         for eb in (16.0, 28.0, 45.0)
     ]
 
+    # Reserve an untouched chronological holdout OUTSIDE CPCV winner selection
+    n_dev = max(140, int(len(close) * 0.80))
+    if len(close) - n_dev < max(40, horizon_bars * 2):
+        n_dev = max(120, len(close) - max(horizon_bars + 4, 24))
     bar_s = float(bar_minutes * 60)
-    ts_s = np.array([t.timestamp() for t in close.index], dtype=np.float64)
+    ts_s = np.array([t.timestamp() for t in close.index[:n_dev]], dtype=np.float64)
     label_end_s = ts_s + (horizon_bars + 2) * bar_s
     embargo_s = max(3600.0, horizon_bars * bar_s)
     splits = purged_cpcv_splits(ts_s, label_end_s, n_groups=6, n_test_groups=2, embargo_s=embargo_s)
@@ -453,7 +531,7 @@ def train_and_validate(
     trial_daily_rets: list[list[float]] = []
     trial_replays: list = []
 
-    half = max(120, len(close) // 2)
+    half = max(120, n_dev)
     cut = min(len(close) - 1, half + horizon_bars + 2)
     for j, p in enumerate(grid):
         _sp, stacked = sig_cache[(p["pca_window"], p["rev_window"])]
@@ -473,7 +551,7 @@ def train_and_validate(
                 horizon_hours=horizon_hours, entry_bps=p["entry_bps"], maker_fee=maker_fee, taker_fee=taker_fee,
             )
 
-        # Chronological purged walk-forward replay for trial registry, N_eff & 2x-friction check
+        # Untouched chronological holdout replay (strictly after n_dev + purge!)
         X_f = stacked[:half].reshape(-1, len(SIGNAL_NAMES))
         y_f = fwd_ret_cs[:half].reshape(-1)
         ok_f = np.isfinite(y_f) & np.all(np.isfinite(X_f), axis=1)
@@ -493,6 +571,9 @@ def train_and_validate(
     min_d = min((len(r) for r in trial_daily_rets), default=0)
     R_mat = np.column_stack([np.asarray(r[-min_d:], dtype=np.float64) for r in trial_daily_rets]) if min_d >= 5 else np.zeros((0, len(grid)))
     neff = effective_trial_count(R_mat) if R_mat.size else float(len(grid))
+    if persist_trials:
+        with transaction() as conn:
+            neff = cumulative_neff_with_trials(conn, data_version=DATA_VERSION, cur_neff=neff, cur_returns=R_mat)
     pbo_res = compute_pbo(is_scores, oos_scores)
     spa_p = hansen_spa_pvalue(R_mat) if R_mat.size else 1.0
     rw_pass = romano_wolf_stepdown(R_mat) if R_mat.size else []
@@ -563,9 +644,8 @@ def train_and_validate(
     if ok_m.sum() >= 200 and len(np.unique(hit_tp.reshape(-1)[ok_m])) == 2:
         Z_m = final_sc.transform(X_all[ok_m])
         ctx_m = np.column_stack([np.abs(Z_m), np.abs(pred_all.reshape(-1)[ok_m]) * 1e2])
-        meta_model = LogisticRegression(C=0.5, max_iter=500).fit(ctx_m, hit_tp.reshape(-1)[ok_m].astype(int))
-        probs = meta_model.predict_proba(ctx_m)[:, 1]
-        p_min = float(np.clip(np.quantile(probs, 0.45), 0.50, 0.65))
+        y_m = hit_tp.reshape(-1)[ok_m].astype(int)
+        meta_model, p_min = _oof_meta_p_min(ctx_m, y_m, lo=0.50, hi=0.65, q_lvl=0.45)
 
     gross_price_pnl = best_rep.net_pnl_usd + best_rep.fee_usd + best_rep.impact_usd - best_rep.funding_usd
     metrics = {
@@ -656,16 +736,11 @@ def train_and_validate(
 
 def load_latest_model(*, require_deployable: bool = True) -> tuple[int, HLV2AlphaModel] | None:
     from ..db.queries import q
-    sql = ("SELECT id, artifact_path, deployable FROM hl_models WHERE data_version = %s AND gate_fingerprint = %s "
+    sql = ("SELECT id, artifact_path, sha256, deployable FROM hl_models WHERE data_version = %s AND gate_fingerprint = %s "
            + ("AND deployable = true " if require_deployable else "")
            + "ORDER BY id DESC LIMIT 10")
     for r in q(sql, (DATA_VERSION, GATE_FINGERPRINT)):
-        p = Path(r["artifact_path"] or "")
-        if p.is_file():
-            try:
-                m = joblib.load(p)
-                if isinstance(m, HLV2AlphaModel):
-                    return int(r["id"]), m
-            except Exception as e:
-                log.warning("failed to load hl_model #%s: %s", r["id"], e)
+        m = load_verified_hl_artifact(r, HLV2AlphaModel)
+        if m is not None:
+            return int(r["id"]), m
     return None

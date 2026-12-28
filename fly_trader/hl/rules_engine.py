@@ -31,7 +31,7 @@ import pandas as pd
 
 from .. import config
 from ..db.connection import transaction
-from .alpha import MODEL_DIR
+from .alpha import MODEL_DIR, load_verified_hl_artifact
 from .ensemble import compute_rolling_betas
 from .features import mtf_align_asof, rsi, signed_delta_ratio
 from .indicators import (
@@ -1294,14 +1294,14 @@ def train_and_validate_rules(
 
 def load_latest_rules(*, require_deployable: bool = True) -> tuple[int, HLV2RulesModel] | None:
     from ..db.queries import q
-    sql = ("SELECT id, artifact_path, deployable FROM hl_models WHERE family = %s AND data_version = %s AND gate_fingerprint = %s "
+    sql = ("SELECT id, artifact_path, sha256, deployable FROM hl_models WHERE family = %s AND data_version = %s AND gate_fingerprint = %s "
            + ("AND deployable = true " if require_deployable else "")
            + "ORDER BY id DESC LIMIT 10")
     for r in q(sql, (RULES_FAMILY, RULES_DATA_VERSION, RULES_GATE_FINGERPRINT)):
         p = Path(r["artifact_path"] or "")
         if p.is_file():
             try:
-                m = joblib.load(p)
+                m = load_verified_hl_artifact(r, HLV2RulesModel)
                 if isinstance(m, HLV2RulesModel):
                     return int(r["id"]), m
             except Exception as e:

@@ -33,11 +33,14 @@ from __future__ import annotations
 
 import bisect
 import itertools
+import logging
 import math
 from dataclasses import dataclass
 
 import numpy as np
 import torch
+
+log = logging.getLogger(__name__)
 
 DELTA_CLIP = 0.5
 RET_CLIP = 1.0
@@ -318,28 +321,62 @@ class PlasticBank:
         self.decay_to(t)
         if len(tags) == 0:
             return {"n": 0}
-        r = r.to(self.dev).float().clamp(-RET_CLIP, RET_CLIP)
-        y_out, y_fill = self.pathway_scores(tags.y_dn, tags.u0, tags.k, s=tags.s)
-        _, m = self.predict(tags.y_dn, tags.u0, tags.k, s=tags.s)                   # a column's activity depends on its own D only
+        r = r.to(self.dev).float()
+        y_dn = tags.y_dn.to(self.dev).float()
+        u0 = tags.u0.to(self.dev).float()
+        k = tags.k.to(self.dev).float()
+        w = tags.w.to(self.dev).float()
+        y_out, y_fill = self.pathway_scores(y_dn, u0, k, s=tags.s)
+        _, m = self.predict(y_dn, u0, k, s=tags.s)                                   # a column's activity depends on its own D only
         if y_pred is not None and pathway == "outcome":
             yp = y_pred.to(self.dev).float()
             yhat = yp[None] if yp.dim() == 1 else yp
+            if yhat.dim() != 2 or tuple(yhat.shape) not in ((self.C, len(tags)), (1, len(tags))):
+                raise ValueError(f"y_pred shape {tuple(yhat.shape)} incompatible with C={self.C}, B={len(tags)}")
+            if yhat.shape[0] == 1 and self.C > 1:
+                yhat = yhat.expand(self.C, -1)
         else:
             yhat = y_fill if pathway == "fill" else y_out
+        ok = (
+            torch.isfinite(r)
+            & torch.isfinite(y_dn)
+            & torch.isfinite(u0).all(dim=1)
+            & torch.isfinite(k).all(dim=1)
+            & torch.isfinite(w).all(dim=0)
+            & torch.isfinite(yhat).all(dim=0)
+            & torch.isfinite(m).all(dim=(0, 2))
+        )
+        if not bool(ok.all()):
+            n_bad = int((~ok).sum().item())
+            log.warning("PlasticBank.update skipping %d/%d non-finite tag row(s)", n_bad, len(tags))
+            if not bool(ok.any()):
+                return {"n": 0, "skipped_nonfinite": n_bad}
+            ok_np = ok.detach().cpu().numpy()
+            tags = tags.subset(ok_np)
+            r, k, w = r[ok], k[ok], w[:, ok]
+            yhat, m = yhat[:, ok], m[:, ok, :]
+        r = r.clamp(-RET_CLIP, RET_CLIP)
         delta = (r[None] - yhat).clamp(-DELTA_CLIP, DELTA_CLIP)                     # [C, B]
         cols = self.fill if pathway == "fill" else self.learn & ~self.fill
         own = cols.float()[torch.as_tensor(tags.s, device=self.dev)] if cols.shape[0] > 1 else cols[0].float()[None]
         g = self.grad_factor(m, tags.s) * own                                       # [C, B, J]: only the row's own pathway learns
-        dD = torch.einsum("bi,cbj->cij", tags.k, (tags.w * delta)[:, :, None] * g) * self.mask
+        dD = torch.einsum("bi,cbj->cij", k, (w * delta)[:, :, None] * g) * self.mask
         if self.beta_pot != 1.0:
             dD = torch.where(dD > 0, dD * self.beta_pot, dD)
         dD = dD * (self.alpha / self._nu_cols()[None, :])[:, None, :]
+        if not bool(torch.isfinite(dD).all()):
+            log.warning("PlasticBank.update produced non-finite dD; skipping state mutation")
+            return {"n": 0, "skipped_nonfinite": len(tags)}
         norms = torch.linalg.norm(dD.flatten(1), dim=1)
         cap = self.step_cap * self.w0_norm
         capped = norms > cap
         dD = dD * torch.where(capped, cap / norms.clamp(min=1e-30), torch.ones_like(norms))[:, None, None]
         D = self.D + dD
-        self.D = torch.maximum(torch.minimum(D, 2.0 * self.w0), -self.w0) * self.mask
+        D_next = torch.maximum(torch.minimum(D, 2.0 * self.w0), -self.w0) * self.mask
+        if not bool(torch.isfinite(D_next).all()):
+            log.warning("PlasticBank.update produced non-finite D; skipping state mutation")
+            return {"n": 0, "skipped_nonfinite": len(tags)}
+        self.D = D_next
         return {"n": len(tags), "mean_delta": delta.mean(1).tolist(), "mean_abs_delta": delta.abs().mean(1).tolist(),
                 "step": torch.linalg.norm(dD.flatten(1), dim=1).tolist(), "capped": capped.tolist(), "drift": self.drift().tolist()}
 
@@ -367,16 +404,56 @@ class PlasticBank:
     def load_state(self, s: dict) -> None:
         """Restore a saved state, its fill pathways included (``choose_fill`` chose them once; a state from before them
         has none and leaves this bank's)."""
+        if not isinstance(s, dict):
+            raise ValueError("plastic state must be a dict")
         if [tuple(c) for c in s["configs"]] != self.configs:
             raise ValueError(f"plastic state for configurations {s['configs']} does not match {self.configs}")
-        D = torch.zeros_like(self.D); D[:, self.mask.bool()] = s["D"].to(self.dev).float()
-        self.D, self.t_last, self.nu = D, s["t_last"], float(s["nu"])
+        nu = float(s["nu"])
+        if not (math.isfinite(nu) and nu > 0.0):
+            raise ValueError(f"plastic state nu must be finite and > 0, got {s['nu']!r}")
+        t_last = s["t_last"]
+        if t_last is not None and not math.isfinite(float(t_last)):
+            raise ValueError(f"plastic state t_last must be None or finite, got {t_last!r}")
+        m = self.mask.bool()
+        d_flat = s["D"].to(self.dev).float()
+        want_d = (self.C, int(m.sum().item()))
+        if tuple(d_flat.shape) != want_d:
+            raise ValueError(f"plastic state D shape {tuple(d_flat.shape)} does not match {want_d}")
+        if not bool(torch.isfinite(d_flat).all()):
+            raise ValueError("plastic state D contains non-finite values")
+        beta_pot = float(s.get("beta_pot", self.beta_pot))
+        step_cap = float(s.get("step_cap", self.step_cap))
+        if not (math.isfinite(beta_pot) and beta_pot >= 0.0):
+            raise ValueError(f"plastic state beta_pot must be finite and >= 0, got {beta_pot!r}")
+        if not (math.isfinite(step_cap) and step_cap >= 0.0):
+            raise ValueError(f"plastic state step_cap must be finite and >= 0, got {step_cap!r}")
+        J = self.w0.shape[1]
+        alpha_new, hl_new, learn_new, read_new = self.alpha, self.half_life_s, self.learn, self.read
         if "alpha" in s:
-            self.alpha, self.half_life_s = s["alpha"].to(self.dev), s["half_life_s"].to(self.dev)
-            self.learn, self.read = s["learn"].to(self.dev), s["read"].to(self.dev)
+            alpha_new = s["alpha"].to(self.dev).float()
+            hl_new = s["half_life_s"].to(self.dev).float()
+            learn_new = s["learn"].to(self.dev).bool()
+            read_new = s["read"].to(self.dev).bool()
+            if tuple(alpha_new.shape) != (self.C, J) or not bool((torch.isfinite(alpha_new) & (alpha_new >= 0.0)).all()):
+                raise ValueError(f"plastic state alpha invalid (shape {tuple(alpha_new.shape)})")
+            if tuple(hl_new.shape) != (self.C, J) or not bool(((~torch.isnan(hl_new)) & (hl_new > 0.0)).all()):
+                raise ValueError(f"plastic state half_life_s invalid (shape {tuple(hl_new.shape)})")
+            if learn_new.dim() != 2 or learn_new.shape[1] != J or tuple(read_new.shape) != tuple(learn_new.shape):
+                raise ValueError(f"plastic state learn/read shapes invalid: {tuple(learn_new.shape)}, {tuple(read_new.shape)}")
+        fill_new, nu_fill_new = self.fill, self.nu_fill
         if "fill" in s and bool(s["fill"].any()):
-            self.fill, self.nu_fill = s["fill"].to(self.dev), s["nu_fill"].to(self.dev)
-        self.beta_pot, self.step_cap = float(s.get("beta_pot", self.beta_pot)), float(s.get("step_cap", self.step_cap))
+            fill_new = s["fill"].to(self.dev).bool()
+            nu_fill_new = s["nu_fill"].to(self.dev).float()
+            if tuple(fill_new.shape) != tuple(learn_new.shape):
+                raise ValueError(f"plastic state fill shape {tuple(fill_new.shape)} does not match learn shape {tuple(learn_new.shape)}")
+            if tuple(nu_fill_new.shape) != (learn_new.shape[0],) or not bool((torch.isfinite(nu_fill_new) & (nu_fill_new > 0.0)).all()):
+                raise ValueError(f"plastic state nu_fill invalid (shape {tuple(nu_fill_new.shape)})")
+        D = torch.zeros_like(self.D)
+        D[:, m] = d_flat
+        self.D, self.t_last, self.nu = D, None if t_last is None else float(t_last), nu
+        self.alpha, self.half_life_s, self.learn, self.read = alpha_new, hl_new, learn_new, read_new
+        self.fill, self.nu_fill = fill_new, nu_fill_new
+        self.beta_pot, self.step_cap = beta_pot, step_cap
 
     def drop_fill(self) -> None:
         """No fill pathways: their columns back to the bootstrap (what they learned was fills) and to the outcome."""
@@ -396,5 +473,6 @@ class PlasticBank:
         for s_, i in enumerate(best):
             cols = self.learn[s_]
             b.D[0][:, cols] = self.D[i][:, cols]; b.alpha[0, cols] = self.alpha[i, cols]; b.half_life_s[0, cols] = self.half_life_s[i, cols]
-        b.configs = [("per-strategy", tuple(best))]
+        b.configs = [(float(self.configs[int(best[0])][0]), float(self.configs[int(best[0])][1]))]
+        b.per_strategy_choice = tuple(int(i) for i in best)
         return b

@@ -393,7 +393,7 @@ def test_clone_repository_guards_and_command(tmp_path):
 
     ok3, msg3 = docker_ctl.clone_repository(target, run=fake_clone)
     assert ok3 is True and "distribution" in msg3
-    assert seen == [["git", "clone", "-b", "distribution", docker_ctl.DEFAULT_REPO_URL, str(target)]]
+    assert seen == [["git", "clone", "-b", "distribution", "--", docker_ctl.DEFAULT_REPO_URL, str(target)]]
 
 
 def test_repo_setup_dialog_messages(tmp_path, monkeypatch):
@@ -536,4 +536,100 @@ def test_welcome_guide_dialog_and_naming(tmp_path, monkeypatch):
     ctl = tray.TrayController(tmp_path, win)
     labels = [a.text() for a in ctl.menu.actions() if a.text()]
     assert "Open Dashboard" in labels and "Open App Console…" in labels
+
+
+def test_env_hardening_injection_symlink_scrub_and_https(tmp_path):
+    # Invalid keys and control chars rejected in render() and validate_settings()
+    doc = env_file.EnvDocument.parse("CAPITAL_SOL=0.5\n")
+    with pytest.raises(ValueError):
+        doc.render({"BAD-KEY": "1"})
+    with pytest.raises(ValueError):
+        doc.render({"CAPITAL_SOL": "0.5\nEVIL=1"})
+    with pytest.raises(ValueError):
+        doc.render({"CAPITAL_SOL": "0.5\rEVIL=1"})
+    with pytest.raises(ValueError):
+        doc.render({"CAPITAL_SOL": "0.5\x00"})
+    with pytest.raises(ValueError):
+        doc.render({"CAPITAL_SOL\n": "0.5"})
+
+    # Values with spaces or '#' are quoted and round-trip cleanly
+    rendered = doc.render({"NOTE_VAL": "hello # world", "QUOTE_VAL": 'a"b\\c'})
+    assert 'NOTE_VAL="hello # world"' in rendered
+    parsed = env_file.EnvDocument.parse(rendered)
+    assert parsed.get("NOTE_VAL") == "hello # world"
+    assert parsed.get("QUOTE_VAL") == 'a"b\\c'
+
+    # Symlink refused by write_inplace()
+    if os.name == "posix":
+        real = tmp_path / "real.env"
+        real.write_text("A=1\n")
+        sym = tmp_path / ".env"
+        sym.symlink_to(real)
+        with pytest.raises(OSError):
+            env_file.write_inplace(sym, "A=2\n")
+
+    # Scrub 84-char base58 and 64-int JSON key array
+    arr64 = "[" + ", ".join(str(i % 256) for i in range(64)) + "]"
+    scrubbed = env_file.scrub_text(f"k={'5'*84} arr={arr64}")
+    assert "5" * 84 not in scrubbed
+    assert arr64 not in scrubbed
+
+    # Plaintext http:// rejected for remote RPCs, allowed for localhost
+    errs = env_file.validate_settings({
+        "HELIUS_API_KEY": "h_123456",
+        "JUPITER_API_KEY": "j_123456",
+        "SIGNER_RPC_URL": "http://rpc.remote.example",
+        "RH_RPC_URL": "http://127.0.0.1:8545",
+        "BAD KEY": "1",
+    })
+    assert any("SIGNER_RPC_URL" in e and "https://" in e for e in errs)
+    assert not any("RH_RPC_URL" in e for e in errs)
+    assert any("Invalid environment variable name" in e for e in errs)
+
+
+def test_compose_file_allowlist_and_unknown_container_safety(tmp_path):
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "docker-compose.yml").write_text("services:\n  fly: {}\n")
+    for bad in ("-f/etc/passwd", "../evil.yml", "/tmp/evil.yml", "docker-compose.override.yml"):
+        (tmp_path / ".env").write_text(f"COMPOSE_FILE={bad}\n")
+        with pytest.raises(ValueError):
+            docker_ctl.compose_files(tmp_path)
+
+    (tmp_path / ".env").write_text("COMPOSE_FILE=docker-compose.yml:docker/compose.volumes.yml\n")
+    assert docker_ctl.compose_files(tmp_path) == ["docker-compose.yml", "docker/compose.volumes.yml"]
+
+    # When container_status fails (status == unknown / error set), check_restart_safety MUST fail closed
+    def failing_ps(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="docker daemon down")
+
+    safety = docker_ctl.check_restart_safety(tmp_path, run=failing_ps)
+    assert safety["safe"] is False and safety["unknown_state"] is True
+
+
+def test_updates_hf_repo_validation_redirect_guard_and_remote_failure(tmp_path, monkeypatch):
+    assert updates.is_valid_hf_repo("bryceweiner/fly-trader") is True
+    assert updates.is_valid_hf_repo("../evil") is False
+    assert updates.is_valid_hf_repo("a/b/c") is False
+    assert updates.is_valid_hf_repo("owner/repo..name") is False
+
+    # Bad redirect target blocked
+    def bad_redirect(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://evil.example/release.json"})
+
+    orig_client = httpx.Client
+
+    def make_client(**kw):
+        kw["transport"] = httpx.MockTransport(bad_redirect)
+        return orig_client(**kw)
+
+    monkeypatch.setattr(updates.httpx, "Client", make_client)
+    assert updates._fetch_upstream_release("bryceweiner/fly-trader") is None
+
+    # Remote fetch failure returns state="unknown" instead of "up_to_date"
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "autoupdate_status.json").write_text(json.dumps({"state": "up_to_date", "installed_seq": 30, "auto_update": True}))
+    u = updates.check_update_status(tmp_path, check_remote=True, check_api=False)
+    assert u.state == "unknown" and u.severity == "warn"
+
 

@@ -52,6 +52,8 @@ def _epoch_s(col: pd.Series):
 
 
 def _rq(price: float, p_grad: float) -> float:
+    if not (math.isfinite(p_grad) and p_grad > 0.0):
+        raise ValueError(f"p_grad must be finite and > 0, got {p_grad!r}")
     return config.CORPUS_RQ0_SOL * math.sqrt(max(price, 1e-30) / p_grad)
 
 
@@ -200,8 +202,9 @@ def _commit_parts(rows_by_day: dict[str, list[dict]], reg: list[tuple]) -> None:
         with transaction() as conn:
             conn.cursor().executemany("INSERT INTO corpus_features (mint, rows, trade_rows, has_trades, path) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (mint) DO NOTHING",
                                       [(m, r, tr, ht, paths.get(day)) for m, r, tr, ht, day in reg])
-            for _, tmp, path in staged:
-                tmp.replace(path)
+        # Rename temp parquet files into place only AFTER the DB transaction has committed.
+        for _, tmp, path in staged:
+            tmp.replace(path)
     finally:
         for _, tmp, _ in staged:
             tmp.unlink(missing_ok=True)

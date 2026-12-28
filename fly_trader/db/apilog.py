@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from .connection import transaction
 from ..logging_setup import scrub
 
 log = logging.getLogger(__name__)
+_SECRET_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:private[-_]?key|privkey|secret|password|passwd|pwd|api[-_]?key|"
+    r"(?:api|access|refresh|auth|bearer|relay|bot|csrf|session)[-_]?token|seed)$",
+    re.IGNORECASE,
+)
 
 
 def record_api_call(service: str, endpoint: str, method: str = "GET", status: int | None = None,
@@ -16,7 +22,12 @@ def record_api_call(service: str, endpoint: str, method: str = "GET", status: in
     try:
         req_json = None
         if request is not None:
-            req_json = json.loads(scrub(json.dumps(request, default=str)))
+            sanitized = _scrub_obj(_finite(request))
+            raw = scrub(json.dumps(sanitized, default=str))
+            try:
+                req_json = json.loads(raw)
+            except ValueError:
+                req_json = sanitized
         with transaction() as conn:
             conn.execute(
                 "INSERT INTO api_calls (service, endpoint, method, status, latency_ms, ok, error, request, response_bytes) "
@@ -38,12 +49,33 @@ def _finite(x):
     return x
 
 
+def _scrub_obj(x):
+    if isinstance(x, str):
+        return scrub(x)
+    if isinstance(x, dict):
+        return {
+            scrub(str(k)): ("<redacted>" if v is not None and _SECRET_KEY_RE.search(str(k)) else _scrub_obj(v))
+            for k, v in x.items()
+        }
+    if isinstance(x, (list, tuple)):
+        return [_scrub_obj(v) for v in x]
+    return x
+
+
 def record_event(level: str, source: str, message: str, detail: dict | None = None) -> None:
     try:
+        detail_json = None
+        if detail is not None:
+            sanitized = _scrub_obj(_finite(detail))
+            detail_json = scrub(json.dumps(sanitized, default=str))
+            try:
+                json.loads(detail_json)
+            except ValueError:
+                detail_json = json.dumps(sanitized, default=str)
         with transaction() as conn:
             conn.execute(
                 "INSERT INTO events (level, source, message, detail) VALUES (%s,%s,%s,%s)",
-                (level, source, scrub(message), json.dumps(_finite(detail), default=str) if detail is not None else None),
+                (level, source, scrub(message), detail_json),
             )
     except Exception as e:
         log.warning("events insert failed: %s", type(e).__name__)

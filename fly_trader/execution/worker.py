@@ -23,7 +23,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from psycopg.types.json import Jsonb
+
 from .. import config
+from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..agent import rails
 from . import ledger
@@ -117,6 +120,7 @@ class ExecutionWorker:
         self.lock = threading.Lock()
         self.cv = threading.Condition(self.lock)
         self.waiting: dict[str, deque] = {}            # mint -> its requests not started yet, in order
+        self._active: dict[int, ExecRequest] = {}      # id(req) -> currently executing request (for committed_lamports)
         self.ready: deque[str] = deque()               # mints whose next request may start (none of theirs in flight)
         self.busy = SharedLock()                       # held (shared) from each swap to its booking
         self.stop_flag = False
@@ -150,6 +154,118 @@ class ExecutionWorker:
         with self.lock:
             return {m for m, sides in self.inflight.items() if sides == ["sell"]}
 
+    def committed_lamports(self, *, exclude: ExecRequest | None = None) -> int:
+        """Total lamports committed across queued and in-flight ``buy`` requests."""
+        with self.lock:
+            queued = sum(int(r.amount_in) for q in self.waiting.values() for r in q if r.side == "buy" and r is not exclude)
+            active = sum(int(r.amount_in) for r in self._active.values() if r.side == "buy" and r is not exclude)
+            return queued + active
+
+    def take_emptied(self) -> set[str]:
+        """Thread-safely drain and return mints whose token accounts were emptied."""
+        with self.lock:
+            out = set(self.emptied)
+            self.emptied.clear()
+            return out
+
+    def restore_emptied(self, mints: set[str]) -> None:
+        if not mints:
+            return
+        with self.lock:
+            self.emptied.update(mints)
+
+    def reconcile_startup(self, conn=None) -> dict:
+        """Resolve any unsettled live Solana orders (``ordered``, ``executed``, ``execute_error``) on-chain before
+        accepting entries, and settle any pending ``ata_closes`` rows. Fails closed (pauses entries) on ambiguity or
+        RPC failure."""
+        summary = {"checked": 0, "confirmed": 0, "failed": 0, "expired": 0, "unresolved": 0, "paused": False}
+        rpc = getattr(self.broker, "rpc", None)
+        if rpc is None:
+            return summary
+        try:
+            from . import broker_live
+            broker_live.settle_closes(rpc)
+        except Exception:
+            log.warning("startup settle_closes failed", exc_info=True)
+        try:
+            if conn is None:
+                with transaction() as c:
+                    rows = c.execute(
+                        "SELECT id, decision_id, side, input_mint, output_mint, amount_in, signature, "
+                        "last_valid_block_height, status, execute_request FROM orders "
+                        "WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error') ORDER BY id"
+                    ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, decision_id, side, input_mint, output_mint, amount_in, signature, "
+                    "last_valid_block_height, status, execute_request FROM orders "
+                    "WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error') ORDER BY id"
+                ).fetchall()
+        except Exception:
+            log.exception("reconcile_startup: could not read unsettled orders")
+            return summary
+        if not rows:
+            return summary
+        for r in rows:
+            summary["checked"] += 1
+            oid = int(r["id"]); sig = r.get("signature"); lvbh = r.get("last_valid_block_height")
+            mint = r["output_mint"] if r["side"] == "buy" else r["input_mint"]
+            if not sig:
+                if r["status"] == "ordered" and r.get("execute_request") is None:
+                    with transaction() as c:
+                        c.execute("UPDATE orders SET status = 'unsent', error = COALESCE(error, 'never sent before restart') WHERE id = %s", (oid,))
+                    summary["failed"] += 1
+                else:
+                    summary["unresolved"] += 1
+                    summary["paused"] = True
+                    with transaction() as c:
+                        rails.pause_entries(c, f"startup reconcile: order #{oid} missing signature")
+                        c.execute("INSERT INTO circuit_events (kind, detail) VALUES ('startup_reconcile_pause', %s)",
+                                  (Jsonb({"order_id": oid, "mint": mint, "side": r["side"], "why": "missing signature"}),))
+                continue
+            try:
+                st = (rpc.get_signature_statuses([sig]) or [None])[0]
+                if st and st.get("err") is not None:
+                    with transaction() as c:
+                        c.execute("UPDATE orders SET status = 'failed_on_chain' WHERE id = %s", (oid,))
+                    summary["failed"] += 1
+                elif st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+                    with transaction() as c:
+                        has_fill = c.execute("SELECT verified_by FROM fills WHERE order_id = %s ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
+                        if has_fill and has_fill["verified_by"] in ("balance_delta", "balance_delta_despite_failed"):
+                            c.execute("UPDATE orders SET status = 'confirmed' WHERE id = %s", (oid,))
+                            summary["confirmed"] += 1
+                        else:
+                            rails.pause_entries(c, f"startup reconcile: confirmed order #{oid} ({sig[:12]}) lacks verified fill")
+                            c.execute("INSERT INTO circuit_events (kind, detail) VALUES ('startup_reconcile_pause', %s)",
+                                      (Jsonb({"order_id": oid, "signature": sig, "mint": mint, "side": r["side"], "why": "missing verified fill"}),))
+                            summary["unresolved"] += 1
+                            summary["paused"] = True
+                elif not st and lvbh is not None and rpc.get_block_height() > int(lvbh):
+                    with transaction() as c:
+                        c.execute("UPDATE orders SET status = 'expired' WHERE id = %s", (oid,))
+                    summary["expired"] += 1
+                else:
+                    summary["unresolved"] += 1
+                    summary["paused"] = True
+                    with transaction() as c:
+                        rails.pause_entries(c, f"startup reconcile: order #{oid} ({sig[:12]}) still unresolved")
+                        c.execute("INSERT INTO circuit_events (kind, detail) VALUES ('startup_reconcile_pause', %s)",
+                                  (Jsonb({"order_id": oid, "signature": sig, "mint": mint, "side": r["side"], "why": "still unresolved"}),))
+            except Exception as e:
+                log.exception("reconcile_startup: RPC check failed for order #%s (%s)", oid, sig)
+                summary["unresolved"] += 1
+                summary["paused"] = True
+                with transaction() as c:
+                    rails.pause_entries(c, f"startup reconcile RPC error on order #{oid}: {type(e).__name__}")
+                    c.execute("INSERT INTO circuit_events (kind, detail) VALUES ('startup_reconcile_pause', %s)",
+                              (Jsonb({"order_id": oid, "signature": sig, "mint": mint, "side": r["side"], "error": type(e).__name__}),))
+        if summary["paused"]:
+            record_event("error", "worker", f"startup reconcile paused entries: {summary['unresolved']} unresolved order(s)", summary)
+        elif summary["checked"]:
+            record_event("info", "worker", f"startup reconcile resolved {summary['checked']} unsettled order(s)", summary)
+        return summary
+
     def drain(self) -> list[ExecResult]:
         out = []
         while True:
@@ -162,6 +278,7 @@ class ExecutionWorker:
     def _release(self, req: ExecRequest) -> None:
         """``req`` is done (or dropped): its mint's next request, if one is queued, may start."""
         with self.lock:
+            self._active.pop(id(req), None)
             sides = self.inflight.get(req.mint)
             if sides and req.side in sides:
                 sides.remove(req.side)
@@ -197,6 +314,7 @@ class ExecutionWorker:
                 if self.stop_flag:                      # stopping: a queued request is dropped, never started
                     return
                 mint = self.ready.popleft(); req = self.waiting[mint].popleft()
+                self._active[id(req)] = req
             with self.busy.shared():
                 res = self._execute(req)
                 if res.ok and res.closed:
@@ -210,66 +328,105 @@ class ExecutionWorker:
                     log.exception("execution worker: the after-order hook failed (the order stands)")
 
     def _execute(self, req: ExecRequest) -> ExecResult:
+        req_started_at = datetime.now(timezone.utc)
         try:
+            # Step 1: short read-only pre-flight DB check (released BEFORE external HTTP / confirmation waits)
             with transaction() as conn:
-                held = req.side == "buy" and conn.execute("SELECT 1 FROM positions WHERE book = 'live' AND mint = %s AND status = 'open'", (req.mint,)).fetchone()
+                held = req.side == "buy" and conn.execute(
+                    "SELECT 1 FROM positions WHERE book = 'live' AND mint = %s AND status = 'open'",
+                    (req.mint,),
+                ).fetchone()
                 if held and not req.add:
                     return ExecResult(req, False, error="held: the live book still holds this token (the sale before this buy did not close it)", retryable=True)
                 if req.add and not held:          # sold since the add was decided: nothing to add to
                     return ExecResult(req, False, error="held: the position this add was for is closed", retryable=False)
-                fr = self.broker.swap(conn, decision_id=req.decision_id, book="live", side=req.side, mint=req.mint,
-                                      amount_in=req.amount_in, slippage_bps=req.slippage_bps,
-                                      max_slippage_bps=req.max_slippage_bps, step_bps=config.SLIPPAGE_STEP_BPS,
-                                      ref_price=req.ref_price if req.side == "buy" else None, decimals=req.decimals)
-                if not fr.ok:
-                    if self._counts(req) and fr.status != "price_ran":     # the market ran away from the decision: no execution failed
+                if req.side == "buy" and config.MAX_DAILY_NOTIONAL_SOL > 0:
+                    used = rails.notional_24h(conn, "sol")
+                    other_sol = self.committed_lamports(exclude=req) / config.LAMPORTS_PER_SOL
+                    this_sol = req.amount_in / config.LAMPORTS_PER_SOL
+                    if used + other_sol + this_sol > config.MAX_DAILY_NOTIONAL_SOL:
+                        msg = (f"daily notional cap exceeded: {used:.4f} used + {other_sol:.4f} pending + "
+                               f"{this_sol:.4f} > {config.MAX_DAILY_NOTIONAL_SOL:.4f} SOL")
+                        record_event("warning", "worker", msg, {"mint": req.mint, "decision_id": req.decision_id})
+                        return ExecResult(req, False, error=msg, retryable=False)
+
+            # Step 2: execute swap with NO DB transaction held across RPC/HTTP/confirmation waits
+            fr = self.broker.swap(None, decision_id=req.decision_id, book="live", side=req.side, mint=req.mint,
+                                  amount_in=req.amount_in, slippage_bps=req.slippage_bps,
+                                  max_slippage_bps=req.max_slippage_bps, step_bps=config.SLIPPAGE_STEP_BPS,
+                                  ref_price=req.ref_price if req.side == "buy" else None, decimals=req.decimals)
+            if not fr.ok:
+                if self._counts(req) and fr.status != "price_ran":     # the market ran away from the decision: no execution failed
+                    with transaction() as conn:
                         rails.record_failure(conn, fr.error or fr.status or "swap failed")
-                    return ExecResult(req, False, error=fr.error or fr.status, retryable=req.side == "buy" and fr.fill_id is None)
-                rails.record_success(conn)
-                if any(v > 0 for v in fr.hops.values()):       # a multi-hop route left its intermediate tokens' accounts empty
-                    with self.lock:
-                        self.emptied.update(m for m, v in fr.hops.items() if v > 0)
-                ts = datetime.now(timezone.utc)
-                fee_sol = max(int(fr.fee_lamports or 0), 0) / config.LAMPORTS_PER_SOL
-                if req.side == "buy":
-                    cost = -fr.lamports_delta / config.LAMPORTS_PER_SOL
-                    price = fr.price_sol or (cost / max(fr.token_delta / (10 ** req.decimals), 1e-12))
-                    pid = ledger.open_position(conn, book="live", mint=req.mint, pool=req.pool, qty_raw=fr.token_delta,
-                                               cost_sol=cost, entry_price=price, decision_id=req.decision_id,
-                                               fees_sol=fee_sol, ts=ts, hold_s=None if req.add else req.hold_s, strategy=req.strategy,
-                                               deposit_sol=max(fr.deposit_lamports, 0) / config.LAMPORTS_PER_SOL,
-                                               add_hold_s=req.hold_s if req.add else None)
-                    rails.record_notional(conn, cost, "entry")
-                    return ExecResult(req, True, fr.fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price, position_id=pid)
-                else:
-                    if fr.deposit_lamports < 0:                # the swap closed the token account itself: its deposit is back
-                        ledger.refund_deposits(conn, "live", req.mint)
-                    proceeds = fr.lamports_delta / config.LAMPORTS_PER_SOL
-                    price = fr.price_sol if fr.price_sol is not None else (proceeds / max(abs(fr.token_delta) / (10 ** req.decimals), 1e-12))
-                    if req.forced_kind == "dead_bag_sweep":    # a written-off position's tokens: what they fetch is that position's
-                        pid = ledger.last_dead_bag(conn, "live", req.mint)
-                        if pid is not None:
-                            row = conn.execute("SELECT qty FROM positions WHERE id = %s", (pid,)).fetchone()
-                            full = row is not None and abs(fr.token_delta) >= max(1, int(row["qty"] or 0) * 995 // 1000)
-                            ledger.record_dead_bag_sweep(conn, position_id=pid, exit_price=price, proceeds_sol=proceeds, fees_sol=fee_sol, full=full, ts=ts)
-                        return ExecResult(req, True, fr.fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price,
-                                          position_id=pid, realized_sol=proceeds if pid is not None else None, closed=pid is not None)
-                    pos = conn.execute("SELECT * FROM positions WHERE id=%s FOR UPDATE", (req.position_id,)).fetchone()
-                    remaining = int(pos["qty"]) + fr.token_delta if pos else 0  # token_delta negative
-                    closed = False
-                    if pos is None or pos["status"] != "open":   # closed elsewhere: the fill row stands, nothing is booked twice
-                        log.warning("sell of %s filled but position %s is not open; not booked", req.mint, req.position_id)
-                        realized = None
-                    elif remaining > max(1, int(pos["qty"]) // 200):  # partial fill: keep the remainder open
-                        realized = ledger.realize_partial(conn, position_id=req.position_id, qty_raw=-fr.token_delta,
-                                                          cost_part=float(pos["cost_sol"]) * (1 - remaining / max(int(pos["qty"]), 1)),
-                                                          proceeds_sol=proceeds, fees_sol=fee_sol, price=price, ts=ts)
+                return ExecResult(req, False, error=fr.error or fr.status, retryable=req.side == "buy" and fr.fill_id is None)
+
+            # Step 3: commit fills + positions + notional_ledger + circuit success atomically in ONE DB transaction.
+            # If booking a confirmed on-chain swap fails, pause entries immediately via a separate connection!
+            ts = datetime.now(timezone.utc)
+            fee_sol = max(int(fr.fee_lamports or 0), 0) / config.LAMPORTS_PER_SOL
+            try:
+                with transaction() as conn:
+                    fill_id = fr.fill_id
+                    pending_fill = getattr(fr, "pending_fill", None)
+                    if pending_fill is not None:
+                        fill_id = self.broker.book_fill(conn, pending_fill)
+                    rails.record_success(conn, started_at=req_started_at)
+                    if req.side == "buy":
+                        cost = -fr.lamports_delta / config.LAMPORTS_PER_SOL
+                        price = fr.price_sol or (cost / max(fr.token_delta / (10 ** req.decimals), 1e-12))
+                        pid = ledger.open_position(conn, book="live", mint=req.mint, pool=req.pool, qty_raw=fr.token_delta,
+                                                   cost_sol=cost, entry_price=price, decision_id=req.decision_id,
+                                                   fees_sol=fee_sol, ts=ts, hold_s=None if req.add else req.hold_s, strategy=req.strategy,
+                                                   deposit_sol=max(fr.deposit_lamports, 0) / config.LAMPORTS_PER_SOL,
+                                                   add_hold_s=req.hold_s if req.add else None)
+                        rails.record_notional(conn, cost, "entry")
+                        res = ExecResult(req, True, fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price, position_id=pid)
                     else:
-                        realized = ledger.close_position(conn, position_id=req.position_id, exit_price=price, proceeds_sol=proceeds,
-                                                         fees_sol=fee_sol, decision_id=req.decision_id, forced_kind=req.forced_kind, ts=ts)
-                        closed = realized is not None
-                    return ExecResult(req, True, fr.fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price,
-                                      position_id=req.position_id, realized_sol=realized, closed=closed)
+                        if fr.deposit_lamports < 0:                # the swap closed the token account itself: its deposit is back
+                            ledger.refund_deposits(conn, "live", req.mint)
+                        proceeds = fr.lamports_delta / config.LAMPORTS_PER_SOL
+                        price = fr.price_sol if fr.price_sol is not None else (proceeds / max(abs(fr.token_delta) / (10 ** req.decimals), 1e-12))
+                        if req.forced_kind == "dead_bag_sweep":    # a written-off position's tokens: what they fetch is that position's
+                            pid = ledger.last_dead_bag(conn, "live", req.mint)
+                            if pid is not None:
+                                row = conn.execute("SELECT qty FROM positions WHERE id = %s", (pid,)).fetchone()
+                                full = row is not None and abs(fr.token_delta) >= max(1, int(row["qty"] or 0) * 995 // 1000)
+                                ledger.record_dead_bag_sweep(conn, position_id=pid, exit_price=price, proceeds_sol=proceeds, fees_sol=fee_sol, full=full, ts=ts)
+                            res = ExecResult(req, True, fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price,
+                                             position_id=pid, realized_sol=proceeds if pid is not None else None, closed=pid is not None)
+                        else:
+                            pos = conn.execute("SELECT * FROM positions WHERE id=%s FOR UPDATE", (req.position_id,)).fetchone()
+                            remaining = int(pos["qty"]) + fr.token_delta if pos else 0  # token_delta negative
+                            closed = False
+                            if pos is None or pos["status"] != "open":   # closed elsewhere: the fill row stands, nothing is booked twice
+                                log.warning("sell of %s filled but position %s is not open; not booked", req.mint, req.position_id)
+                                realized = None
+                            elif remaining > max(1, int(pos["qty"]) // 200):  # partial fill: keep the remainder open
+                                realized = ledger.realize_partial(conn, position_id=req.position_id, qty_raw=-fr.token_delta,
+                                                                  cost_part=float(pos["cost_sol"]) * (1 - remaining / max(int(pos["qty"]), 1)),
+                                                                  proceeds_sol=proceeds, fees_sol=fee_sol, price=price, ts=ts)
+                            else:
+                                realized = ledger.close_position(conn, position_id=req.position_id, exit_price=price, proceeds_sol=proceeds,
+                                                                 fees_sol=fee_sol, decision_id=req.decision_id, forced_kind=req.forced_kind, ts=ts)
+                                closed = realized is not None
+                            res = ExecResult(req, True, fill_id, fr.signature, fr.token_delta, fr.lamports_delta, price,
+                                             position_id=req.position_id, realized_sol=realized, closed=closed)
+            except Exception as book_err:
+                log.exception("CRITICAL: confirmed swap %s for %s failed atomic DB booking; pausing entries", fr.signature, req.mint)
+                try:
+                    with transaction() as c2:
+                        rails.pause_entries(c2, f"atomic booking failed for {req.mint} ({fr.signature}): {type(book_err).__name__}")
+                        c2.execute("INSERT INTO circuit_events (kind, detail) VALUES ('booking_failed_pause', %s)",
+                                   (Jsonb({"order_id": fr.order_id, "signature": fr.signature, "mint": req.mint, "side": req.side,
+                                           "error": f"{type(book_err).__name__}: {book_err}"}),))
+                except Exception:
+                    log.exception("could not pause entries after booking failure for %s", req.mint)
+                raise
+            if any(v > 0 for v in fr.hops.values()):       # a multi-hop route left its intermediate tokens' accounts empty
+                with self.lock:
+                    self.emptied.update(m for m, v in fr.hops.items() if v > 0)
+            return res
         except Exception as e:
             log.error("execution error for %s: %s\n%s", req.mint, e, traceback.format_exc())
             try:
@@ -277,7 +434,7 @@ class ExecutionWorker:
                     with transaction() as conn:
                         rails.record_failure(conn, f"{type(e).__name__}: {e}")
             except Exception:
-                pass
+                log.exception("could not record execution failure on circuit for %s", req.mint)
             return ExecResult(req, False, error=f"{type(e).__name__}: {e}")
 
     @staticmethod

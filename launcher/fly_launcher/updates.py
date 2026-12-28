@@ -3,13 +3,43 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 DEFAULT_HF_REPO = "bryceweiner/fly-trader"
+_HF_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_TRUSTED_HF_HOSTS = ("huggingface.co", "cdn-lfs.huggingface.co")
+_TRUSTED_HF_SUFFIXES = (".huggingface.co", ".hf.co")
+
+
+def is_valid_hf_repo(repo: str) -> bool:
+    if not _HF_REPO_RE.match(repo or ""):
+        return False
+    owner, name = repo.split("/", 1)
+    return owner not in (".", "..") and name not in (".", "..") and ".." not in owner and ".." not in name
+
+
+def _is_trusted_hf_url(url: str) -> bool:
+    p = urlsplit(url)
+    host = (p.hostname or "").lower()
+    if p.scheme != "https" or not host:
+        return False
+    return host in _TRUSTED_HF_HOSTS or any(host.endswith(suf) for suf in _TRUSTED_HF_SUFFIXES)
+
+
+def _safe_int(val: object, default: int | None = None) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        n = int(val)  # type: ignore[arg-type]
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return n if n >= 0 else default
 
 
 @dataclass
@@ -49,14 +79,35 @@ def _fetch_meta_update(port: int = 8501, timeout_s: float = 3.0) -> dict | None:
 
 
 def _fetch_upstream_release(repo: str, timeout_s: float = 8.0) -> dict | None:
+    if not is_valid_hf_repo(repo):
+        return None
     url = f"https://huggingface.co/{repo}/resolve/main/release.json"
+
+    def _guard_request(req: httpx.Request) -> None:
+        if not _is_trusted_hf_url(str(req.url)):
+            raise ValueError(f"Refusing untrusted update URL: {req.url}")
+
+    def _guard_redirect(resp: httpx.Response) -> None:
+        if resp.is_redirect:
+            loc = resp.headers.get("location", "")
+            target = urljoin(str(resp.url), loc)
+            if not _is_trusted_hf_url(target):
+                raise ValueError(f"Refusing untrusted redirect target: {target}")
+
     try:
-        with httpx.Client(timeout=timeout_s, headers={"User-Agent": "fly-trader-launcher/0.1"}) as cli:
+        with httpx.Client(
+            timeout=timeout_s,
+            follow_redirects=True,
+            max_redirects=5,
+            headers={"User-Agent": "fly-trader-launcher/0.1"},
+            event_hooks={"request": [_guard_request], "response": [_guard_redirect]},
+        ) as cli:
             r = cli.get(url)
-        if r.status_code == 200:
+        if r.status_code == 200 and _is_trusted_hf_url(str(r.url)):
             d = r.json()
-            if isinstance(d, dict) and isinstance(d.get("seq"), int):
-                return {"seq": int(d["seq"]), "git_commit": str(d.get("git_commit") or d.get("commit") or "") or None}
+            seq = _safe_int(d.get("seq")) if isinstance(d, dict) else None
+            if seq is not None:
+                return {"seq": seq, "git_commit": str(d.get("git_commit") or d.get("commit") or "") or None}
     except Exception:
         pass
     return None
@@ -96,14 +147,15 @@ def check_update_status(
     env_au_bool = None if env_au is None or not env_au.strip() else (env_au.strip().lower() not in ("0", "false", "no", "off"))
 
     repo = hf_repo or (api_upd or {}).get("repo") or saved.get("repo") or env_vals.get("HF_REPO") or DEFAULT_HF_REPO
-    upstream = _fetch_upstream_release(repo) if check_remote else None
+    repo_valid = is_valid_hf_repo(repo)
+    upstream = _fetch_upstream_release(repo) if (check_remote and repo_valid) else None
 
     # Prefer live container /api/topic/meta['update'] when available (it sees /etc/fly-image-infra-digest inside Docker!)
     base = api_upd if api_upd is not None else saved
-    installed_seq = int(base.get("installed_seq") or rec.get("seq") or 0)
-    upstream_seq = upstream["seq"] if upstream else base.get("upstream_seq")
-    if isinstance(upstream_seq, bool) or not isinstance(upstream_seq, int):
-        upstream_seq = None
+    installed_seq = _safe_int(base.get("installed_seq"), None)
+    if installed_seq is None:
+        installed_seq = _safe_int(rec.get("seq"), 0) or 0
+    upstream_seq = upstream["seq"] if upstream else _safe_int(base.get("upstream_seq"), None)
     au_on = auto_update_env if auto_update_env is not None else (env_au_bool if api_upd is None and env_au_bool is not None else bool(base.get("auto_update", True)))
     infra_changed = bool(base.get("infra_changed"))
     changed_files = list(base.get("changed_files") or [])
@@ -174,6 +226,19 @@ def check_update_status(
             severity="info", action=None, restart_required=False,
             installed_seq=installed_seq, upstream_seq=upstream_seq,
             auto_update=False, checked_at=checked_at, raw=base,
+        )
+
+    if check_remote and upstream is None:
+        msg = (
+            f"Invalid HF_REPO value ({repo!r}); remote update check refused."
+            if not repo_valid
+            else "Could not verify remote updates from Hugging Face; update status is unknown."
+        )
+        return UpdateInfo(
+            state="unknown", message=msg, banner_text=msg,
+            severity="warn", action=None, restart_required=False,
+            installed_seq=installed_seq, upstream_seq=upstream_seq,
+            auto_update=au_on, checked_at=checked_at, raw=base,
         )
 
     if base_state == "up_to_date" or installed_seq > 0:

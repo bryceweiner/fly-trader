@@ -11,6 +11,7 @@ import re
 
 from ... import config, markets
 from ...db.queries import q, q1
+from ...logging_setup import scrub
 from ..hub import TopicError, topic
 from ..state import KALSHI_BOOKS, ago, kalshi_enabled, labels, setting
 from . import brain
@@ -68,7 +69,7 @@ def _pathways(mode: str) -> dict:
         meta = brain.geometry()
         p = brain.pathways(mode, fly, meta)
     except Exception as e:                                 # no annotations or connectome on this install, a state file mid-write
-        out["note"] = f"The learned pathways cannot be read here: {type(e).__name__}: {e}"
+        out["note"] = f"The learned pathways cannot be read here: {scrub(f'{type(e).__name__}: {e}')[:300]}"
         return out
     names, idx = (meta.get("cell_type") or {}).get("names") or [], (meta.get("cell_type") or {}).get("index") or []
     ct = lambda i: names[idx[i]] if 0 <= i < len(idx) and idx[i] < len(names) else None   # noqa: E731

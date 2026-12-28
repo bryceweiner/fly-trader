@@ -15,11 +15,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 SECRET_ENV_NAMES = ("HELIUS_API_KEY", "JUPITER_API_KEY", "BOT_PRIVATE_KEY", "KALSHI_API_KEY_ID", "KALSHI_PRIVATE_KEY_PATH",
-                    "SIGNER_RPC_URL", "SIGNER_RPC_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS",
-                    "RH_BOT_PRIVATE_KEY", "RH_RPC_URL_LOGS", "ENVIO_API_TOKEN", "QUICKNODE_API_KEY",
-                    "QUICKNODE_RH_API_KEY", "QUICKNODE_RH_API_URL", "RH_RPC_URL_TX", "STREAM_RELAY_TOKEN", "ALCHEMY_API_KEY",
-                    "ELY_BOT_PRIVATE_KEY", "ELY_RPC_URL_LOGS", "ELY_RPC_URL_TX",
-                    "HL_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY")
+                    "RELAY_SECRET", "TELEGRAM_BOT_TOKEN", "SIGNER_RPC_URL",
+                    "SIGNER_RPC_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS",
+                    "SOLANA_CHECK_RPC_URL", "SOLANA_RPC_URL", "SOLANA_WSS_URL", "SOLANA_TX_RPC_URL",
+                    "HEALTHCHECK_URL", "RH_BOT_PRIVATE_KEY", "RH_RPC_URL", "RH_RPC_URL_LOGS", "RH_RPC_URL_TX",
+                    "RH_RPC_URL_BLOCKS", "ENVIO_API_TOKEN", "QUICKNODE_API_KEY",
+                    "QUICKNODE_RH_API_KEY", "QUICKNODE_RH_API_URL", "STREAM_RELAY_TOKEN", "ALCHEMY_API_KEY",
+                    "ELY_BOT_PRIVATE_KEY", "ELY_RPC_URL", "ELY_RPC_URL_LOGS", "ELY_RPC_URL_TX", "ELY_RPC_URL_BLOCKS",
+                    "HL_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY", "DATABASE_URL")
 
 
 def utcnow() -> datetime:
@@ -33,14 +36,27 @@ def env_str(name: str, default: str | None = None) -> str | None:
     return v.strip()
 
 
-def env_int(name: str, default: int) -> int:
+def env_int(name: str, default: int, *, min_val: int | None = None, max_val: int | None = None) -> int:
     v = env_str(name)
-    return int(v) if v is not None else default
+    val = int(v) if v is not None else default
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{name}={val} < min {min_val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{name}={val} > max {max_val}")
+    return val
 
 
-def env_float(name: str, default: float) -> float:
+def env_float(name: str, default: float, *, min_val: float | None = None, max_val: float | None = None) -> float:
+    import math
     v = env_str(name)
-    return float(v) if v is not None else default
+    val = float(v) if v is not None else default
+    if not math.isfinite(val):
+        raise ValueError(f"{name}={val!r} must be finite")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{name}={val} < min {min_val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{name}={val} > max {max_val}")
+    return val
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -99,7 +115,7 @@ CREATOR_HEAVY_CAP_FRACTION = env_float("CREATOR_HEAVY_CAP_FRACTION", 0.02)   # o
 # sized past it lost 426 SOL over 60 days where one capped at it made the same +13 SOL as a 5 or 50 SOL book.
 LABEL_SIZE_SOL = env_float("LABEL_SIZE_SOL", 0.5)
 MIN_POSITION_SOL = env_float("MIN_POSITION_SOL", 0.02)             # smaller sizes are skipped
-KILL_SWITCH_DRAWDOWN = env_float("KILL_SWITCH_DRAWDOWN", 0.30)
+KILL_SWITCH_DRAWDOWN = env_float("KILL_SWITCH_DRAWDOWN", 0.30, min_val=0.01, max_val=0.99)
 KILL_SWITCH_LIQUIDATE = env_bool("KILL_SWITCH_LIQUIDATE", False)   # a tripped kill switch also sells every open live position (agent/fly_live.py)
 CIRCUIT_THRESHOLD = env_int("CIRCUIT_THRESHOLD", 3)
 # a tripped memecoin breaker (circuits 1 and 3, agent/rails.py) blocks live entries this long after its last failure; then
@@ -383,7 +399,7 @@ RH_HOOK_FEE = env_float("RH_HOOK_FEE", 0.0099)
 # The paper books' cost only (market/exit_cost.fee_fraction): the training labels keep the one-swap model.
 RH_TX_FEE_MULTIHOP_ETH = env_float("RH_TX_FEE_MULTIHOP_ETH", 1.9e-5)
 RH_HOP_FEE = env_float("RH_HOP_FEE", 0.0007)
-RH_KILL_SWITCH_DRAWDOWN = env_float("RH_KILL_SWITCH_DRAWDOWN", 0.30)
+RH_KILL_SWITCH_DRAWDOWN = env_float("RH_KILL_SWITCH_DRAWDOWN", 0.30, min_val=0.01, max_val=0.99)
 RH_MIN_SWEEP_ETH = env_float("RH_MIN_SWEEP_ETH", 0.0002)           # base-asset or dead-bag balances worth less are dust
 RH_STREAM_POLL_S = env_float("RH_STREAM_POLL_S", 2.0)
 RH_TRADE_LAG_S = env_float("RH_TRADE_LAG_S", 240.0)                 # an RH minute this old (s) is still traded: its stream lands ~2–3 min late
@@ -411,6 +427,17 @@ RH_V4_HOOKS = tuple(a.strip().lower() for a in env_str("RH_V4_HOOKS", "").split(
 RH_V4_CHECKS_PER_SLOT = env_int("RH_V4_CHECKS_PER_SLOT", 1)          # contract checks a minute (each ~10 reads of the public RPC)
 RH_V4_WALLET = env_bool("RH_V4_WALLET", False)                       # the wallet buys plain v4 coins (0: the paper books trade them, the wallet waits for the operator; markets.RULES 'v4_wallet')
 RH_ROTATOR_LIVE = env_bool("RH_ROTATOR_LIVE", False)                # live_rh applies StrategyRotator multipliers (0: paper_rh_selector & paper_rh_fly only; markets.RULES 'strategy_rotator')
+# RH 1h mean-reversion track (fly_trader/rh/mr_1h.py, agent/rh_mr_session.py): independent shadow/paper book paper_rh_mr
+# trading rsi2_no_trend / bollinger_20_2 / connors_sma50 gated by dist >= RH_MR_FEE_HURDLE_MULT * RT (real quote_class cost).
+# Off by default; toggled live from the RH section of the Safety page (ui_settings['rh_mr_enabled']).
+RH_MR_ENABLED = env_bool("RH_MR_ENABLED", False)
+RH_MR_LIVE_ENABLED = env_bool("RH_MR_LIVE_ENABLED", True)
+RH_MR_STOP_LOSS_FRAC = env_float("RH_MR_STOP_LOSS_FRAC", 0.0, min_val=0.0, max_val=0.99)   # 0: use trained snapshot's stop_loss_frac
+RH_MR_MAX_POSITIONS = env_int("RH_MR_MAX_POSITIONS", 10, min_val=0)                        # 0: uncapped
+RH_MR_FEE_HURDLE_MULT = env_float("RH_MR_FEE_HURDLE_MULT", 3.0, min_val=0.0)
+RH_MR_SIZE_SOL_EQ = env_float("RH_MR_SIZE_SOL_EQ", 0.1, min_val=0.001)                     # position size in SOL-equiv (× RH_ETH_PER_SOL)
+RH_MR_MIN_RESQ_SOL_EQ = env_float("RH_MR_MIN_RESQ_SOL_EQ", 10.0, min_val=0.0)
+RH_MR_MIN_VOL15_SOL_EQ = env_float("RH_MR_MIN_VOL15_SOL_EQ", 5.0, min_val=0.0)
 RH_V4_BACKFILL_RPM = env_float("RH_V4_BACKFILL_RPM", 30)             # fly-trader rh-v4-backfill's own HyperSync pace (the console keeps its share)
 KYBER_API = env_str("KYBER_API", "https://aggregator-api.kyberswap.com/robinhood/api/v1")
 KYBER_ROUTER = env_str("KYBER_ROUTER", "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5")  # MetaAggregationRouterV2: the only router a built Kyber tx may call
@@ -460,7 +487,7 @@ ELY_HOP_FEE = env_float("ELY_HOP_FEE", 0.003)                              # def
 ELY_HOP_FEE_STABLE = env_float("ELY_HOP_FEE_STABLE", 0.0005)               # HYPE <-> USDC v4/CL hop
 ELY_HOP_FEE_MONTRA = env_float("ELY_HOP_FEE_MONTRA", 0.013)                # HYPE -> KNTQ -> MONTRA (0.3% + 1.0% MONTRA hook fee)
 ELY_MAX_FEE_RATE = env_float("ELY_MAX_FEE_RATE", 0.025)                    # buy gate in in_universe + live eligible (0 = disabled); keeps all tiers in training
-ELY_KILL_SWITCH_DRAWDOWN = env_float("ELY_KILL_SWITCH_DRAWDOWN", 0.30)
+ELY_KILL_SWITCH_DRAWDOWN = env_float("ELY_KILL_SWITCH_DRAWDOWN", 0.30, min_val=0.01, max_val=0.99)
 ELY_MIN_SWEEP_HYPE = env_float("ELY_MIN_SWEEP_HYPE", 0.005)
 ELY_STREAM_POLL_S = env_float("ELY_STREAM_POLL_S", 2.0)
 ELY_TRADE_LAG_S = env_float("ELY_TRADE_LAG_S", 240.0)
@@ -524,7 +551,7 @@ KALSHI_MIN_PAYOUT_CENTS = env_int("KALSHI_MIN_PAYOUT_CENTS", 25)    # a fill who
 KALSHI_LIVE_ENABLED = False
 KALSHI_TAKER_LIVE = False
 KALSHI_MAKER_LIVE = False
-KALSHI_KILL_SWITCH_DRAWDOWN = env_float("KALSHI_KILL_SWITCH_DRAWDOWN", 0.30)
+KALSHI_KILL_SWITCH_DRAWDOWN = env_float("KALSHI_KILL_SWITCH_DRAWDOWN", 0.30, min_val=0.01, max_val=0.99)
 KALSHI_MAX_SLATE_FRACTION = env_float("KALSHI_MAX_SLATE_FRACTION", 0.50)   # of the cap deployed at once across every open position
 KALSHI_MAX_DAYS_TO_CLOSE = env_float("KALSHI_MAX_DAYS_TO_CLOSE", 10.0)     # the evidence base (Whelan 2026) covers the last 10 days
 KALSHI_MIN_MINUTES_TO_CLOSE = env_float("KALSHI_MIN_MINUTES_TO_CLOSE", 5.0)
@@ -630,3 +657,6 @@ HL_CLOCK_SKEW_MS = env_float("HL_CLOCK_SKEW_MS", 1_000.0)
 HL_TAX_DRAG = env_float("HL_TAX_DRAG", 0.0)                         # optional reporting/hurdle parameter only (never deducted from ledger)
 HL_BARS_KEEP_DAYS = env_int("HL_BARS_KEEP_DAYS", 45)
 HL_MACRO_BLACKOUT_UTC = tuple(s.strip() for s in env_str("HL_MACRO_BLACKOUT_UTC", "").split(",") if s.strip())
+CONSOLE_TRUST_PROXY = env_bool("CONSOLE_TRUST_PROXY", False)
+FLOW_LAG_S = env_float("FLOW_LAG_S", 180.0, min_val=0.0)
+MAX_DAILY_NOTIONAL_SOL = env_float("MAX_DAILY_NOTIONAL_SOL", 0.0, min_val=0.0)

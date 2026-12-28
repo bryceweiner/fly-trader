@@ -19,7 +19,8 @@ PrivateTmp=true
 ReadOnlyPaths=/etc/fly-stream-relay
 # graduated coins' transfers (RELAY_TRANSFERS_DIR=/var/lib/fly-stream-relay/transfers): the one writable directory
 StateDirectory=fly-stream-relay
-StateDirectoryMode=0755
+StateDirectoryMode=0700
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

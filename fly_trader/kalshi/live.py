@@ -35,6 +35,7 @@ from ..agent import rails
 from ..db.apilog import record_event
 from . import paper as P
 from .client import KalshiApiError
+from .stream import normalize_fill_side_action
 from .vendor.kalshi_client import kalshi_fee_rate_cents
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,15 @@ BOOKS = P.LIVE_BOOKS
 MIRROR = P.BOOKS
 GAP_TRADES, GAP_MAX = 50, 0.02
 RECONCILE_S, SETTLE_LOOKBACK_S = 300.0, 3 * 86400.0
+FILL_SYNC_LOOKBACK_S = 86400.0
+
+
+def _is_order_gone_error(err: Exception) -> bool:
+    """True when cancelling an order failed because it already filled, expired, or was cancelled on the exchange."""
+    if not isinstance(err, KalshiApiError):
+        return False
+    msg = str(err).lower()
+    return err.status == 404 or "not found" in msg or "already" in msg
 
 
 def _c(v) -> float:
@@ -58,21 +68,34 @@ def _n(v, default=0.0) -> float:
         return default
 
 
-def order_facts(o: dict) -> dict:
-    """What an exchange order object says about its fills: count, cost and fee in cents (the V2 ``*_dollars`` / ``*_fp`` fields)."""
+def order_facts(o: dict, side: str | None = None) -> dict:
+    """What an exchange order object says about its fills: count, cost and fee in cents (handles both GET ``/portfolio/orders``
+    ``*_dollars``/``*_fp`` objects and V2 ``POST /portfolio/events/orders`` responses without ``status``)."""
     filled = _n(o.get("fill_count_fp") if "fill_count_fp" in o else o.get("fill_count"))
     remaining = _n(o.get("remaining_count_fp") if "remaining_count_fp" in o else o.get("remaining_count"))
+    eff_side = side or o.get("outcome_side") or o.get("side")
     cost = _c(o.get("taker_fill_cost_dollars")) if o.get("taker_fill_cost_dollars") is not None else _n(o.get("taker_fill_cost"), math.nan)
     if not math.isfinite(cost):
         cost = _c(o.get("maker_fill_cost_dollars")) if o.get("maker_fill_cost_dollars") is not None else _n(o.get("maker_fill_cost"), math.nan)
+    if not math.isfinite(cost) and filled > 0 and o.get("average_fill_price") is not None:
+        yes_px = _c(o.get("average_fill_price"))
+        if math.isfinite(yes_px):
+            cost = filled * ((100.0 - yes_px) if eff_side == "no" else yes_px)
     fee = _c(o.get("taker_fees_dollars")) if o.get("taker_fees_dollars") is not None else _n(o.get("taker_fees"), math.nan)
     if not math.isfinite(fee):
-        fee = _c(o.get("maker_fees_dollars")) if o.get("maker_fees_dollars") is not None else _n(o.get("maker_fees"), 0.0)
+        fee = _c(o.get("maker_fees_dollars")) if o.get("maker_fees_dollars") is not None else _n(o.get("maker_fees"), math.nan)
+    if not math.isfinite(fee) and filled > 0 and o.get("average_fee_paid") is not None:
+        fee = _c(o.get("average_fee_paid")) * filled
+    if not math.isfinite(fee):
+        fee = 0.0
     price = _c(o.get("yes_price_dollars")) if o.get("yes_price_dollars") is not None else _n(o.get("yes_price"), math.nan)
-    if o.get("side") == "no":
+    if eff_side == "no":
         np_ = _c(o.get("no_price_dollars")) if o.get("no_price_dollars") is not None else _n(o.get("no_price"), math.nan)
         price = np_ if math.isfinite(np_) else (100.0 - price if math.isfinite(price) else math.nan)
-    return {"order_id": o.get("order_id"), "status": o.get("status"), "filled": filled, "remaining": remaining, "cost_cents": cost, "fee_cents": fee if math.isfinite(fee) else 0.0,
+    status = o.get("status")
+    if not status and o.get("order_id"):
+        status = "resting" if remaining > 0 else ("executed" if filled > 0 else "canceled")
+    return {"order_id": o.get("order_id"), "status": status, "filled": filled, "remaining": remaining, "cost_cents": cost, "fee_cents": fee,
             "price_cents": price}
 
 
@@ -82,17 +105,37 @@ class KalshiLiveMirror:
             from .client import rest as _rest
             rest = _rest()
         self.rest = rest; self.sub = config.KALSHI_SUBACCOUNT
-        self.last_reconcile = 0.0; self.last_settle_ts = int(time.time() - SETTLE_LOOKBACK_S); self.cash_cents: float | None = None
+        self.last_reconcile = 0.0; self.last_settle_ts = int(time.time() - SETTLE_LOOKBACK_S)
+        self.last_fill_sync_ts = int(time.time() - FILL_SYNC_LOOKBACK_S)
+        self.cash_cents: float | None = None; self.portfolio_value_cents: float | None = None
 
     # ---- exchange state ----
-    def balance_cents(self) -> float:
+    def balance_snapshot(self) -> tuple[float, float | None]:
+        """Return ``(cash_cents, portfolio_value_cents_or_None)`` from ``GET /portfolio/balance``."""
         b = self.rest.balance(self.sub)
-        v = b.get("balance_dollars")
-        return _c(v) if v is not None else _n(b.get("balance"), 0.0)
+        if b.get("balance_cents") is not None:
+            cash = _n(b.get("balance_cents"), 0.0)
+        elif b.get("balance_dollars") is not None:
+            cash = _c(b.get("balance_dollars"))
+        else:
+            cash = _n(b.get("balance"), 0.0)
+        pv: float | None = None
+        if b.get("portfolio_value_cents") is not None:
+            pv = _n(b.get("portfolio_value_cents"), 0.0)
+        elif b.get("portfolio_value_dollars") is not None:
+            pv = _c(b.get("portfolio_value_dollars"))
+        elif b.get("portfolio_value") is not None:
+            pv = _n(b.get("portfolio_value"), 0.0)
+        return cash, pv
+
+    def balance_cents(self) -> float:
+        cash, pv = self.balance_snapshot()
+        self.portfolio_value_cents = pv
+        return cash
 
     def _record_order(self, conn, *, book: str, decision_id: int | None, ticker: str, side: str, price: int, count: float, tif: str, post_only: bool, exp_ts: float | None,
                       req: dict, resp: dict | None, error: str | None, strategy: str | None, action: str = "buy") -> int:
-        f = order_facts(resp or {})
+        f = order_facts(resp or {}, side=side)
         return int(conn.execute(
             "INSERT INTO kalshi_orders (book, order_id, client_order_id, decision_id, ticker, side, action, price_cents, count, tif, post_only, expiration_ts, status, fill_count, remaining, "
             "avg_fill_cents, fee_cents, subaccount, strategy, request, response, error) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
@@ -146,26 +189,58 @@ class KalshiLiveMirror:
         exchange's settlements, maker fills, the resting-order reconcile, the wealth marks and the kill switch on their peak
         (its liquidation goes out with the next minute's orders), the gap monitor."""
         conn, m1, now = ctx.conn, ctx.m1, ctx.m1_epoch
+        balance_ok = False
         try:
-            self.cash_cents = self.balance_cents()
+            self.cash_cents, self.portfolio_value_cents = self.balance_snapshot()
+            balance_ok = self.cash_cents is not None and math.isfinite(float(self.cash_cents))
         except Exception as e:
             log.warning("kalshi balance: %s", e)
-        out = {"cash": (self.cash_cents or 0.0) / 100.0}
-        out["settled"] = self.settlements(conn, ctx, run_id, beat_id)
-        out["maker_fills"] = self.maker_fills(conn, ctx, run_id, beat_id)
+        out: dict = {"cash": (self.cash_cents / 100.0) if (balance_ok and self.cash_cents is not None) else None}
+        did_reconcile = False
         if now - self.last_reconcile >= RECONCILE_S:
-            self.last_reconcile = now; out["reconciled"] = self.reconcile(conn)
+            self.last_reconcile = now; did_reconcile = True
+            out["reconciled"] = self.reconcile(conn, now_s=now)
+        out["maker_fills"] = self.maker_fills(conn, ctx, run_id, beat_id)
+        out["settled"] = self.settlements(conn, ctx, run_id, beat_id)
+        local_pv = sum(P.exit_value_cents(p, ctx.quotes) for b in BOOKS.values() for p in P.open_positions(conn, b))
+        pv_diverged = balance_ok and self.portfolio_value_cents is not None and abs(self.portfolio_value_cents - local_pv) > 50.0
+        if pv_diverged:
+            synced = self._sync_fills_rest(conn, now_s=now)
+            if synced:
+                out["maker_fills"] += self.maker_fills(conn, ctx, run_id, beat_id)
+                out["settled"] += self.settlements(conn, ctx, run_id, beat_id)
+                out["fills_backfilled"] = synced
+        if did_reconcile or pv_diverged:
+            adopted = self._sync_positions_rest(conn, ctx)
+            if adopted:
+                out["positions_adopted"] = adopted
+        if not balance_ok:
+            # Never mark wealth or trigger drawdown kill switch when balance_snapshot() failed or cash_cents is None
+            log.warning("kalshi balance unavailable; skipping wealth mark and drawdown check this minute")
+            out.update(skipped_mark=True, balance_error=True, killed=False, gap={arm: self.gap(conn, arm) for arm in BOOKS})
+            return out
+        # Verify resting-collateral consistency against reported subaccount cash
+        rest_coll = P.resting_cents(conn, BOOKS["maker"])
+        if self.cash_cents is not None and rest_coll > 0 and self.cash_cents < 0:
+            log.warning("kalshi negative cash_cents=%.1f against resting_collateral=%.1f; skipping wealth mark", self.cash_cents, rest_coll)
+            out.update(skipped_mark=True, resting_inconsistent=True, killed=False, gap={arm: self.gap(conn, arm) for arm in BOOKS})
+            return out
         wealth = 0.0
         for arm, book in BOOKS.items():
-            cash_part = (self.cash_cents or 0.0) if arm == "taker" else 0.0                      # the subaccount's cash counts once, on the taker book
-            m = P.mark(conn, book=book, quotes=ctx.quotes, ts=m1, beat_id=beat_id, cash=cash_part); out[f"wealth_{arm}"] = m["wealth"]; wealth += m["wealth"]
+            cash_part = float(self.cash_cents) if arm == "taker" else 0.0
+            m = P.mark(conn, book=book, quotes=ctx.quotes, ts=m1, beat_id=beat_id, cash=cash_part)
+            arm_wealth = m["wealth"] - P.resting_cents(conn, book) / 100.0
+            out[f"wealth_{arm}"] = arm_wealth; wealth += arm_wealth
         rebase = rails.kill_rebase_at(conn, rails.KALSHI_CIRCUIT)
         pk = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = 'live_kalshi' AND (%s::timestamptz IS NULL OR ts > %s)", (rebase, rebase)).fetchone()
         peak = max(float(pk["pk"] or 0.0), wealth)
+        cash_usd = float(self.cash_cents) / 100.0
+        pos_val_usd = max(0.0, wealth - cash_usd)
+        exp_usd = (P.open_cost_cents(conn, BOOKS["taker"]) + P.open_cost_cents(conn, BOOKS["maker"])) / 100.0
+        n_open_live = len(P.open_positions(conn, BOOKS["taker"])) + len(P.open_positions(conn, BOOKS["maker"]))
         conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) VALUES (%s,'live_kalshi',%s,%s,%s,0,%s,%s,%s,%s,%s) "
-                     "ON CONFLICT (beat_id, book) DO NOTHING", (beat_id, m1, (self.cash_cents or 0.0) / 100.0, wealth - (self.cash_cents or 0.0) / 100.0, wealth, peak,
-                                                               (1.0 - wealth / peak) if peak > 0 else 0.0, wealth - (self.cash_cents or 0.0) / 100.0,
-                                                               len(P.open_positions(conn, BOOKS["taker"])) + len(P.open_positions(conn, BOOKS["maker"]))))
+                     "ON CONFLICT (beat_id, book) DO NOTHING", (beat_id, m1, cash_usd, pos_val_usd, wealth, peak,
+                                                               (1.0 - wealth / peak) if peak > 0 else 0.0, exp_usd, n_open_live))
         out["wealth"] = wealth
         out["killed"] = rails.check_drawdown(conn, wealth, peak, rails.KALSHI_CIRCUIT, drawdown=config.KALSHI_KILL_SWITCH_DRAWDOWN, unit="USD")
         out["gap"] = {arm: self.gap(conn, arm) for arm in BOOKS}
@@ -173,6 +248,11 @@ class KalshiLiveMirror:
 
     def taker(self, conn, ctx, run_id, beat_id, entries: list, blocked: str | None) -> dict:
         book = BOOKS["taker"]; opens = P.open_positions(conn, book); held = {p["ticker"] for p in opens}
+        # Cross-book mutual exclusion: never take a ticker already held or resting in maker book
+        for p in P.open_positions(conn, BOOKS["maker"]):
+            held.add(p["ticker"])
+        for ro in conn.execute("SELECT ticker FROM kalshi_orders WHERE book = %s AND status IN ('resting','submitted','gone')", (BOOKS["maker"],)).fetchall():
+            held.add(ro["ticker"])
         cash = self.cash_cents if self.cash_cents is not None else 0.0
         floor = config.KALSHI_CASH_FLOOR_USD * 100.0; n = 0; skipped = []
         for e in entries:
@@ -199,13 +279,12 @@ class KalshiLiveMirror:
                 cash -= cost + f["fee_cents"]; held.add(tk); n += 1
             else:
                 skipped.append((tk, f"no fill ({f['status']})"))
-        self.cash_cents = cash
+        if self.cash_cents is not None or n:
+            self.cash_cents = cash
         return {"entered": n, "skipped": skipped[:10]}
 
     def maker(self, conn, ctx, run_id, beat_id, plan: dict, blocked: str | None) -> dict:
-        book = BOOKS["maker"]; n_post = n_cancel = 0
-        # cancels first: each carries the decision id of the paper order it ends, which is the live order's too; a plan from
-        # before the decide/book split (kalshi/maker.plan) has none: the paper rows that left 'resting' this minute say it
+        book = BOOKS["maker"]; n_post = n_cancel = 0; cancel_failed = False
         gone = plan.get("cancels")
         if gone is None:
             gone = conn.execute("SELECT o.decision_id, o.ticker FROM kalshi_orders o WHERE o.book = %s AND o.status IN ('canceled','replaced') AND o.updated_at >= %s",
@@ -217,17 +296,187 @@ class KalshiLiveMirror:
                     self.rest.cancel_order(lo["order_id"], self.sub); rails.record_success(conn, rails.KALSHI_CIRCUIT)
                     conn.execute("UPDATE kalshi_orders SET status = 'canceled', updated_at = now() WHERE id = %s", (lo["id"],)); n_cancel += 1
                 except (KalshiApiError, RuntimeError, OSError) as e:
-                    rails.record_failure(conn, f"kalshi cancel: {e}"[:300], rails.KALSHI_CIRCUIT); log.warning("cancel %s failed: %s", lo["order_id"], e)
+                    if _is_order_gone_error(e):
+                        log.info("cancel %s already gone on exchange (filled/expired); leaving for reconcile", lo["order_id"])
+                        conn.execute("UPDATE kalshi_orders SET status = 'gone', updated_at = now() WHERE id = %s", (lo["id"],))
+                    else:
+                        cancel_failed = True
+                        rails.record_failure(conn, f"kalshi cancel: {e}"[:300], rails.KALSHI_CIRCUIT); log.warning("cancel %s failed: %s", lo["order_id"], e)
         skipped = []
+        # Cross-book mutual exclusion: never stack a ticker or mutually-exclusive event held by either live book
+        metas = getattr(ctx, "metas", None) or {}
+        opens = P.open_positions(conn, book)
+        peer_opens = P.open_positions(conn, BOOKS["taker"])
+        held = {p["ticker"] for p in opens} | {p["ticker"] for p in peer_opens}
+        held_me_events = {
+            m.event_ticker for p in (opens + peer_opens)
+            if (m := metas.get(p["ticker"])) is not None and m.mutually_exclusive and m.event_ticker
+        }
+        for ro in conn.execute("SELECT ticker FROM kalshi_orders WHERE book = ANY(%s) AND status IN ('resting','submitted','gone')", (list(BOOKS.values()),)).fetchall():
+            held.add(ro["ticker"])
+            m = metas.get(ro["ticker"])
+            if m is not None and m.mutually_exclusive and m.event_ticker:
+                held_me_events.add(m.event_ticker)
+        # Halt new posts whenever a cancel failed this minute (prevents exceeding subaccount exposure!)
+        if cancel_failed:
+            blocked = blocked or "cancel failed"
+        cash = max(0.0, self.cash_cents - P.resting_cents(conn, book)) if self.cash_cents is not None else None
+        floor = config.KALSHI_CASH_FLOOR_USD * 100.0
         for o in plan.get("posted") or []:
+            if o["ticker"] in held:
+                skipped.append((o["ticker"], "held")); continue
+            om = metas.get(o["ticker"])
+            ev_tk = om.event_ticker if om is not None and om.mutually_exclusive and om.event_ticker else None
+            if ev_tk and ev_tk in held_me_events:
+                skipped.append((o["ticker"], "event_cap")); continue
             if blocked:
                 skipped.append((o["ticker"], blocked)); continue
-            resp, _row = self._submit(conn, book=book, decision_id=o["decision_id"], ticker=o["ticker"], side=o["side"], price=int(o["price_cents"]), count=float(o["count"]),
+            price = int(o["price_cents"])
+            count = float(o["count"])
+            if cash is not None:
+                max_c = math.floor(max(cash - floor, 0.0) / max(price, 1))
+                count = min(count, float(max_c))
+                if count < 1:
+                    skipped.append((o["ticker"], "cash")); continue
+            resp, _row = self._submit(conn, book=book, decision_id=o["decision_id"], ticker=o["ticker"], side=o["side"], price=price, count=count,
                                       tif="good_till_canceled", post_only=True, exp_ts=o.get("expiration_ts"), strategy=o.get("strategy"))
             if resp is not None:
                 n_post += 1
+                if ev_tk:
+                    held_me_events.add(ev_tk)
+                if cash is not None:
+                    cash -= price * count
                 conn.execute("UPDATE decisions SET book_targets = array_append(COALESCE(book_targets, '{}'), %s) WHERE id = %s", (book, o["decision_id"]))
         return {"posted": n_post, "canceled": n_cancel, "skipped": skipped[:10]}
+
+    def _sync_fills_rest(self, conn, now_s: float | None = None) -> int:
+        """Backfill any WS-missed exchange fills from ``GET /portfolio/fills`` into ``kalshi_fills`` (idempotent on ``trade_id``)."""
+        if not hasattr(self.rest, "fills"):
+            return 0
+        try:
+            fills = self.rest.fills(self.sub, min_ts=self.last_fill_sync_ts) or []
+        except Exception as e:
+            log.debug("kalshi REST fill sync skipped: %s", e)
+            return 0
+        rows = []
+        for f in fills:
+            tid = f.get("trade_id") or f.get("fill_id")
+            oid = f.get("order_id")
+            tk = f.get("ticker") or f.get("market_ticker")
+            if not (tid and oid and tk):
+                continue
+            px_c = _c(f.get("yes_price_dollars")) if f.get("yes_price_dollars") is not None else (_c(f.get("price")) if f.get("price") is not None else _n(f.get("yes_price"), math.nan))
+            if not math.isfinite(px_c):
+                continue
+            cnt = _n(f.get("count_fp") if "count_fp" in f else f.get("count"), 0.0)
+            fee_c = _c(f.get("fee_cost")) if f.get("fee_cost") is not None else 0.0
+            side, act = normalize_fill_side_action(f)
+            ts_v = _n(f.get("ts"), time.time())
+            rows.append((str(tid), str(oid), str(tk), side, px_c, cnt, fee_c if math.isfinite(fee_c) else 0.0,
+                         bool(f.get("is_taker")), act, datetime.fromtimestamp(ts_v, timezone.utc), json.dumps(f, default=str), str(oid)))
+        if not rows:
+            if now_s is not None:
+                self.last_fill_sync_ts = int(now_s) - 3600
+            return 0
+        n_ins = 0
+        for row in rows:
+            res = conn.execute(
+                "INSERT INTO kalshi_fills (trade_id, order_id, book, ticker, side, price_cents, count, fee_cents, is_taker, action, ts, raw) "
+                "SELECT %s, %s, o.book, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM (SELECT %s::text AS oid) q LEFT JOIN kalshi_orders o ON o.order_id = q.oid "
+                "ON CONFLICT (trade_id) DO NOTHING RETURNING trade_id", row).fetchone()
+            if res is not None:
+                n_ins += 1
+        if now_s is not None:
+            self.last_fill_sync_ts = int(now_s) - 3600
+        return n_ins
+
+    def _sync_positions_rest(self, conn, ctx) -> int:
+        """Adopt any open subaccount positions on the exchange that are not yet tracked in ``kalshi_positions``
+        (e.g. after host migration or DB restore) so live equity, open tables, settlements, and the kill switch stay exact.
+        Skips tickers with pending local orders awaiting their fill event so we never double-open a fresh fill."""
+        if not hasattr(self.rest, "positions"):
+            return 0
+        try:
+            pos_rows = self.rest.positions(self.sub) or []
+        except Exception as e:
+            log.debug("kalshi REST position sync skipped: %s", e)
+            return 0
+        if not pos_rows:
+            return 0
+        local_open = {
+            (r["ticker"], r["side"])
+            for r in conn.execute(
+                "SELECT ticker, side FROM kalshi_positions WHERE book = ANY(%s) AND status = 'open'",
+                (list(BOOKS.values()),),
+            ).fetchall()
+        }
+        pending_orders = {
+            (r["ticker"], r["side"])
+            for r in conn.execute(
+                "SELECT ticker, side FROM kalshi_orders WHERE book = ANY(%s) AND status IN ('resting','submitted','gone')",
+                (list(BOOKS.values()),),
+            ).fetchall()
+        }
+        adopted = 0
+        for p in pos_rows:
+            pos_val = _n(p.get("position_fp") if "position_fp" in p else p.get("position"), 0.0)
+            if abs(pos_val) <= 1e-9:
+                continue
+            ticker = str(p.get("ticker") or p.get("market_ticker") or "").strip()
+            if not ticker:
+                continue
+            side = "yes" if pos_val > 0 else "no"
+            contracts = abs(pos_val)
+            if (ticker, side) in local_open or (ticker, side) in pending_orders:
+                continue
+            fills = conn.execute(
+                "SELECT order_id, is_taker, price_cents, count, fee_cents, ts FROM kalshi_fills "
+                "WHERE ticker = %s AND side = %s AND action = 'buy' ORDER BY ts DESC",
+                (ticker, side),
+            ).fetchall()
+            if fills:
+                book = BOOKS["taker"] if any(bool(f["is_taker"]) for f in fills) else BOOKS["maker"]
+                order_id = str(fills[0]["order_id"]) if fills[0]["order_id"] else None
+                opened_ts = min(f["ts"] for f in fills if f["ts"] is not None) or ctx.m1
+            else:
+                book = BOOKS["taker"] if (not config.KALSHI_MAKER_LIVE and config.KALSHI_TAKER_LIVE) else BOOKS["maker"]
+                order_id = None
+                raw_ts = p.get("last_updated_ts")
+                opened_ts = ctx.m1
+                if isinstance(raw_ts, str) and raw_ts:
+                    try:
+                        opened_ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    except ValueError:
+                        opened_ts = ctx.m1
+            cost_c = _c(p.get("market_exposure_dollars")) if p.get("market_exposure_dollars") is not None else _n(p.get("market_exposure"), math.nan)
+            if (not math.isfinite(cost_c) or cost_c <= 0.0) and fills:
+                cost_c = sum(float(f["count"]) * (float(f["price_cents"]) if side == "yes" else 100.0 - float(f["price_cents"])) for f in fills)
+            if not math.isfinite(cost_c) or cost_c <= 0.0:
+                # Refuse fabricated 50c cost basis fallback — alert operator and pause adoption until verified
+                msg = f"refusing to adopt {ticker} ({side} x{contracts:g}) without verifiable exchange or fill cost basis"
+                log.error(msg)
+                record_event("error", "kalshi_live", msg, {"book": book, "ticker": ticker, "side": side, "contracts": contracts, "order_id": order_id})
+                continue
+            fee_c = _c(p.get("fees_paid_dollars")) if p.get("fees_paid_dollars") is not None else _n(p.get("fees_paid"), 0.0)
+            if not math.isfinite(fee_c):
+                fee_c = 0.0
+            avg_px = cost_c / contracts
+            arm = "taker" if book == BOOKS["taker"] else "maker"
+            P.open_position(
+                conn, book=book, ticker=ticker, side=side, contracts=contracts, cost_cents=cost_c, fee_cents=fee_c,
+                avg_price=avg_px, decision_id=None, order_id=order_id, strategy="adopted", arm=arm,
+                score=None, line=None, ts=opened_ts,
+            )
+            if order_id:
+                conn.execute("UPDATE kalshi_fills SET book = %s WHERE order_id = %s AND book IS NULL", (book, order_id))
+            local_open.add((ticker, side))
+            adopted += 1
+            record_event(
+                "info", "kalshi_live",
+                f"adopted open exchange position {ticker} ({side} x{contracts:g} @ {avg_px:.1f}c)",
+                {"book": book, "ticker": ticker, "side": side, "contracts": contracts, "cost_cents": cost_c, "order_id": order_id},
+            )
+        return adopted
 
     def maker_fills(self, conn, ctx, run_id, beat_id) -> int:
         """Fills of our live maker orders (the stream writes ``kalshi_fills``; the fill row joins its order's book) open positions."""
@@ -251,9 +500,11 @@ class KalshiLiveMirror:
             n += 1
         return n
 
-    def reconcile(self, conn) -> dict:
-        """Resting live maker orders against the exchange: gone or filled there → closed here."""
-        book = BOOKS["maker"]; ours = conn.execute("SELECT id, order_id FROM kalshi_orders WHERE book = %s AND status IN ('resting','submitted') AND order_id IS NOT NULL", (book,)).fetchall()
+    def reconcile(self, conn, now_s: float | None = None) -> dict:
+        """Resting live maker orders against the exchange: gone or filled there → closed here, plus REST fill backfill."""
+        book = BOOKS["maker"]
+        backfilled = self._sync_fills_rest(conn, now_s=now_s)
+        ours = conn.execute("SELECT id, order_id, side FROM kalshi_orders WHERE book = %s AND status IN ('resting','submitted','gone') AND order_id IS NOT NULL", (book,)).fetchall()
         if not ours:
             return {"resting": 0}
         try:
@@ -266,12 +517,18 @@ class KalshiLiveMirror:
             if o is None:
                 try:
                     o = self.rest.order(r["order_id"])
-                except Exception:
-                    o = {}
-                f = order_facts(o.get("order") or o)
-                conn.execute("UPDATE kalshi_orders SET status = %s, fill_count = %s, remaining = %s, updated_at = now() WHERE id = %s",
-                             (f["status"] or "gone", f["filled"], f["remaining"], r["id"])); closed += 1
-        return {"resting": len(ours) - closed, "closed": closed}
+                except Exception as e:
+                    log.warning("kalshi GET /portfolio/orders/%s failed: %s", r["order_id"], e)
+                    continue
+                f = order_facts(o.get("order") or o, side=r["side"])
+                conn.execute(
+                    "UPDATE kalshi_orders SET status = %s, fill_count = %s, remaining = %s, avg_fill_cents = %s, fee_cents = %s, updated_at = now() WHERE id = %s",
+                    (f["status"] or "gone", f["filled"], f["remaining"],
+                     (f["cost_cents"] / f["filled"]) if f["filled"] and math.isfinite(f["cost_cents"]) else None,
+                     f["fee_cents"], r["id"]),
+                )
+                closed += 1
+        return {"resting": len(ours) - closed, "closed": closed, "fills_backfilled": backfilled}
 
     def settlements(self, conn, ctx, run_id, beat_id) -> int:
         """Exchange settlement rows (payout and fee per market) close live positions; a market the stream marked resolved
@@ -289,11 +546,26 @@ class KalshiLiveMirror:
             self.last_settle_ts = int(ctx.m1_epoch) - 3600
         except Exception as e:
             log.warning("kalshi settlements: %s", e)
+        # Pro-rate subaccount (revenue, fee) across open books by contract share so no ticker is double-counted
+        opens_by_book = {book: P.open_positions(conn, book) for book in BOOKS.values()}
+        total_by_ticker: dict[str, float] = {}
+        for opens in opens_by_book.values():
+            for p in opens:
+                total_by_ticker[p["ticker"]] = total_by_ticker.get(p["ticker"], 0.0) + float(p["contracts"])
         n = 0
-        for book in BOOKS.values():
-            opens = P.open_positions(conn, book)
+        for book, opens in opens_by_book.items():
             res = {**ctx.settled([p["ticker"] for p in opens]), **results}
-            n += len(P.settle(conn, book=book, results=res, ts=ctx.m1, run_id=run_id, beat_id=beat_id, payouts=payouts))
+            book_qty: dict[str, float] = {}
+            for p in opens:
+                book_qty[p["ticker"]] = book_qty.get(p["ticker"], 0.0) + float(p["contracts"])
+            book_payouts = {}
+            for tk, (rev, fee) in payouts.items():
+                tot_q = total_by_ticker.get(tk, 0.0)
+                bq = book_qty.get(tk, 0.0)
+                if tot_q > 0 and bq > 0:
+                    share = bq / tot_q
+                    book_payouts[tk] = (rev * share, fee * share)
+            n += len(P.settle(conn, book=book, results=res, ts=ctx.m1, run_id=run_id, beat_id=beat_id, payouts=book_payouts))
         return n
 
     def liquidate(self, conn, ctx, run_id, beat_id) -> int:
@@ -315,13 +587,19 @@ class KalshiLiveMirror:
                 if resp is not None:
                     f = order_facts(resp)
                     if f["filled"] > 0:
+                        qty_total = float(p["contracts"])
+                        frac = min(1.0, max(0.0, f["filled"] / max(qty_total, 1e-12)))
                         proceeds = f["cost_cents"] if math.isfinite(f["cost_cents"]) and f["cost_cents"] > 0 else f["filled"] * bid
-                        realized = proceeds - float(p["cost_cents"]) * (f["filled"] / float(p["contracts"])) - float(p["fee_cents"]) - f["fee_cents"]
-                        if f["filled"] >= float(p["contracts"]) - 1e-9:
+                        realized = proceeds - float(p["cost_cents"]) * frac - float(p["fee_cents"]) * frac - f["fee_cents"]
+                        if f["filled"] >= qty_total - 1e-9:
                             conn.execute("UPDATE kalshi_positions SET status = 'closed', closed_at = %s, payout_cents = %s, realized_cents = %s, exit_decision_id = %s WHERE id = %s",
                                          (ctx.m1, proceeds, realized, did, int(p["id"])))
                         else:
-                            conn.execute("UPDATE kalshi_positions SET contracts = contracts - %s, cost_cents = cost_cents * (1 - %s / contracts) WHERE id = %s", (f["filled"], f["filled"], int(p["id"])))
+                            conn.execute(
+                                "UPDATE kalshi_positions SET contracts = contracts - %s, cost_cents = cost_cents * (1 - %s), fee_cents = fee_cents * (1 - %s), "
+                                "realized_cents = COALESCE(realized_cents, 0) + %s WHERE id = %s",
+                                (f["filled"], frac, frac, realized, int(p["id"])),
+                            )
                         n += 1
         if n:
             record_event("error", "kalshi_live", f"kill switch: liquidated {n} live position(s)", {"positions": n})

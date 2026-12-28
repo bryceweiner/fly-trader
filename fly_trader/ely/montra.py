@@ -10,6 +10,7 @@ Event signatures verified live from https://montramarkets.xyz/docs/abis/events.j
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 
 from .. import config
 from ..evm import abi, index
@@ -138,14 +139,19 @@ class MontraAdapter:
         return ev if (ev is not None and ev["event"] == "FeeAccrued") else None
 
     def apply_launchpad(self, conn, rpc, events: list[dict], spec: EvmChainSpec) -> dict:
-        t_tbl, p_tbl, i_tbl = spec.t("tokens"), spec.t("pools"), spec.t("insiders")
+        t_tbl, p_tbl, i_tbl, s_tbl = spec.t("tokens"), spec.t("pools"), spec.t("insiders"), spec.t("scan")
         n = {"launches": 0, "graduations": 0, "pools": 0, "fee_updates": 0}
-        # Note: PoolRegistered fires before TokenLaunched in the same launch tx; store reg details by pool_id
+        # Persist PoolRegistered in scan table so TokenLaunched in a later batch still sees fee tier & graduation_ticks
         reg_by_pid: dict[str, dict] = {}
         for e in events:
             ev = e["event"]
             if ev == "PoolRegistered":
                 reg_by_pid[e["pool_id"]] = e
+                conn.execute(
+                    f"INSERT INTO {s_tbl} (name, block, detail) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (name) DO UPDATE SET block = EXCLUDED.block, detail = EXCLUDED.detail, updated_at = now()",
+                    (f"montra_reg:{e['pool_id']}", int(e["block"]), json.dumps(e, default=str)),
+                )
                 anti_end = datetime.fromtimestamp(e["ts"] + e["early_buy_fee_window"], timezone.utc) if (e.get("ts") and e["early_buy_fee_window"] > 0) else None
                 hook_fee = e["total_fee_pips"] / 1e6
                 conn.execute(f"UPDATE {p_tbl} SET hook_fee = %s, hook_fee_v = 2, anti_snipe_end = %s WHERE pool_id = %s",
@@ -157,6 +163,11 @@ class MontraAdapter:
                 tok = e["token"]; q = a["asset"]; pid = e["pool_id"]
                 c0, c1 = sorted([q, tok], key=lambda x: int(x, 16))
                 reg = reg_by_pid.get(pid)
+                if reg is None:
+                    rr = conn.execute(f"SELECT detail FROM {s_tbl} WHERE name = %s", (f"montra_reg:{pid}",)).fetchone()
+                    if rr and rr["detail"]:
+                        reg = rr["detail"] if isinstance(rr["detail"], dict) else json.loads(rr["detail"])
+                        reg_by_pid[pid] = reg
                 anti_end = datetime.fromtimestamp(e["ts"] + reg["early_buy_fee_window"], timezone.utc) if (reg and e.get("ts") and reg["early_buy_fee_window"] > 0) else None
                 hook_fee = (reg["total_fee_pips"] / 1e6) if reg else None
                 total_pips = reg["total_fee_pips"] if reg else None
@@ -175,6 +186,7 @@ class MontraAdapter:
                     "init_tx, is_launchpad, kind, indexed, hook_fee, hook_fee_v, anti_snipe_end) "
                     "VALUES (%s,%s,%s,%s,%s,%s,200,%s,%s,%s,to_timestamp(%s),%s,true,'montra',%s,%s,2,%s) "
                     "ON CONFLICT (pool_id) DO UPDATE SET token = EXCLUDED.token, is_launchpad = true, "
+                    "indexed = (" + p_tbl + ".indexed OR EXCLUDED.indexed), "
                     "hook_fee = COALESCE(EXCLUDED.hook_fee, " + p_tbl + ".hook_fee), "
                     "anti_snipe_end = COALESCE(EXCLUDED.anti_snipe_end, " + p_tbl + ".anti_snipe_end)",
                     (pid, tok, c0, c1, c0 == tok, DYNAMIC_FEE, config.MONTRA_HOOK.lower(), q, e["block"], e["ts"], e["tx_hash"],

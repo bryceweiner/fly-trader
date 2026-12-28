@@ -77,6 +77,7 @@ META_TTL_S = 600
 MODEL_CHECK_S = 600          # how often books reload newer models and new books are admitted
 POLL_S = 0.25                # how often the loop looks for a minute its stream has written (a stream's publish wakes it at once)
 _LIVE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="runner-live")   # every chain's live phase at once
+_RELOAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="runner-reload")  # background model reload checks
 
 
 class MintState:
@@ -122,6 +123,9 @@ class Minute:
     def t_start(self) -> float:
         return self.m1_epoch - 60.0
 
+    def current_lag_s(self) -> float:
+        return time.time() - self.m1_epoch
+
     def last_resq(self, mint: str) -> float | None:
         return self.engine._last_resq(self.conn, mint)
 
@@ -161,6 +165,8 @@ class MinuteEngine:
         self.books = list(books or []); self.live = live
         self.states: dict[str, MintState] = {}
         self.meta_cache: dict[str, dict] = {}; self.last_sweep = time.time(); self.last_minute: float | None = None
+        self._prefetched_tokens: dict[str, int] = {}
+        self._prefetched_first_resq: dict[str, float] = {}
         self.market = MarketWindow()                 # mkt_vol_1h over every traded mint (as mature._market_windows)
         self.breadth = BreadthWindow()               # the share of coins rising (agent/rising_clean.py), warm-up included
         self.quiet = regime.QuietBar() if self.spec.has("quiet_bar") else None          # few young coins pass the bar: old coins are not bought (agent/regime.py)
@@ -185,6 +191,45 @@ class MinuteEngine:
         return [b for b in self.books if getattr(b, "chain", "sol") == self.spec.chain]
 
     # ---- lookups ----
+    def _prefetch_meta(self, conn, mints: list[str]) -> None:
+        """Batch-fetch expired/missing metadata, token decimals, and Solana first_resq once per minute."""
+        if not mints:
+            return
+        now = time.time()
+        need_meta = [m for m in mints if (h := self.meta_cache.get(m)) is None or now - h["at"] > META_TTL_S]
+        if need_meta:
+            if self.evm is not None:
+                rows = conn.execute(
+                    f"SELECT mint, graduated_at, supply, quote_class, source, {', '.join(META_COLS)} FROM {self.evm.t('meta')} WHERE mint = ANY(%s)",
+                    (need_meta,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT mint, graduated_at, supply, " + sol_select(META_COLS) + " FROM corpus_meta WHERE mint = ANY(%s)",
+                    (need_meta,),
+                ).fetchall()
+            found = {r["mint"]: dict(r) for r in rows}
+            for m in need_meta:
+                self.meta_cache[m] = {"row": found.get(m), "at": now}
+        if not self.rh:
+            need_new = [m for m in mints if m not in self.states]
+            if need_new:
+                trows = conn.execute("SELECT mint, decimals FROM tokens WHERE mint = ANY(%s)", (need_new,)).fetchall()
+                tfound = {r["mint"]: r.get("decimals") for r in trows}
+                for m in need_new:
+                    d = tfound.get(m)
+                    self._prefetched_tokens[m] = 6 if d is None else int(d)
+                need_fr = [m for m in need_new if m not in self._prefetched_first_resq]
+                if need_fr:
+                    frows = conn.execute(
+                        "SELECT DISTINCT ON (mint) mint, resq_sol FROM pump_minutes "
+                        "WHERE mint = ANY(%s) AND resq_sol > 0 ORDER BY mint, ts ASC",
+                        (need_fr,),
+                    ).fetchall()
+                    ffound = {r["mint"]: (float(r["resq_sol"]) if r["resq_sol"] is not None else None) for r in frows}
+                    for m in need_fr:
+                        self._prefetched_first_resq[m] = ffound.get(m)
+
     def _meta(self, conn, mint: str) -> dict | None:
         """``corpus_meta`` row (graduation time + creation/creator features), cached for 10 minutes: rows appear at
         graduation and the archive rebuild later replaces stream values, so the cache is refreshed."""
@@ -203,8 +248,13 @@ class MinuteEngine:
             if self.rh:                                  # every Pons launch has 18 decimals
                 s = MintState(mint, 18, pool, program_label, None, None, unit_scale=1.0 / self.spec.k()); s.meta.ec_size = 0.1 * self.spec.k()
             else:
-                t = conn.execute("SELECT decimals FROM tokens WHERE mint = %s", (mint,)).fetchone()
-                s = MintState(mint, int((t or {}).get("decimals") or 6), pool, program_label, None, None)
+                if mint in self._prefetched_tokens:
+                    dec = self._prefetched_tokens.pop(mint)
+                else:
+                    t = conn.execute("SELECT decimals FROM tokens WHERE mint = %s", (mint,)).fetchone()
+                    d = (t or {}).get("decimals")
+                    dec = 6 if d is None else int(d)
+                s = MintState(mint, dec, pool, program_label, None, None)
             self.states[mint] = s
         row = self._meta(conn, mint)
         s.meta_row = row
@@ -213,11 +263,18 @@ class MinuteEngine:
             s.graduated_at = g; s.meta.graduated_at = g
         s.meta.supply = float(row["supply"]) if row and row.get("supply") else PUMP_SUPPLY   # as training (train/mature.build_day)
         if not self.rh and s.first_resq is None:
-            r0 = conn.execute("SELECT resq_sol FROM pump_minutes WHERE mint = %s AND resq_sol > 0 ORDER BY ts ASC LIMIT 1", (mint,)).fetchone()
-            if r0 and r0["resq_sol"] is not None:
-                s.first_resq = float(r0["resq_sol"])
-            elif row and row.get("rq0") is not None and math.isfinite(float(row["rq0"])) and float(row["rq0"]) > 0:
-                s.first_resq = float(row["rq0"])
+            if mint in self._prefetched_first_resq:
+                fr = self._prefetched_first_resq.pop(mint)
+                if fr is not None:
+                    s.first_resq = fr
+                elif row and row.get("rq0") is not None and math.isfinite(float(row["rq0"])) and float(row["rq0"]) > 0:
+                    s.first_resq = float(row["rq0"])
+            else:
+                r0 = conn.execute("SELECT resq_sol FROM pump_minutes WHERE mint = %s AND resq_sol > 0 ORDER BY ts ASC LIMIT 1", (mint,)).fetchone()
+                if r0 and r0["resq_sol"] is not None:
+                    s.first_resq = float(r0["resq_sol"])
+                elif row and row.get("rq0") is not None and math.isfinite(float(row["rq0"])) and float(row["rq0"]) > 0:
+                    s.first_resq = float(row["rq0"])
         return s
 
     def _last_resq(self, conn, mint: str) -> float | None:
@@ -421,6 +478,7 @@ class MinuteEngine:
     def _minute_rows(self, conn, agg: dict, m1_epoch: float) -> tuple[np.ndarray, list, list, dict]:
         xs, infos, mints, bars = [], [], [], {}
         self.market.add(m1_epoch, sum(float(a["buy"]) + float(a["sell"]) for a in agg.values()))
+        self._prefetch_meta(conn, list(agg.keys()))
         for mint, a in agg.items():
             x, info = self._features(conn, mint, a, m1_epoch)
             bars[mint] = (m1_epoch - 60.0, info["open"], info["price"], info["ec"])
@@ -479,13 +537,17 @@ class MinuteEngine:
         if time.time() - m1_epoch > config.ENTRY_MAX_LAG_S:
             return
         try:
-            n = live_first.chain_take_profits(self.spec.chain, m1_epoch, {m: float(a["close"]) for m, a in agg.items()}, self.live,
-                                              next((getattr(b, "run_id", None) for b in live_books), None))
+            closes = {m: float(a["close"]) for m, a in agg.items()}
+            rid = next((getattr(b, "run_id", None) for b in live_books), None)
+            n_sl = live_first.chain_stop_losses(self.spec.chain, m1_epoch, closes, self.live, rid)
+            if n_sl:
+                log.info("%s: %d live stop-loss sale(s) sent", self.spec.chain, n_sl)
+            n = live_first.chain_take_profits(self.spec.chain, m1_epoch, closes, self.live, rid)
             if n:
                 log.info("%s: %d live take-profit sale(s) sent", self.spec.chain, n)
         except Exception as e:
-            log.exception("%s: live take-profits failed", self.spec.chain)
-            record_event("error", "fly_live" if self.spec.chain == "sol" else f"{self.spec.chain}_live", f"live take-profits failed: {type(e).__name__}: {str(e)[:160]}",
+            log.exception("%s: live protective exits failed", self.spec.chain)
+            record_event("error", "fly_live" if self.spec.chain == "sol" else f"{self.spec.chain}_live", f"live protective exits failed: {type(e).__name__}: {str(e)[:160]}",
                          {"chain": self.spec.chain})
 
     def live_phase(self, m1_epoch: float, trade: bool = True) -> tuple[Minute, dict]:
@@ -657,6 +719,16 @@ def admit_books(engine: MinuteEngine, live: bool) -> list:
                 new.append(SelectorBook(m.chain, live=True) if live else SelectorBook(m.chain))
             except NoModel as e:
                 _status(m.selector_status_key, {"stage": "waiting for a model", "detail": str(e), "chain": m.chain})
+        if m.chain == "rh" and not engine.has_book("rh_mr") and not any(b.name == "rh_mr" for b in new):
+            from ..rh import mr_1h
+            from . import rh_mr_session
+            with transaction() as conn:
+                mr_on = mr_1h.is_enabled(conn)
+            if mr_on:
+                try:
+                    new.append(rh_mr_session.RhMrBook())
+                except rh_mr_session.NoMrModel as e:
+                    _status("rh_mr_status", {"stage": "waiting for a model", "detail": str(e), "chain": "rh"})
     if not engine.has_book(rising_clean.KIND):
         try:                                            # a paper test never stops the runner
             with transaction() as conn:
@@ -681,28 +753,54 @@ def _live(engine, minute: int, trade: bool):
 
 
 def run_ready(engines: list, m1: float) -> list:
-    """Every chain's minutes its stream has written up to wall-clock minute ``m1``: older ones whole (catching up: features
-    and the fly's learning only), then each chain's newest -- live money first: the chains' live phases at once
-    (``_LIVE_POOL``), every paper phase after them, and before each paper phase the live phase of a minute another
-    chain's stream wrote meanwhile. [(engine, minute, its minute's output or None when it failed)] of the newest minutes."""
+    """Every chain's minutes its stream has written up to wall-clock minute ``m1``:
+    1. Stage and run newest live-eligible minutes for ALL up-to-date chains via ``_LIVE_POOL`` FIRST so a lagging
+       chain's catch-up never delays live entries on an up-to-date chain.
+    2. Catch up lagging chains' older minutes (whole ``run_minute``), then stage and run their newest live minute.
+    3. Advance ``engine.last_minute`` ONLY when ``_live()`` succeeds (returns non-None)."""
     papers, ran = [], []
+    failed_this_call: set[int] = set()
+
+    def _run_staged(staged: list[tuple]) -> None:
+        if not staged:
+            return
+        lives = list(_LIVE_POOL.map(lambda s: _live(*s), staged)) if len(staged) > 1 else [_live(*s) for s in staged]
+        for (engine, minute, _), lv in zip(staged, lives):
+            if lv is not None:
+                engine.last_minute = int(minute)
+                papers.append((engine, minute, lv))
+            else:
+                failed_this_call.add(id(engine))
 
     def stage(m1_now: float) -> None:
-        staged = []
+        uptodate, lagging = [], []
         for engine in engines:
-            if not engine.my_books() or m1_now <= engine.last_minute:
+            if id(engine) in failed_this_call or not engine.my_books() or m1_now <= engine.last_minute:
                 continue
             if (upto := engine.ready_through(m1_now)) <= engine.last_minute:    # only minutes this chain's stream has written
                 continue
-            for minute in range(int(engine.last_minute) + 60, int(upto), 60):
+            if int(engine.last_minute) + 60 >= int(upto):
+                uptodate.append((engine, int(upto), engine.tradeable(upto, m1_now)))
+            else:
+                lagging.append((engine, int(upto)))
+        # Up-to-date chains' newest live minutes go out FIRST via _LIVE_POOL before any lagging catch-up runs.
+        _run_staged(uptodate)
+        staged_lag = []
+        for engine, upto in lagging:
+            ok = True
+            for minute in range(int(engine.last_minute) + 60, upto, 60):
                 try:
                     engine.run_minute(float(minute), trade=engine.tradeable(minute, m1_now))
+                    engine.last_minute = int(minute)
                 except Exception:
-                    log.exception("%s minute %s failed", engine.spec.chain, minute); record_event("error", "engine", f"{engine.spec.chain} minute failed: {minute}")
-            engine.last_minute = int(upto)
-            staged.append((engine, int(upto), engine.tradeable(upto, m1_now)))
-        lives = list(_LIVE_POOL.map(lambda s: _live(*s), staged)) if len(staged) > 1 else [_live(*s) for s in staged]
-        papers.extend((engine, minute, lv) for (engine, minute, _), lv in zip(staged, lives))
+                    ok = False
+                    failed_this_call.add(id(engine))
+                    log.exception("%s minute %s failed", engine.spec.chain, minute)
+                    record_event("error", "engine", f"{engine.spec.chain} minute failed: {minute}")
+                    break
+            if ok:
+                staged_lag.append((engine, upto, engine.tradeable(upto, m1_now)))
+        _run_staged(staged_lag)
 
     stage(m1)
     while papers:
@@ -742,25 +840,38 @@ def main(stop_event: threading.Event | None = None, live: bool = False, check_lo
             e.warm_up(m_start); e.last_minute = m_start - 60
         last_check = time.time(); n_min = 0
         last_release, last_stamp_check = release_stamp(), 0.0
+        reload_fut = None
         db_backoff_s = 2.0
+
+        def _reload_books(snapshot: list) -> None:
+            for b in snapshot:
+                try:
+                    b.maybe_reload()
+                except Exception:
+                    log.exception("%s: model reload check failed", b.name)
+
         while not (stop_event is not None and stop_event.is_set()):
             now = time.time(); m1 = math.floor(now / 60) * 60
-            if now - last_stamp_check >= 15.0:
+            if now - last_stamp_check >= 15.0 and live_first.mid_minute(now):
                 last_stamp_check, stamp = now, release_stamp()
                 if stamp != last_release:              # a release was applied (ops/release.py): reload at once
                     last_release, last_check = stamp, 0.0
             try:
-                if now - last_check >= MODEL_CHECK_S and live_first.mid_minute(now):   # a reload takes seconds: never in front of a minute's orders
-                    last_check = now
-                    for b in books:
-                        try:
-                            b.maybe_reload()
-                        except Exception:
-                            log.exception("%s: model reload check failed", b.name)
+                if reload_fut is not None and reload_fut.done():
+                    try:
+                        reload_fut.result()
+                    except Exception:
+                        log.exception("background model reload failed")
+                    reload_fut = None
+                    sync_live_owners(books)
                     try:
                         books += admit_books(lead, live)
                     except Exception:
                         log.exception("book admission failed")
+                if reload_fut is None and now - last_check >= MODEL_CHECK_S and live_first.mid_minute(now):   # load models on background thread so live boundaries never stall
+                    last_check = now
+                    reload_fut = _RELOAD_POOL.submit(_reload_books, list(books))
+                pub_seq = live_first.published_seq()
                 ran = run_ready(engines, m1)
                 if db_backoff_s > 2.0:
                     if check_lock is not None:
@@ -786,7 +897,7 @@ def main(stop_event: threading.Event | None = None, live: bool = False, check_lo
                                         for b in engine.my_books()))
             if not ran:                                  # between minutes: bookkeeping that waits for an idle wallet
                 live_first.idle_mirrors()
-            live_first.wait_published(POLL_S)            # back the moment a stream writes a minute
+            live_first.wait_published(POLL_S, pub_seq)   # returns immediately if a stream published during this iteration
     finally:
         clock.close()
         for b in books:

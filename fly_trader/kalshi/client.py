@@ -70,6 +70,23 @@ class KalshiRest:
         self._thread: threading.Thread | None = None
         self._client = None
         self._lock = threading.Lock()
+        self._exchange_idx_cache: dict[str, int] = {}
+
+    def exchange_index_of(self, ticker: str) -> int:
+        """Cached Kalshi matching-engine shard (``exchange_index``) for ``ticker``."""
+        tk = str(ticker or "")
+        if tk in self._exchange_idx_cache:
+            return self._exchange_idx_cache[tk]
+        try:
+            m = self.market(tk)
+            idx = m.get("exchange_index")
+            if idx is not None:
+                val = int(idx)
+                self._exchange_idx_cache[tk] = val
+                return val
+        except Exception as e:
+            log.warning("kalshi market %s exchange_index lookup failed (defaulting to 0): %s", tk, e)
+        return 0
 
     # ---- lifecycle ----
     def _ensure(self):
@@ -260,34 +277,67 @@ class KalshiRest:
             out.extend(page)
         return out
 
-    # ---- orders ----
-    def create_order(self, ticker: str, side: str, price_cents: int, count: float, *, tif: str = "immediate_or_cancel", post_only: bool = False,
-                     expiration_ts: int | None = None, client_order_id: str | None = None, subaccount: int | None = None, action: str = "buy") -> dict:
-        """Buy (or sell) ``count`` contracts of ``side`` ('yes'|'no') at ``price_cents`` each. ``tif``: immediate_or_cancel |
-        good_till_canceled | fill_or_kill; a resting order is GTC (+ ``post_only`` never crosses, ``expiration_ts`` ends it).
-        Returns the exchange's order object (``order_id``, ``status``, ``fill_count``/``remaining_count`` ...)."""
+    # ---- orders (Kalshi V2 single-book event-order endpoints) ----
+    @staticmethod
+    def _v2_book_order(side: str, price_cents: int, action: str = "buy") -> tuple[str, int]:
+        """Map logical binary ``(action, side, price_cents)`` to Kalshi V2 YES-book ``(book_side, yes_price_cents)``:
+        buy YES @ p -> ('bid', p); buy NO @ p -> ('ask', 100 - p);
+        sell YES @ p -> ('ask', p); sell NO @ p -> ('bid', 100 - p)."""
         if side not in ("yes", "no"):
             raise ValueError(f"side must be yes|no, got {side!r}")
-        if not 1 <= int(price_cents) <= 99:
+        if action not in ("buy", "sell"):
+            raise ValueError(f"action must be buy|sell, got {action!r}")
+        p = int(price_cents)
+        if not 1 <= p <= 99:
             raise ValueError(f"price {price_cents} outside 1..99 cents")
-        body = {"ticker": ticker, "client_order_id": client_order_id or f"fly-{uuid.uuid4().hex[:16]}", "side": side, "action": action,
-                "count_fp": f"{float(count):.2f}", ("yes_price" if side == "yes" else "no_price"): int(price_cents), "time_in_force": tif,
-                "post_only": bool(post_only), "self_trade_prevention_type": "maker" if post_only else "taker_at_cross",
-                "subaccount": self._sub(subaccount)}
+        if side == "yes":
+            return ("bid" if action == "buy" else "ask"), p
+        return ("ask" if action == "buy" else "bid"), 100 - p
+
+    def create_order(self, ticker: str, side: str, price_cents: int, count: float, *, tif: str = "immediate_or_cancel", post_only: bool = False,
+                     expiration_ts: int | None = None, client_order_id: str | None = None, subaccount: int | None = None, action: str = "buy",
+                     exchange_index: int | None = None) -> dict:
+        """Buy (or sell) ``count`` contracts of ``side`` ('yes'|'no') at ``price_cents`` each via Kalshi V2
+        ``POST /portfolio/events/orders`` (unified YES-referenced ``bid``/``ask`` single book)."""
+        book_side, yes_cents = self._v2_book_order(side, price_cents, action)
+        ex_idx = self.exchange_index_of(ticker) if exchange_index is None else int(exchange_index)
+        body = {
+            "ticker": ticker,
+            "client_order_id": client_order_id or f"fly-{uuid.uuid4().hex[:16]}",
+            "side": book_side,
+            "count": f"{float(count):.2f}",
+            "price": f"{yes_cents / 100.0:.4f}",
+            "time_in_force": tif,
+            "post_only": bool(post_only),
+            "self_trade_prevention_type": "maker" if post_only else "taker_at_cross",
+            "subaccount": self._sub(subaccount),
+            "exchange_index": ex_idx,
+        }
         if expiration_ts is not None:
-            body["expiration_ts"] = int(expiration_ts)
-        d = self.request("POST", "/portfolio/orders", body=body)
+            body["expiration_time"] = int(expiration_ts)
+        d = self.request("POST", "/portfolio/events/orders", body=body)
         return d.get("order") or d
 
     def cancel_order(self, order_id: str, subaccount: int | None = None) -> dict:
-        d = self.request("DELETE", f"/portfolio/orders/{order_id}", {"subaccount": self._sub(subaccount)})
+        d = self.request("DELETE", f"/portfolio/events/orders/{order_id}", {"subaccount": self._sub(subaccount)})
         return d.get("order") or d
 
     def amend_order(self, order_id: str, ticker: str, side: str, price_cents: int, count: float, client_order_id: str, subaccount: int | None = None,
-                    action: str = "buy") -> dict:
-        body = {"ticker": ticker, "side": side, "action": action, "client_order_id": client_order_id, "updated_client_order_id": f"fly-{uuid.uuid4().hex[:16]}",
-                ("yes_price" if side == "yes" else "no_price"): int(price_cents), "count_fp": f"{float(count):.2f}", "subaccount": self._sub(subaccount)}
-        d = self.request("POST", f"/portfolio/orders/{order_id}/amend", body=body)
+                    action: str = "buy", expiration_ts: int | None = None, exchange_index: int | None = None) -> dict:
+        book_side, yes_cents = self._v2_book_order(side, price_cents, action)
+        ex_idx = self.exchange_index_of(ticker) if exchange_index is None else int(exchange_index)
+        body = {
+            "ticker": ticker,
+            "client_order_id": str(client_order_id),
+            "side": book_side,
+            "price": f"{yes_cents / 100.0:.4f}",
+            "count": f"{float(count):.2f}",
+            "subaccount": self._sub(subaccount),
+            "exchange_index": ex_idx,
+        }
+        if expiration_ts is not None:
+            body["expiration_time"] = int(expiration_ts)
+        d = self.request("POST", f"/portfolio/events/orders/{order_id}/amend", body=body)
         return d.get("order") or d
 
 
@@ -315,9 +365,13 @@ def subaccount_create(write_env: bool = True) -> int:
         raise RuntimeError(f"KALSHI_SUBACCOUNT={config.KALSHI_SUBACCOUNT} is already set; refusing to create another")
     n = KalshiRest(subaccount=0).create_subaccount()
     if write_env:
-        path = config.REPO_ROOT / ".env"; text = path.read_text() if path.exists() else ""
-        text = re.sub(r"^KALSHI_SUBACCOUNT=.*$", f"KALSHI_SUBACCOUNT={n}", text, flags=re.M) if re.search(r"^KALSHI_SUBACCOUNT=", text, re.M) else text.rstrip("\n") + f"\nKALSHI_SUBACCOUNT={n}\n"
-        path.write_text(text)
+        from ..ops.secret_io import atomic_write_secret, file_lock, validate_env_kv
+        validate_env_kv("KALSHI_SUBACCOUNT", str(n))
+        path = config.REPO_ROOT / ".env"
+        with file_lock(path.with_name(f".{path.name}.lock")):
+            text = path.read_text() if path.exists() else ""
+            text = re.sub(r"^KALSHI_SUBACCOUNT=.*$", f"KALSHI_SUBACCOUNT={n}", text, flags=re.M) if re.search(r"^KALSHI_SUBACCOUNT=", text, re.M) else text.rstrip("\n") + f"\nKALSHI_SUBACCOUNT={n}\n"
+            atomic_write_secret(path, text)
     record_event("info", "kalshi", f"subaccount {n} created", {"subaccount": n})
     return n
 

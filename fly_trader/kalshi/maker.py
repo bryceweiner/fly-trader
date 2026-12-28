@@ -143,7 +143,10 @@ def adjudicate(conn, *, book: str, run_id: str, beat_id: int, ts: datetime, now:
         if not bool(maker_filled(r, bid_then, ask_low, sold_low)):
             continue
         meta = metas.get(o["ticker"]); charged = bool(meta.maker_fee) if meta is not None else False
-        count = float(o["count"]); fee = P.maker_fee_cents(r, o["ticker"], charged) * count; cost = r * count
+        count = float(o["count"])
+        raw_fee = P.maker_fee_cents(r, o["ticker"], charged) * count
+        fee = float(math.ceil(round(raw_fee, 6))) if (charged and raw_fee > 0) else 0.0
+        cost = r * count
         conn.execute("UPDATE kalshi_orders SET status = 'filled', fill_count = %s, remaining = 0, avg_fill_cents = %s, fee_cents = %s, updated_at = now() WHERE id = %s", (count, r, fee, int(o["id"])))
         did = P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=o["ticker"], side=o["side"], kind="kalshi_maker_fill", edge=None, usd=cost / 100.0,
                          reason=f"resting {int(count)} × {int(r)}c filled (side ask low {ask_low:.0f}c, taker sale low {sold_low:.0f}c)", detail={"order": int(o["id"]), "fee_cents": fee}, book=book)

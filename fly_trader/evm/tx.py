@@ -136,21 +136,38 @@ def sign(tx: Eip1559Tx, private_key: bytes) -> SignedTx:
     return SignedTx(tx, v, r, s, raw)
 
 
+def _validate_sig(y_parity: int, r: int, s: int) -> None:
+    if y_parity not in (0, 1):
+        raise ValueError(f"invalid y_parity: {y_parity}")
+    if not (1 <= r < SECP256K1_N):
+        raise ValueError("signature r out of range")
+    if not (1 <= s <= SECP256K1_N // 2):
+        raise ValueError("signature s out of low-s range")
+
+
 def decode_raw(raw: bytes) -> SignedTx:
     """Parse a signed type-2 transaction (the inverse of ``sign``)."""
     if not raw or raw[0] != 0x02:
         raise ValueError("not a type-2 transaction")
     f = rlp_decode(raw[1:])
-    if len(f) != 12:
+    if not isinstance(f, list) or len(f) != 12:
         raise ValueError("a type-2 transaction has 12 fields")
-    i = lambda b: int.from_bytes(b, "big")
+    if not isinstance(f[5], (bytes, bytearray)) or len(f[5]) not in (0, 20):
+        raise ValueError(f"invalid recipient length: {len(f[5]) if isinstance(f[5], (bytes, bytearray)) else type(f[5]).__name__}")
+    if not isinstance(f[8], list):
+        raise ValueError("invalid access_list")
+    i = lambda b: int.from_bytes(b, "big") if isinstance(b, (bytes, bytearray)) else (_ for _ in ()).throw(ValueError("expected bytes RLP field"))
     al = [("0x" + a.hex(), ["0x" + k.hex() for k in keys]) for a, keys in f[8]]
+    to_addr = "0x" + f[5].hex() if f[5] else ""
     tx = Eip1559Tx(chain_id=i(f[0]), nonce=i(f[1]), max_priority_fee_per_gas=i(f[2]), max_fee_per_gas=i(f[3]), gas=i(f[4]),
-                   to="0x" + f[5].hex(), value=i(f[6]), data=bytes(f[7]), access_list=al)
-    return SignedTx(tx, i(f[9]), i(f[10]), i(f[11]), raw)
+                   to=to_addr, value=i(f[6]), data=bytes(f[7]), access_list=al)
+    y_parity, r, s = i(f[9]), i(f[10]), i(f[11])
+    _validate_sig(y_parity, r, s)
+    return SignedTx(tx, y_parity, r, s, raw)
 
 
 def recover_sender(stx: SignedTx) -> str:
+    _validate_sig(stx.y_parity, stx.r, stx.s)
     sig = stx.r.to_bytes(32, "big") + stx.s.to_bytes(32, "big") + bytes([stx.y_parity])
     pub = coincurve.PublicKey.from_signature_and_message(sig, stx.tx.signing_hash(), hasher=None).format(compressed=False)[1:]
     return "0x" + keccak256(pub)[-20:].hex()

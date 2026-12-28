@@ -104,7 +104,7 @@ def fee_fraction(value_sol: float, mcap_sol: float | None, pool_fee: float | Non
         return hf + config.ELY_TX_FEE_HYPE / value_sol
     if is_pons(program_label):
         hf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee > 0 else config.RH_HOOK_FEE
-        if program_label == PONS_MULTIHOP_LABEL:
+        if program_label == PONS_MULTIHOP_LABEL or (quote_class not in (None, "eth")):
             return hf + config.RH_HOP_FEE + config.RH_TX_FEE_MULTIHOP_ETH / value_sol
         return hf + config.RH_TX_FEE_ETH / value_sol
     pf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee >= PUMP_FEE_FLOOR else pool_fee_rate(mcap_sol)
@@ -147,6 +147,7 @@ def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=No
     else:
         tx, tx_mh, def_hop = TX_FEE_LAMPORTS / config.LAMPORTS_PER_SOL, 0.0, 0.0
     ref = 0.1 * market.k() if evm else 0.1
+    saturated = (~np.isfinite(ec)) | (ec >= 1.0)
     fees01 = np.clip(ec - np.where(ok, ref / (ref + r), 1.0), 0.0, 1.0)
     fees = np.clip(fees01 - tx / ref + tx / sz, 0.0, 1.0)
     if evm:
@@ -155,5 +156,5 @@ def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=No
             hf = np.asarray(hop_fee, dtype=float) if hop_fee is not None else def_hop
             extra = hf + (tx_mh - tx) / sz
             fees = np.clip(fees + np.where(mh, extra, 0.0), 0.0, 1.0)
-    out = np.where(ok, np.clip(fees + np.where(ok, sz / (sz + r), 1.0), 0.0, 1.0), 1.0)
+    out = np.where(ok & ~saturated, np.clip(fees + np.where(ok, sz / (sz + r), 1.0), 0.0, 1.0), 1.0)
     return float(out) if np.ndim(ec_0p1) == 0 else out

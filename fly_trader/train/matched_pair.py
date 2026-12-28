@@ -69,7 +69,7 @@ def _selector(ds, out: Path, stop, chain: str = "sol") -> tuple[object | None, l
     from . import model_io, selector as SEL, strategies as S
     path = out / "selector.skops"
     if path.exists():
-        m = model_io.load_selector(path)
+        m = model_io.load_selector(path, allow_root=out)
         if str(m.trained_through) != str(ds.days[-1]):
             raise RuntimeError(f"{path} was fit through {m.trained_through}, this set ends {ds.days[-1]}: another last day")
         lo, hi = (date.fromisoformat(x) for x in m.blind["holdout_days"])
@@ -115,7 +115,7 @@ def _fly(ds, out: Path, sub: str, models: dict, exclude_days, epochs, match_days
     d = out / sub; d.mkdir(exist_ok=True)
     teacher, fit, note = FS.matched_teacher(ds, models, exclude_days=exclude_days)
     if (d / "fly.pt").exists():
-        fly = FS.load(d / "fly.pt"); fly.teacher = teacher
+        fly = FS.load(d / "fly.pt", allow_root=out); fly.teacher = teacher
         return fly, json.loads((d / "note.json").read_text()), teacher
     log.info("%s: %s", sub, note)
     fly, info = FS.bootstrap_matched(ds, teacher, fit, epochs=epochs, stop=stop, teacher_note=note, checkpoint=d / "bootstrap.ckpt.pt", match_days=match_days)
@@ -216,8 +216,12 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
     summary["oos"] = {"evidence": rep["evidence"], "selector": rep["chains"]["all"]["selector"]["all"], "fly": (rep["chains"]["all"].get("fly") or {}).get("all")}
     if replay and fly_b is not None and not (out / "replay.json").exists() and not (stop is not None and stop.is_set()):
         from . import fly_replay as FR
+        prev_trades_dir = FR.TRADES_DIR
         FR.TRADES_DIR = out / "replay"
-        res = FR.run(ds=ds, fly=fly_b, boot=info_b, start_day=ds.days.index(hold[0]), stop=stop, save_verdict=False, dump_trades=True, chain=chain)
+        try:
+            res = FR.run(ds=ds, fly=fly_b, boot=info_b, start_day=ds.days.index(hold[0]), stop=stop, save_verdict=False, dump_trades=True, chain=chain)
+        finally:
+            FR.TRADES_DIR = prev_trades_dir
         if res.get("stopped"):
             return {**summary, "stopped": "replay"}
         _write_json(out / "replay.json", res)

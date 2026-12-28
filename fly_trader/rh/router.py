@@ -48,6 +48,8 @@ def plan_swap(account: str, token_in: str, token_out: str, amount_in: int, slipp
               rpc=None, pool: dict | None = None) -> Plan:
     """``token_in``/``token_out``: an ERC-20 address, or native ETH (Kyber's 0xeeee… or the zero address). ``pool``: the
     Pons pool (currency0, currency1, fee, tick_spacing, hooks) for the fallback."""
+    if isinstance(amount_in, bool) or not isinstance(amount_in, int) or amount_in <= 0:
+        raise ValueError("amount_in must be a positive integer")
     kin = K.NATIVE if _is_native(token_in) else token_in.lower(); kout = K.NATIVE if _is_native(token_out) else token_out.lower()
     kerr = None
     try:
@@ -55,6 +57,8 @@ def plan_swap(account: str, token_in: str, token_out: str, amount_in: int, slipp
         route = ky.get_route(kin, kout, amount_in)
         built = ky.build_route(route, account, slippage_bps)
         exp = int(built["amountOut"]); mn = K.decode_desc(built["data"])["minReturnAmount"]
+        if exp <= 0 or mn <= 0:
+            raise K.KyberError("refusing the swap: non-positive output or minReturnAmount")
         approvals = [] if kin == K.NATIVE else [(kin, config.KYBER_ROUTER.lower(), amount_in)]
         return Plan("atomic_kyber", kin, kout, amount_in, exp, mn, Call(config.KYBER_ROUTER.lower(), bytes.fromhex(built["data"][2:]), int(built.get("transactionValue") or 0)),
                     approvals=approvals, gas_hint=int(route["routeSummary"].get("gas") or 0) or None, quote=route["routeSummary"],
@@ -67,9 +71,14 @@ def plan_swap(account: str, token_in: str, token_out: str, amount_in: int, slipp
     tin = U.ZERO if _is_native(token_in) else token_in.lower(); tout = U.ZERO if _is_native(token_out) else token_out.lower()
     if {tin, tout} != {key[0], key[1]}:
         raise NoRoute(f"KyberSwap: {kerr}; the v4 fallback swaps within one pool only ({tin}→{tout} is not its pair)")
-    exp, gas = U.quote(rpc, key, tin, amount_in)
-    mn = K.min_received(exp, slippage_bps)
-    data, value = U.swap_calldata(key, tin, amount_in, mn)
+    try:
+        exp, gas = U.quote(rpc, key, tin, amount_in)
+        mn = K.min_received(exp, slippage_bps)
+        if exp <= 0 or mn <= 0:
+            raise ValueError("non-positive v4 quote or min_out")
+        data, value = U.swap_calldata(key, tin, amount_in, mn)
+    except ValueError as e:
+        raise NoRoute(f"KyberSwap: {kerr}; v4 fallback refused: {e}") from None
     approvals, pre = [], []
     if tin != U.ZERO:
         approvals = [(tin, config.PERMIT2.lower(), amount_in)]

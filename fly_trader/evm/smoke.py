@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .. import config
 from ..db.connection import transaction
+from ..ops.secret_io import atomic_write_secret
 from . import accounting as A, kyber as K, router
 from .exec import EvmExecutor, EvmRequest
 from .rpc import EvmChainRpc
@@ -36,13 +37,7 @@ def new_key(spec: EvmChainSpec, env_path: Path | None = None) -> str:
     if text and not text.endswith("\n"):
         text += "\n"
     text += f"# the {spec.market.name} bot wallet (fly-trader {spec.chain}-wallet new); fund it with {spec.market.unit}\n{key_env}=0x{key.hex()}\n{addr_env}={addr}\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.truncate(0)
-            f.write(text)
-    finally:
-        os.chmod(path, 0o600)
+    atomic_write_secret(path, text, mode=0o600)
     return addr
 
 

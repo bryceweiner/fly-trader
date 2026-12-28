@@ -517,6 +517,7 @@ META_FULL = {"connectome_sha256": "abc", "connectome_file": "c.npz", "n": 8, "po
 def brain_dirs(tmp_path, monkeypatch):
     """Each fly's activity and state directories under tmp_path, the brain caches cleared."""
     d = {"memecoin": (tmp_path / "act", tmp_path / "plastic"), "kalshi": (tmp_path / "act_k", tmp_path / "plastic_k")}
+    monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
     monkeypatch.setattr(brain, "_dirs", lambda fly: d[fly])
     monkeypatch.setattr(brain, "activity_dir", lambda: d["memecoin"][0])
     monkeypatch.setattr(brain, "geometry", lambda: META)
@@ -550,7 +551,7 @@ def test_neuron_endpoint_returns_a_neurons_day(console, brain_dirs):
     r = _ok(console.get("/api/brain/neuron/kalshi/1"))
     assert r["fly"] == "kalshi" and r["index"] == 1
     assert r["series"] == [{"t": f"2026-10-16T14:0{k}:00+00:00", "v": 10 * k, "candidates": k} for k in range(3)]
-    assert _ok(console.get("/api/brain/neuron/kalshi/99"))["series"] == []                     # beyond the sub-graph: no points
+    assert console.get("/api/brain/neuron/kalshi/99").status_code == 404                          # beyond the sub-graph: 404
     assert _ok(console.get("/api/brain/neuron/memecoin/0"))["series"] == []                    # no minutes on disk
     assert console.get("/api/brain/neuron/kalshi/-1").status_code == 404 and console.get("/api/brain/neuron/dog/1").status_code == 404
 

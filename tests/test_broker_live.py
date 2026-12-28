@@ -85,6 +85,7 @@ class FakeJup:
         return {"transaction": base64.b64encode(bytes(tx)).decode(), "requestId": str(uuid.uuid4()),
                 "lastValidBlockHeight": str(self.rpc.height + 150), "signatureFeePayer": taker, "taker": taker,
                 "router": "metis", "feeBps": 10, "inAmount": str(amount), "outAmount": str(BUY_TOKENS),
+                "otherAmountThreshold": str(max(1, (BUY_TOKENS * (10_000 - int(slippage_bps))) // 10_000)),
                 "slippageBps": slippage_bps, "signatureFeeLamports": 5000, "prioritizationFeeLamports": 1000,
                 "platformFee": {"feeBps": 10, "feeMint": input_mint}, "_latency_ms": 7}
 
@@ -263,15 +264,25 @@ def test_verified_sell(db_conn, gate_open):
 def test_success_without_movement_is_unverified(db_conn, gate_open):
     broker, rpc, jup = _broker(["success_no_move"])
     did = random.randrange(1 << 40)
-    res = _swap(broker, db_conn, did)
-    assert not res.ok and res.attempts == 1 and res.status == "confirmed" and res.token_delta == 0 and res.lamports_delta == 0
-    orders = _orders(db_conn, did)
-    assert len(orders) == 1 and orders[0]["status"] == "confirmed"
-    fills = _fills(db_conn, [orders[0]["id"]])
-    assert len(fills) == 1 and fills[0]["verified_by"] == "unverified" and fills[0]["id"] == res.fill_id
-    ev = db_conn.execute("SELECT * FROM events WHERE source = 'broker_live' AND (detail->>'order_id')::bigint = %s",
-                         (orders[0]["id"],)).fetchall()
-    assert len(ev) == 1 and ev[0]["level"] == "warning" and ev[0]["detail"]["tx_found"] is True
+    with transaction() as conn:
+        before = conn.execute("SELECT entries_paused FROM circuit_state WHERE id = 1").fetchone()["entries_paused"]
+    try:
+        res = _swap(broker, db_conn, did)
+        assert not res.ok and res.attempts == 1 and res.status == "confirmed" and res.token_delta == 0 and res.lamports_delta == 0
+        orders = _orders(db_conn, did)
+        assert len(orders) == 1 and orders[0]["status"] == "confirmed"
+        fills = _fills(db_conn, [orders[0]["id"]])
+        assert len(fills) == 1 and fills[0]["verified_by"] == "unverified" and fills[0]["id"] == res.fill_id
+        ev = db_conn.execute("SELECT * FROM events WHERE source = 'broker_live' AND (detail->>'order_id')::bigint = %s",
+                             (orders[0]["id"],)).fetchall()
+        assert len(ev) == 1 and ev[0]["level"] == "warning" and ev[0]["detail"]["tx_found"] is True
+        with transaction() as conn:
+            assert conn.execute("SELECT entries_paused FROM circuit_state WHERE id = 1").fetchone()["entries_paused"] is True
+    finally:
+        with transaction() as conn:
+            conn.execute("UPDATE circuit_state SET entries_paused = %s WHERE id = 1", (before,))
+            conn.execute("DELETE FROM circuit_events WHERE kind = 'unverified_buy_pause' AND (detail->>'order_id')::bigint IN "
+                         "(SELECT id FROM orders WHERE decision_id = %s)", (did,))
 
 
 def test_failed_status_with_moved_balances_is_a_fill(db_conn, gate_open):
@@ -347,8 +358,9 @@ def test_signing_gate_is_checked_first(db_conn, monkeypatch):
 
 
 def test_a_buy_quoted_past_its_paper_fill_is_refused_before_signing(db_conn, gate_open):
-    """The fake /order quotes 1 token (6 decimals) for 0.01 SOL. A decision whose paper fill was 0.0095 SOL per token
-    would chase it +5.3 % (over MAX_ENTRY_CHASE): refused with nothing signed or sent; at 0.0098 (+2 %) it is bought."""
+    """The fake /order quotes 1 token (6 decimals) for 0.01 SOL with 150 bps slippage (min_out 0.985 -> worst 0.010152).
+    At 0.0095 the quote chases +5.3 % (refused); at 0.0098 the quote is +2.0 % but min_out chases +3.6 % (refused);
+    at 0.0099 both quote (+1.0 %) and min_out (+2.5 %) stay inside MAX_ENTRY_CHASE (3 %) so it is bought."""
     broker, rpc, jup = _broker(["success_buy"])
     did = random.randrange(1 << 40)
     res = broker.swap(db_conn, decision_id=did, book="live", side="buy", mint=MINT, amount_in=BUY_LAMPORTS, slippage_bps=150, max_slippage_bps=300,
@@ -359,23 +371,30 @@ def test_a_buy_quoted_past_its_paper_fill_is_refused_before_signing(db_conn, gat
     assert len(o) == 1 and o[0]["status"] == "price_ran" and o[0]["order_response"]["outAmount"] == str(BUY_TOKENS)
     res = broker.swap(db_conn, decision_id=did, book="live", side="buy", mint=MINT, amount_in=BUY_LAMPORTS, slippage_bps=150, max_slippage_bps=300,
                       step_bps=100, ref_price=0.0098, decimals=6)
+    assert not res.ok and res.status == "price_ran" and res.error.startswith("price ran (min_out)") and res.fill_id is None
+    assert jup.executes == [] and len(jup.orders) == 2
+    res = broker.swap(db_conn, decision_id=did, book="live", side="buy", mint=MINT, amount_in=BUY_LAMPORTS, slippage_bps=150, max_slippage_bps=300,
+                      step_bps=100, ref_price=0.0099, decimals=6)
     assert res.ok and res.token_delta == BUY_TOKENS
 
 
 class _CloseRpc(FakeRpc):
     """The bot's token accounts (``accts``) and close transactions: ``land`` says whether a close lands when sent."""
 
-    def __init__(self, owner, accts, land=True):
+    def __init__(self, owner, accts, land=True, on_send=None):
         super().__init__(10 ** 9)
-        self.owner, self.accts, self.land, self.sent = owner, accts, land, []
+        self.owner, self.accts, self.land, self.on_send, self.sent = owner, accts, land, on_send, []
+        self._tag = uuid.uuid4().hex[:8]
 
     def get_token_accounts_by_owner(self, pk):
         return [dict(a) for a in self.accts]
 
     def send_transaction(self, tx_b64, skip_preflight=False, max_retries=3):
-        sig = f"closesig{len(self.sent)}"; self.sent.append(sig)
+        sig = f"closesig-{self._tag}-{len(self.sent)}"; self.sent.append(sig)
         if self.land:
             self.landed.add(sig)
+        if self.on_send:
+            self.on_send()
         return sig
 
     def get_transaction(self, sig, encoding="jsonParsed"):
@@ -421,13 +440,14 @@ def test_closing_the_empty_token_accounts_books_each_rent_onto_the_sale_that_emp
         with transaction() as conn:
             ra, rb = (conn.execute("SELECT realized_sol, deposit_refunded FROM positions WHERE id = %s", (i,)).fetchone() for i in (pa, pb))
             ev = conn.execute("SELECT detail FROM wallet_events WHERE kind = 'ata_closed' AND pubkey = %s", (owner,)).fetchone()["detail"]
-        assert signer.closed == [[f"acct-{a}", f"acct-{b}"]] and out["closed"] == 2 and out["signatures"] == ["closesig0"]
+        assert signer.closed == [[f"acct-{a}", f"acct-{b}"]] and out["closed"] == 2 and out["signatures"] == [rpc.sent[0]]
         assert out["credited"] == pytest.approx((RENT - 5_000) / 1e9)
         assert ra["deposit_refunded"] and ra["realized_sol"] == pytest.approx(0.02 - 2_500 / 1e9)
         assert rb["realized_sol"] == pytest.approx(0.09 - 0.1 - RENT / 1e9 + (RENT - 2_500) / 1e9)
         assert ev["status"] == "confirmed" and ev["booked"][f"acct-{a}"] == {"lamports": RENT - 2_500, "position": pa} and ev["fee"] == 5_000
     finally:
         with transaction() as conn:
+            conn.execute("DELETE FROM ata_closes WHERE owner = %s", (owner,))
             conn.execute("DELETE FROM wallet_events WHERE pubkey = %s", (owner,))
             conn.execute("DELETE FROM positions WHERE mint = ANY(%s)", ([a, b, h, k],))
 
@@ -438,14 +458,15 @@ def test_a_close_cut_short_for_an_order_is_settled_once_it_lands_and_never_sent_
     owner = str(Keypair().pubkey()); mint = f"MU{uuid.uuid4().hex[:8]}"; order = {"queued": False}
     with transaction() as conn:
         pid = _closed_position(conn, mint, 0.1, 0.1, deposit=RENT / 1e9)
-    rpc = _CloseRpc(owner, [{"address": "acct-u", "mint": mint, "amount": 0, "lamports": RENT}], land=False)
-    signer = _CloseSigner(owner, rpc, on_close=lambda: order.update(queued=True))
+    rpc = _CloseRpc(owner, [{"address": "acct-u", "mint": mint, "amount": 0, "lamports": RENT}], land=False,
+                    on_send=lambda: order.update(queued=True))
+    signer = _CloseSigner(owner, rpc)
     try:
         out = broker_live.close_empty_atas(rpc=rpc, signer=signer, until=lambda: order["queued"])
-        assert out["pending"] == ["closesig0"] and out["closed"] == 0 and broker_live.unsettled_closes()
+        assert out["pending"] == [rpc.sent[0]] and out["closed"] == 0 and broker_live.unsettled_closes()
         again = broker_live.close_empty_atas(rpc=rpc, signer=signer)              # not landed yet: its account is not closed twice
         assert again["candidates"] == 0 and len(signer.closed) == 1 and broker_live.unsettled_closes()
-        rpc.landed.add("closesig0")
+        rpc.landed.add(rpc.sent[0])
         assert broker_live.settle_closes(rpc) == 0 and not broker_live.unsettled_closes()
         with transaction() as conn:
             p = conn.execute("SELECT realized_sol, deposit_refunded FROM positions WHERE id = %s", (pid,)).fetchone()
@@ -453,6 +474,7 @@ def test_a_close_cut_short_for_an_order_is_settled_once_it_lands_and_never_sent_
     finally:
         broker_live._UNSETTLED.clear()
         with transaction() as conn:
+            conn.execute("DELETE FROM ata_closes WHERE owner = %s", (owner,))
             conn.execute("DELETE FROM wallet_events WHERE pubkey = %s", (owner,))
             conn.execute("DELETE FROM positions WHERE mint = %s", (mint,))
 
@@ -495,6 +517,8 @@ def test_beside_other_swaps_an_unreadable_transaction_is_an_unknown_fill_never_a
     finally:
         with transaction() as conn:
             conn.execute("UPDATE circuit_state SET entries_paused = %s WHERE id = 1", (before,))
+            conn.execute("DELETE FROM circuit_events WHERE kind = 'unknown_fill_pause' AND (detail->>'order_id')::bigint IN "
+                         "(SELECT id FROM orders WHERE decision_id = %s)", (did,))
 
 
 def test_confirmed_tx_deltas_settle_fill_even_when_post_snapshot_fails(db_conn, gate_open, monkeypatch):

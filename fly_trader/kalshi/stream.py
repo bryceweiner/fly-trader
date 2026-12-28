@@ -56,6 +56,24 @@ def _cents(v) -> float:
         return math.nan
 
 
+def normalize_fill_side_action(msg: dict) -> tuple[str | None, str | None]:
+    """Normalize Kalshi V2 WS & REST fill ``(side, action)`` to logical outcome coordinates:
+      - BUY  YES: book_side='bid', outcome_side='yes' -> ('yes', 'buy')
+      - BUY  NO : book_side='ask', outcome_side='no'  -> ('no',  'buy')
+      - SELL YES: book_side='ask', outcome_side='yes' -> ('yes', 'sell')
+      - SELL NO : book_side='bid', outcome_side='no'  -> ('no',  'sell')
+    Works identically for both WebSocket fills and REST ``/portfolio/fills``."""
+    raw_side = msg.get("side")
+    side = msg.get("outcome_side") or raw_side
+    book_side = msg.get("book_side")
+    act = msg.get("action")
+    if side in ("yes", "no") and book_side in ("bid", "ask"):
+        act = "buy" if ((side == "yes" and book_side == "bid") or (side == "no" and book_side == "ask")) else "sell"
+    elif raw_side and side and raw_side != side and act in ("buy", "sell"):
+        act = "buy" if act == "sell" else "sell"
+    return side, act
+
+
 def _num(v, default=0.0) -> float:
     try:
         return float(v) if v is not None and v != "" else default
@@ -75,20 +93,37 @@ class KMinute:
 
 class Aggregator:
     def __init__(self):
+        self._io_lock = threading.Lock()
         self.minutes: dict[int, dict[str, KMinute]] = defaultdict(dict)        # minute start → ticker → KMinute
         self.quotes: dict[str, tuple] = {}; self.dirty: set[str] = set()       # ticker → (ts, yes_bid, yes_ask, bid_size, ask_size, last)
         self.max_event_s = 0.0; self.last_event_wall = 0.0
         self.flushed_through: datetime | None = None
+        self._flush_cutoff: float = -math.inf                                  # committed late-frame drop watermark (advanced only in commit_flush)
+        self._in_flight_minutes: set[int] = set()                              # popped minutes awaiting DB commit (drop late frames without advancing cutoff)
+        self._last_seq: dict[int, int] = {}
+        self.seq_gap_detected: bool = False
         self.settled: list[tuple] = []                                            # (ticker, result, settled_ts, event_type)
         self.catalogue_todo: set[str] = set()                                     # tickers to fetch from REST
         self.fills: list[tuple] = []; self.order_updates: list[tuple] = []
-        self.stats = {"events": 0, "tickers": 0, "trades": 0, "lifecycle": 0, "fills": 0, "orders": 0, "dropped_late": 0, "dropped_combo": 0, "flushed_minutes": 0,
+        self.stats = {"events": 0, "tickers": 0, "trades": 0, "lifecycle": 0, "fills": 0, "orders": 0, "dropped_late": 0, "dropped_combo": 0,
+                      "dropped_bad_side": 0, "seq_gaps": 0, "flushed_minutes": 0,
                       "flushed_rows": 0, "reconnects": 0, "settled": 0, "catalogued": 0, "started_at": datetime.now(timezone.utc).isoformat()}
+
+    def reset_seq(self) -> None:
+        """Clear per-subscription sequence trackers after reconnect/resubscribe."""
+        self._last_seq.clear()
+        self.seq_gap_detected = False
+
+    def abort_flush(self, done: list[int]) -> None:
+        """Release in-flight minute markers if a batch is permanently abandoned."""
+        if done:
+            with self._io_lock:
+                self._in_flight_minutes.difference_update(done)
 
     # ---- ingest ----
     def _minute(self, ts_s: float, ticker: str) -> KMinute | None:
         m = int(ts_s // 60) * 60
-        if self.flushed_through is not None and m <= self.flushed_through.timestamp():
+        if m in self._in_flight_minutes or m <= self._flush_cutoff or (self.flushed_through is not None and m <= self.flushed_through.timestamp()):
             self.stats["dropped_late"] += 1
             return None
         row = self.minutes[m].get(ticker)
@@ -101,6 +136,18 @@ class Aggregator:
 
     def ingest(self, e: dict) -> None:
         self.stats["events"] += 1
+        sid = e.get("sid"); seq = e.get("seq")
+        if isinstance(sid, int) and not isinstance(sid, bool) and isinstance(seq, int) and not isinstance(seq, bool):
+            prev_seq = self._last_seq.get(sid)
+            if prev_seq is not None:
+                if seq > prev_seq + 1:
+                    self.stats["seq_gaps"] += 1
+                    self.seq_gap_detected = True
+                    log.warning("kalshi stream seq gap on sid=%d: expected %d got %d", sid, prev_seq + 1, seq)
+                    return
+                if seq <= prev_seq:
+                    return
+            self._last_seq[sid] = seq
         t = e.get("type"); msg = e.get("msg") or {}
         if t == "ticker":
             tk = msg.get("market_ticker")
@@ -139,14 +186,19 @@ class Aggregator:
             row = self._minute(ts_s, tk)
             if row is None:
                 return
-            if msg.get("taker_side") == "yes":
+            tside = msg.get("taker_side")
+            if tside == "yes":
                 row.taker_yes += cnt
                 if math.isfinite(px) and 0 < px < 100:
                     row.bought_high = max(row.bought_high, px)
-            else:
+            elif tside == "no":
                 row.taker_no += cnt
                 if math.isfinite(px) and 0 < px < 100:
                     row.sold_low = min(row.sold_low, px)
+            else:
+                self.stats["dropped_bad_side"] += 1
+                log.warning("kalshi stream trade %s has invalid taker_side=%r; skipping", tk, tside)
+                return
             row.n_trades += 1; row.max_trade = max(row.max_trade, cnt)
             if msg.get("is_block_trade"):
                 row.block += cnt
@@ -164,10 +216,18 @@ class Aggregator:
                 self.catalogue_todo.add(tk)
         elif t == "fill":
             self.stats["fills"] += 1
-            self.fills.append((msg.get("trade_id"), msg.get("order_id"), msg.get("market_ticker"), msg.get("side"),
-                               _cents(msg.get("yes_price_dollars")) if "yes_price_dollars" in msg else _num(msg.get("yes_price"), math.nan),
-                               _num(msg.get("count_fp")) if "count_fp" in msg else _num(msg.get("count")), bool(msg.get("is_taker")), msg.get("action"),
-                               _num(msg.get("ts"), time.time()), _num(msg.get("post_position"), math.nan), msg.get("subaccount"), json.dumps(msg, default=str)))
+            px_c = _cents(msg.get("yes_price_dollars")) if "yes_price_dollars" in msg else (_cents(msg.get("price")) if "price" in msg else _num(msg.get("yes_price"), math.nan))
+            fee_c = (
+                _cents(msg.get("fee_cost_dollars"))
+                if msg.get("fee_cost_dollars") is not None
+                else (_cents(msg.get("fee_cost")) if msg.get("fee_cost") is not None else math.nan)
+            )
+            post_pos = _num(msg.get("post_position_fp") if "post_position_fp" in msg else msg.get("post_position"), math.nan)
+            side, act = normalize_fill_side_action(msg)
+            self.fills.append((msg.get("trade_id"), msg.get("order_id"), msg.get("market_ticker"), side,
+                               px_c, _num(msg.get("count_fp")) if "count_fp" in msg else _num(msg.get("count")),
+                               fee_c, bool(msg.get("is_taker")), act,
+                               _num(msg.get("ts"), time.time()), post_pos, msg.get("subaccount"), json.dumps(msg, default=str)))
         elif t in ("user_order", "user_orders", "order"):
             self.stats["orders"] += 1
             o = msg.get("order") or msg
@@ -176,17 +236,27 @@ class Aggregator:
                                            _num(o.get("remaining_count_fp") if "remaining_count_fp" in o else o.get("remaining_count"), math.nan), json.dumps(o, default=str)))
 
     # ---- persistence ----
-    def flush(self, before_minute: int) -> int:
+    def prepare_flush(self, before_minute: int) -> tuple[list[int], list[tuple]]:
+        """Atomically pop complete minutes (< ``before_minute``) into DB rows on the event loop so the actual Postgres
+        ``executemany`` can run in a worker thread without blocking WebSocket ping/pong keepalives."""
         done = sorted(m for m in self.minutes if m < before_minute)
         if not done:
-            return 0
-        rows = []
+            return [], []
+        rows: list[tuple] = []
         for m in done:
             ts = datetime.fromtimestamp(m, timezone.utc)
-            for tk, r in self.minutes[m].items():
+            bucket = self.minutes.pop(m)
+            for tk, r in bucket.items():
                 f = lambda v: (v if math.isfinite(v) else None)
                 rows.append((tk, ts, f(r.yes_bid), f(r.yes_ask), f(r.last), r.bid_size, r.ask_size, f(r.volume), f(r.oi), f(r.dollar_volume),
                              r.taker_yes, r.taker_no, r.n_trades, r.max_trade, r.block, f(r.ask_low), f(r.bid_high), f(r.sold_low), f(r.bought_high)))
+        self._in_flight_minutes.update(done)
+        return done, rows
+
+    def commit_flush(self, done: list[int], rows: list[tuple]) -> int:
+        """Write one popped minute batch to ``kalshi_minutes`` and advance ``_flush_cutoff`` / ``flushed_through`` only after commit."""
+        if not done:
+            return 0
         if rows:
             with transaction() as conn:
                 conn.cursor().executemany(
@@ -200,13 +270,24 @@ class Aggregator:
                     "max_trade = greatest(kalshi_minutes.max_trade, EXCLUDED.max_trade), block_contracts = kalshi_minutes.block_contracts + EXCLUDED.block_contracts, "
                     "yes_ask_low = least(kalshi_minutes.yes_ask_low, EXCLUDED.yes_ask_low), yes_bid_high = greatest(kalshi_minutes.yes_bid_high, EXCLUDED.yes_bid_high), "
                     "yes_sold_low = least(kalshi_minutes.yes_sold_low, EXCLUDED.yes_sold_low), yes_bought_high = greatest(kalshi_minutes.yes_bought_high, EXCLUDED.yes_bought_high)", rows)
-        for m in done:
-            self.minutes.pop(m, None)
-        self.stats["flushed_minutes"] += len(done); self.stats["flushed_rows"] += len(rows)
-        newest = datetime.fromtimestamp(done[-1], timezone.utc)
-        if self.flushed_through is None or newest > self.flushed_through:
-            self.flushed_through = newest
+        with self._io_lock:
+            self._flush_cutoff = max(self._flush_cutoff, float(done[-1]))
+            self._in_flight_minutes.difference_update(done)
+            self.stats["flushed_minutes"] += len(done); self.stats["flushed_rows"] += len(rows)
+            newest = datetime.fromtimestamp(done[-1], timezone.utc)
+            if self.flushed_through is None or newest > self.flushed_through:
+                self.flushed_through = newest
         return len(rows)
+
+    def flush(self, before_minute: int) -> int:
+        done, rows = self.prepare_flush(before_minute)
+        if not done:
+            return 0
+        try:
+            return self.commit_flush(done, rows)
+        except Exception:
+            log.exception("minute flush failed for %d rows", len(rows))
+            raise
 
     def flush_bound(self, now: float) -> int:
         cur = int(now // 60) * 60
@@ -267,10 +348,10 @@ class Aggregator:
                 if fills:
                     conn.cursor().executemany(
                         "INSERT INTO kalshi_fills (trade_id, order_id, book, ticker, side, price_cents, count, fee_cents, is_taker, action, ts, post_position, raw) "
-                        "SELECT %s, %s, o.book, %s, %s, %s, %s, NULL, %s, %s, %s, %s, %s FROM (SELECT %s::text AS oid) q LEFT JOIN kalshi_orders o ON o.order_id = q.oid "
+                        "SELECT %s, %s, o.book, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM (SELECT %s::text AS oid) q LEFT JOIN kalshi_orders o ON o.order_id = q.oid "
                         "ON CONFLICT (trade_id) DO NOTHING",
-                        [(tid, oid, tk, side, px, cnt, taker, act, datetime.fromtimestamp(ts_s, timezone.utc), pp if math.isfinite(pp) else None, raw, oid)
-                         for tid, oid, tk, side, px, cnt, taker, act, ts_s, pp, sub, raw in fills if tid and tk])
+                        [(tid, oid, tk, side, px, cnt, fee if math.isfinite(fee) else None, taker, act, datetime.fromtimestamp(ts_s, timezone.utc), pp if math.isfinite(pp) else None, raw, oid)
+                         for tid, oid, tk, side, px, cnt, fee, taker, act, ts_s, pp, sub, raw in fills if tid and tk])
                 if orders:
                     conn.cursor().executemany("UPDATE kalshi_orders SET status = COALESCE(%s, status), fill_count = COALESCE(%s, fill_count), remaining = COALESCE(%s, remaining), "
                                               "response = %s::jsonb, updated_at = now() WHERE order_id = %s",
@@ -388,7 +469,8 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
     while not (stop is not None and stop.is_set()):
         try:
             headers = auth_headers()                          # signed with the current timestamp: a reconnect with the first handshake's signature is refused (401)
-            async with websockets.connect(config.KALSHI_WS_URL, additional_headers=headers, ssl=ctx, open_timeout=15, max_queue=None, ping_interval=20, ping_timeout=20) as ws:
+            async with websockets.connect(config.KALSHI_WS_URL, additional_headers=headers, ssl=ctx, open_timeout=15, max_queue=None, ping_interval=20, ping_timeout=60) as ws:
+                agg.reset_seq()
                 for cmd in subscribe_commands(private):
                     await ws.send(json.dumps(cmd))
                 log.info("kalshi stream connected (%s)", "public + private channels" if private else "public channels"); backoff = 1.0
@@ -407,6 +489,10 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
                             log.warning("kalshi stream error frame: %s", str(e)[:300])
                         else:
                             agg.ingest(e)
+                            if agg.seq_gap_detected:
+                                log.warning("kalshi stream: sequence gap detected; reconnecting")
+                                agg.reset_seq()
+                                break
                     now = time.time()
                     if now - last_flush >= FLUSH_CHECK_S:
                         before = agg.flushed_through

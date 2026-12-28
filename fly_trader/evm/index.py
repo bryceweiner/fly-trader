@@ -1,17 +1,21 @@
 """Generalized EVM Uniswap v4 + Launchpad indexer (works for Montra on Elysium and any future EVM chain)."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
 from datetime import datetime, timezone
 
+from ..db.apilog import record_event
 from ..db.connection import transaction
 from . import abi, blocktime, scan, v4
 from .rpc import EvmChainRpc, logs_rpc
 from .spec import EvmChainSpec
 
 log = logging.getLogger(__name__)
+MAX_REORG_LOOKBACK = 128
+MAX_TIP_HASHES = 64
 
 IDS_PER_REQUEST = 200
 TOKENS_PER_REQUEST = 200
@@ -313,17 +317,106 @@ def start_block(rpc, spec: EvmChainSpec) -> int:
     return block_at(rpc, datetime.fromisoformat(spec.start_day()).replace(tzinfo=timezone.utc).timestamp())
 
 
+def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minutes_tbl: str, minutes_cursor: str,
+                at: int, detail: dict | None, chain: str) -> tuple[int, dict] | None:
+    """Verify rolling ``block_hash`` / ``parentHash`` continuity at ``at``. On mismatch, delete rows after the
+    common ancestor and rewind the minutes cursor so affected ranges re-index cleanly."""
+    if at < 0:
+        return None
+    det = dict(detail or {})
+    tip_hash = det.get("tip_hash")
+    if not isinstance(tip_hash, str) or not tip_hash:
+        return None
+    blk_at = rpc.block(at)
+    if not blk_at or not blk_at.get("hash"):
+        return None
+    blk_next = rpc.block(at + 1)
+    at_ok = blk_at["hash"].lower() == tip_hash.lower()
+    next_ok = (not blk_next or not blk_next.get("parentHash") or blk_next["parentHash"].lower() == tip_hash.lower())
+    if at_ok and next_ok:
+        return None
+    tip_hashes: dict[str, str] = {str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()}
+    tip_hashes[str(at)] = tip_hash.lower()
+    fork_block = max(-1, at - MAX_REORG_LOOKBACK - 1)
+    for b in range(at, max(-1, at - MAX_REORG_LOOKBACK - 1), -1):
+        known = tip_hashes.get(str(b))
+        if not known:
+            r = conn.execute(f"SELECT block_hash FROM {swaps_tbl} WHERE block = %s AND block_hash IS NOT NULL LIMIT 1", (b,)).fetchone()
+            known = r["block_hash"].lower() if r and r["block_hash"] else None
+        if not known:
+            continue
+        cb = rpc.block(b)
+        if cb and cb.get("hash") and cb["hash"].lower() == known:
+            fork_block = b
+            break
+    min_ts_row = conn.execute(f"SELECT min(ts) AS t FROM {swaps_tbl} WHERE block > %s", (fork_block,)).fetchone()
+    n_sw = conn.execute(f"DELETE FROM {swaps_tbl} WHERE block > %s", (fork_block,)).rowcount
+    n_lq = conn.execute(f"DELETE FROM {liq_tbl} WHERE block > %s", (fork_block,)).rowcount
+    if min_ts_row and min_ts_row["t"] is not None:
+        rewind_m = int(min_ts_row["t"].timestamp() // 60) * 60
+        conn.execute(f"DELETE FROM {minutes_tbl} WHERE ts >= to_timestamp(%s)", (rewind_m,))
+        ms = conn.execute(f"SELECT detail FROM {scan_tbl} WHERE name = %s", (minutes_cursor,)).fetchone()
+        cur_through = int(((ms["detail"] or {}) if ms else {}).get("through") or 0)
+        if cur_through > rewind_m:
+            conn.execute(f"UPDATE {scan_tbl} SET detail = %s::jsonb, updated_at = now() WHERE name = %s",
+                         (json.dumps({"through": rewind_m}), minutes_cursor))
+    kept = {k: v for k, v in tip_hashes.items() if int(k) <= fork_block}
+    new_tip = None
+    if fork_block >= 0:
+        fb = rpc.block(fork_block)
+        if fb and fb.get("hash"):
+            new_tip = fb["hash"].lower()
+            kept[str(fork_block)] = new_tip
+    det["tip_hash"] = new_tip
+    det["tip_hashes"] = kept
+    log.warning("%s reorg detected at block %d (fork=%d): dropped %d swaps, %d liq", chain, at, fork_block, n_sw, n_lq)
+    record_event("warning", f"{chain}_index", f"reorg detected at block {at}; rewound to {fork_block}",
+                 {"at": at, "fork_block": fork_block, "dropped_swaps": n_sw, "dropped_liquidity": n_lq})
+    return fork_block, det
+
+
+def _record_tip(rpc, hi: int, detail: dict | None) -> dict:
+    det = dict(detail or {})
+    try:
+        hb = rpc.block(hi)
+    except Exception:
+        return det
+    if hb and hb.get("hash"):
+        h = hb["hash"].lower()
+        det["tip_hash"] = h
+        th = {str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()}
+        th[str(hi)] = h
+        if len(th) > MAX_TIP_HASHES:
+            for k in sorted(th, key=int)[:-MAX_TIP_HASHES]:
+                th.pop(k, None)
+        det["tip_hashes"] = th
+    return det
+
+
 def run_once(spec: EvmChainSpec, rpc: EvmChainRpc | None = None, *, head_margin: int | None = None, max_ranges: int = 1, head: int | None = None) -> dict:
     rpc = rpc or logs_rpc(spec)
     margin = spec.confirmations() if head_margin is None else head_margin
     head = rpc.block_number() - margin if head is None else head
     total: dict = {}; done = 0
+    s_tbl = spec.t("scan")
     with transaction() as conn:
         at, rng = scan.cursor(conn, spec, spec.cursor_name, -1)
+        det_r = conn.execute(f"SELECT detail FROM {s_tbl} WHERE name = %s", (spec.cursor_name,)).fetchone()
+        detail = dict((det_r["detail"] if det_r else None) or {})
     if at < 0:
         sb = start_block(rpc, spec)
+        detail = {**detail, "start_block": sb}
         with transaction() as conn:
-            scan.set_cursor(conn, spec, spec.cursor_name, sb - 1, rng, {"start_block": sb}); at = sb - 1
+            scan.set_cursor(conn, spec, spec.cursor_name, sb - 1, rng, detail); at = sb - 1
+    else:
+        with transaction() as conn:
+            reorg = reorg_check(conn, rpc, scan_tbl=s_tbl, swaps_tbl=spec.t("swaps"), liq_tbl=spec.t("liquidity"),
+                                minutes_tbl=spec.t("minutes"), minutes_cursor=f"{spec.chain}_minutes",
+                                at=at, detail=detail, chain=spec.chain)
+            if reorg is not None:
+                at, detail = reorg
+                scan.set_cursor(conn, spec, spec.cursor_name, at, scan.shrink(rng), detail)
+                rng = scan.shrink(rng)
     for _ in range(max_ranges):
         r = scan.next_range(at, rng, head)
         if r is None:
@@ -333,14 +426,15 @@ def run_once(spec: EvmChainSpec, rpc: EvmChainRpc | None = None, *, head_margin:
             with transaction() as conn:
                 c = step(conn, rpc, spec, lo, hi)
                 rng = scan.grow(rng); at = hi
-                scan.set_cursor(conn, spec, spec.cursor_name, at, rng)
+                detail = _record_tip(rpc, hi, detail)
+                scan.set_cursor(conn, spec, spec.cursor_name, at, rng, detail)
             for k, v in c.items():
                 total[k] = total.get(k, 0) + v
             done += 1
         except Exception as e:
             rng = scan.shrink(rng) if not scan.is_rate_limit(e) else rng
             with transaction() as conn:
-                scan.set_cursor(conn, spec, spec.cursor_name, at, rng)
+                scan.set_cursor(conn, spec, spec.cursor_name, at, rng, detail)
             log.warning("%s index %d..%d: %s (range now %d)", spec.chain, lo, hi, str(e)[:200], rng)
             time.sleep(scan.BACKOFF_S)
             break

@@ -33,9 +33,10 @@ def test_contract_check_decisions():
     sel = lambda *s: {abi.selector(x).hex() for x in s}        # noqa: E731
     ok = dict(owner_live=False, upgradeable=False, decimals=18, symbol="UHI", name="Unhinged")
     assert T.judge(sel("transfer(address,uint256)"), **ok)[0]                                        # no powers
-    assert T.judge(sel("mint(address,uint256)"), **ok)[0]                                            # a power, owner renounced
-    assert not T.judge(sel("mint(address,uint256)"), **{**ok, "owner_live": True})[0]                 # a live owner can mint
-    assert not T.judge(sel("pause()", "hasRole(bytes32,address)"), **ok)[0]                          # an admin role can pause
+    assert not T.judge(sel("mint(address,uint256)"), **ok)[0]                                        # power outside allowlisted template: fail closed
+    assert T.judge(sel("mint(address,uint256)"), known_template=True, **ok)[0]                       # a power, owner renounced, allowlisted template
+    assert not T.judge(sel("mint(address,uint256)"), known_template=True, **{**ok, "owner_live": True})[0]   # a live owner can mint
+    assert not T.judge(sel("pause()", "hasRole(bytes32,address)"), known_template=True, **ok)[0]     # an admin role can pause
     assert not T.judge(sel("buyTax()"), **ok)[0]                                                     # a built-in tax
     assert not T.judge(set(), **{**ok, "upgradeable": True})[0]
     assert not T.judge(set(), **{**ok, "decimals": 9})[0]

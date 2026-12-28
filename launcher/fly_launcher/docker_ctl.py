@@ -18,6 +18,12 @@ from .env_file import EnvDocument, scrub_text
 Runner = Callable[..., subprocess.CompletedProcess]
 DEFAULT_REPO_URL = "https://github.com/bryceweiner/fly-trader.git"
 DEFAULT_REPO_BRANCH = "distribution"
+ALLOWED_COMPOSE_FILES: frozenset[str] = frozenset({
+    "docker-compose.yml",
+    "docker-compose.cuda.yml",
+    "docker-compose.rocm.yml",
+    "docker/compose.volumes.yml",
+})
 
 
 @dataclass(frozen=True)
@@ -390,8 +396,22 @@ def compose_files(repo_dir: Path) -> list[str]:
     if not cf:
         return ["docker-compose.yml"]
     sep = ";" if (";" in cf and os.name == "nt") else ":"
-    files = [p.strip() for p in cf.split(sep) if p.strip()]
-    return files or ["docker-compose.yml"]
+    raw_files = [p.strip() for p in cf.split(sep) if p.strip()]
+    if not raw_files:
+        return ["docker-compose.yml"]
+    root = repo_dir.resolve()
+    validated: list[str] = []
+    for entry in raw_files:
+        norm = entry.replace("\\", "/")
+        if norm.startswith("-") or norm.startswith("/") or ".." in norm.split("/") or ":" in norm:
+            raise ValueError(f"Unsafe COMPOSE_FILE entry: {entry!r}")
+        if norm not in ALLOWED_COMPOSE_FILES:
+            raise ValueError(f"Disallowed COMPOSE_FILE entry {entry!r}; allowed: {sorted(ALLOWED_COMPOSE_FILES)}")
+        resolved = (root / norm).resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError(f"COMPOSE_FILE entry escapes repository directory: {entry!r}")
+        validated.append(norm)
+    return validated
 
 
 def compose_cmd(repo_dir: Path, *args: str) -> list[str]:
@@ -518,8 +538,10 @@ def clone_repository(
     except OSError as e:
         return False, f"Cannot create parent folder {dest.parent}: {e}"
 
-    cmd = ["git", "clone", "--progress", "-b", branch, repo_url, str(dest)] if progress_cb is not None else [
-        "git", "clone", "-b", branch, repo_url, str(dest),
+    if branch.startswith("-") or repo_url.startswith("-"):
+        return False, "Invalid git clone branch or repository URL."
+    cmd = ["git", "clone", "--progress", "-b", branch, "--", repo_url, str(dest)] if progress_cb is not None else [
+        "git", "clone", "-b", branch, "--", repo_url, str(dest),
     ]
     last_pct = 0
     if progress_cb is not None and run is _default_run:
@@ -651,6 +673,12 @@ def check_restart_safety(repo_dir: Path, window_min: int = 60, run: Runner = _de
     ``safe=False, unknown_state=True`` so callers require explicit user confirmation.
     """
     st = container_status(repo_dir, run=run)
+    if st.status == "unknown" or st.error is not None:
+        return {
+            "safe": False, "all_safe": False, "not_running": False, "unknown_state": True,
+            "window_min": window_min, "unsafe_live": [], "paper_within_window": [], "in_flight": [],
+            "error": st.error or "could not determine container status",
+        }
     if not st.running:
         return {
             "safe": True, "all_safe": True, "not_running": True, "unknown_state": False,
@@ -697,11 +725,15 @@ def build_redacted_diagnostics(repo_dir: Path, update_info: dict | None = None, 
     st = container_status(repo_dir, run=run)
     doc_json = run_doctor(repo_dir, offline=True, run=run) if st.running else None
     _, logs = tail_logs(repo_dir, lines=60, run=run) if st.exists else (False, "(container not created)")
+    try:
+        cfiles = compose_files(repo_dir)
+    except ValueError as e:
+        cfiles = [f"<invalid: {e}>"]
     payload = {
         "platform": platform.platform(),
         "python": platform.python_version(),
         "repo_dir": str(repo_dir),
-        "compose_files": compose_files(repo_dir),
+        "compose_files": cfiles,
         "system": {
             "docker_installed": sys_check.docker_installed,
             "compose_v2": sys_check.compose_v2,

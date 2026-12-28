@@ -180,6 +180,6 @@ def test_the_plan_judges_each_token_it_keeps_again_at_the_minutes_price(db_conn,
     again = plan["rebuy"]
     assert st["entered"] == 3 and set(again) == set(kept)                                   # NEWpump is not kept: a plain entry or pick
     assert (again["HELDpump"]["score"], again["HELDpump"]["threshold"], again["HELDpump"]["table"]) == (0.05, 0.01, table)
-    assert again["HELDpump"]["ref_price"] == pytest.approx(1.1 * ref0["HELDpump"])          # the same size at this minute's price
+    assert again["HELDpump"]["ref_price"] == pytest.approx(1.1 * ref0["HELDpump"], rel=1e-5)  # raw int qty rounding (~1.3e-6)
     assert again["LOWpump"] == {"score": 0.005, "threshold": 0.01, "why": "score 0.005 < 0.010"}
     assert again["VETOpump"] == {"score": 0.05, "threshold": 0.01, "why": "dump veto"}

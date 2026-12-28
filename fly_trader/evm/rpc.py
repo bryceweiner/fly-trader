@@ -79,7 +79,13 @@ class EvmChainRpc(EvmRpc):
         finally:
             record_api_call(self.service, f"batch[{len(calls)}]", "POST", status, int((time.monotonic() - t0) * 1000), ok, err)
 
-    def send_raw(self, raw_hex: str) -> str: return self.call("eth_sendRawTransaction", [raw_hex])
+    def send_raw(self, raw_hex: str) -> str:
+        try:
+            return self.call("eth_sendRawTransaction", [raw_hex])
+        except EvmRpcError:
+            raise
+        except (ValueError, TypeError, OSError) as e:
+            raise EvmRpcError("eth_sendRawTransaction", {"message": f"send error: {type(e).__name__}"}) from None
     def receipt(self, tx_hash: str) -> dict | None: return self.call("eth_getTransactionReceipt", [tx_hash])
     def tx_by_hash(self, tx_hash: str) -> dict | None: return self.call("eth_getTransactionByHash", [tx_hash])
     def tx_count(self, address: str, tag: str = "pending") -> int: return int(self.call("eth_getTransactionCount", [address, tag]), 16)

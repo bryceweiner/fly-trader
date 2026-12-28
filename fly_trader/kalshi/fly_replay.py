@@ -17,6 +17,7 @@ from datetime import date, datetime, timezone
 import numpy as np
 import torch
 
+from .. import config
 from ..brain import device as brain_device
 from ..brain import plastic
 from ..db.apilog import record_event
@@ -30,7 +31,7 @@ from ..train import strategies as S
 from ..train.decisions import DecisionSet, random_trades, summarize, taken_idx
 from . import decisions as KD
 from . import fly as KF
-from .strategies import effective, hold_s as arm_hold_s, in_universe, label
+from .strategies import KALSHI, effective, hold_s as arm_hold_s, in_universe, label
 
 log = logging.getLogger(__name__)
 KEY = "kalshi_fly_replay"
@@ -38,8 +39,36 @@ DEFAULT_START = R.DEFAULT_START
 DEFAULT_REPLAY_DAYS = 100        # 50d selection / 50d evaluation (~7 full weeks each; teacher fits on all prior days)
 CONFIGS = R.CONFIGS
 LABEL_LAG_S = R.LABEL_LAG_S
+KALSHI_PAYOFF_MAX = 99.0         # natural bounded $0/$1 binary return max at 1c ask: (100 - 1) / 1 = 99.0
 HOUR_S, DAY_S = R.HOUR_S, R.DAY_S
 CHUNK = R.CHUNK
+
+
+def _day_clustered_ev_ci(returns: np.ndarray, days: np.ndarray, *, n_boot: int = 1000, alpha: float = 0.05, seed: int = 42) -> tuple[float | None, float | None, int]:
+    """Day-clustered bootstrap CI for mean binary contract return (never treats same-day bets as i.i.d.)."""
+    fin = np.isfinite(returns)
+    r = returns[fin]
+    d = days[fin]
+    if len(r) == 0:
+        return None, None, 0
+    uniq = np.unique(d)
+    n_days = int(len(uniq))
+    if n_days < 3:
+        m = float(np.mean(r))
+        return m, m, n_days
+    sums = np.array([float(np.sum(r[d == u])) for u in uniq], dtype=np.float64)
+    cnts = np.array([float(np.sum(d == u)) for u in uniq], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n_days, size=(n_boot, n_days))
+    boot = sums[idx].sum(axis=1) / np.maximum(cnts[idx].sum(axis=1), 1.0)
+    return float(np.quantile(boot, alpha / 2.0)), float(np.quantile(boot, 1.0 - alpha / 2.0)), n_days
+
+
+def verdict_key(segment: str | None = None) -> str:
+    """The ui_settings key for ``segment``'s Kalshi replay verdict ('kalshi_fly_replay' for the active default segment)."""
+    default_seg = (getattr(config, "KALSHI_SEGMENT", "all") or "all").strip().lower()
+    seg = (segment or default_seg).strip().lower()
+    return KEY if seg == default_seg else f"{KEY}_{seg}"
 
 
 def _resolved_window(ts_o: np.ndarray, res_o: np.ndarray, upto: int, now: float, span_s: float) -> np.ndarray:
@@ -49,14 +78,22 @@ def _resolved_window(ts_o: np.ndarray, res_o: np.ndarray, upto: int, now: float,
     return np.flatnonzero((r > now - span_s) & (r <= now))
 
 
-def _recalibrate(ds, order, ts_o, res_o, upto, scores, lines, sizings, now, arms, line_log) -> None:
+def _recalibrate(ds, order, ts_o, res_o, upto, scores, lines, sizings, now, arms, line_log, allowed_o: np.ndarray | None = None) -> None:
     """One edge line and sizing per strategy from the frozen fly's edges on the positions settled in the last window."""
+    rule = getattr(config, "KALSHI_FLY_CALIB_RULE", "significance")
     for s_, arm in enumerate(arms):
         pos = _resolved_window(ts_o, res_o, upto, now, fly_calibrate.WINDOW_DAYS * DAY_S)
         sc = scores[0, s_, pos]; has = np.isfinite(sc); pos = pos[has]; rows = order[pos]
         y = label(ds, arm)[rows]; hs = arm_hold_s(ds, arm)[rows]
-        cal = fly_calibrate.calibrate(ds.ts[rows], ds.mint[rows], hs, sc[has], y, prev_line=float(lines[0, s_]),
-                                      prev_sizing=sizings[0][s_], rule="significance", allow_unfilled=(arm == "maker"))
+        if rule == "match" and allowed_o is not None:
+            al = allowed_o[pos, s_]
+            target = len(taken_idx(ds.ts[rows], ds.mint[rows], hs, np.flatnonzero(al)))
+            cal = fly_calibrate.calibrate(ds.ts[rows], ds.mint[rows], hs, sc[has], y, prev_line=float(lines[0, s_]),
+                                          prev_sizing=sizings[0][s_], rule="match", target_trades=target, allow_unfilled=(arm == "maker"))
+        else:
+            eff_rule = rule if rule != "match" else "significance"
+            cal = fly_calibrate.calibrate(ds.ts[rows], ds.mint[rows], hs, sc[has], y, prev_line=float(lines[0, s_]),
+                                          prev_sizing=sizings[0][s_], rule=eff_rule, allow_unfilled=(arm == "maker"))
         for c in range(lines.shape[0]):
             key = (c, s_)
             if key not in line_log:
@@ -106,13 +143,18 @@ def _book(ds, order, ts_o, scores, line_log, choice, boot_lines, arms, mask_pos)
 
 
 def run(days: int | None = None, start_day: int | None = None, configs: list | None = None, stop: threading.Event | None = None, device=None,
-        ds: DecisionSet | None = None, fly=None, boot: dict | None = None, g=None, save_verdict: bool = True) -> dict:
+        ds: DecisionSet | None = None, fly=None, boot: dict | None = None, g=None, save_verdict: bool = True,
+        segment: str | None = None) -> dict:
     configs = [(float(a), float(h)) for a, h in (configs or CONFIGS)]
     if configs[0][0] != 0.0:
         configs = [(0.0, math.inf)] + configs
     t0 = time.time()
+    seg = (segment if segment is not None else (getattr(ds, "segment", None) or getattr(fly, "segment", None) or getattr(config, "KALSHI_SEGMENT", "all"))).strip().lower()
+    ver_seg = seg or "all"
+    built_ds = ds is None
+    own_fly = fly is None
     if ds is None:
-        prog.update("kalshi fly replay: building decision points", 0, 1, force=True)
+        prog.update(f"kalshi fly replay ({ver_seg}): building decision points", 0, 1, force=True)
         ds = KD.build(days=days)
     dl = ds.days
     if start_day is None:
@@ -121,19 +163,39 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
         raise RuntimeError(f"the Kalshi corpus has {len(dl)} days; the replay needs more than {start_day + 2}")
     Sday = dl[start_day]
     if fly is None:
-        fly, boot = KF.bootstrap(ds, Sday, stop=stop, g=g, device=device)
+        fly, boot = KF.bootstrap(ds, Sday, stop=stop, g=g, device=device, segment=ver_seg)
         if fly is None:
             return {"stopped": True, **(boot or {})}
     boot = boot or {}
     names = fly.strategies; NS = len(names); arms = [fly.arm(s_) for s_ in range(NS)]
     S_epoch = datetime(Sday.year, Sday.month, Sday.day, tzinfo=timezone.utc).timestamp()
-    uni = in_universe(ds.X, ds.cols)
     hist_from = S_epoch - fly_calibrate.WINDOW_DAYS * DAY_S
+    # Drop pre-replay training rows before entering the long plastic replay loop when we own ds (memory-aware).
+    if built_ds:
+        ds_replay = ds.subset(ds.ts >= hist_from)
+        del ds
+        gc.collect()
+        ds = ds_replay
+    uni = in_universe(ds.X, ds.cols)
     rows = np.flatnonzero(uni & (ds.ts >= hist_from))
     order = rows[np.argsort(ds.ts[rows], kind="stable")]
     ts_o = ds.ts[order]; n = len(order); res_o = ts_o + ds.hold_s[order] + LABEL_LAG_S          # when each row's settlement label is known
     eff_o = np.stack([effective(ds.X[order], ds.cols, a) / 100.0 for a in arms]).astype(np.float32)   # [NS, n] each arm's fee-inclusive price
     live_from = int(np.searchsorted(ts_o, S_epoch, side="left"))
+    # Precompute teacher's allowed decisions on the replay window for rule='match', then release teacher from RAM.
+    teacher = getattr(fly, "teacher", None)
+    allowed_o = None
+    if isinstance(teacher, KF.KalshiTeacher) and n > 0:
+        allowed_o = np.zeros((n, NS), dtype=bool)
+        for i0 in range(0, n, 200_000):
+            i1 = min(i0 + 200_000, n)
+            per_o = S.decide_all(teacher.models, ds.X[order[i0:i1]], ds.cols, ts_o[i0:i1], spec=KALSHI)
+            for j, kname in enumerate(names):
+                allowed_o[i0:i1, j] = per_o[kname]["allow"]
+        if own_fly:
+            fly.teacher = None
+        del teacher
+        gc.collect()
     # Precompute strategy triggers once in chunks so the 133,795-neuron VISUAL_SUB forward pass skips untriggered rows
     # (100% mathematically identical: eval-mode FlyNet is row-independent and untriggered rows are never read).
     trig_all = np.zeros((n, NS), dtype=bool)
@@ -143,7 +205,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     any_trig = trig_all.any(1); n_active = int(any_trig.sum())
     bank = plastic.PlasticBank(fly.net, configs, KF.SCALE, learn=fly.net.learn.cpu().numpy(), read=fly.net.read.cpu().numpy())
     brain_device.empty_cache(bank.dev); chunk = fly.net.batch_rows(ceiling=CHUNK)
-    log.info("kalshi fly replay on %s: %d rows per batch, %d rows (%d triggered), %d strategies", brain_device.describe(bank.dev), chunk, n, n_active, NS)
+    log.info("kalshi fly replay [%s] on %s: %d rows per batch, %d rows (%d triggered), %d strategies", ver_seg, brain_device.describe(bank.dev), chunk, n, n_active, NS)
     C = bank.C
     scores = np.full((C, NS, n), np.nan, np.float32)                   # edges (p̂ − the arm's price) per configuration
     lines = np.array([[fly.lines[k] for k in names]] * C, dtype=np.float64); sizings = [[list(fly.sizings[k]) for k in names] for _ in range(C)]
@@ -157,13 +219,12 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     gov_counts = {(c, s): {"shadow": 0, "ic": 0, "drift": 0, "any": 0, "checks": 0} for c in range(C) for s in range(NS)}
     learn: dict = {}
     pinit = getattr(fly, "plastic_init", None) or {}
-    nu_set = False
     if pinit.get("nu") is not None:
-        bank.nu = torch.tensor(pinit["nu"], dtype=torch.float32, device=bank.dev); nu_set = True
+        bank.nu = torch.tensor(pinit["nu"], dtype=torch.float32, device=bank.dev)
     elif n > 0:
         n0 = min(n, chunk)
         Y0, u00, k0 = fly.parts_all(ds.X[order[:n0]])
-        bank.estimate_nu(Y0[:, 0], u00, k0); nu_set = True
+        bank.estimate_nu(Y0[:, 0], u00, k0)
     g_ = 0; n_updates = 0; done_active = 0; max_raw = max(chunk * 32, 65536); t_loop = time.time()
     fly.net.eval()
     while g_ < len(starts):
@@ -199,7 +260,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                         bank.decay_to(now)
                 if day_done is not None and R._day_start(now) > day_done:
                     day_done = R._day_start(now)
-                    _recalibrate(ds, order, ts_o, res_o, s0, scores, lines, sizings, now, arms, line_log)
+                    _recalibrate(ds, order, ts_o, res_o, s0, scores, lines, sizings, now, arms, line_log, allowed_o=allowed_o)
                 if next_gov is not None and now >= next_gov:
                     next_gov = now + HOUR_S
                     _governance(ds, order, ts_o, res_o, s0, scores, lines, line_log, bank, now, arms, gov_counts)
@@ -236,15 +297,27 @@ def _kalshi_gate(p: dict, rb: dict, p_edge: float | None, *, weeks: int = 0, sig
     ok, why = selector.deploy_decision(p, rb)
     if not ok:
         return False, why
-    if p_edge is not None and p_edge > R.EDGE_P:
-        return False, f"{why}, but the mean is not statistically different from zero (p = {p_edge:.3f} > {R.EDGE_P:g})"
-    if weeks >= 5 and not sign_ok:
-        return False, f"{why}, but the weekly sign test failed ({p.get('weeks_pos')}/{weeks} positive weeks)"
+    ev_ci_lo = p.get("ev_ci_lo")
+    brier_skill = p.get("brier_skill")
+    n_days = int(p.get("days_traded") or p.get("days") or 0)
+    # Use day-clustered EV CI / Brier-skill / HAC edge_p instead of low-power 6-week binomial sign test
+    if ev_ci_lo is not None or brier_skill is not None:
+        if n_days and n_days < 14:
+            return False, f"{why}, but traded on too few distinct days ({n_days} < 14)"
+        ev_ok = (ev_ci_lo is not None and float(ev_ci_lo) > 0.0) or (p_edge is not None and p_edge <= R.EDGE_P)
+        brier_ok = brier_skill is not None and float(brier_skill) > 0.0
+        if not (ev_ok or brier_ok):
+            return False, f"{why}, but day-clustered EV CI / Brier skill failed (ev_ci_lo={ev_ci_lo}, p={p_edge}, brier_skill={brier_skill})"
+    else:
+        if p_edge is not None and p_edge > R.EDGE_P:
+            return False, f"{why}, but the mean is not statistically different from zero (p = {p_edge:.3f} > {R.EDGE_P:g})"
+        if weeks >= 5 and not sign_ok:
+            return False, f"{why}, but the weekly sign test failed ({p.get('weeks_pos')}/{weeks} positive weeks)"
     if is_plastic and frozen is not None and (p.get("mean") is None or frozen.get("mean") is None or p["mean"] <= frozen["mean"]):
         fm = (frozen.get("mean") or 0.0) * 100
         return False, f"{why}, but plastic ({p['mean'] * 100:+.2f}%) did not beat the frozen bootstrap ({fm:+.2f}%)"
     tag = "frozen bootstrap" if not is_plastic else "plastic"
-    return True, f"{why} ({tag}, p = {p_edge:.4f})" if p_edge is not None else f"{why} ({tag})"
+    return True, f"{why} ({tag}, p = {p_edge:.4f}, ev_ci_lo = {ev_ci_lo})" if p_edge is not None else f"{why} ({tag})"
 
 
 def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_counts, boot, Sday, save_verdict, secs, fly, names, arms, learn) -> dict:
@@ -260,7 +333,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         for c, (alpha, hl) in enumerate(configs):
             Sf, Lf = R._arm(ds, order, ts_o, scores[c, s_], line_log, (c, s_), boot_lines[s_], sel_pos)
             tr = taken_idx(ds.ts, ds.mint, hs, np.flatnonzero(np.isfinite(Sf) & (Sf >= Lf)))
-            r_raw = y[tr]; r = np.clip(r_raw[np.isfinite(r_raw)], -1.0, S.RANDOM_REMOVAL_CAP)
+            r_raw = y[tr]; r = np.clip(r_raw[np.isfinite(r_raw)], -1.0, KALSHI_PAYOFF_MAX)
             table.append({"config": c, "alpha": alpha, "half_life_days": hl if math.isfinite(hl) else None, "trades": int(len(r)), "total": float(r.sum()),
                           "mean": float(r.mean()) if len(r) else None, "governance": gov_counts.get((c, s_))})
         # Allow alpha = 0 (frozen) to win on selection when plasticity adds no edge over frozen.
@@ -274,17 +347,39 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         pick, hold, ret, arm_arr = _book(ds, order, ts_o, scores, line_log, ch, boot_lines, arms, ev_pos)
         test = np.zeros(len(ds.y), bool); test[order[ev_pos]] = True
         tr = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(test & pick))
-        r_raw = ret[tr]; fin = np.isfinite(r_raw); tr = tr[fin]; r = np.clip(r_raw[fin], -1.0, S.RANDOM_REMOVAL_CAP)
+        r_raw = ret[tr]; fin = np.isfinite(r_raw); tr = tr[fin]; r = np.clip(r_raw[fin], -1.0, KALSHI_PAYOFF_MAX)
         day0 = ev_days[0] if ev_days else Sday
         sc = S.score_trades(ds, tr, ret, day0)
         per_day = {}
         for d in sorted(set(ds.day[test].tolist())):
             per_day[str(d)] = summarize(r[ds.day[tr] == d])
+        ev_ci_lo, ev_ci_hi, days_traded = _day_clustered_ev_ci(r, ds.day[tr])
+        # Compute Brier skill score on traded rows vs constant base-rate baseline
+        brier_skill = None
+        if len(tr) >= 10:
+            # Recover implied p_hat from chosen strategy edge + arm effective price
+            p_hats = []
+            for idx_r in tr:
+                a_r = str(arm_arr[idx_r])
+                eff_r = float(effective(ds.X[idx_r:idx_r + 1], ds.cols, a_r)[0]) / 100.0
+                pos_r = int(np.searchsorted(order, idx_r))
+                if pos_r < len(order) and order[pos_r] == idx_r:
+                    s_idx = arms.index(a_r) if a_r in arms else 0
+                    edge_r = float(scores[ch[s_idx], s_idx, pos_r])
+                    p_hats.append(min(1.0, max(0.0, edge_r + eff_r)))
+                else:
+                    p_hats.append(eff_r)
+            ph_arr = np.asarray(p_hats, dtype=np.float64)
+            y_out = np.asarray(ds.outcome[tr], dtype=np.float64)
+            brier = float(np.mean((ph_arr - y_out) ** 2))
+            p_base = float(np.mean(y_out))
+            brier_ref = float(np.mean((p_base - y_out) ** 2))
+            if brier_ref > 1e-9:
+                brier_skill = round(1.0 - brier / brier_ref, 4)
         pooled = {**summarize(r), "days_positive": sum(1 for v in per_day.values() if v["mean"] is not None and v["mean"] > 0),
-                  "days": len(per_day), "weeks": sc.weeks, "weeks_pos": sc.weeks_pos, "sign_ok": sc.sign_ok,
-                  "edge_p": R.edge_p(r, ds.day[tr])}
-        # Arm-matched random baseline: maker trades are compared against random maker picks (same fills/fees/TTL),
-        # taker trades against random taker picks, rather than giving maker a free spread handicap over taker random.
+                  "days": len(per_day), "days_traded": days_traded, "weeks": sc.weeks, "weeks_pos": sc.weeks_pos, "sign_ok": sc.sign_ok,
+                  "edge_p": R.edge_p(r, ds.day[tr]), "ev_ci_lo": ev_ci_lo, "ev_ci_hi": ev_ci_hi, "brier_skill": brier_skill}
+        # Arm-matched random baseline (natural bounded $0/$1 binary payoff range [-1.0, 99.0])
         rnd_parts = []
         for a in ("taker", "maker"):
             n_a = int((arm_arr[tr] == a).sum()) if len(tr) else 0
@@ -292,11 +387,11 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
                 rr = random_trades(ds, test, n_a, hold_s=arm_hold_s(ds, a), returns=label(ds, a))
                 rr = rr[np.isfinite(rr)]
                 if len(rr):
-                    rnd_parts.append(np.clip(rr, -1.0, S.RANDOM_REMOVAL_CAP))
+                    rnd_parts.append(np.clip(rr, -1.0, KALSHI_PAYOFF_MAX))
         if not rnd_parts:
             rr = random_trades(ds, test, max(1, int(pooled["n"] or 1)), hold_s=ds.hold_s, returns=ds.fwd_pess)
             rr = rr[np.isfinite(rr)]
-            rnd = summarize(np.clip(rr, -1.0, S.RANDOM_REMOVAL_CAP))
+            rnd = summarize(np.clip(rr, -1.0, KALSHI_PAYOFF_MAX))
         else:
             rnd = summarize(np.concatenate(rnd_parts))
         return {"pooled": pooled, "per_day": per_day}, rnd
@@ -322,8 +417,16 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
                                   sign_ok=bool(ev0["pooled"].get("sign_ok")), frozen=ev0["pooled"], is_plastic=False)
             if p0:
                 fallback = True
-                out["plastic_attempted"] = {"alpha": per_strategy[names[0]]["alpha"], "half_life_days": per_strategy[names[0]]["half_life_days"],
-                                            "evaluation": ev["pooled"], "reason": why}
+                out["plastic_attempted"] = {
+                    "strategies": {
+                        k: {"alpha": per_strategy[k]["alpha"], "half_life_days": per_strategy[k]["half_life_days"], "plastic": per_strategy[k]["plastic"]}
+                        for k in names
+                    },
+                    "alpha": per_strategy[names[0]]["alpha"],
+                    "half_life_days": per_strategy[names[0]]["half_life_days"],
+                    "evaluation": ev["pooled"],
+                    "reason": why,
+                }
                 for k in names:
                     per_strategy[k] = {**per_strategy[k], "selected_alpha": per_strategy[k]["alpha"], "selected_half_life_days": per_strategy[k]["half_life_days"],
                                        "alpha": 0.0, "half_life_days": None, "plastic": False}

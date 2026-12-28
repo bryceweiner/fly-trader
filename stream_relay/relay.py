@@ -28,10 +28,12 @@ that batch) and whether PumpAPI is connected. Clients connect over TLS (``RELAY_
 from __future__ import annotations
 
 import asyncio
+import calendar
 import gzip
 import hmac
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -39,6 +41,7 @@ import ssl
 import threading
 import time
 from http import HTTPStatus
+from urllib.parse import urlsplit
 
 import websockets
 
@@ -58,6 +61,12 @@ PORT = int(os.environ.get("RELAY_PORT", "8443"))
 TOKEN = os.environ.get("RELAY_TOKEN", "")
 TLS_CERT, TLS_KEY = os.environ.get("RELAY_TLS_CERT"), os.environ.get("RELAY_TLS_KEY")
 ALLOW_PLAIN = os.environ.get("RELAY_ALLOW_PLAIN") == "1"   # no TLS: tests on loopback only
+LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+MIN_TOKEN_LEN = 32
+MAX_CLIENTS = 8
+SEND_TIMEOUT_S = 10.0
+MIN_TS_MS = 1_000_000_000_000.0                           # 2001-09-09 UTC in ms
+MAX_TS_MS = 4_102_444_800_000.0                           # 2100-01-01 UTC in ms
 BUFFER = int(os.environ.get("RELAY_BUFFER", "300000"))
 BATCH_S = float(os.environ.get("RELAY_BATCH_S", "0.05"))
 HEARTBEAT_S, MAX_BATCH, STALE_S = 1.0, 5000, 10.0
@@ -74,6 +83,24 @@ TAP_QUEUE, TAP_MINTS = 20_000, 300_000                                     # eve
 log = logging.getLogger("stream_relay")
 
 
+def _valid_ts_ms(ts) -> float | None:
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    val = float(ts)
+    if not math.isfinite(val) or val < MIN_TS_MS or val > MAX_TS_MS:
+        return None
+    return val
+
+
+def _validate_upstream(url: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.scheme == "wss":
+        return
+    if parsed.scheme == "ws" and ALLOW_PLAIN and (parsed.hostname or "").lower() in LOOPBACK:
+        return
+    raise ValueError(f"upstream must use wss:// (ws:// allowed only on loopback with RELAY_ALLOW_PLAIN=1); got {parsed.scheme!r}")
+
+
 class TransferTap:
     """Transfers of graduated coins, written whole to a gzipped JSON-lines file per UTC day, never forwarded. ``note`` (from
     ``Relay.add``, every kept PumpSwap event or migration) remembers a mint as graduated; ``offer`` queues a transfer of
@@ -83,19 +110,28 @@ class TransferTap:
     def __init__(self, folder: str, max_mb: float = TRANSFERS_MAX_MB, min_free_gb: float = TRANSFERS_MIN_FREE_GB, start: bool = True,
                  keep_days: int = TRANSFERS_KEEP_DAYS):
         self.folder = folder; self.max_bytes = int(max_mb * 1e6); self.min_free = int(min_free_gb * 1e9); self.keep_days = keep_days
-        os.makedirs(folder, exist_ok=True)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self._lock = threading.Lock()
         self.mints: dict[str, None] = {}; self.q: queue.Queue = queue.Queue(maxsize=TAP_QUEUE)
         self.stats = {"tap_seen": 0, "tap_written": 0, "tap_dropped": 0, "tap_bytes_today": 0}
-        self._day = None; self._f = None; self._stop = threading.Event()
+        self._day = None; self._path: str | None = None; self._raw_f = None; self._f = None
+        self._unflushed_est = 0
+        self._stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="transfer-tap", daemon=True)
         if start:
             self.thread.start()
 
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {**self.stats, "tap_graduates": len(self.mints), "tap_queue": self.q.qsize()}
+
     def note(self, mint) -> None:
-        if isinstance(mint, str) and mint and mint not in self.mints:
-            self.mints[mint] = None
-            if len(self.mints) > TAP_MINTS:                       # forget the oldest graduate
-                self.mints.pop(next(iter(self.mints)))
+        if isinstance(mint, str) and mint:
+            with self._lock:
+                if mint not in self.mints:
+                    self.mints[mint] = None
+                    if len(self.mints) > TAP_MINTS:               # forget the oldest graduate
+                        self.mints.pop(next(iter(self.mints)))
 
     def offer(self, e: dict) -> None:
         """A transfer event names its tokens per leg (``transfers``: from, to, amount, mint, isSolana; PumpAPI's stream
@@ -103,27 +139,52 @@ class TransferTap:
         if e.get("action") != "transfer":
             return
         legs = e.get("transfers")
-        if not isinstance(legs, list) or not any(isinstance(t, dict) and t.get("mint") in self.mints for t in legs):
+        if not isinstance(legs, list):
             return
-        self.stats["tap_seen"] += 1
+        with self._lock:
+            if not any(isinstance(t, dict) and t.get("mint") in self.mints for t in legs):
+                return
+            self.stats["tap_seen"] += 1
         try:
             self.q.put_nowait(e)
         except queue.Full:
-            self.stats["tap_dropped"] += 1
+            with self._lock:
+                self.stats["tap_dropped"] += 1
+
+    def _close_file(self) -> None:
+        if self._f is not None:
+            try:
+                self._f.flush()
+            except OSError:
+                pass
+            self._f.close()
+            self._f = None
+        if self._raw_f is not None:
+            self._raw_f.close()
+            self._raw_f = None
+        if self._path and os.path.exists(self._path):
+            with self._lock:
+                self.stats["tap_bytes_today"] = os.path.getsize(self._path)
+        self._unflushed_est = 0
 
     def _file(self, day: str):
         if day != self._day:
-            if self._f is not None:
-                self._f.close()
+            self._close_file()
             path = os.path.join(self.folder, f"transfers-{day}.jsonl.gz")
-            self._day = day; self.stats["tap_bytes_today"] = os.path.getsize(path) if os.path.exists(path) else 0
-            self._f = gzip.open(path, "ab")
+            self._day = day
+            self._path = path
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            self._raw_f = os.fdopen(fd, "ab")
+            self._f = gzip.GzipFile(fileobj=self._raw_f, mode="ab")
+            self._unflushed_est = 0
+            with self._lock:
+                self.stats["tap_bytes_today"] = self._raw_f.tell()
             self.prune(day)
         return self._f
 
     def prune(self, today: str) -> None:
         """Day files older than ``keep_days`` before ``today`` are deleted."""
-        cut = time.strftime("%Y-%m-%d", time.gmtime(time.mktime(time.strptime(today, "%Y-%m-%d")) - self.keep_days * 86400))
+        cut = time.strftime("%Y-%m-%d", time.gmtime(calendar.timegm(time.strptime(today, "%Y-%m-%d")) - self.keep_days * 86400))
         for name in os.listdir(self.folder):
             if name.startswith("transfers-") and name.endswith(".jsonl.gz") and name[len("transfers-"):-len(".jsonl.gz")] < cut:
                 try:
@@ -131,14 +192,40 @@ class TransferTap:
                 except OSError:
                     pass
 
+    def _refresh_compressed_size(self) -> int:
+        if self._f is not None and self._raw_f is not None:
+            self._f.flush()
+            self._raw_f.flush()
+            sz = self._raw_f.tell()
+            self._unflushed_est = 0
+            with self._lock:
+                self.stats["tap_bytes_today"] = sz
+            return sz
+        with self._lock:
+            return int(self.stats["tap_bytes_today"])
+
     def write(self, e: dict) -> None:
         """One event to its day's file (the writer thread; tests call it directly)."""
-        ts = e.get("timestamp"); t = ts / 1000.0 if isinstance(ts, (int, float)) else time.time()
+        ts_ms = _valid_ts_ms(e.get("timestamp"))
+        t = ts_ms / 1000.0 if ts_ms is not None else time.time()
         day = time.strftime("%Y-%m-%d", time.gmtime(t)); line = dumps(e) + b"\n"
-        if self.stats["tap_bytes_today"] + len(line) > self.max_bytes or shutil.disk_usage(self.folder).free < self.min_free:
-            self.stats["tap_dropped"] += 1; return
+        if shutil.disk_usage(self.folder).free < self.min_free:
+            with self._lock:
+                self.stats["tap_dropped"] += 1
+            return
         f = self._file(day)
-        f.write(line); self.stats["tap_bytes_today"] += len(line); self.stats["tap_written"] += 1
+        with self._lock:
+            cur_bytes = int(self.stats["tap_bytes_today"])
+        if cur_bytes + self._unflushed_est + len(line) > self.max_bytes:
+            cur_bytes = self._refresh_compressed_size()
+            if cur_bytes + len(line) > self.max_bytes:
+                with self._lock:
+                    self.stats["tap_dropped"] += 1
+                return
+        f.write(line)
+        self._unflushed_est += len(line)
+        with self._lock:
+            self.stats["tap_written"] += 1
 
     def _run(self) -> None:
         last_flush = time.time()
@@ -148,10 +235,12 @@ class TransferTap:
             except queue.Empty:
                 pass
             except Exception as ex:                               # a bad event or a disk error never stops the relay
-                self.stats["tap_dropped"] += 1; log.warning("transfer tap: %s", str(ex)[:200])
+                with self._lock:
+                    self.stats["tap_dropped"] += 1
+                log.warning("transfer tap: %s", str(ex)[:200])
             if self._f is not None and time.time() - last_flush > 5.0:
                 try:
-                    self._f.flush()
+                    self._refresh_compressed_size()
                 except Exception:
                     pass
                 last_flush = time.time()
@@ -165,8 +254,7 @@ class TransferTap:
                 self.write(self.q.get_nowait())
             except queue.Empty:
                 break
-        if self._f is not None:
-            self._f.close(); self._f = None
+        self._close_file()
 
 
 def keep(e: dict) -> bool:
@@ -214,8 +302,9 @@ class Relay:
             return
         if self.tap is not None and e.get("pool") == "pump-amm":
             self.tap.note(e.get("mint"))                          # a graduate: its transfers are kept
-        if e.get("pool") == "pump-amm" and e.get("action") in ("buy", "sell") and isinstance(e.get("timestamp"), (int, float)):
-            self.wm = max(self.wm, e["timestamp"] / 1000.0)
+        ts_ms = _valid_ts_ms(e.get("timestamp"))
+        if e.get("pool") == "pump-amm" and e.get("action") in ("buy", "sell") and ts_ms is not None:
+            self.wm = max(self.wm, ts_ms / 1000.0)
         slot = self.next_seq % self.size
         self.ring[slot] = bytes(memoryview(dumps(trim(e)))); self.ring_wm[slot] = self.wm   # a copy: orjson's own bytes can hold its 8 KB work block
         self.next_seq += 1; self.stats["forwarded"] += 1
@@ -229,10 +318,11 @@ class Relay:
         return head + b",".join(self.ring[s % self.size] for s in range(start, upto)) + b"]}", upto
 
     async def upstream(self, stop: asyncio.Event) -> None:
+        _validate_upstream(UPSTREAM)
         backoff = 1.0
         while not stop.is_set():
             try:
-                async with websockets.connect(UPSTREAM, ssl=ssl.create_default_context() if UPSTREAM.startswith("wss") else None, max_size=8_000_000,
+                async with websockets.connect(UPSTREAM, ssl=ssl.create_default_context() if UPSTREAM.startswith("wss://") else None, max_size=8_000_000,
                                               ping_interval=20, ping_timeout=20) as ws:
                     log.info("connected to %s", UPSTREAM); self.connected = True; backoff = 1.0
                     async for msg in ws:
@@ -251,26 +341,38 @@ class Relay:
 
     async def serve_client(self, ws) -> None:
         """One client: its first message names where to resume ({"resume": seq or null}); then batches from there."""
+        if self.stats["clients"] >= MAX_CLIENTS:
+            await ws.close(code=1013, reason="too many clients")
+            return
         self.stats["clients"] += 1
         peer = ws.remote_address[0] if ws.remote_address else "?"
         try:
             first = loads(await asyncio.wait_for(ws.recv(), timeout=10))
             want = first.get("resume") if isinstance(first, dict) else None
-            nxt = self.next_seq if want is None else int(want)
+            if want is None:
+                nxt = self.next_seq
+            elif isinstance(want, bool) or not isinstance(want, int) or want < 0:
+                await ws.close(code=1008, reason="invalid resume sequence")
+                return
+            else:
+                nxt = want
             if nxt < self.oldest():
-                await ws.send(dumps({"gap": [nxt, self.oldest()]})); nxt = self.oldest()
+                await asyncio.wait_for(ws.send(dumps({"gap": [nxt, self.oldest()]})), timeout=SEND_TIMEOUT_S)
+                nxt = self.oldest()
             nxt = min(nxt, self.next_seq)
-            await ws.send(dumps({"hello": {"version": VERSION, "next": nxt, "oldest": self.oldest()}}))
+            await asyncio.wait_for(ws.send(dumps({"hello": {"version": VERSION, "next": nxt, "oldest": self.oldest()}})), timeout=SEND_TIMEOUT_S)
             log.info("client %s from seq %d", peer, nxt)
             last_sent = 0.0
             while True:
                 if nxt < self.oldest():                   # fell behind the ring
-                    await ws.send(dumps({"gap": [nxt, self.oldest()]})); nxt = self.oldest()
+                    await asyncio.wait_for(ws.send(dumps({"gap": [nxt, self.oldest()]})), timeout=SEND_TIMEOUT_S)
+                    nxt = self.oldest()
                 if self.next_seq > nxt or time.time() - last_sent >= HEARTBEAT_S:
                     msg, nxt = self.batch(nxt)
-                    await ws.send(msg); last_sent = time.time(); self.stats["bytes_sent"] += len(msg)
+                    await asyncio.wait_for(ws.send(msg), timeout=SEND_TIMEOUT_S)
+                    last_sent = time.time(); self.stats["bytes_sent"] += len(msg)
                 await asyncio.sleep(BATCH_S)
-        except websockets.ConnectionClosed:
+        except (websockets.ConnectionClosed, asyncio.TimeoutError):
             pass
         finally:
             self.stats["clients"] -= 1
@@ -279,28 +381,42 @@ class Relay:
     def health(self) -> dict:
         return {"ok": self.up(), "upstream_connected": self.connected, "watermark_lag_s": round(time.time() - self.wm, 1) if self.wm else None,
                 "next_seq": self.next_seq, "oldest": self.oldest(), **{k: (round(v) if k == "started" else v) for k, v in self.stats.items()},
-                **({**self.tap.stats, "tap_graduates": len(self.tap.mints), "tap_queue": self.tap.q.qsize()} if self.tap is not None else {})}
+                **(self.tap.snapshot() if self.tap is not None else {})}
 
 
 def authorized(header: str | None) -> bool:
-    return bool(TOKEN) and header is not None and hmac.compare_digest(header.encode(), f"Bearer {TOKEN}".encode())
+    return len(TOKEN) >= MIN_TOKEN_LEN and header is not None and hmac.compare_digest(header.encode(), f"Bearer {TOKEN}".encode())
 
 
 async def main(stop: asyncio.Event | None = None, relay: Relay | None = None, port: int | None = None, upstream: bool = True) -> None:
     relay = relay or Relay(tap=TransferTap(TRANSFERS_DIR) if TRANSFERS_DIR else None); stop = stop or asyncio.Event()
-    if not TOKEN:
-        raise SystemExit("RELAY_TOKEN is not set")
-    if not (TLS_CERT and TLS_KEY) and not ALLOW_PLAIN:
-        raise SystemExit("RELAY_TLS_CERT and RELAY_TLS_KEY are required (the token travels in the clear without TLS)")
+    if len(TOKEN) < MIN_TOKEN_LEN:
+        raise SystemExit(f"RELAY_TOKEN must be set and at least {MIN_TOKEN_LEN} characters")
+    if not (TLS_CERT and TLS_KEY):
+        if not ALLOW_PLAIN:
+            raise SystemExit("RELAY_TLS_CERT and RELAY_TLS_KEY are required (the token travels in the clear without TLS)")
+        if HOST not in LOOPBACK:
+            raise SystemExit("RELAY_ALLOW_PLAIN=1 is only allowed on loopback hosts (127.0.0.1, localhost, ::1)")
+    if upstream:
+        try:
+            _validate_upstream(UPSTREAM)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
     tls = None
     if TLS_CERT and TLS_KEY:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(TLS_CERT, TLS_KEY)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(TLS_CERT, TLS_KEY)
 
     def process_request(connection, request):
         if request.path == "/health":
-            return connection.respond(HTTPStatus.OK, json.dumps(relay.health()) + "\n")
+            if authorized(request.headers.get("Authorization")):
+                return connection.respond(HTTPStatus.OK, json.dumps(relay.health()) + "\n")
+            return connection.respond(HTTPStatus.OK, json.dumps({"ok": relay.up()}) + "\n")
         if not authorized(request.headers.get("Authorization")):
             return connection.respond(HTTPStatus.UNAUTHORIZED, "unauthorized\n")
+        if relay.stats["clients"] >= MAX_CLIENTS:
+            return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "too many clients\n")
         return None
 
     async with websockets.serve(relay.serve_client, HOST, port or PORT, ssl=tls, process_request=process_request, compression="deflate",

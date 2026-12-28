@@ -27,7 +27,7 @@ export type ActionResult = { ok: true; message?: string; [k: string]: unknown }
 
 /** POST /api/action/<name>: one write. Throws ApiError with the server's refusal on failure. */
 export async function action<T = ActionResult>(name: string, body: Record<string, unknown> = {}): Promise<T & ActionResult> {
-  const res = await fetch(`/api/action/${name}`, {
+  const res = await fetch(`/api/action/${encodeURIComponent(name)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Fly-Console': '1' },
     body: JSON.stringify(body),
@@ -38,7 +38,7 @@ export async function action<T = ActionResult>(name: string, body: Record<string
 /** GET /api/topic/<name>: a topic read once (for things that need no live updates). */
 export async function readTopic<T>(name: string, params: Record<string, unknown> = {}): Promise<T> {
   const q = Object.keys(params).length ? `?params=${encodeURIComponent(JSON.stringify(params))}` : ''
-  return parse<T>(await fetch(`/api/topic/${name}${q}`))
+  return parse<T>(await fetch(`/api/topic/${encodeURIComponent(name)}${q}`))
 }
 
 export async function getJSON<T>(url: string): Promise<T> {

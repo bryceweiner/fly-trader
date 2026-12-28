@@ -139,7 +139,7 @@ def test_the_fly_is_taught_by_the_selector_the_book_trades(monkeypatch):
     ds = _market_ds(); train = ds.day < ds.days[-3]
     ev = {"cols": ["f0", "f1"], "line": 0.046, "hold_min": 120, "thr": {}, "high": None}
     monkeypatch.setattr(selector_session, "pinned_snapshot", lambda: 60)
-    monkeypatch.setattr(fly_selector.selector, "load_snapshot", lambda i: SimpleNamespace(stack={"strategies": {"ev": ev}, "combine": "score"}))
+    monkeypatch.setattr(fly_selector.selector, "load_snapshot", lambda i: SimpleNamespace(stack={"strategies": {"ev": ev}, "combine": "score"}, metrics={"chain": "sol"}))
     t, note, sid = fly_selector.deployed_teacher(ds, train)
     assert sid == 60 and "#60" in note and t.strategies == ["ev"] and t.rules["ev"]["hold_min"] == 120 and t.lines["ev"] == 0.046
 
@@ -149,7 +149,7 @@ def test_the_fly_is_taught_by_the_selector_the_book_trades(monkeypatch):
     assert fly_selector.deployed_teacher(ds, train) == (None, fly_selector.TEACHER_NOTE, None)      # says so rather than pretending
 
     monkeypatch.setattr(selector_session, "pinned_snapshot", lambda: 61)
-    monkeypatch.setattr(fly_selector.selector, "load_snapshot", lambda i: SimpleNamespace(stack={"strategies": {"ev": {**ev, "cols": ["f0", "nope"]}}}))
+    monkeypatch.setattr(fly_selector.selector, "load_snapshot", lambda i: SimpleNamespace(stack={"strategies": {"ev": {**ev, "cols": ["f0", "nope"]}}}, metrics={"chain": "sol"}))
     t2, note2, sid2 = fly_selector.deployed_teacher(ds, train)
     assert t2 is None and sid2 is None and "nope" in note2                                          # never distil inputs the corpus lacks
 
@@ -165,7 +165,7 @@ def test_the_teacher_never_saw_the_week_the_fly_calibrates_on(monkeypatch):
     ev = {"cols": ["f0", "f1"], "line": 0.046, "hold_min": 120, "thr": {}, "high": None}
     blind = {"models": {"strategies": {"ev": {**ev, "line": 0.05}}, "combine": "score"}, "fit_through": ok, "holdout_days": [ok, str(wk)]}
     monkeypatch.setattr(selector_session, "pinned_snapshot", lambda: 100)
-    load = lambda **kw: monkeypatch.setattr(fly_selector.selector, "load_snapshot", lambda i: SimpleNamespace(stack={"strategies": {"ev": ev}, "combine": "score"}, **kw))
+    load = lambda **kw: monkeypatch.setattr(fly_selector.selector, "load_snapshot", lambda i: SimpleNamespace(stack={"strategies": {"ev": ev}, "combine": "score"}, metrics={"chain": "sol"}, **kw))
 
     load(blind=blind, trained_through=str(wk))
     t, note, sid = fly_selector.deployed_teacher(ds, train, calib_start=wk)

@@ -6,22 +6,28 @@ so an observer console (``fly-trader ui --observe``) refuses them all; the guard
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
 import threading
+import time
 from contextlib import nullcontext
+
+from fastapi.responses import JSONResponse
 
 from ... import config
 from ...db.apilog import record_event
 from ...db.connection import transaction
 from ...db.queries import q, q1
 from ...logging_setup import scrub
+from ...ops.safety_check import positions_near_exit
 from ...ops.supervisor import WORKERS
-from .. import runtime
+from .. import runtime, security
 from ..hub import ActionError, TopicError, action, topic
 from ..state import ROLE_LABEL, WORKER_INFO, WORKER_TYPE, jv, worker_order
 
 GROUPS = ("memecoins", "hyperliquid", "system")      # the menu's section order
 LEVELS = ("info", "warning", "error")
-ENGINES = ("runner", "hl_engine")                          # a Safety reset must never run under them (safety.no_reset)
+ENGINES = ("runner", "kalshi_runner", "hl_engine")                          # a Safety reset must never run under them (safety.no_reset)
 STOP_NOTE = {   # what stopping costs, beyond "it finishes its current step first"
     "runner": "While it is stopped nothing is bought or sold: open positions stay open until it runs again.",
     "pumpstream": "Without it the Solana feed goes stale within 3 minutes and the trading engine holds: no Solana entries or exits until it runs again.",
@@ -30,6 +36,8 @@ STOP_NOTE = {   # what stopping costs, beyond "it finishes its current step firs
     "hl_engine": "Stopping cancels resting Hyperliquid v2 orders and pauses the WS feed, Parquet recorder, drift monitor, and reconciler; open exchange positions stay open.",
 }
 _AUTOSTART = threading.Lock()                              # the autostart map is read-modify-written: one writer at a time
+_RESTART_LOCK = threading.Lock()
+_RESTARTING_AT = 0.0
 
 
 def _title(name: str) -> str:
@@ -102,7 +110,7 @@ def workers(params: dict) -> dict:
         cards.append({"name": name, "title": title, "icon": icon, "desc": desc, "role": role, "role_label": ROLE_LABEL[role],
                       "group": WORKER_TYPE.get(name, "system"), "state": _state(s, name in ext), "alive": bool(s.get("alive")), "stopping": bool(s.get("stopping")),
                       "started_at": s.get("started_at"), "stopped_at": s.get("stopped_at"),
-                      "error": err[0][:300] if err and not s.get("alive") else None, "external": name in ext, "autostart": bool(auto.get(name)),
+                      "error": scrub(err[0])[:300] if err and not s.get("alive") else None, "external": name in ext, "autostart": bool(auto.get(name)),
                       "ext_pid": (ext.get(name) or {}).get("pid"), "ext_started_at": (ext.get(name) or {}).get("started_at"),
                       "start_note": _start_note(name), "stop_note": STOP_NOTE.get(name)})
     groups = [{"key": g, "title": g.capitalize(), "workers": [c for c in cards if c["group"] == g]} for g in GROUPS]
@@ -154,6 +162,56 @@ def event_stats(params: dict) -> dict:
             "hours": [r["h"] for r in rows], "warning": [int(r["warning"]) for r in rows], "error": [int(r["error"]) for r in rows]}
 
 
+@topic("processes.restart_safety", every=10)
+def restart_safety(params: dict) -> dict:
+    """Read-only 60-minute open-position restart safety check (AGENTS.md)."""
+    worker = params.get("worker")
+    if worker is not None:
+        if not isinstance(worker, str) or worker not in WORKERS:
+            raise TopicError(f"no worker {worker!r}")
+        return positions_near_exit(workers=[worker])
+    return positions_near_exit(workers=None)
+
+
+def _check_restart_safety(workers: list[str] | None, body: dict):
+    """Return a 409 JSONResponse if stopping/restarting ``workers`` is unsafe, or None when allowed."""
+    force = body.get("force_unsafe", False)
+    if not isinstance(force, bool):
+        raise ActionError("force_unsafe must be true or false", 400)
+    if force and security.current_remote_restricted():
+        raise ActionError("force_unsafe is disabled on remote or HTTPS connections", 403)
+    chk = positions_near_exit(workers=workers)
+    if chk.get("safe") and not chk.get("unknown_state"):
+        return None
+    if force:
+        record_event("warning", "console", "forced unsafe stop/restart", {
+            "workers": workers or ["*"],
+            "unsafe_live": len(chk.get("unsafe_live") or []),
+            "in_flight": len(chk.get("in_flight") or []),
+            "unknown_state": bool(chk.get("unknown_state")),
+        })
+        return None
+    reasons = []
+    if chk.get("unknown_state"):
+        reasons.append(f"position state unknown ({chk.get('error') or 'database check failed'})")
+    if chk.get("unsafe_live"):
+        reasons.append(f"{len(chk['unsafe_live'])} open live position(s) within {chk.get('window_min', 60)} min of exit")
+    if chk.get("in_flight"):
+        reasons.append(f"{len(chk['in_flight'])} in-flight order/intent group(s)")
+    msg = "Unsafe to stop/restart: " + "; ".join(reasons or ["safety check did not pass"]) + ". Pass force_unsafe=true from loopback to override."
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": msg,
+            "safety": chk,
+            "unsafe_live": chk.get("unsafe_live") or [],
+            "in_flight": chk.get("in_flight") or [],
+            "unknown_state": bool(chk.get("unknown_state")),
+        },
+        status_code=409,
+    )
+
+
 # ---------------------------------------------------------------- controls
 @action("processes.start")
 def start(body: dict) -> dict:
@@ -168,7 +226,7 @@ def start(body: dict) -> dict:
         try:
             started = sup.start(name, started_by="console")
         except RuntimeError as e:
-            raise ActionError(str(e)) from None
+            raise ActionError(scrub(str(e))[:300]) from None
     if not started:
         raise ActionError(f"{title} is already running.")
     return {"message": f"Started {title}"}
@@ -182,6 +240,8 @@ def stop(body: dict) -> dict:
         raise ActionError(f"{title} is not running.")
     if s.get("stopping"):
         raise ActionError(f"{title} is already stopping: it finishes its current step first.")
+    if blocked := _check_restart_safety([name], body):
+        return blocked
     if not sup.request_stop(name, by="console"):
         raise ActionError(f"{title} is not running.")
     return {"message": f"Stop requested: {title} finishes its current step, then stops."}
@@ -196,6 +256,8 @@ def stop_external(body: dict) -> dict:
         raise ActionError(f"No external {name} process is running.")
     if a.get("started_by") == "systemd":
         raise ActionError(f"{_title(name)} runs in its own systemd service (fly-trader-{name}.service); stop it with systemctl.")
+    if blocked := _check_restart_safety([name], body):
+        return blocked
     from ...ops import procs
     if not procs.stop(name):
         return {"message": f"The external {name} process had already exited"}
@@ -217,3 +279,82 @@ def autostart(body: dict) -> dict:
                          (json.dumps(val),))
     record_event("info", "console", "autostart changed", val)
     return {"message": f"Autostart {'on' if on else 'off'} for {_title(name)}"}
+
+
+def _enable_autostart(names: list[str]) -> None:
+    """Mark every worker in ``names`` as autostart=True so the restarted console launches them inside as threads."""
+    if not names:
+        return
+    with _AUTOSTART:
+        r = q1("SELECT value FROM ui_settings WHERE key = 'autostart'")
+        val = jv(r["value"]) if r else {}
+        for n in names:
+            val[n] = True
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO ui_settings (key, value) VALUES ('autostart', %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (json.dumps(val),),
+            )
+
+
+def _spawn_restart(port: int) -> None:
+    """Launch ``tools/restart_console.sh --no-feeds --port <port>`` in a detached session after a 1s grace delay
+    so this HTTP response returns cleanly to the browser before the console receives SIGTERM."""
+    script = config.REPO_ROOT / "tools" / "restart_console.sh"
+    if not script.is_file():
+        raise ActionError(f"Restart script not found: {script}", 500)
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = config.LOG_DIR / "console_restart.log"
+    cmd_str = f"sleep 1; exec {shlex.quote(str(script))} --no-feeds --port {int(port)}"
+    with open(log_path, "ab") as out:
+        subprocess.Popen(
+            ["/bin/bash", "-c", cmd_str],
+            cwd=str(config.REPO_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+@action("processes.restart_console")
+def restart_console(body: dict) -> dict:
+    """Gracefully restart the console process. Any external CLI worker processes are stopped first and marked
+    autostart=True so they come back inside the restarted console as supervised threads."""
+    global _RESTARTING_AT
+    sup = runtime.sup()
+    _hosting(sup)
+    from . import safety
+    if safety._RESET.locked():
+        raise ActionError("A reset is archiving and clearing books right now: wait for it to finish before restarting.")
+    if blocked := _check_restart_safety(None, body):
+        return blocked
+    now_m = time.monotonic()
+    with _RESTART_LOCK:
+        if _RESTARTING_AT and (now_m - _RESTARTING_AT) < 20.0:
+            raise ActionError("Console restart is already in progress.")
+        _RESTARTING_AT = now_m
+
+    try:
+        ext = sup.external()
+        absorb = {n: a for n, a in ext.items() if a.get("started_by") != "systemd"}
+        stopped_ext: list[str] = []
+        if absorb:
+            from ...ops import procs
+            for name in sorted(absorb):
+                if procs.stop(name):
+                    stopped_ext.append(name)
+            # Mark every previously external worker for autostart so the fresh console hosts them as threads
+            _enable_autostart(sorted(absorb))
+        port = int(getattr(runtime, "PORT", 8501))
+        record_event("info", "console", "console restart requested", {"port": port, "stopped_external": stopped_ext})
+        _spawn_restart(port)
+    except Exception:
+        with _RESTART_LOCK:
+            _RESTARTING_AT = 0.0
+        raise
+
+    extra = (f" Stopped external worker(s) ({', '.join(stopped_ext)}) and enabled autostart so they restart inside the console."
+             if stopped_ext else "")
+    return {"message": f"Restarting console on port {port}…{extra}", "port": port, "stopped_external": stopped_ext}

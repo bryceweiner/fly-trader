@@ -28,7 +28,7 @@ def blended_covariance(
 ) -> np.ndarray:
     """Compute shrunk covariance blending Ledoit-Wolf normal covariance with downside-tail stress correlation."""
     R = np.asarray(returns_matrix, dtype=np.float64)
-    R = np.nan_to_num(R, nan=0.0)
+    R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
     n_t, n_a = R.shape
     if n_a == 1:
         return np.array([[max(float(np.var(R[:, 0], ddof=1)) if n_t > 1 else 1e-4, eig_floor)]])
@@ -82,15 +82,46 @@ def portfolio_risk_metrics(
     z_99: float = 2.665,
 ) -> tuple[float, float, float]:
     """Return ``(gross_leverage, net_beta, daily_cvar_99_frac)`` for a weight vector and per-bar covariance."""
-    w = np.nan_to_num(np.asarray(weights, dtype=np.float64), nan=0.0)
+    w = np.nan_to_num(np.asarray(weights, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     gross = float(np.sum(np.abs(w)))
-    net_b = float(np.dot(w, np.nan_to_num(betas, nan=1.0))) if (betas is not None and len(betas) == len(w)) else 0.0
-    S = np.asarray(cov_bar, dtype=np.float64)
+    if betas is not None and len(betas) == len(w):
+        b_arr = np.asarray(betas, dtype=np.float64)
+        b_clean = np.where(np.isfinite(b_arr), b_arr, 1.0)
+        net_b = float(np.dot(w, b_clean))
+    else:
+        net_b = 0.0
+    S = np.nan_to_num(np.asarray(cov_bar, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     if S.shape != (len(w), len(w)):
         return gross, net_b, 0.0
     cov_daily = S * max(float(bars_per_day), 1e-6)
     port_sd_daily = math.sqrt(max(float(w @ cov_daily @ w), 0.0))
     return gross, net_b, float(z_99 * port_sd_daily)
+
+
+def _project_beta_cap(w: np.ndarray, b: np.ndarray, max_abs_beta: float, max_asset_frac: float) -> np.ndarray:
+    """Enforce ``|w . b| <= max_abs_beta`` AND ``|w_i| <= max_asset_frac`` jointly (re-checks after clipping)."""
+    out = np.clip(w.astype(np.float64, copy=True), -max_asset_frac, max_asset_frac)
+    if not math.isfinite(max_abs_beta) or max_abs_beta < 0:
+        return np.zeros_like(out)
+    n = len(out)
+    for _ in range(n + 4):
+        net_b = float(np.dot(out, b))
+        if abs(net_b) <= max_abs_beta + 1e-12:
+            return out
+        excess = math.copysign(abs(net_b) - max_abs_beta, net_b)
+        # Identify coordinates with headroom to move in direction -sign(excess) * b_i
+        step_dir = -excess * b
+        free = ((step_dir > 0) & (out < max_asset_frac - 1e-12)) | ((step_dir < 0) & (out > -max_asset_frac + 1e-12))
+        b_free = b[free]
+        denom = float(np.dot(b_free, b_free))
+        if denom <= 1e-12:
+            break
+        out[free] = np.clip(out[free] - (excess / denom) * b_free, -max_asset_frac, max_asset_frac)
+    # Final scalar fallback guarantees exact beta neutrality if box constraints saturated
+    net_b = float(np.dot(out, b))
+    if abs(net_b) > max_abs_beta + 1e-12:
+        out = out * (max_abs_beta / abs(net_b))
+    return out
 
 
 def fractional_kelly_weights(
@@ -111,41 +142,52 @@ def fractional_kelly_weights(
     ``mu_net`` and ``cov`` MUST share the same return horizon (``horizon_days`` converts ``cov`` to daily units
     so ``cvar_99_limit`` is always enforced as a true daily 99% Expected Shortfall limit).
     """
-    mu = np.nan_to_num(np.asarray(mu_net, dtype=np.float64), nan=0.0)
-    S = np.asarray(cov, dtype=np.float64)
+    mu = np.nan_to_num(np.asarray(mu_net, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    S_raw = np.asarray(cov, dtype=np.float64)
     n = len(mu)
-    if n == 0 or np.all(np.abs(mu) <= 1e-12):
+    if (
+        n == 0
+        or S_raw.shape != (n, n)
+        or not np.all(np.isfinite(S_raw))
+        or not (math.isfinite(kelly_frac) and math.isfinite(max_asset_frac) and max_asset_frac > 0
+                and math.isfinite(max_gross_lev) and max_gross_lev > 0
+                and math.isfinite(cvar_99_limit) and cvar_99_limit > 0
+                and math.isfinite(horizon_days) and horizon_days > 0)
+        or np.all(np.abs(mu) <= 1e-12)
+    ):
         return np.zeros(n, dtype=np.float64)
+    S = np.nan_to_num(S_raw, nan=0.0, posinf=0.0, neginf=0.0)
     lam = float(np.clip(kelly_frac, 0.05, 0.50))
     try:
         raw = lam * np.linalg.solve(S, mu)
     except np.linalg.LinAlgError:
         raw = lam * (np.linalg.pinv(S) @ mu)
     raw = np.where(np.isfinite(raw), raw, 0.0)
-    # Preserve direction & relative Kelly ratios when shrinking an oversized raw vector to max_asset_frac
     w = np.clip(raw, -max_asset_frac, max_asset_frac)
 
-    # Neutralize excess net market beta when betas provided
+    # Neutralize excess net market beta and re-verify after box clipping
+    b_clean: np.ndarray | None = None
     if betas is not None and len(betas) == n:
-        b = np.nan_to_num(np.asarray(betas, dtype=np.float64), nan=1.0)
-        b_norm = float(np.dot(b, b))
-        net_b = float(np.dot(w, b))
-        if abs(net_b) > max_abs_beta and b_norm > 1e-6:
-            excess = math.copysign(abs(net_b) - max_abs_beta, net_b)
-            w = np.clip(w - (excess / b_norm) * b, -max_asset_frac, max_asset_frac)
+        b_raw = np.asarray(betas, dtype=np.float64)
+        b_clean = np.where(np.isfinite(b_raw), b_raw, 1.0)
+        w = _project_beta_cap(w, b_clean, max_abs_beta, max_asset_frac)
 
-    # Gross leverage cap
+    # Gross leverage cap (scalar shrink preserves both max_asset_frac and max_abs_beta)
     gross = float(np.sum(np.abs(w)))
     if gross > max_gross_lev and gross > 1e-12:
         w *= max_gross_lev / gross
 
-    # Daily portfolio CVaR99 cap (parametric Gaussian tail ES, normalized from horizon_days -> 1 day)
+    # Daily portfolio CVaR99 cap (scalar shrink preserves all prior caps)
     cov_daily = S / max(float(horizon_days), 1e-6)
     port_sd = math.sqrt(max(float(w @ cov_daily @ w), 0.0))
     cvar99 = z_99 * port_sd
     if cvar99 > cvar_99_limit and cvar99 > 1e-12:
         w *= cvar_99_limit / cvar99
-    return w
+    if b_clean is not None and math.isfinite(max_abs_beta) and max_abs_beta >= 0:
+        net_b = float(np.dot(w, b_clean))
+        if abs(net_b) > max_abs_beta + 1e-12:
+            w *= max_abs_beta / abs(net_b)
+    return np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 # ---------------------------------------------------------------- Position-level Hard Risk Vetoes
@@ -173,33 +215,70 @@ def check_order_risk(
     cur_weight: float | None = None,
 ) -> RiskVeto:
     """Sole veto gate before order submission: bans martingale/averaging down, enforces liq buffer & daily loss stop."""
+    for nm, val in (
+        ("target_weight", target_weight),
+        ("cur_signed_qty", cur_signed_qty),
+        ("entry_px", entry_px),
+        ("mark_px", mark_px),
+        ("sigma_jump", sigma_jump),
+        ("daily_pnl_pct", daily_pnl_pct),
+        ("daily_loss_limit_pct", daily_loss_limit_pct),
+        ("k_liq", k_liq),
+        ("max_asset_frac", max_asset_frac),
+    ):
+        if val is None or not math.isfinite(float(val)):
+            return RiskVeto(False, 0.0, f"non-finite risk input: {nm}")
+    if liq_px is not None and not math.isfinite(float(liq_px)):
+        return RiskVeto(False, 0.0, "non-finite risk input: liq_px")
+    if cur_weight is not None and not math.isfinite(float(cur_weight)):
+        return RiskVeto(False, 0.0, "non-finite risk input: cur_weight")
+    if float(max_asset_frac) < 0:
+        return RiskVeto(False, 0.0, "invalid negative max_asset_frac")
+
     w = float(target_weight)
-    same_sign_trim = (
-        cur_weight is not None
-        and ((cur_weight > 0 and 0.0 <= w < cur_weight) or (cur_weight < 0 and cur_weight < w <= 0.0))
-    )
-    is_reducing = (cur_signed_qty > 0 and w < 0) or (cur_signed_qty < 0 and w > 0) or abs(w) < 1e-9 or same_sign_trim
+    csq = float(cur_signed_qty)
+    ep = float(entry_px)
+    mp = float(mark_px)
+    sj = float(sigma_jump)
+    dpnl = float(daily_pnl_pct)
+    dll = abs(float(daily_loss_limit_pct))
+    maf = float(max_asset_frac)
+
+    # Strictly same-sign toward zero: flips across zero are NOT reducing!
+    if abs(csq) <= 1e-12:
+        is_reducing = abs(w) < 1e-9
+    elif abs(w) < 1e-9:
+        is_reducing = True
+    elif cur_weight is not None:
+        cw = float(cur_weight)
+        is_reducing = (
+            (csq > 0 and cw > 0 and 0.0 <= w < cw)
+            or (csq < 0 and cw < 0 and cw < w <= 0.0)
+        )
+    else:
+        is_reducing = False
+
     if kill_tier >= 3:
         return RiskVeto(False, 0.0, "Tier-3 hard kill active")
     if kill_tier >= 2 and not is_reducing:
         return RiskVeto(False, 0.0, "Tier-2 pause active (reduceOnly allowed)")
-    if daily_pnl_pct <= -abs(daily_loss_limit_pct) and not is_reducing:
-        return RiskVeto(False, 0.0, f"daily loss limit hit ({daily_pnl_pct * 100:.2f}% <= -{abs(daily_loss_limit_pct) * 100:.2f}%)")
+    if dpnl <= -dll and not is_reducing:
+        return RiskVeto(False, 0.0, f"daily loss limit hit ({dpnl * 100:.2f}% <= -{dll * 100:.2f}%)")
     if kill_tier == 1 and not is_reducing:
         w *= 0.5
-    w = float(np.clip(w, -max_asset_frac, max_asset_frac))
+    w = float(np.clip(w, -maf, maf))
 
     # Ban martingale / averaging down into losing positions
-    if not is_reducing and abs(cur_signed_qty) > 1e-12 and entry_px > 0 and mark_px > 0:
-        same_dir = (cur_signed_qty > 0 and w > 0) or (cur_signed_qty < 0 and w < 0)
-        unreal = (1.0 if cur_signed_qty > 0 else -1.0) * (mark_px - entry_px) / entry_px
+    if not is_reducing and abs(csq) > 1e-12 and ep > 0 and mp > 0:
+        same_dir = (csq > 0 and w > 0) or (csq < 0 and w < 0)
+        unreal = (1.0 if csq > 0 else -1.0) * (mp - ep) / ep
         if same_dir and unreal < -0.002:
             return RiskVeto(False, 0.0, f"no martingale: {asset} currently at {unreal * 100:.2f}% unrealized")
 
     # Enforce mark-to-liquidation buffer > k_liq * sigma_jump on open/increasing positions
-    if not is_reducing and liq_px is not None and math.isfinite(liq_px) and liq_px > 0 and mark_px > 0:
-        dist = abs(mark_px - liq_px) / mark_px
-        need = k_liq * max(sigma_jump, 0.01)
+    if not is_reducing and liq_px is not None and float(liq_px) > 0 and mp > 0:
+        dist = abs(mp - float(liq_px)) / mp
+        need = float(k_liq) * max(sj, 0.01)
         if dist < need:
             return RiskVeto(False, 0.0, f"liq buffer {dist * 100:.1f}% < required {need * 100:.1f}%")
 
@@ -237,20 +316,45 @@ def avellaneda_stoikov_quote(
     prev_ask: float | None = None,
     hysteresis_bps: float = 1.5,
 ) -> tuple[float, float]:
-    """Compute post-only ``Alo`` ``(bid_px, ask_px)`` skewed by inventory & strictly >= 1 tick inside opposing touch."""
+    """Compute post-only ``Alo`` ``(bid_px, ask_px)`` skewed by inventory & strictly >= 1 tick inside opposing touch.
+
+    Dimensionless units are aligned in bps throughout (``gamma`` in bps^-1, ``k_fill`` in bps^-1,
+    ``sigma_bps = sigma * 1e4``) before converting once via ``1e-4``. Hysteresis is applied BEFORE
+    strict post-only touch clamping and rounding so stale previous quotes can never cross the touch.
+    """
+    if not (
+        math.isfinite(fair_px) and fair_px > 0
+        and math.isfinite(best_bid) and math.isfinite(best_ask)
+        and 0 < best_bid < best_ask
+        and math.isfinite(inv_norm) and math.isfinite(gamma)
+        and math.isfinite(sigma) and sigma >= 0
+        and math.isfinite(tau) and tau >= 0
+        and math.isfinite(k_fill)
+    ):
+        raise ValueError("invalid non-finite or crossed inputs to avellaneda_stoikov_quote")
     q = float(np.clip(inv_norm, -1.0, 1.0))
-    var_tau = max(sigma * sigma * tau, 1e-10)
-    res_px = fair_px * (1.0 - q * gamma * var_tau)
-    half_frac = (1.0 / max(gamma, 1e-4)) * math.log1p(gamma / max(k_fill, 1e-4)) * 1e-4 + 0.5 * gamma * var_tau
-    half_frac = max(half_frac, 1.5e-4)
+    gamma_bps = max(gamma, 1e-4)
+    k_bps = max(k_fill, 1e-4)
+    var_tau_bps2 = max((sigma * 1e4) ** 2 * tau, 1e-6)
+    skew_frac = float(np.clip(q * gamma_bps * var_tau_bps2 * 1e-4, -0.05, 0.05))
+    res_px = fair_px * (1.0 - skew_frac)
+    half_frac = (math.log1p(gamma_bps / k_bps) / gamma_bps + 0.5 * gamma_bps * var_tau_bps2) * 1e-4
+    half_frac = float(np.clip(half_frac, 1.5e-4, 0.05))
     tick = tick_size_at(fair_px, sz_decimals)
-    # Ensure strict post-only offset (>= 1 tick below best_ask for bid, >= 1 tick above best_bid for ask)
-    raw_bid = min(res_px * (1.0 - half_frac), best_ask - tick)
-    raw_ask = max(res_px * (1.0 + half_frac), best_bid + tick)
-    bid = format_price(raw_bid, sz_decimals, rounding="down")
-    ask = format_price(raw_ask, sz_decimals, rounding="up")
-    if prev_bid is not None and prev_bid > 0 and abs(bid - prev_bid) / prev_bid * 1e4 < hysteresis_bps:
-        bid = prev_bid
-    if prev_ask is not None and prev_ask > 0 and abs(ask - prev_ask) / prev_ask * 1e4 < hysteresis_bps:
-        ask = prev_ask
+    raw_bid = res_px * (1.0 - half_frac)
+    raw_ask = res_px * (1.0 + half_frac)
+    # Apply hysteresis BEFORE post-only touch clamping so a stale prev quote never crosses the touch
+    if prev_bid is not None and math.isfinite(prev_bid) and prev_bid > 0 and abs(raw_bid - prev_bid) / prev_bid * 1e4 < hysteresis_bps:
+        raw_bid = prev_bid
+    if prev_ask is not None and math.isfinite(prev_ask) and prev_ask > 0 and abs(raw_ask - prev_ask) / prev_ask * 1e4 < hysteresis_bps:
+        raw_ask = prev_ask
+    # Enforce strict post-only offset (>= 1 tick below best_ask for bid, >= 1 tick above best_bid for ask)
+    bid = format_price(min(raw_bid, best_ask - tick), sz_decimals, rounding="down")
+    ask = format_price(max(raw_ask, best_bid + tick), sz_decimals, rounding="up")
+    if bid >= best_ask:
+        bid = format_price(best_ask - tick, sz_decimals, rounding="down")
+    if ask <= best_bid:
+        ask = format_price(best_bid + tick, sz_decimals, rounding="up")
+    if bid >= ask:
+        bid = format_price(min(bid, ask - tick), sz_decimals, rounding="down")
     return bid, ask

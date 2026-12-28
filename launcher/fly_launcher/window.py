@@ -1,7 +1,7 @@
 """Main native configurator window (no embedded browser; opens dashboard in system browser)."""
 from __future__ import annotations
 
-import shutil
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -159,7 +159,7 @@ class ConfigWindow(QMainWindow):
         ctrl = QGroupBox("Stack Controls")
         row = QHBoxLayout(ctrl)
         for label, obj_name, slot in (
-            ("Start", "accent", lambda: self._run_stack_action("Start stack", docker_ctl.start_stack, guard=False)),
+            ("Start", "accent", lambda: self._run_stack_action("Start stack", docker_ctl.start_stack, guard=True)),
             ("Stop", "danger", lambda: self._run_stack_action("Stop stack", docker_ctl.stop_stack, guard=True)),
             ("Restart", "", lambda: self._run_stack_action("Restart trader", docker_ctl.restart_fly, guard=True)),
             ("Recreate (Apply .env)", "", lambda: self._run_stack_action("Recreate trader", docker_ctl.recreate_fly, guard=True)),
@@ -595,8 +595,44 @@ class ConfigWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 return
         dst = Path(dst_str)
-        shutil.copyfile(src, dst)
-        ok, msg = env_file.harden_permissions(dst)
+        data = src.read_bytes()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(dst, flags, 0o600)
+        except FileExistsError:
+            QMessageBox.warning(self, "Backup refused", f"{dst} already exists. Choose a new filename so no existing file or symlink is overwritten.")
+            return
+        except OSError as e:
+            QMessageBox.warning(self, "Backup failed", f"Could not create {dst}: {e}")
+            return
+        ok, msg = False, ""
+        try:
+            inode = os.fstat(fd).st_ino
+            os.close(fd)
+            ok, msg = env_file.harden_permissions(dst)
+            if not ok and os.name == "nt":
+                try:
+                    dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                QMessageBox.warning(self, "Backup refused", f"Refusing to write secret backup without restricted ACL: {msg}")
+                return
+            wfd = os.open(dst, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            if os.fstat(wfd).st_ino != inode:
+                os.close(wfd)
+                QMessageBox.warning(self, "Backup refused", f"Destination {dst} changed unexpectedly before writing.")
+                return
+            with os.fdopen(wfd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            QMessageBox.warning(self, "Backup failed", f"Could not write backup to {dst}: {e}")
+            return
         QMessageBox.information(self, "Backup exported", f"Copied .env to {dst}\nPermissions: {msg}" + ("" if ok else " (WARNING)"))
 
     def refresh_logs(self) -> None:

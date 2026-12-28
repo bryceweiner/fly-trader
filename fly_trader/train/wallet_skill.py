@@ -18,6 +18,7 @@ The (h, L) in force is fitted by the selector's profit objective (``train/select
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -268,9 +269,9 @@ def fit(days: int | None = None, stop=None) -> dict:
     from .selector import in_universe
     prog.update("wallet skill: wallet days", 0, 1, force=True)
     build_wallet_days()
-    ds = build(days=days, horizon_min=strategies.EV_HOLD, holds=strategies.HOLDS_MIN)   # ev fits its hold, like the other strategies
+    ds = build(days=days, horizon_min=strategies.EV_HOLD, holds=strategies.HOLDS_MIN, chain="sol")   # ev fits its hold, like the other strategies
     ds.X = np.require(ds.X, requirements=["W"])            # pandas hands back a read-only array; the skill columns are rewritten per candidate
-    uni = in_universe(ds.X, ds.cols)
+    uni = in_universe(ds.X, ds.cols, chain="sol", farm_flag=getattr(ds, "farm_flag", None))
     # Withhold HOLDOUT_DAYS from hyperparameter selection so the global skill tables never leak holdout signal.
     n_hold = strategies.HOLDOUT_DAYS
     fit_days = list(ds.days[:-n_hold]) if n_hold and len(ds.days) > n_hold + 4 else list(ds.days)
@@ -278,7 +279,10 @@ def fit(days: int | None = None, stop=None) -> dict:
     half = tdays[len(tdays) // 2]; day0 = tdays[0]
     tested = np.isin(ds.day, tdays); sel = tested & (ds.day < half); ev = tested & (ds.day >= half)
     sk = [ds.cols.index(c) for c in flow.SKILL_COLS]; cols = list(LEGACY_COLS) + list(flow.SKILL_COLS)
-    key = f"{fit_days[0]}..{fit_days[-1]}|{strategies.OBJECTIVE}"     # candidates fitted under another objective or window are re-run, not reused
+    sk_hash = hashlib.sha1(",".join(flow.SKILL_COLS).encode()).hexdigest()[:8]
+    key = (f"sol|{fit_days[0]}..{fit_days[-1]}|{strategies.OBJECTIVE}"
+           f"|ho{strategies.HOLDOUT_DAYS}|h{','.join(map(str, HOLDS_MIN))}"
+           f"|gap{GAP_DAYS}|L{','.join(map(str, LOOKBACKS_D))}|sk{sk_hash}")     # candidates fitted under another spec or window are re-run, not reused
     state = _read_fit()
     if state.get("key") != key:
         state = {"key": key, "candidates": {}}

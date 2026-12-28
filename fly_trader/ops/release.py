@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import shutil
 import time
 from pathlib import Path
@@ -24,10 +25,19 @@ from ..db.apilog import record_event
 from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
+_SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 
 
 class ReleaseError(RuntimeError):
     pass
+
+
+def _safe_release_filename(name: object) -> str:
+    if (not isinstance(name, str) or not name or name in (".", "..") or ".." in name
+            or "/" in name or "\\" in name or "\x00" in name
+            or Path(name).name != name or not _SAFE_FILE_RE.match(name)):
+        raise ReleaseError(f"unsafe release snapshot filename: {name!r}")
+    return name
 
 
 def _sha256(p: Path) -> str:
@@ -94,10 +104,24 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
     placed: dict[str, Path] = {}
     for snap in seed["snapshots"]:
         sub = "policies" if snap["kind"] == "fly_selector" else "selectors"
-        src = models / sub / snap["file"]
+        fname = _safe_release_filename(snap.get("file"))
+        models_sub = (models / sub).resolve()
+        brain_sub = (brain / sub).resolve()
+        src_raw = models / sub / fname
+        if src_raw.is_symlink():
+            raise ReleaseError(f"snapshot source must not be a symlink: {fname!r}")
+        src = src_raw.resolve()
+        if not src.is_relative_to(models_sub):
+            raise ReleaseError(f"snapshot source escapes {sub}/: {fname!r}")
         if _sha256(src) != snap["sha256"]:
             raise ReleaseError(f"{src.name}: sha256 does not match the release seed")
-        dst = brain / sub / snap["file"]; dst.parent.mkdir(parents=True, exist_ok=True)
+        dst_raw = brain / sub / fname
+        if dst_raw.is_symlink():
+            raise ReleaseError(f"snapshot destination must not be a symlink: {fname!r}")
+        dst = dst_raw.resolve()
+        if not dst.is_relative_to(brain_sub):
+            raise ReleaseError(f"snapshot destination escapes {sub}/: {fname!r}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
         if not dst.exists() or _sha256(dst) != snap["sha256"]:
             shutil.copy2(src, dst.with_suffix(dst.suffix + ".part")); dst.with_suffix(dst.suffix + ".part").replace(dst)
         placed[snap["sha256"]] = dst

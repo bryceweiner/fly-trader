@@ -32,7 +32,6 @@ _BEARER_RE = re.compile(r"(bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
 _HEADER_SECRET_RE = re.compile(r"(['\"]?x-api-key['\"]?\s*[:=]\s*['\"]?)[^'\",\s}]+", re.IGNORECASE)
 _URL_PASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)")
 _KEY_NAME_RE = re.compile(r"(SECRET|TOKEN|PRIVATE_KEY|PASSWORD|API_KEY)", re.IGNORECASE)
-_NUMERIC_TEXT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _EMPTY_WALLET_KEYS = ("BOT_PRIVATE_KEY", "RH_BOT_PRIVATE_KEY", "ELY_BOT_PRIVATE_KEY")
 _SOL_WSOL = "So11111111111111111111111111111111111111112"
 
@@ -470,152 +469,9 @@ def _row_to_dict(cur, row) -> dict:
 
 
 def check_restart_safety(window_min: int = 60, conn=None, now: datetime | None = None) -> dict:
-    """Inspect ALL open positions and in-flight orders/intents across all chains.
-
-    Marks ``safe=False`` whenever ANY live open position is within ``window_min`` minutes of
-    scheduled exit (including overdue positions), has a missing/invalid exit timestamp, or has
-    an in-flight order/intent/tx — or when the database cannot be checked.
-    """
-    ref_now = now or datetime.now(timezone.utc)
-    if ref_now.tzinfo is None:
-        ref_now = ref_now.replace(tzinfo=timezone.utc)
-    live_books = {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2"}
-    out = {
-        "safe": False,
-        "all_safe": False,
-        "unknown_state": False,
-        "window_min": int(window_min),
-        "checked_at": ref_now.isoformat(timespec="seconds"),
-        "unsafe_live": [],
-        "paper_within_window": [],
-        "in_flight": [],
-        "safe_live_open": 0,
-        "safe_paper_open": 0,
-        "error": None,
-    }
-
-    def _run_on(c) -> None:
-        if _table_exists(c, "positions"):
-            has_decisions = _table_exists(c, "decisions")
-            if has_decisions:
-                sql = (
-                    "SELECT p.id, p.book, p.mint, p.opened_at, p.hold_s, d.detail->>'hold_s' AS decision_hold_s "
-                    "FROM positions p LEFT JOIN decisions d ON d.id = p.entry_decision_id "
-                    "WHERE p.status = 'open'"
-                )
-            else:
-                sql = "SELECT p.id, p.book, p.mint, p.opened_at, p.hold_s, NULL::text AS decision_hold_s FROM positions p WHERE p.status = 'open'"
-            cur = c.execute(sql)
-            for raw in cur.fetchall():
-                r = _row_to_dict(cur, raw)
-                book = str(r.get("book") or "")
-                is_live = book in live_books
-                hold_raw = r.get("hold_s")
-                if hold_raw is None:
-                    d_hs = r.get("decision_hold_s")
-                    if isinstance(d_hs, str) and _NUMERIC_TEXT_RE.match(d_hs.strip()):
-                        hold_raw = float(d_hs.strip())
-                opened_at = r.get("opened_at")
-                if isinstance(opened_at, str):
-                    try:
-                        opened_at = datetime.fromisoformat(opened_at.replace("Z", "+00:00"))
-                    except ValueError:
-                        opened_at = None
-                if opened_at is not None and opened_at.tzinfo is None:
-                    opened_at = opened_at.replace(tzinfo=timezone.utc)
-                rec = {
-                    "table": "positions",
-                    "id": r.get("id"),
-                    "book": book,
-                    "chain": markets.for_book(book).chain,
-                    "asset": r.get("mint"),
-                    "is_live": is_live,
-                }
-                hold_val = None
-                if hold_raw is not None:
-                    try:
-                        hv = float(hold_raw)
-                        if math.isfinite(hv) and hv > 0:
-                            hold_val = hv
-                    except (TypeError, ValueError):
-                        pass
-                if opened_at is None or hold_val is None:
-                    rec["reason"] = "unknown_exit_time"
-                    rec["minutes_to_exit"] = None
-                    (out["unsafe_live"] if is_live else out["paper_within_window"]).append(rec)
-                else:
-                    min_left = (opened_at.timestamp() + hold_val - ref_now.timestamp()) / 60.0
-                    rec["minutes_to_exit"] = round(min_left, 1)
-                    if min_left <= window_min:
-                        rec["reason"] = "overdue" if min_left <= 0 else "exit_within_window"
-                        (out["unsafe_live"] if is_live else out["paper_within_window"]).append(rec)
-                    elif is_live:
-                        out["safe_live_open"] += 1
-                    else:
-                        out["safe_paper_open"] += 1
-
-        if _table_exists(c, "hl_positions"):
-            cur = c.execute("SELECT id, book, asset, opened_at, due_at FROM hl_positions WHERE status = 'open'")
-            for raw in cur.fetchall():
-                r = _row_to_dict(cur, raw)
-                book = str(r.get("book") or "")
-                is_live = book in live_books
-                due_at = r.get("due_at")
-                if isinstance(due_at, str):
-                    try:
-                        due_at = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
-                    except ValueError:
-                        due_at = None
-                if due_at is not None and due_at.tzinfo is None:
-                    due_at = due_at.replace(tzinfo=timezone.utc)
-                rec = {"table": "hl_positions", "id": r.get("id"), "book": book, "chain": "hl", "asset": r.get("asset"), "is_live": is_live}
-                if due_at is None:
-                    rec["reason"] = "unknown_exit_time"
-                    rec["minutes_to_exit"] = None
-                    (out["unsafe_live"] if is_live else out["paper_within_window"]).append(rec)
-                else:
-                    min_left = (due_at.timestamp() - ref_now.timestamp()) / 60.0
-                    rec["minutes_to_exit"] = round(min_left, 1)
-                    if min_left <= window_min:
-                        rec["reason"] = "overdue" if min_left <= 0 else "exit_within_window"
-                        (out["unsafe_live"] if is_live else out["paper_within_window"]).append(rec)
-                    elif is_live:
-                        out["safe_live_open"] += 1
-                    else:
-                        out["safe_paper_open"] += 1
-
-        inflight_queries = [
-            ("orders", "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed') AND ts > now() - interval '10 minutes'", "sol_live_orders"),
-            ("rh_intents", "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_open_intents"),
-            ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "rh_pending_txs"),
-            ("ely_intents", "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "ely_open_intents"),
-            ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "ely_pending_txs"),
-            ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'unknown')", "hl_open_intents"),
-        ]
-        for tbl, sql, label in inflight_queries:
-            if not _table_exists(c, tbl):
-                continue
-            cur = c.execute(sql)
-            r = _row_to_dict(cur, cur.fetchone())
-            n = int(r.get("n") or 0)
-            if n > 0:
-                out["in_flight"].append({"kind": label, "table": tbl, "count": n})
-
-    try:
-        if conn is not None:
-            _run_on(conn)
-        else:
-            from ..db.connection import transaction
-            with transaction() as c:
-                _run_on(c)
-    except Exception as e:
-        out["unknown_state"] = True
-        out["error"] = f"{type(e).__name__}: {scrub_secrets(str(e))[:200]}"
-        return out
-
-    out["safe"] = not out["unsafe_live"] and not out["in_flight"]
-    out["all_safe"] = out["safe"] and not out["paper_within_window"]
-    return out
+    """Inspect ALL open positions and in-flight orders/intents across all chains via ``ops.safety_check``."""
+    from . import safety_check
+    return safety_check.positions_near_exit(workers=None, within_min=window_min, now=now, conn=conn)
 
 
 def check_database(window_min: int = 60, conn=None) -> tuple[list[dict], dict]:

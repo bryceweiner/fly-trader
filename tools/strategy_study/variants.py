@@ -24,6 +24,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from fly_trader.train.decisions import taken_idx  # noqa: E402
+from fly_trader.train.strategies import clip_returns  # noqa: E402
 
 OUT = REPO / "logs" / "strategy_study"
 FLOORS = ("log_liquidity_sol", "logvol_15m", "logvol_1h", "logn_1h", "traders_15m", "traders_1h", "log_age_h", "mkt_vol_1h", "exit_cost_0p1", "rvol_1h", "wash_share_15m")
@@ -56,7 +57,7 @@ def main() -> None:
         idx = np.flatnonzero(pick & np.isfinite(C[f"y_{H}"]))
         if not len(idx):
             return np.array([])
-        return C[f"y_{H}"][taken_idx(C["ts"], C["mint"], H * 60.0, idx)]
+        return clip_returns(C[f"y_{H}"][taken_idx(C["ts"], C["mint"], H * 60.0, idx)])
 
     trig = np.ones(len(day), bool)
     for v, t in ((cap or {}).get("thr") or {}).items():
@@ -104,11 +105,11 @@ def main() -> None:
               f"evaluation {stats(book(P & EV & keep, H0))} | holdout {stats(book(P & HO & keep, H0))}")
     print("\n4) HOUR OF DAY (UTC): evaluation + holdout, mean per trade (trades)")
     idx = np.flatnonzero(P & (EV | HO) & np.isfinite(C[f"y_{H0}"])); t = taken_idx(C["ts"], C["mint"], H0 * 60.0, idx)
-    r = C[f"y_{H0}"][t]; hr = ((C["ts"][t] // 3600) % 24).astype(int)
+    r = clip_returns(C[f"y_{H0}"][t]); hr = ((C["ts"][t] // 3600) % 24).astype(int)
     print("  " + " ".join(f"{h:02d}:{100 * r[hr == h].mean():+5.1f}%({(hr == h).sum()})" for h in range(24) if (hr == h).any()))
     print("\n5) THE RECENT DAYS against every window of the fresh book (out of sample)")
     B = dict(np.load(OUT / "book.npz", allow_pickle=False)); ok = (B["chain"] == chain) & np.isfinite(B["ret"])
-    d = (B["ts"][ok] // 86400).astype(int); rr = B["ret"][ok]; ud = np.arange(d.min(), d.max() + 1)
+    d = (B["ts"][ok] // 86400).astype(int); rr = clip_returns(B["ret"][ok]); ud = np.arange(d.min(), d.max() + 1)
     fmt = lambda e: datetime.fromtimestamp(e * 86400, timezone.utc).strftime("%m-%d")   # noqa: E731
     print(f"  {len(rr)} trades {fmt(ud[0])}..{fmt(ud[-1])}: mean {100 * rr.mean():+.2f}% per trade, median {100 * np.median(rr):+.2f}%")
     for w in (3, 5, 7):

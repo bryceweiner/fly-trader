@@ -313,7 +313,7 @@ def test_kalshi_deployed_teacher_enforces_blind_purge(monkeypatch):
     # Case 1: deployed selector has no blind fit and was trained through calibration -> MUST BE REFUSED
     leaking = KS_SEL.KalshiSelectorModel(stack={"strategies": {"ev": {"cols": ["side_ask"], "line": 0.01, "hold_min": "taker", "thr": {}, "high": None}}},
                                          cols=list(K_COLS), trained_through=str(ds.days[-1]))
-    monkeypatch.setattr(KS_SEL, "latest_current", lambda conn: {"id": 10})
+    monkeypatch.setattr(KS_SEL, "latest_current", lambda conn, segment=None: {"id": 10})
     monkeypatch.setattr(KS_SEL, "load_snapshot", lambda sid: leaking)
     t, note, sid = KF.deployed_teacher(ds, train, calib_start=calib_start)
     assert t is None and sid is None and "saw the calibration week" in note

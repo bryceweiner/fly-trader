@@ -219,11 +219,15 @@ class HttpSolanaRpc:
         assert last_exc is not None
         raise last_exc
 
+    def _verify_tx_genesis(self) -> None:
+        from .cluster_guard import verify_rpc_genesis
+        verify_rpc_genesis(self._url, config.SOLANA_CLUSTER, rpc=self)
     # ---- generic ----
     def call(self, method: str, params: list | None = None):
         if method == "sendTransaction":
             from ..netguard import refuse_broadcast
             refuse_broadcast(self._url, "a Solana transaction")       # never from a test run (fly_trader/netguard.py)
+            self._verify_tx_genesis()
             payload = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params or []}
             return self._post(payload, method, _request_summary(method, params), url=self._url)
         payload = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params or []}
@@ -235,6 +239,7 @@ class HttpSolanaRpc:
         if has_send:
             from ..netguard import refuse_broadcast
             refuse_broadcast(self._url, "a Solana transaction")       # never from a test run (fly_trader/netguard.py)
+            self._verify_tx_genesis()
         if not calls:
             return []
         payload = [{"jsonrpc": "2.0", "id": self._next_id(), "method": m, "params": p or []} for m, p in calls]

@@ -17,7 +17,8 @@ class _Conn:
     def execute(self, sql, params=None):
         if sql.startswith("DELETE"):
             self.deleted = True
-        return SimpleNamespace(fetchone=lambda: {"value": self.value} if self.value is not None and sql.startswith("SELECT") else None)
+        want = sql.startswith("SELECT") or (sql.startswith("DELETE") and "RETURNING" in sql)
+        return SimpleNamespace(fetchone=lambda: {"value": self.value} if self.value is not None and want else None)
 
 
 @pytest.mark.parametrize("mod", [memecoin, kalshi])

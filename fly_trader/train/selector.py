@@ -83,9 +83,9 @@ def _ely_version() -> dict:
 # Per-chain selector definition registries (permanent multi-chain rule: bumping one chain's selector, costs, features,
 # meta, or universe version retires ONLY that chain's snapshots and walk-forward caches, never another chain's).
 SELECTOR_VERSIONS: dict[str, dict] = {
-    "sol": {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-1", "units": "sol-equiv-1", "meta": "rug-1"},
-    "rh":  {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-1", "units": "sol-equiv-1", "meta": "rug-1"},
-    "ely": {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-1", "units": "sol-equiv-1", "meta": "rug-1"},
+    "sol": {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-2", "units": "sol-equiv-1", "meta": "rug-1"},
+    "rh":  {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-2", "units": "sol-equiv-1", "meta": "rug-1"},
+    "ely": {"features": FEATURE_VERSION, "costs": "real-fees-sized-2", "selector": "per-chain-2", "units": "sol-equiv-1", "meta": "rug-1"},
 }
 UNIVERSE_VERSION = "creator-3"      # default universe version; override per chain in UNIVERSE_VERSIONS below
 UNIVERSE_VERSIONS: dict[str, str] = {
@@ -213,15 +213,16 @@ def defs_match(stored, current: dict) -> bool:
 
 
 def is_current(meta: dict | None, chain: str | None = None) -> bool:
-    """Trained on every definition in ``data_version(chain)``. When ``chain`` is given, the snapshot must match that
-    chain's own definitions (a Solana selector is never current for Robinhood Chain or any other chain). When ``chain``
-    is None, checks against the snapshot's own chain (defaulting to 'sol')."""
+    """Trained on every definition in ``data_version(chain)`` (requiring ``cols`` and exact defs match once retired
+    corpus build keys are ignored). When ``chain`` is given, the snapshot must match that chain's own definitions."""
     d = (meta or {}).get("data")
     if not (meta and isinstance(d, dict)):
         return False
-    target = chain or meta.get("chain") or d.get("chain") or "sol"
+    target = chain or meta.get("chain") or d.get("chain")
+    if target is None:
+        return False
     cur = data_version(target)
-    return all(d.get(k) == v for k, v in cur.items() if k != "cols" or "cols" in d)
+    return "cols" in d and defs_match(d, cur)
 
 
 def is_deployable(meta: dict | None, chain: str | None = None) -> bool:
@@ -240,7 +241,9 @@ def chain_verdict(meta: dict | None, chain: str, *, pinned: bool = False) -> tup
     a losing, untested, or wrong-chain selector is still refused."""
     from .. import markets
     model_chain = (meta or {}).get("chain") or ((meta or {}).get("data") or {}).get("chain")
-    if model_chain is not None and model_chain != chain:
+    if model_chain is None:
+        return False, f"selector is missing chain provenance (cannot verify it was trained for {chain})"
+    if model_chain != chain:
         return False, f"selector was trained for {model_chain}, not {chain}"
     if not markets.for_chain(chain).has("chain_verdict"):
         return True, "ok"
@@ -309,7 +312,8 @@ def versus_deployed(ds: DecisionSet, by_chain: dict, days: list, blind_models: d
                 if through_s:
                     tr_d = _date.fromisoformat(through_s)
                     if tr_d >= use_days[0]:
-                        oos_days = [d for d in use_days if d > tr_d]
+                        # 1-day purge after incumbent's last training day so overlapping forward holds never leak.
+                        oos_days = [d for d in use_days if d > tr_d + timedelta(days=1)]
                         if len(oos_days) >= 3:
                             use_days = oos_days
                         else:
@@ -328,20 +332,27 @@ def versus_deployed(ds: DecisionSet, by_chain: dict, days: list, blind_models: d
             h["vs"] = {"id": sid, "wins": True, "why": f"#{sid} could not be scored on these days ({e})"}
             continue
         b = float(inc.get("total") or 0.0)
+        wins = True if inc_in_sample else (a > b)
         span = "..".join(inc.get("days") or h.get("days") or ["?", "?"])
         h["vs"] = {"id": sid, "trained_through": str(getattr(m, "trained_through", "") or ""), "n": int(inc.get("n") or 0), "mean": inc.get("mean"), "total": b,
-                   "wins": a > b, "incumbent_in_sample": inc_in_sample,
-                   "why": f"{c} holdout {span}: {a:+.2f} against #{sid}'s {b:+.2f} (clipped flat stakes)" + (" [incumbent in-sample]" if inc_in_sample else "")}
-        log.info("versus the selector %s trades: %s — %s", c, h["vs"]["why"], "it wins there" if a > b else f"#{sid} keeps {c}")
+                   "wins": wins, "incumbent_in_sample": inc_in_sample,
+                   "why": f"{c} holdout {span}: {a:+.2f} against #{sid}'s {b:+.2f} (clipped flat stakes)"
+                          + (" [incumbent in-sample; cannot veto OOS challenger]" if inc_in_sample else "")}
+        log.info("versus the selector %s trades: %s — %s", c, h["vs"]["why"], "it wins there" if wins else f"#{sid} keeps {c}")
 
 
-def deploy_decision(p: dict, rb: dict) -> tuple[bool, str]:
+def deploy_decision(p: dict, rb: dict, *, min_days: int | None = None, p_val: float | None = None, alpha: float = 0.05) -> tuple[bool, str]:
     if (p.get("n") or 0) < 100:
         return False, f"too few backtest trades ({p.get('n') or 0})"
     if p.get("mean") is None or p["mean"] <= 0:
         return False, f"its backtest lost money ({(p.get('mean') or 0) * 100:+.2f}% per trade after costs)"
     if rb.get("mean") is not None and p["mean"] <= rb["mean"]:
         return False, "it did not beat random picks"
+    if min_days is not None and int(p.get("active_days", p.get("days")) or 0) < min_days:
+        return False, f"too few distinct trading days ({int(p.get('active_days', p.get('days')) or 0)} < {min_days})"
+    pv = p.get("p_val") if p_val is None else p_val
+    if pv is not None and pv > alpha:
+        return False, f"its daily-clustered edge is not significant (p={pv:.3f} > {alpha:g})"
     return True, f"its backtest made {p['mean'] * 100:+.2f}% per trade after costs (random {(rb.get('mean') or 0) * 100:+.2f}%)"
 
 
@@ -378,8 +389,8 @@ class SelectorModel:
                 "tables": [self.sizing] * n, "allow": np.ones(n, bool), "reason": np.full(n, "trade", dtype=object),
                 "pclean": np.full(n, np.nan), "size_margin": np.full(n, np.nan)}
 
-    def universe(self, X: np.ndarray) -> np.ndarray:
-        return in_universe(X, self.cols)
+    def universe(self, X: np.ndarray, *, chain=None, fee_rate=None, farm_flag=None) -> np.ndarray:
+        return in_universe(X, self.cols, chain=chain, fee_rate=fee_rate, farm_flag=farm_flag)
 
 
 def fit(ds: DecisionSet, train: np.ndarray, seed: int = 0) -> SelectorModel:
@@ -422,16 +433,23 @@ def fold(ds: DecisionSet, D, seed: int = 0, min_train: int = 50_000, min_test: i
     if train.sum() < min_train or len(tix) < min_test:
         return None
     m = fit(ds, train, seed=seed)
-    tix = tix[m.universe(ds.X[tix])]; test = np.zeros(len(ds.y), bool); test[tix] = True
+    tix = tix[m.universe(
+        ds.X[tix],
+        chain=None if ds.chain is None else ds.chain[tix],
+        fee_rate=None if ds.fee_rate is None else ds.fee_rate[tix],
+        farm_flag=None if ds.farm_flag is None else ds.farm_flag[tix],
+    )]
+    test = np.zeros(len(ds.y), bool); test[tix] = True
     scores = np.full(len(ds.y), np.nan); scores[tix] = m.score(ds.X[tix]) if len(tix) else scores[tix]
     return Fold(day=test_days[0], model=m, test=test, scores=scores, ic=ic(ds, scores, test, seed))
 
 
 def choose_line(ds: DecisionSet, scores: np.ndarray, rows: np.ndarray) -> tuple[float, list[dict]]:
     """The buy line with the most total net profit (fixed size, one position per token) on ``rows``."""
+    from .strategies import clip_returns
     table = []
     for c in LINE_CANDIDATES:
-        tr = taken_rows(ds, rows & (scores >= c)); r = ds.fwd_pess[tr]
+        tr = taken_rows(ds, rows & (scores >= c)); r = clip_returns(ds.fwd_pess[tr]); r = r[np.isfinite(r)]
         table.append({"line": c, "trades": int(len(r)), "mean": float(r.mean()) if len(r) else None, "total": float(r.sum())})
     ok = [t for t in table if t["trades"] >= MIN_LINE_TRADES]
     return (max(ok, key=lambda t: t["total"])["line"] if ok else MIN_EV), table
@@ -467,21 +485,26 @@ def walk_forward(ds: DecisionSet, warmup_days: int = WARMUP_DAYS, block_days: in
              ", ".join(f"{t['line'] * 100:.2f}%: {t['total']:+.1f} ({t['trades']})" for t in lines))
     out = {"per_day": {}, "ic": ics, "line": line, "lines": lines, "selection_days": [str(sel_days[0]), str(sel_days[-1])],
            "evaluation_days": [str(ev_days[0]), str(ev_days[-1])]}
+    from .strategies import clip_returns, score_trades
+    clipped_rets = clip_returns(ds.fwd_pess).astype(np.float32)
     sel_set = set(sel_days)
     for D in tdays:
-        td = tested & (ds.day == D); r = evaluate(ds, scores, td, line)["pooled"]
-        rs = summarize(random_trades(ds, td, int((td & (scores >= line)).sum()))); half = "selection" if D in sel_set else "evaluation"
+        td = tested & (ds.day == D); r = evaluate(ds, scores, td, line, returns=clipped_rets)["pooled"]
+        rs = summarize(clip_returns(random_trades(ds, td, int((td & (scores >= line)).sum())))); half = "selection" if D in sel_set else "evaluation"
         out["per_day"][str(D)] = {**r, "ic": ics.get(str(D)), "line": line, "random_mean": rs["mean"], "half": half}
         log.info("selector %s [%s]: IC %s | predicted >= %s: n=%s mean %s median %s win %s PF %s | random %s", D, half,
                  f"{ics.get(str(D)):.3f}" if ics.get(str(D)) is not None else "-", _pct(line), r["n"], _pct(r["mean"]), _pct(r["median"]), _pct(r["win"], ".0f"),
                  f"{r['pf']:.2f}" if r["pf"] is not None else "-", _pct(rs["mean"]))
         record_event("info", "selector", f"walk-forward {D}", {"day": str(D), "ic": ics.get(str(D)), **r, "random_mean": rs["mean"], "half": half, "line": line})
     ev_rows = taken_rows(ds, ev_mask & (scores >= line))
-    pooled = summarize(ds.fwd_pess[ev_rows]); pooled["days_positive"] = sum(1 for D in ev_days if (out["per_day"][str(D)]["mean"] or 0) > 0); pooled["days"] = len(ev_days)
+    ev_clipped = clip_returns(ds.fwd_pess[ev_rows]); ev_clipped = ev_clipped[np.isfinite(ev_clipped)]
+    ev_sc = score_trades(ds, ev_rows, clipped_rets, ev_days[0])
+    pooled = summarize(ev_clipped); pooled["days_positive"] = sum(1 for D in ev_days if (out["per_day"][str(D)]["mean"] or 0) > 0); pooled["days"] = len(ev_days)
+    pooled["active_days"] = ev_sc.days; pooled["t_stat"] = ev_sc.t_stat; pooled["p_val"] = ev_sc.p_val
     out["pooled"] = pooled
-    out["random"] = summarize(random_trades(ds, ev_mask, int((ev_mask & (scores >= line)).sum())))
+    out["random"] = summarize(clip_returns(random_trades(ds, ev_mask, int((ev_mask & (scores >= line)).sum()))))
     # position sizing from the out-of-sample trades at the chosen line: bands of margin over the line -> growth-optimal fraction
-    rows = taken_rows(ds, tested & (scores >= line)); margins = scores[rows] - line; rets = ds.fwd_pess[rows]
+    rows = taken_rows(ds, tested & (scores >= line)); margins = scores[rows] - line; rets = clip_returns(ds.fwd_pess[rows])
     resq = np.expm1(ds.X[rows, ds.cols.index("log_liquidity_sol")].astype(np.float64)) / 2.0
     out["sizing"] = sizing.build_table(margins, rets)
     out["bankroll"] = {"sized": sizing.simulate_bankroll(ds.ts[rows], ds.horizon_s, margins, rets, out["sizing"], res_quote=resq),
@@ -508,7 +531,7 @@ def latest_current(conn, chain: str | None = None) -> dict | None:
     """The newest deployable selector snapshot (current definitions, profitable backtest), or None. ``chain``: the newest
     trained for that chain that may go to work on it (``is_deployable(..., chain=chain)`` and ``chain_ok``), so each
     chain keeps its own independent selector until a refit on its own curve wins there."""
-    for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = 'selector' ORDER BY id DESC").fetchall():
+    for r in conn.execute("SELECT id, path, sha256, note FROM brain_snapshots WHERE kind = 'selector' ORDER BY id DESC").fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
         except ValueError:
@@ -525,14 +548,22 @@ def latest_current(conn, chain: str | None = None) -> dict | None:
 def load_snapshot(snapshot_id: int) -> SelectorModel | None:
     """One named selector snapshot, whatever has been deployed since (agent/selector_session.py's pin)."""
     with transaction() as conn:
-        row = conn.execute("SELECT path FROM brain_snapshots WHERE id = %s AND kind = 'selector'", (snapshot_id,)).fetchone()
-    return model_io.load_selector(row["path"]) if row and Path(row["path"]).exists() else None
+        row = conn.execute("SELECT path, sha256 FROM brain_snapshots WHERE id = %s AND kind = 'selector'", (snapshot_id,)).fetchone()
+    if not row or not Path(row["path"]).exists():
+        return None
+    if not row["sha256"]:
+        raise model_io.UnsafeModel(f"selector snapshot #{snapshot_id} is missing sha256 in brain_snapshots")
+    return model_io.load_selector(row["path"], expected_sha256=row["sha256"], allow_root=config.BRAIN_DIR)
 
 
 def load_latest(chain: str | None = None) -> SelectorModel | None:
     with transaction() as conn:
         r = latest_current(conn, chain)
-    return model_io.load_selector(r["path"]) if r else None
+    if not r:
+        return None
+    if not r.get("sha256"):
+        raise model_io.UnsafeModel(f"selector snapshot #{r['id']} is missing sha256 in brain_snapshots")
+    return model_io.load_selector(r["path"], expected_sha256=r["sha256"], allow_root=config.BRAIN_DIR)
 
 
 def _train_chain(chain: str, days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None) -> dict:
@@ -658,7 +689,7 @@ def main_single(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event
     if stop_event is not None and stop_event.is_set():
         return wf
     prog.update("selector: fitting the deployable model on every day", 0, 1, force=True)
-    deployable, why = deploy_decision(p, rb)
+    deployable, why = deploy_decision({"n": p["n"], "mean": p["mean"], "days": p.get("active_days", p.get("days")), "p_val": p.get("p_val")}, rb)
     final = fit(ds, np.ones(len(ds.y), bool), seed=99); final.threshold = wf["line"]; final.sizing = wf["sizing"]
     bk = wf["bankroll"]
     if bk:

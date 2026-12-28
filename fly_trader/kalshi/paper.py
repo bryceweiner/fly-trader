@@ -95,6 +95,13 @@ def maker_fee_cents(price_cents: float, ticker: str, charged: bool) -> float:
     return config.KALSHI_MAKER_FEE_FACTOR / config.KALSHI_FEE_FACTOR * kalshi_fee_rate_cents(price_cents, ticker) if charged else 0.0
 
 
+def order_maker_fee_cents(price_cents: float, quantity: float, ticker: str, charged: bool) -> float:
+    """Ceiled per-order maker fee matching exchange cent rounding."""
+    if not charged or quantity <= 0:
+        return 0.0
+    return float(math.ceil(round(maker_fee_cents(price_cents, ticker, True) * float(quantity), 6)))
+
+
 def decision(conn, *, beat_id: int, run_id: str, ts: datetime, ticker: str, side: str, kind: str, edge: float | None, usd: float, reason: str, detail: dict,
              rail: str | None = None, book: str | None = None) -> int:
     return int(conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, rail, reason, detail, book_targets) "

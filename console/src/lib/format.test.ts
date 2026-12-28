@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { toCsv } from './csv'
-import { ago, amount, dt, hm, pct, pctPts, shortAddr, sig, usd } from './format'
+import { ago, amount, dt, hm, pct, pctPts, safeHref, shortAddr, sig, usd } from './format'
 import { topicKey } from './live'
 
 describe('formats match the Python side (fly_trader/ui/state.py)', () => {
@@ -46,7 +46,16 @@ describe('helpers', () => {
     expect(topicKey('t', { b: 1, a: 'x' })).toBe(topicKey('t', { a: 'x', b: 1 }))
     expect(topicKey('t', { a: 1 })).not.toBe(topicKey('t', { a: 2 }))
   })
-  it('csv quotes what needs quoting', () => {
+  it('csv quotes what needs quoting and neutralizes formula prefixes', () => {
     expect(toCsv(['a', 'b'], [[1, 'x,y'], [null, 'say "hi"']])).toBe('a,b\r\n1,"x,y"\r\n,"say ""hi"""')
+    expect(toCsv(['x'], [['=SUM(A1)'], ['+cmd'], ['-cmd'], ['@foo'], [-1.25]])).toBe("x\r\n'=SUM(A1)\r\n'+cmd\r\n'-cmd\r\n'@foo\r\n-1.25")
+  })
+  it('safeHref permits only explicit http(s) URLs without control chars', () => {
+    expect(safeHref('https://solscan.io/tx/abc')).toBe('https://solscan.io/tx/abc')
+    expect(safeHref('http://127.0.0.1:8501/x')).toBe('http://127.0.0.1:8501/x')
+    expect(safeHref('javascript:alert(1)')).toBeNull()
+    expect(safeHref('data:text/html,hi')).toBeNull()
+    expect(safeHref('//evil.example/x')).toBeNull()
+    expect(safeHref('https://ok.example/\nfoo')).toBeNull()
   })
 })

@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QLockFile, QSettings
+from PySide6.QtCore import QLockFile, QSettings, QStandardPaths
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from . import docker_ctl, env_file, theme
@@ -58,7 +58,12 @@ def run(argv: list[str] | None = None) -> int:
     app.setStyleSheet(theme.QSS)
     app.setWindowIcon(make_app_icon())
 
-    lock = QLockFile(str(Path(QDir.tempPath()) / "fly-trader-launcher.lock"))
+    raw_data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation).strip()
+    lock_dir = Path(raw_data_dir) if raw_data_dir else (Path.home() / ".local" / "share" / "fly-trader-launcher")
+    lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        os.chmod(lock_dir, 0o700)
+    lock = QLockFile(str(lock_dir / "fly-trader-launcher.lock"))
     if not lock.tryLock(100):
         QMessageBox.information(None, "Already running", "fly-trader Launcher is already running in your system tray.")
         return 0

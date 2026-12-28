@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 import re
 import threading
 import time
@@ -14,11 +15,19 @@ from solders.pubkey import Pubkey
 log = logging.getLogger("fly.signer.rpc")
 PRICE_URL = "https://lite-api.jup.ag/price/v3"
 DEFAULT_UNHEALTHY_TTL_S = 30.0
-_API_KEY_QS = re.compile(r"(api[-_]?key=)[^&\s\"']+", re.IGNORECASE)
+_URL_PASS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)")
+_API_KEY_QS = re.compile(r"([?&](?:api[-_]?key|token|auth|secret|password|key)=)[^&\s\"']+", re.IGNORECASE)
+_URL_PATH_TOKEN = re.compile(r"(https?://[^/\s?#]+/(?:v\d+/)?)[A-Za-z0-9_\-]{20,}", re.IGNORECASE)
+_B58_SECRET = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{87,88}\b")
 
 
 def _scrub(text: str) -> str:
-    return _API_KEY_QS.sub(r"\1<redacted>", text)
+    s = str(text)
+    s = _URL_PASS.sub(r"\1<redacted>\2", s)
+    s = _API_KEY_QS.sub(r"\1<redacted>", s)
+    s = _URL_PATH_TOKEN.sub(r"\1<redacted>", s)
+    s = _B58_SECRET.sub("<secret>", s)
+    return s
 
 
 def _is_failover_http(status_code: int) -> bool:
@@ -65,6 +74,16 @@ class _PinnedRpc:
 
     def simulate(self, tx_b64: str, addresses: list[Pubkey]) -> dict:
         return self._parent._simulate(self.call, tx_b64, addresses)
+
+    def blockhash(self) -> tuple[str, int]:
+        v = self.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]
+        return v["blockhash"], int(v["lastValidBlockHeight"])
+
+    def block_height(self) -> int:
+        return int(self.call("getBlockHeight", [{"commitment": "confirmed"}]))
+
+    def signature_status(self, sig: str) -> dict | None:
+        return self.call("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])["value"][0]
 
 
 class Rpc:
@@ -190,10 +209,35 @@ class Rpc:
     def simulate(self, tx_b64: str, addresses: list[Pubkey]) -> dict:
         return self._simulate(self.call, tx_b64, addresses)
 
+    def blockhash(self) -> tuple[str, int]:
+        v = self.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]
+        return v["blockhash"], int(v["lastValidBlockHeight"])
+
+    def block_height(self) -> int:
+        return int(self.call("getBlockHeight", [{"commitment": "confirmed"}]))
+
+    def signature_status(self, sig: str) -> dict | None:
+        return self.call("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])["value"][0]
+
     def usd_prices(self, mints: list[str]) -> dict[str, float]:
         try:
             r = self.http.get(PRICE_URL, params={"ids": ",".join(mints)}, timeout=5)
             r.raise_for_status()
-            return {m: float(v["usdPrice"]) for m, v in (r.json() or {}).items() if v and v.get("usdPrice")}
-        except Exception:
-            return {}
+            body = r.json()
+        except httpx.HTTPError as e:
+            raise RpcError(f"usd_prices: {type(e).__name__}") from None
+        except ValueError:
+            raise RpcError("usd_prices: non-JSON response") from None
+        if not isinstance(body, dict):
+            raise RpcError("usd_prices: unexpected response shape")
+        out: dict[str, float] = {}
+        for m, v in body.items():
+            if not isinstance(v, dict) or v.get("usdPrice") is None:
+                continue
+            try:
+                p = float(v["usdPrice"])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(p) and p > 0.0:
+                out[m] = p
+        return out

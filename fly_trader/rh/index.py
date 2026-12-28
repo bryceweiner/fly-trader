@@ -333,16 +333,29 @@ def run_once(rpc: RhRpc | None = None, *, head_margin: int | None = None, max_ra
     """Advance the cursor by up to ``max_ranges`` ranges, each ending at most ``head − head_margin`` (RH_CONFIRMATIONS);
     ``head``: the last block to index, already settled (a live pass's fetched range, rh/prefetch.py).
     Returns {through, head, ranges, counts}."""
+    from ..evm.index import _record_tip, reorg_check
     rpc = rpc or logs_rpc()
     margin = config.RH_CONFIRMATIONS if head_margin is None else head_margin
     head = rpc.block_number() - margin if head is None else head
     total: dict = {}; done = 0
     with transaction() as conn:
         at, rng = scan.cursor(conn, CURSOR, -1)
+        det_r = conn.execute("SELECT detail FROM rh_scan WHERE name = %s", (CURSOR,)).fetchone()
+        detail = dict((det_r["detail"] if det_r else None) or {})
     if at < 0:
         sb = start_block(rpc)
+        detail = {**detail, "start_block": sb}
         with transaction() as conn:
-            scan.set_cursor(conn, CURSOR, sb - 1, rng, {"start_block": sb}); at = sb - 1
+            scan.set_cursor(conn, CURSOR, sb - 1, rng, detail); at = sb - 1
+    else:
+        with transaction() as conn:
+            reorg = reorg_check(conn, rpc, scan_tbl="rh_scan", swaps_tbl="rh_swaps", liq_tbl="rh_liquidity",
+                                minutes_tbl="rh_minutes", minutes_cursor="rh_minutes",
+                                at=at, detail=detail, chain="rh")
+            if reorg is not None:
+                at, detail = reorg
+                rng = scan.shrink(rng)
+                scan.set_cursor(conn, CURSOR, at, rng, detail)
     for _ in range(max_ranges):
         r = scan.next_range(at, rng, head)
         if r is None:
@@ -352,14 +365,15 @@ def run_once(rpc: RhRpc | None = None, *, head_margin: int | None = None, max_ra
             with transaction() as conn:
                 c = step(conn, rpc, lo, hi)
                 rng = scan.grow(rng); at = hi
-                scan.set_cursor(conn, CURSOR, at, rng)
+                detail = _record_tip(rpc, hi, detail)
+                scan.set_cursor(conn, CURSOR, at, rng, detail)
             for k, v in c.items():
                 total[k] = total.get(k, 0) + v
             done += 1
         except Exception as e:
             rng = scan.shrink(rng) if not scan.is_rate_limit(e) else rng
             with transaction() as conn:
-                scan.set_cursor(conn, CURSOR, at, rng)
+                scan.set_cursor(conn, CURSOR, at, rng, detail)
             log.warning("rh index %d..%d: %s (range now %d)", lo, hi, str(e)[:200], rng)
             import time
             time.sleep(scan.BACKOFF_S)

@@ -34,7 +34,7 @@ export function HourWheel({ buckets, unit, shift = 0, height = 440 }: { buckets:
       credits: { enabled: false },
       accessibility: { enabled: false },
       tooltip: {
-        useHTML: true, backgroundColor: '#1b1825', borderColor: '#4a3f6b', borderWidth: 2, borderRadius: 0, style: { color: '#f3eefc', fontSize: '12px', fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' }, headerFormat: '',
+        useHTML: false, backgroundColor: '#1b1825', borderColor: '#4a3f6b', borderWidth: 2, borderRadius: 0, style: { color: '#f3eefc', fontSize: '12px', fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' }, headerFormat: '',
         pointFormatter: function (this: Highcharts.Point) {
           const x = (this.options as { custom?: Record<string, number> }).custom ?? {}
           const win = x.closed ? `${Math.round((x.wins / x.closed) * 100)}% winners of ${x.closed} closed` : 'none closed yet'

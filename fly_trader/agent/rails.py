@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -84,7 +85,11 @@ def drawdown_policy(conn, circuit_id: int = SOLANA_CIRCUIT, fallback: float | No
 
 def is_drawdown_kill(st: CircuitState) -> bool:
     """Whether ``st``'s kill switch was tripped by drawdown (not Telegram /panic or reconciliation)."""
-    return bool(st.kill_switch and (st.kill_reason or "").startswith("wealth "))
+    if not st.kill_switch:
+        return False
+    if st.kill_kind is not None:
+        return st.kill_kind == "drawdown" and (st.kill_reason is None or st.kill_reason.startswith("wealth "))
+    return (st.kill_reason or "").startswith("wealth ")
 
 
 @dataclass
@@ -96,13 +101,15 @@ class CircuitState:
     peak_wealth: float | None = None
     entries_paused: bool = False
     last_failure_ts: datetime | None = None
+    kill_kind: str | None = None
 
 
 def load_circuit(conn, circuit_id: int = SOLANA_CIRCUIT) -> CircuitState:
     r = conn.execute("SELECT * FROM circuit_state WHERE id = %s", (circuit_id,)).fetchone()
     if not r:
         return CircuitState()
-    return CircuitState(r["fail_count"], r["tripped"], r["kill_switch"], r["kill_reason"], r["peak_wealth"], r["entries_paused"], r.get("last_failure_ts"))
+    return CircuitState(r["fail_count"], r["tripped"], r["kill_switch"], r["kill_reason"], r["peak_wealth"],
+                        r["entries_paused"], r.get("last_failure_ts"), r.get("kill_kind"))
 
 
 def breaker_blocks(c: CircuitState, now: datetime | None = None) -> bool:
@@ -120,6 +127,7 @@ def _event(conn, kind: str, detail: dict | None = None, circuit_id: int = SOLANA
 
 
 def record_failure(conn, reason: str, circuit_id: int = SOLANA_CIRCUIT) -> CircuitState:
+    conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
     r = conn.execute(
         "UPDATE circuit_state c SET fail_count = c.fail_count + 1, last_failure_ts = now(), updated_at = now() FROM (SELECT last_failure_ts FROM circuit_state WHERE id = %s) o "
         "WHERE c.id = %s RETURNING c.fail_count, c.tripped, o.last_failure_ts AS prev, now() AS at", (circuit_id, circuit_id)
@@ -136,10 +144,18 @@ def record_failure(conn, reason: str, circuit_id: int = SOLANA_CIRCUIT) -> Circu
     return load_circuit(conn, circuit_id)
 
 
-def record_success(conn, circuit_id: int = SOLANA_CIRCUIT) -> None:
-    """A success resets the failure count; on a memecoin circuit (``HALF_OPEN``) it also clears a trip."""
-    r = conn.execute("UPDATE circuit_state c SET fail_count = 0, tripped = c.tripped AND NOT %s, updated_at = now() FROM (SELECT tripped FROM circuit_state WHERE id = %s) o "
-                     "WHERE c.id = %s RETURNING o.tripped AS was, c.tripped", (circuit_id in HALF_OPEN, circuit_id, circuit_id)).fetchone()
+def record_success(conn, circuit_id: int = SOLANA_CIRCUIT, *, started_at: datetime | None = None) -> None:
+    """A success resets the failure count; on a memecoin circuit (``HALF_OPEN``) it also clears a trip.
+    When ``started_at`` is provided, a success from an attempt started before ``last_failure_ts`` will not clear
+    the newer failure or breaker trip."""
+    conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
+    r = conn.execute(
+        "UPDATE circuit_state c SET fail_count = 0, tripped = c.tripped AND NOT %s, updated_at = now() "
+        "FROM (SELECT tripped FROM circuit_state WHERE id = %s) o "
+        "WHERE c.id = %s AND (%s::timestamptz IS NULL OR c.last_failure_ts IS NULL OR %s::timestamptz >= c.last_failure_ts) "
+        "RETURNING o.tripped AS was, c.tripped",
+        (circuit_id in HALF_OPEN, circuit_id, circuit_id, started_at, started_at),
+    ).fetchone()
     if r and r["was"] and not r["tripped"]:
         _event(conn, "rearmed", {}, circuit_id)
         record_event("info", "rails", "circuit breaker re-armed: an order succeeded", {"circuit": circuit_id})
@@ -148,7 +164,13 @@ def record_success(conn, circuit_id: int = SOLANA_CIRCUIT) -> None:
 def check_drawdown(conn, wealth: float, peak: float, circuit_id: int = SOLANA_CIRCUIT, drawdown: float | None = None, unit: str = "SOL") -> bool:
     """Trip the kill switch when ``wealth`` has fallen ``drawdown`` (overridden by the per-network Safety policy, default
     KILL_SWITCH_DRAWDOWN) below ``peak`` (the book's own peak: the trading engine passes the highest wealth mark of the
-    current run). No-op when the operator has enabled ``ignore`` for ``circuit_id``. Returns whether the kill switch is on."""
+    current run). No-op when the operator has enabled ``ignore`` for ``circuit_id``. Fails closed (pauses entries and logs)
+    on non-finite ``wealth``/``peak``. Returns whether the kill switch or pause is blocking entries."""
+    if not (isinstance(wealth, (int, float)) and isinstance(peak, (int, float)) and math.isfinite(float(wealth)) and math.isfinite(float(peak))):
+        log.error("check_drawdown: non-finite wealth/peak (%r/%r) on circuit %s; pausing entries", wealth, peak, circuit_id)
+        pause_entries(conn, f"non-finite wealth/peak ({wealth!r}/{peak!r})", circuit_id=circuit_id)
+        return True
+    wealth = float(wealth); peak = float(peak)
     st = load_circuit(conn, circuit_id)
     if st.kill_switch:
         return True
@@ -157,9 +179,10 @@ def check_drawdown(conn, wealth: float, peak: float, circuit_id: int = SOLANA_CI
         return False
     dd = pol["limit"]
     if peak > 0 and wealth <= peak * (1.0 - dd):
-        conn.execute("UPDATE circuit_state SET kill_switch = true, kill_reason = %s, peak_wealth = %s, updated_at = now() WHERE id = %s",
+        conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
+        conn.execute("UPDATE circuit_state SET kill_switch = true, kill_kind = 'drawdown', kill_reason = %s, peak_wealth = %s, updated_at = now() WHERE id = %s",
                      (f"wealth {wealth:.4f} {unit} <= {1 - dd:.2f} x peak {peak:.4f} {unit}", peak, circuit_id))
-        _event(conn, "kill_switch", {"wealth": wealth, "peak": peak, "limit": dd}, circuit_id)
+        _event(conn, "kill_switch", {"wealth": wealth, "peak": peak, "limit": dd, "kill_kind": "drawdown"}, circuit_id)
         record_event("error", "rails", "kill switch tripped: entries blocked", {"wealth": wealth, "peak": peak, "limit": dd, "circuit": circuit_id})
         return True
     return False
@@ -192,8 +215,19 @@ def record_withdrawal(conn, detail: dict, circuit_id: int = SOLANA_CIRCUIT) -> N
 def check_book_drawdown(conn, book: str, wealth: float, peak: float, drawdown: float | None = None, unit: str = "SOL") -> bool:
     """A paper race book's own kill switch: ``drawdown`` (overridden by the per-network Safety policy, default
     KILL_SWITCH_DRAWDOWN) below the book's peak halts that book's entries only, so one book's drawdown never stops the
-    other during the race. Disabled when the operator ignores drawdown halts on the book's network."""
+    other during the race. Disabled when the operator ignores drawdown halts on the book's network. Fails closed on
+    non-finite ``wealth``/``peak``."""
     cid = circuit_for_book(book)
+    if not (isinstance(wealth, (int, float)) and isinstance(peak, (int, float)) and math.isfinite(float(wealth)) and math.isfinite(float(peak))):
+        reason = f"non-finite wealth/peak ({wealth!r}/{peak!r})"
+        log.error("%s: %s; halting book entries", book, reason)
+        conn.execute("INSERT INTO book_state (book, halted, reason, peak, updated_at) VALUES (%s, true, %s, NULL, now()) "
+                     "ON CONFLICT (book) DO UPDATE SET halted = true, reason = EXCLUDED.reason, updated_at = now()",
+                     (book, reason))
+        _event(conn, "book_halt", {"book": book, "reason": reason}, cid)
+        record_event("error", "rails", f"{book}: non-finite wealth/peak, entries blocked", {"wealth": repr(wealth), "peak": repr(peak), "circuit": cid})
+        return True
+    wealth = float(wealth); peak = float(peak)
     pol = drawdown_policy(conn, cid, fallback=drawdown)
     if pol["ignore"]:
         return False
@@ -243,7 +277,7 @@ def unhalt_drawdown(circuit_id: int = SOLANA_CIRCUIT) -> dict:
             cleared_books.append(book)
         st = load_circuit(conn, circuit_id)
         if is_drawdown_kill(st):
-            conn.execute("UPDATE circuit_state SET fail_count = 0, tripped = false, kill_switch = false, kill_reason = NULL, peak_wealth = NULL, updated_at = now() WHERE id = %s",
+            conn.execute("UPDATE circuit_state SET fail_count = 0, tripped = false, kill_switch = false, kill_kind = NULL, kill_reason = NULL, peak_wealth = NULL, updated_at = now() WHERE id = %s",
                          (circuit_id,))
             _event(conn, "reset", {"kill": True}, circuit_id)
             kill_cleared = True
@@ -271,6 +305,8 @@ def set_drawdown_policy(circuit_id: int = SOLANA_CIRCUIT, *, limit=_UNSET, ignor
     cleared_books: list[str] = []
     kill_cleared = False
     with transaction() as conn:
+        conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
+        conn.execute("SELECT id FROM circuit_state WHERE id = %s FOR UPDATE", (circuit_id,))
         cur = drawdown_policy(conn, circuit_id)
         new_custom = cur["custom_limit"] if limit_val is _UNSET else limit_val
         new_ignore = cur["ignore"] if ignore is None else bool(ignore)
@@ -286,7 +322,7 @@ def set_drawdown_policy(circuit_id: int = SOLANA_CIRCUIT, *, limit=_UNSET, ignor
                     cleared_books.append(r["book"])
             st = load_circuit(conn, circuit_id)
             if is_drawdown_kill(st):
-                conn.execute("UPDATE circuit_state SET kill_switch = false, kill_reason = NULL, peak_wealth = NULL, updated_at = now() WHERE id = %s", (circuit_id,))
+                conn.execute("UPDATE circuit_state SET kill_switch = false, kill_kind = NULL, kill_reason = NULL, peak_wealth = NULL, updated_at = now() WHERE id = %s", (circuit_id,))
                 _event(conn, "reset", {"kill": True}, circuit_id)
                 kill_cleared = True
         elif cur["ignore"] and not new_ignore:
@@ -306,15 +342,18 @@ def notional_24h(conn, market: str = "sol") -> float:
 
 
 def record_notional(conn, sol: float, kind: str = "entry", market: str = "sol") -> None:
-    conn.execute("INSERT INTO notional_ledger (sol, kind, market) VALUES (%s, %s, %s)", (sol, kind, market))
+    if not math.isfinite(float(sol)):
+        raise ValueError(f"non-finite notional: {sol!r}")
+    conn.execute("INSERT INTO notional_ledger (sol, kind, market) VALUES (%s, %s, %s)", (float(sol), kind, market))
 
 
 def reset_circuit(kill: bool = False, circuit_id: int = SOLANA_CIRCUIT) -> None:
     with transaction() as conn:
+        conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
         conn.execute("UPDATE circuit_state SET fail_count = 0, tripped = false, updated_at = now() WHERE id = %s", (circuit_id,))
         _event(conn, "reset", {"kill": kill}, circuit_id)
         if kill:
-            conn.execute("UPDATE circuit_state SET kill_switch = false, kill_reason = NULL, peak_wealth = NULL, updated_at = now() WHERE id = %s", (circuit_id,))
+            conn.execute("UPDATE circuit_state SET kill_switch = false, kill_kind = NULL, kill_reason = NULL, peak_wealth = NULL, updated_at = now() WHERE id = %s", (circuit_id,))
     record_event("info", "rails", "circuit reset" + (" incl. kill switch (peak re-based)" if kill else ""), {"circuit": circuit_id})
     print("circuit reset" + (" + kill switch cleared" if kill else ""))
 

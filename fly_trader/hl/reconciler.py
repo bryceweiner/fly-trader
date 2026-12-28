@@ -5,36 +5,99 @@ import json
 import logging
 import math
 
+import httpx
+
+from .. import config
 from ..agent import rails
 from ..db.connection import transaction
 from . import LIVE_BOOK
-from .venue import VenueState
+from .venue import AccountState, VenueState, _f
 
 log = logging.getLogger(__name__)
 
 
+def _fetch_fresh_account_snapshot(wallet: str, api_url: str, *, timeout: float = 8.0) -> tuple[AccountState, str | None]:
+    """Pull fresh ``clearinghouseState`` and ``openOrders`` directly from Hyperliquid ``/info``."""
+    acct = AccountState(wallet=wallet)
+    try:
+        with httpx.Client(timeout=timeout) as cli:
+            r_chs = cli.post(api_url, json={"type": "clearinghouseState", "user": wallet})
+            r_chs.raise_for_status()
+            chs = r_chs.json() or {}
+            ms = chs.get("marginSummary") or {}
+            acct.equity_usd = _f(ms.get("accountValue"), float("nan"))
+            acct.total_ntl_usd = _f(ms.get("totalNtlPos"), 0.0)
+            acct.margin_used_usd = _f(ms.get("totalMarginUsed"), 0.0)
+            acct.withdrawable_usd = _f(chs.get("withdrawable"), 0.0)
+            for ap in chs.get("assetPositions") or []:
+                pos = ap.get("position") or {}
+                cn = str(pos.get("coin") or "").upper()
+                szi = _f(pos.get("szi"), 0.0)
+                if cn and abs(szi) > 1e-12:
+                    acct.positions[cn] = {
+                        "szi": szi,
+                        "entry_px": _f(pos.get("entryPx"), 0.0),
+                        "liq_px": _f(pos.get("liquidationPx")),
+                        "margin_used": _f(pos.get("marginUsed"), 0.0),
+                        "unrealized_pnl": _f(pos.get("unrealizedPnl"), 0.0),
+                    }
+            r_oo = cli.post(api_url, json={"type": "openOrders", "user": wallet})
+            r_oo.raise_for_status()
+            oo = r_oo.json() or []
+            acct.open_orders = list(oo) if isinstance(oo, list) else []
+        if not math.isfinite(acct.equity_usd):
+            return acct, "non-finite exchange equity_usd in clearinghouseState"
+        return acct, None
+    except Exception as e:
+        return acct, f"{type(e).__name__}: {e}"
+
+
 def reconcile_live_account(
-    state: VenueState,
+    state: VenueState | None = None,
     *,
     book: str = LIVE_BOOK,
     equity_tol_usd: float = 2.0,
     qty_tol_pct: float = 1.0,
     pause_on_drift: bool = True,
+    fetch_fresh: bool = False,
+    api_url: str | None = None,
+    wallet: str | None = None,
 ) -> dict:
     """Compare live Hyperliquid ``clearinghouseState`` & ``openOrders`` against ``hl_positions`` / ``hl_order_intents``."""
-    acct = state.account
-    if not acct.wallet:
+    addr = (wallet if wallet is not None else (state.account.wallet if state else config.HL_WALLET_ADDRESS)).strip()
+    if not addr:
         return {"ok": True, "skipped": True, "reason": "HL_WALLET_ADDRESS unset"}
+
+    if state is None or fetch_fresh:
+        acct, fetch_err = _fetch_fresh_account_snapshot(addr, api_url or config.HL_API_URL)
+        if fetch_err:
+            msg = f"HL reconcile fetch failed: {fetch_err}"
+            log.error(msg)
+            with transaction() as conn:
+                conn.execute(
+                    """INSERT INTO hl_reconcile_events (
+                        book, ok, equity_gap_usd, exchange_equity_usd, ledger_equity_usd, orphan_orders, pos_drift, detail
+                    ) VALUES (%s,false,NULL,NULL,NULL,0,'{}'::jsonb,%s)""",
+                    (book, json.dumps({"error": fetch_err})),
+                )
+                if pause_on_drift:
+                    rails.pause_entries(conn, msg, circuit_id=rails.HYPERLIQUID_CIRCUIT)
+            return {"ok": False, "skipped": False, "error": fetch_err, "equity_gap_usd": None, "pos_drift": {}, "orphan_orders": 0}
+    else:
+        acct = state.account
 
     with transaction() as conn:
         open_pos = conn.execute(
-            "SELECT asset, side, qty FROM hl_positions WHERE book = %s AND status = 'open'",
+            "SELECT id, asset, side, qty FROM hl_positions WHERE book = %s AND status = 'open'",
             (book,),
         ).fetchall()
         ledger_qty: dict[str, float] = {}
+        row_counts: dict[str, int] = {}
         for r in open_pos:
             a = r["asset"].upper()
             ledger_qty[a] = ledger_qty.get(a, 0.0) + int(r["side"]) * float(r["qty"])
+            row_counts[a] = row_counts.get(a, 0) + 1
+        duplicate_assets = sorted(a for a, cnt in row_counts.items() if cnt > 1)
 
         eq_row = conn.execute(
             "SELECT equity_usd FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1",
@@ -67,27 +130,37 @@ def reconcile_live_account(
                 orphan_orders += 1
 
         eq_gap = float(acct.equity_usd - ledger_eq)
-        ok = (not pos_drift) and (orphan_orders == 0) and (abs(eq_gap) <= equity_tol_usd)
+        ok = (
+            math.isfinite(eq_gap)
+            and (not pos_drift)
+            and (not duplicate_assets)
+            and (orphan_orders == 0)
+            and (abs(eq_gap) <= equity_tol_usd)
+        )
 
         conn.execute(
             """INSERT INTO hl_reconcile_events (
                 book, ok, equity_gap_usd, exchange_equity_usd, ledger_equity_usd, orphan_orders, pos_drift, detail
             ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
-                book, ok, eq_gap, acct.equity_usd, ledger_eq, orphan_orders,
-                json.dumps(pos_drift), json.dumps({"open_orders": len(acct.open_orders)}),
+                book, ok, eq_gap if math.isfinite(eq_gap) else None,
+                acct.equity_usd if math.isfinite(acct.equity_usd) else None,
+                ledger_eq if math.isfinite(ledger_eq) else None, orphan_orders,
+                json.dumps(pos_drift),
+                json.dumps({"open_orders": len(acct.open_orders), "duplicate_assets": duplicate_assets, "fetched_fresh": bool(state is None or fetch_fresh)}),
             ),
         )
         if not ok and pause_on_drift:
-            msg = f"HL reconcile drift: gap=${eq_gap:+.2f}, pos_drift={list(pos_drift)}, orphans={orphan_orders}"
+            msg = f"HL reconcile drift: gap=${eq_gap:+.2f}, pos_drift={list(pos_drift)}, dup={duplicate_assets}, orphans={orphan_orders}"
             log.error(msg)
             rails.pause_entries(conn, msg, circuit_id=rails.HYPERLIQUID_CIRCUIT)
     return {
         "ok": ok,
         "skipped": False,
-        "equity_gap_usd": round(eq_gap, 4),
-        "exchange_equity_usd": round(acct.equity_usd, 4),
-        "ledger_equity_usd": round(ledger_eq, 4),
+        "equity_gap_usd": round(eq_gap, 4) if math.isfinite(eq_gap) else None,
+        "exchange_equity_usd": round(acct.equity_usd, 4) if math.isfinite(acct.equity_usd) else None,
+        "ledger_equity_usd": round(ledger_eq, 4) if math.isfinite(ledger_eq) else None,
         "pos_drift": pos_drift,
+        "duplicate_assets": duplicate_assets,
         "orphan_orders": orphan_orders,
     }

@@ -4,7 +4,7 @@
 import type { ApexOptions } from 'apexcharts'
 import { useApp, type InspectTarget } from '../context'
 import { useStored, useTopic } from '../lib/hooks'
-import { amount, dt, int, num, pct, pctPts, sci, shortAddr } from '../lib/format'
+import { amount, dt, int, num, pct, pctPts, safeHref, sci, shortAddr } from '../lib/format'
 import { Caption, Card, Empty, Help, KVList, Loaded, Pills, ProgressList, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { ApexChart, DonutChart, LineChart, fmtAxis } from '../components/Charts'
@@ -259,9 +259,12 @@ function FillsView({ chain, book }: { chain: string; book: string }) {
           { key: 'source', label: 'source', render: (r) => r.source ? <Pill color={r.source === 'simulated' ? 'gray' : 'blue'}>{r.source}</Pill> : null },
           {
             key: 'signature', label: 'signature',
-            render: (r) => r.signature && r.url
-              ? <a href={r.url} target="_blank" rel="noreferrer" title={r.signature} className="mono">{shortAddr(r.signature, 10, 6)}</a>
-              : r.signature,
+            render: (r) => {
+              const href = safeHref(r.url)
+              return r.signature && href
+                ? <a href={href} target="_blank" rel="noreferrer" title={r.signature} className="mono">{shortAddr(r.signature, 10, 6)}</a>
+                : r.signature
+            },
           },
         ]
         return d.rows.length ? <DataTable rows={d.rows} cols={cols} filename={`fills-${d.book}`} /> : <Caption>No fills in this book yet.</Caption>

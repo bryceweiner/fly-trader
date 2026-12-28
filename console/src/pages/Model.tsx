@@ -302,7 +302,8 @@ function statusColor(r: Retraining): WidgetColor {
 }
 
 function Retrain() {
-  const { chain } = useApp()
+  const { chain, meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const s = useTopic<Retraining>('model.retraining', { chain })
   const now = useNow(5000)
   const d = s.data
@@ -312,12 +313,13 @@ function Retrain() {
       sub={d ? `every ${d.interval_days} days per chain · isolated background process${d.child_pid ? ` (pid ${d.child_pid})` : ''}` : undefined}
       actions={d && (
         <>
-          <ActionButton label="Retrain now" icon="play" name="model.retrain" variant="primary" disabled={d.running}
-            help="Runs the per-chain slow loop now in a low-priority background process without interrupting live trading."
+          <ActionButton label="Retrain now" icon="play" name="model.retrain" variant="primary" disabled={d.running || restricted}
+            help={restricted ? 'Disabled in HTTPS remote mode.' : 'Runs the per-chain slow loop now in a low-priority background process without interrupting live trading.'}
             confirm={{ title: 'Retrain now?', confirmLabel: 'Retrain now',
               body: `Each chain's selector retrains independently in a background process (live trading keeps running); the ${d.interval_days}-day schedule restarts from this run.${startNote}` }} />
           {d.running && (
-            <ActionButton label="Stop" icon="stop" name="model.train_stop" variant="danger" help="Stops the current run; the schedule resumes when the trainer is started again."
+            <ActionButton label="Stop" icon="stop" name="model.train_stop" variant="danger" disabled={restricted}
+              help={restricted ? 'Disabled in HTTPS remote mode.' : 'Stops the current run; the schedule resumes when the trainer is started again.'}
               confirm={{ title: 'Stop the training run?', body: 'The current run stops; the schedule resumes when the Trainer is started again.', confirmLabel: 'Stop', danger: true }} />
           )}
         </>
@@ -405,26 +407,28 @@ function DayByDay({ s }: { s: TopicState<Results> }) {
 }
 
 // ---------------------------------------------------------------- The plastic fly
-function FlyActions({ d, chain }: { d: FlyData; chain: string }) {
+function FlyActions({ d, chain, restricted }: { d: FlyData; chain: string; restricted: boolean }) {
+  const rHelp = restricted ? 'Disabled in HTTPS remote mode.' : undefined
   return (
     <>
       {d.frozen ? (
-        <ActionButton label="Resume learning" icon="play" name="model.fly_command" body={{ cmd: 'resume', chain }} disabled={!d.running} variant="light"
-          help="Pause: the fly keeps trading with what it has learned; its mushroom body stops changing."
+        <ActionButton label="Resume learning" icon="play" name="model.fly_command" body={{ cmd: 'resume', chain }} disabled={!d.running || restricted} variant="light"
+          help={rHelp ?? 'Pause: the fly keeps trading with what it has learned; its mushroom body stops changing.'}
           confirm={{ title: "Resume the fly's learning?", body: 'Its mushroom body learns from the realized returns again. Applied at the next minute.', confirmLabel: 'Resume learning' }} />
       ) : (
-        <ActionButton label="Pause learning" icon="pause" name="model.fly_command" body={{ cmd: 'pause', chain }} disabled={!d.running} variant="light"
-          help="Pause: the fly keeps trading with what it has learned; its mushroom body stops changing."
+        <ActionButton label="Pause learning" icon="pause" name="model.fly_command" body={{ cmd: 'pause', chain }} disabled={!d.running || restricted} variant="light"
+          help={rHelp ?? 'Pause: the fly keeps trading with what it has learned; its mushroom body stops changing.'}
           confirm={{ title: "Pause the fly's learning?", body: 'The fly keeps trading with what it has learned; its mushroom body stops changing. Applied at the next minute.', confirmLabel: 'Pause learning' }} />
       )}
-      <ActionButton label="Roll back" icon="undo" name="model.fly_command" body={{ cmd: 'rollback', chain }} disabled={!d.running} variant="light"
-        help="Restore the newest good hourly snapshot at least a day old (or the bootstrap). Does not count toward the automatic re-bootstrap."
+      <ActionButton label="Roll back" icon="undo" name="model.fly_command" body={{ cmd: 'rollback', chain }} disabled={!d.running || restricted} variant="light"
+        help={rHelp ?? 'Restore the newest good hourly snapshot at least a day old (or the bootstrap). Does not count toward the automatic re-bootstrap.'}
         confirm={{ title: 'Roll the fly back?', confirmLabel: 'Roll back', danger: true,
           body: 'The fly restores the newest good hourly snapshot at least a day old (or the bootstrap) and loses what it learned since. Does not count toward the automatic re-bootstrap. Applied at the next minute.' }} />
-      <ActionButton label="Re-bootstrap" icon="refresh" name="model.fly_rebootstrap" variant="light" help="The selector retrains and teaches a new fly; it trades at once if it qualifies."
+      <ActionButton label="Re-bootstrap" icon="refresh" name="model.fly_rebootstrap" variant="light" disabled={restricted}
+        help={rHelp ?? 'The selector retrains and teaches a new fly; it trades at once if it qualifies.'}
         confirm={{ title: 'Re-bootstrap the fly?', confirmLabel: 'Re-bootstrap', body: 'The selector retrains and teaches a new fly; it trades at once if it qualifies. If the Trainer is not running, this also starts it.' }} />
-      <ActionButton label="Reset fly" icon="reset" name="model.fly_reset" variant="danger" disabled={d.runner_alive}
-        help={d.runner_alive ? 'Stop the trading engine first.' : undefined}
+      <ActionButton label="Reset fly" icon="reset" name="model.fly_reset" variant="danger" disabled={d.runner_alive || restricted}
+        help={rHelp ?? (d.runner_alive ? 'Stop the trading engine first.' : undefined)}
         confirm={{ title: 'Reset the plastic fly?', confirmLabel: 'Reset', danger: true,
           body: "Archive and clear the fly's paper book and everything it learned? It restarts from its bootstrap and the race starts over." }} />
     </>
@@ -432,7 +436,8 @@ function FlyActions({ d, chain }: { d: FlyData; chain: string }) {
 }
 
 function PlasticFly() {
-  const { chain, market } = useApp()
+  const { chain, market, meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const s = useTopic<FlyData>('model.fly', { chain })
   const now = useNow(10000)
   const d = s.data
@@ -441,7 +446,7 @@ function PlasticFly() {
     <>
       <Card title={`The plastic fly · ${chainName}`} icon="neurology"
         sub={d?.versions ? `taught once by the ${chainName} selector · expects ${d.versions.fly} (${d.versions.plastic})` : 'taught once by the selector, then learning from the market'}
-        actions={d && <FlyActions d={d} chain={chain} />}>
+        actions={d && <FlyActions d={d} chain={chain} restricted={restricted} />}>
         <Loaded state={s}>
           {(f) => (
             <>

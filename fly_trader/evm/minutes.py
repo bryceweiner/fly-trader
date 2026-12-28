@@ -44,7 +44,7 @@ def aggregate(conn, spec: EvmChainSpec, t0: int, t1: int, skill: dict | None = N
         {"t0": t0, "t1": t1, "qa": quote_asset, "toks": tokens}).fetchall()
     insiders: dict[str, frozenset] = {}
     base_cache: dict[tuple, tuple] = {}
-    ref: dict[str, deque] = {}; ref_day = day0 // 86400
+    ref: dict[str, deque] = {}
     first_day = sorted({(s["token"], s["pool_id"]) for s in swaps if s["ts"].timestamp() < day0 + 86400})
     if first_day and t0 > day0:
         for h in conn.execute(
@@ -56,17 +56,15 @@ def aggregate(conn, spec: EvmChainSpec, t0: int, t1: int, skill: dict | None = N
             ref.setdefault(h["pool_id"], deque(maxlen=REF_LEGS)).append(float(h["price_q"]))
     rows: dict[tuple, _Row] = {}
     for s in swaps:
-        ts = s["ts"].timestamp(); day = int(ts // 86400)
-        if day != ref_day:
-            ref = {}; ref_day = day
+        ts = s["ts"].timestamp()
         p = float(s["price_q"] or 0.0)
         if p <= 0:
             continue
         dq = ref.setdefault(s["pool_id"], deque(maxlen=REF_LEGS))
         ok = not dq or (statistics.median(dq) / PRICE_BAND <= p <= statistics.median(dq) * PRICE_BAND)
-        dq.append(p)
         if not ok:
             continue
+        dq.append(p)
         m = int(ts // 60) * 60
         key_b = (s["quote_asset"], m)
         if key_b not in base_cache:

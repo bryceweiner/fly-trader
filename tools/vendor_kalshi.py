@@ -1,8 +1,8 @@
 """Vendor better_bot's Kalshi client stack into ``fly_trader/kalshi/vendor/`` verbatim, minus the sports sections.
 
-    .venv/bin/python tools/vendor_kalshi.py [--source $BETTER_BOT_SOURCE] [--check]
+    .venv/bin/python tools/vendor_kalshi.py --source /path/to/better_bot/code [--check]
 
-Every file is copied line for line; the only edits are the removal of whole top-level (or class-level) definitions named
+Or set BETTER_BOT_SOURCE in the environment. Every file is copied line for line; the only edits are the removal of whole top-level (or class-level) definitions named
 in ``DROP`` — the sports-league matching, abbreviation sync and per-event odds lookups that need better_bot's ESPN tables
 — together with the comment block directly above each and the ``team_matching`` import. Relative imports stay as they
 are: the shims beside the copies (``config``, ``gate_register``, ``database``, ``db_connection``, ``prediction_utils``)
@@ -16,7 +16,7 @@ import os
 import sys
 from pathlib import Path
 
-DEFAULT_SOURCE: Path | None = Path(os.environ["BETTER_BOT_SOURCE"]) if os.environ.get("BETTER_BOT_SOURCE") else None
+DEFAULT_SOURCE: Path | None = Path(env) if (env := os.environ.get("BETTER_BOT_SOURCE", "").strip()) else None
 DEST = Path(__file__).resolve().parents[1] / "fly_trader" / "kalshi" / "vendor"
 
 FILES = ("kalshi_client.py", "book_sizing.py", "venue_register.py", "venue_kalshi.py", "kalshi_stream.py")
@@ -85,10 +85,13 @@ def render(source: Path) -> dict[str, str]:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(); ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE); ap.add_argument("--check", action="store_true")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="path to better_bot/code (or set BETTER_BOT_SOURCE)")
+    ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
     if a.source is None:
-        raise SystemExit("pass --source or set BETTER_BOT_SOURCE")
+        print("error: pass --source <path> or set BETTER_BOT_SOURCE", file=sys.stderr)
+        return 2
     files = render(a.source)
     if a.check:
         bad = [n for n, t in files.items() if not (DEST / n).exists() or (DEST / n).read_text() != t]

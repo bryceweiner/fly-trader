@@ -21,7 +21,7 @@ from . import abi
 NATIVE = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 MIN_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS = 20, 1000
 BUILD_DRIFT_BPS = 50
-DEADLINE_S = 20 * 60
+DEADLINE_S = 180
 _DESC = "(address,address,address[],uint256[],address[],uint256[],address,uint256,uint256,uint256,bytes)"
 SWAP_SIG = f"swap((address,address,bytes,{_DESC},bytes))"
 SWAP_SIMPLE_SIG = f"swapSimpleMode(address,{_DESC},bytes,bytes)"
@@ -36,7 +36,11 @@ def _same(a: str | None, b: str | None) -> bool:
 
 
 def _big(v) -> int | None:
-    return int(v) if isinstance(v, str) and v.isdigit() else (v if isinstance(v, int) and v >= 0 else None)
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, str):
+        return int(v) if v.isascii() and v.isdigit() else None
+    return v if isinstance(v, int) and v >= 0 else None
 
 
 def clamp_slippage(bps: float) -> int:
@@ -81,14 +85,17 @@ class Kyber:
     def get_route(self, token_in: str, token_out: str, amount_in: int, included_sources: str | None = None) -> dict:
         """{routeSummary, routerAddress} for exactly this swap, or KyberError (incl. 'no route'). ``included_sources``: only
         these venues (a comma list of KyberSwap source ids)."""
-        params = {"tokenIn": token_in, "tokenOut": token_out, "amountIn": str(int(amount_in)), "gasInclude": "true"}
+        if isinstance(amount_in, bool) or not isinstance(amount_in, int) or amount_in <= 0:
+            raise KyberError("refusing the quote: amount_in must be a positive integer")
+        params = {"tokenIn": token_in, "tokenOut": token_out, "amountIn": str(amount_in), "gasInclude": "true"}
         if included_sources:
             params["includedSources"] = included_sources
         d = self._req("GET", "/routes", params=params)
         router = _allowed_router(d.get("routerAddress"))
         rs = d.get("routeSummary") or {}
-        if not _same(rs.get("tokenIn"), token_in) or not _same(rs.get("tokenOut"), token_out) or _big(rs.get("amountIn")) != int(amount_in) \
-                or _big(rs.get("amountOut")) is None:
+        q_out = _big(rs.get("amountOut"))
+        if not _same(rs.get("tokenIn"), token_in) or not _same(rs.get("tokenOut"), token_out) or _big(rs.get("amountIn")) != amount_in \
+                or q_out is None or q_out <= 0:
             raise KyberError("refusing the quote: KyberSwap answered for a different swap than the one asked for")
         return {"routeSummary": rs, "routerAddress": router}
 
@@ -104,11 +111,13 @@ class Kyber:
 
 def decode_desc(data: str) -> dict:
     """The SwapDescriptionV2 of a built call, as a dict."""
-    cd = bytes.fromhex(data[2:] if data.startswith("0x") else data)
+    if not isinstance(data, str) or not data.startswith("0x"):
+        raise KyberError("refusing the swap: calldata must be 0x-prefixed hex")
+    cd = bytes.fromhex(data[2:])
     if cd[:4] == abi.selector(SWAP_SIG):
-        desc = abi.decode_call(SWAP_SIG, cd)[0][3]
+        desc = abi.decode_call_exact(SWAP_SIG, cd)[0][3]
     elif cd[:4] == abi.selector(SWAP_SIMPLE_SIG):
-        desc = abi.decode_call(SWAP_SIMPLE_SIG, cd)[1]
+        desc = abi.decode_call_exact(SWAP_SIMPLE_SIG, cd)[1]
     else:
         raise KyberError("refusing the swap: calldata is neither swap nor swapSimpleMode")
     keys = ("srcToken", "dstToken", "srcReceivers", "srcAmounts", "feeReceivers", "feeAmounts", "dstReceiver", "amount", "minReturnAmount", "flags", "permit")
@@ -119,14 +128,14 @@ def check_build(built: dict, route: dict, account: str, slippage_bps: float) -> 
     rs = route["routeSummary"]
     refuse = lambda why: (_ for _ in ()).throw(KyberError(f"refusing the swap: KyberSwap built {why}"))
     amount_in, quoted_out, built_out = _big(rs.get("amountIn")), _big(rs.get("amountOut")), _big(built.get("amountOut"))
-    if amount_in is None or quoted_out is None or built_out is None:
-        refuse("a transaction without readable amounts")
+    if amount_in is None or quoted_out is None or built_out is None or amount_in <= 0 or quoted_out <= 0 or built_out <= 0:
+        refuse("a transaction without readable positive amounts")
     if _big(built.get("amountIn")) != amount_in:
         refuse("a transaction for a different amount")
     if built_out * 10_000 < quoted_out * (10_000 - BUILD_DRIFT_BPS):
         refuse("a transaction that delivers much less than quoted")
     try:
-        desc = decode_desc(built["data"])
+        desc = decode_desc(built.get("data"))
     except KyberError:
         raise
     except Exception:
@@ -137,10 +146,15 @@ def check_build(built: dict, route: dict, account: str, slippage_bps: float) -> 
         refuse("a transaction for other tokens")
     if desc["amount"] != amount_in:
         refuse("a transaction for a different amount")
+    if desc["srcAmounts"] and sum(desc["srcAmounts"]) != amount_in:
+        refuse("a transaction whose srcAmounts do not sum to amountIn")
+    if desc["permit"]:
+        refuse("a transaction carrying a permit payload")
     if desc["feeReceivers"] or any(desc["feeAmounts"]):
         refuse("a transaction that pays a fee")
-    if desc["minReturnAmount"] < min_received(built_out, slippage_bps):
+    if desc["minReturnAmount"] <= 0 or desc["minReturnAmount"] < min_received(built_out, slippage_bps):
         refuse("a transaction without the slippage limit asked for")
-    value = _big(str(built.get("transactionValue") or "0"))
-    if value != (amount_in if _same(rs.get("tokenIn"), NATIVE) else 0):
+    raw_val = built.get("transactionValue")
+    value = 0 if raw_val is None else _big(raw_val)
+    if value is None or value != (amount_in if _same(rs.get("tokenIn"), NATIVE) else 0):
         refuse("a transaction whose ETH value does not match the swap")

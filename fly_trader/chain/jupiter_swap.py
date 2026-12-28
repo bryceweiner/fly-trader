@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -110,7 +111,7 @@ def fetch_program_labels(cache_path: Path | None = None, refresh: bool = False,
                         int((time.monotonic() - t0) * 1000), err is None, err, response_bytes=nbytes)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"fetched_at": time.time(), "url": JUPITER_LABELS_URL, "labels": labels}, f, indent=0)
         os.replace(tmp, path)

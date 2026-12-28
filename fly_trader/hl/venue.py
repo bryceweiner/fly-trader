@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import math
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -248,6 +249,7 @@ def select_liquid_universe(
     max_sar_bps: float = 35.0,
     min_depth_mult: float = 3.0,
     slot_notional_usd: float = 500.0,
+    require_l2: bool = False,
 ) -> list[str]:
     """Rank and mark eligible liquid HL perps in place using 24h volume, OI, spread, L2 depth, and SaR."""
     cands: list[tuple[float, AssetSpec]] = []
@@ -263,12 +265,20 @@ def select_liquid_universe(
         oi_u = spec.oi_usd
         if not (math.isfinite(oi_u) and oi_u >= min_oi_usd):
             reasons.append(f"OI ${oi_u if math.isfinite(oi_u) else 0:,.0f} < ${min_oi_usd:,.0f}")
-        if math.isfinite(spec.spread_bps) and spec.spread_bps > max_spread_bps:
-            reasons.append(f"spread {spec.spread_bps:.1f}bps > {max_spread_bps:.1f}bps")
-        if math.isfinite(spec.l2_depth_usd) and spec.l2_depth_usd < min_depth:
-            reasons.append(f"depth ${spec.l2_depth_usd:,.0f} < ${min_depth:,.0f}")
-        if math.isfinite(spec.sar_bps) and spec.sar_bps > max_sar_bps:
-            reasons.append(f"SaR {spec.sar_bps:.1f}bps > {max_sar_bps:.1f}bps")
+        if require_l2:
+            if not math.isfinite(spec.spread_bps) or spec.spread_bps > max_spread_bps:
+                reasons.append(f"spread {spec.spread_bps}bps invalid or > {max_spread_bps:.1f}bps")
+            if not math.isfinite(spec.l2_depth_usd) or spec.l2_depth_usd < min_depth:
+                reasons.append(f"depth {spec.l2_depth_usd} invalid or < ${min_depth:,.0f}")
+            if not math.isfinite(spec.sar_bps) or spec.sar_bps > max_sar_bps:
+                reasons.append(f"SaR {spec.sar_bps}bps invalid or > {max_sar_bps:.1f}bps")
+        else:
+            if math.isfinite(spec.spread_bps) and spec.spread_bps > max_spread_bps:
+                reasons.append(f"spread {spec.spread_bps:.1f}bps > {max_spread_bps:.1f}bps")
+            if math.isfinite(spec.l2_depth_usd) and spec.l2_depth_usd < min_depth:
+                reasons.append(f"depth ${spec.l2_depth_usd:,.0f} < ${min_depth:,.0f}")
+            if math.isfinite(spec.sar_bps) and spec.sar_bps > max_sar_bps:
+                reasons.append(f"SaR {spec.sar_bps:.1f}bps > {max_sar_bps:.1f}bps")
         if reasons:
             spec.eligible = False
             spec.skip_reason = "; ".join(reasons)
@@ -397,7 +407,7 @@ def sync_venue_state(
                     log.debug("hl l2Book %s failed: %s", name, e)
         select_liquid_universe(
             assets, min_day_vol_usd=min_vol, min_oi_usd=min_oi, max_assets=cap_n,
-            max_sar_bps=sar_cap, slot_notional_usd=slot_usd,
+            max_sar_bps=sar_cap, slot_notional_usd=slot_usd, require_l2=fetch_l2,
         )
 
         fee_user = addr or "0x0000000000000000000000000000000000000000"
@@ -485,13 +495,14 @@ def persist_universe(conn, state: VenueState) -> int:
 
 # ---------------------------------------------------------------- request & IP weight QuotaTracker
 class QuotaTracker:
-    """Tracks rolling 60s REST IP weight AND address-level action quota vs traded volume."""
+    """Thread-safe tracker for rolling 60s REST IP weight AND address-level action quota vs traded volume."""
 
     def __init__(self, ip_limit_per_min: int = HL_IP_WEIGHT_PER_MIN, addr_base_budget: int = 10_000,
                  q_high: float = 0.75):
         self.ip_limit_per_min = int(ip_limit_per_min)
         self.addr_base_budget = int(addr_base_budget)
         self.q_high = float(q_high)
+        self._lock = threading.Lock()
         self._ip_hits: deque[tuple[float, int]] = deque()
         self.actions_used: int = 0
         self.volume_usd: float = 0.0
@@ -505,35 +516,41 @@ class QuotaTracker:
 
     def record_ip(self, weight: int = 2, now: float | None = None) -> None:
         t = time.monotonic() if now is None else float(now)
-        self._prune(t)
-        self._ip_hits.append((t, int(weight)))
+        with self._lock:
+            self._prune(t)
+            self._ip_hits.append((t, int(weight)))
 
     def record_action(self, *, is_cancel: bool = False, filled_usd: float = 0.0) -> None:
-        self.actions_used += 1
-        if is_cancel:
-            self.cancels += 1
-        if filled_usd > 0:
-            self.fills += 1
-            self.volume_usd += float(filled_usd)
+        with self._lock:
+            self.actions_used += 1
+            if is_cancel:
+                self.cancels += 1
+            if filled_usd > 0 and math.isfinite(filled_usd):
+                self.fills += 1
+                self.volume_usd += float(filled_usd)
 
     @property
     def addr_budget(self) -> int:
-        # Hyperliquid scales address request quota roughly by 1 request per $1 traded volume on top of base allowance
-        return self.addr_base_budget + int(self.volume_usd)
+        with self._lock:
+            return self.addr_base_budget + int(self.volume_usd)
 
     def ip_utilization(self, now: float | None = None) -> float:
         t = time.monotonic() if now is None else float(now)
-        self._prune(t)
-        return sum(w for _, w in self._ip_hits) / max(self.ip_limit_per_min, 1)
+        with self._lock:
+            self._prune(t)
+            return sum(w for _, w in self._ip_hits) / max(self.ip_limit_per_min, 1)
 
     def addr_utilization(self) -> float:
-        return self.actions_used / max(self.addr_budget, 1)
+        with self._lock:
+            budget = self.addr_base_budget + int(self.volume_usd)
+            return self.actions_used / max(budget, 1)
 
     def utilization(self, now: float | None = None) -> float:
         return min(1.0, max(self.ip_utilization(now), self.addr_utilization()))
 
     def cancel_to_fill_ratio(self) -> float:
-        return self.cancels / max(self.fills, 1)
+        with self._lock:
+            return self.cancels / max(self.fills, 1)
 
     def should_throttle(self, now: float | None = None) -> bool:
         return self.utilization(now) >= self.q_high

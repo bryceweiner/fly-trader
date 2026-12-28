@@ -120,9 +120,10 @@ def _free_port():
 
 def test_the_client_resumes_where_it_left_off_and_only_the_tokens_holder_is_served(monkeypatch):
     port = _free_port()
-    monkeypatch.setattr(relay, "TOKEN", "relay-test-token-123"); monkeypatch.setattr(relay, "ALLOW_PLAIN", True); monkeypatch.setattr(relay, "HOST", "127.0.0.1")
+    tok = "relay-test-token-1234567890abcdef"
+    monkeypatch.setattr(relay, "TOKEN", tok); monkeypatch.setattr(relay, "ALLOW_PLAIN", True); monkeypatch.setattr(relay, "HOST", "127.0.0.1")
     monkeypatch.setattr(relay, "BATCH_S", 0.02)
-    monkeypatch.setattr(config, "STREAM_RELAY_URL", f"ws://127.0.0.1:{port}/stream"); monkeypatch.setattr(config, "STREAM_RELAY_TOKEN", "relay-test-token-123")
+    monkeypatch.setattr(config, "STREAM_RELAY_URL", f"ws://127.0.0.1:{port}/stream"); monkeypatch.setattr(config, "STREAM_RELAY_TOKEN", tok)
 
     async def scenario():
         stop = asyncio.Event(); r = relay.Relay(size=1000); r.connected = True; r.last_upstream = time.time()
@@ -156,7 +157,7 @@ def test_the_client_resumes_where_it_left_off_and_only_the_tokens_holder_is_serv
         return bad.value.response.status_code, health.status_code, health.json()
 
     status, hcode, h = asyncio.run(scenario())
-    assert status == 401 and hcode == 200 and h["forwarded"] == 6 and h["ok"] is True
+    assert status == 401 and hcode == 200 and h["ok"] is True and "forwarded" not in h
 
 
 def test_a_resume_beyond_the_ring_is_reported_as_a_gap():
@@ -197,6 +198,7 @@ def test_the_relay_takes_pumpapis_stream_and_forwards_only_what_is_kept(monkeypa
 
     async def scenario():
         monkeypatch.setattr(relay, "UPSTREAM", f"ws://127.0.0.1:{up_port}")
+        monkeypatch.setattr(relay, "ALLOW_PLAIN", True)
         r = relay.Relay(size=100); stop = asyncio.Event()
         async with websockets.serve(fake_pumpapi, "127.0.0.1", up_port):
             task = asyncio.create_task(r.upstream(stop))

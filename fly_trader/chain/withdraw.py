@@ -12,8 +12,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
-from decimal import Decimal
+import math
+import time
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 
 from psycopg.types.json import Jsonb
 from solders.hash import Hash
@@ -65,9 +69,85 @@ def limits(rpc, me: str, to: str | None = None) -> dict:
             "to_balance": int(rpc.get_balance(to)) if to else None}
 
 
+@contextmanager
+def _advisory_lock(pubkey: str, timeout_s: float = LOCK_WAIT_S):
+    from ..db.connection import connect
+    key = int.from_bytes(hashlib.sha256(("sol-wallet:" + pubkey).encode()).digest()[:8], "big", signed=True)
+    conn = connect(autocommit=True)
+    acquired = False
+    deadline = time.monotonic() + timeout_s
+    try:
+        while not conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (key,)).fetchone()["ok"]:
+            if time.monotonic() >= deadline:
+                raise WithdrawRefused("another withdrawal is holding the wallet lock: try again in a minute")
+            time.sleep(0.2)
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            try:
+                conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            except Exception:
+                log.warning("sol-wallet advisory unlock failed for %s", pubkey[:8], exc_info=True)
+        conn.close()
+
+
+def pending_withdrawals(pubkey: str | None = None) -> list[dict]:
+    """Signed Solana withdrawals whose final on-chain status was never recorded."""
+    with transaction() as conn:
+        if pubkey:
+            rows = conn.execute("SELECT id, pubkey, detail, ts FROM wallet_events WHERE kind = 'withdrawal' AND pubkey = %s AND detail->>'status' = 'signed' ORDER BY id", (pubkey,)).fetchall()
+        else:
+            rows = conn.execute("SELECT id, pubkey, detail, ts FROM wallet_events WHERE kind = 'withdrawal' AND detail->>'status' = 'signed' ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def check_pending_withdrawals(rpc=None, pubkey: str | None = None) -> list[dict]:
+    """Startup check: alert on any unresolved 'signed' withdrawal (and settle it if ``rpc`` is provided)."""
+    rows = pending_withdrawals(pubkey)
+    if not rows:
+        return []
+    log.warning("found %d unresolved 'signed' Solana withdrawal(s)", len(rows))
+    if rpc is None:
+        return rows
+    from ..execution.broker_live import await_confirmation
+    still = []
+    for r in rows:
+        d = r.get("detail") or {}
+        sig, lvh = d.get("signature"), d.get("last_valid_block_height")
+        if not sig or lvh is None:
+            still.append(r)
+            continue
+        try:
+            status, st = await_confirmation(rpc, sig, int(lvh))
+            slot = int((st or {}).get("slot") or 0)
+            with transaction() as conn:
+                conn.execute("UPDATE wallet_events SET detail = detail || %s WHERE id = %s", (Jsonb({"status": status, "slot": slot}), r["id"]))
+                if status == "confirmed":
+                    rails.record_withdrawal(conn, {"sol": float(d.get("sol") or 0.0), "to": d.get("to"), "signature": sig})
+        except Exception:
+            log.exception("could not settle pending withdrawal %s", str(sig)[:12])
+            still.append(r)
+    return still
+
+
 def plan(lim: dict, sol: float | None) -> tuple[int, str | None]:
     """(lamports to send, why not or None) for ``sol`` SOL, or everything withdrawable when ``sol`` is None."""
-    lam = lim["max"] if sol is None else int(Decimal(str(sol)) * LAMPORTS)
+    if sol is None:
+        lam = lim["max"]
+    else:
+        if isinstance(sol, bool):
+            return 0, "enter a valid amount"
+        try:
+            val = float(sol)
+        except (TypeError, ValueError):
+            return 0, "enter a valid amount"
+        if not math.isfinite(val):
+            return 0, "enter a finite amount"
+        try:
+            lam = int(Decimal(str(sol)) * LAMPORTS)
+        except (InvalidOperation, ValueError):
+            return 0, "enter a valid amount"
     if lam <= 0:
         return 0, "nothing to withdraw" if sol is None else "enter an amount"
     if lam > lim["max"]:
@@ -94,35 +174,39 @@ def withdraw(sol: float | None, to: str, rpc=None, keypair=None) -> dict:
         from .rpc import HttpSolanaRpc
         rpc = HttpSolanaRpc()
     me = str(keypair.pubkey())
-    if not _INFLIGHT.acquire(timeout=LOCK_WAIT_S):
-        raise WithdrawRefused("a swap is still in flight: try again in a minute")
-    try:
-        lam, why = plan(limits(rpc, me, to), sol)
-        if why:
-            raise WithdrawRefused(why)
-        bh = rpc.get_latest_blockhash()
-        ix = transfer(TransferParams(from_pubkey=keypair.pubkey(), to_pubkey=Pubkey.from_string(to), lamports=lam))
-        tx = VersionedTransaction(MessageV0.try_compile(keypair.pubkey(), [ix], [], Hash.from_string(bh["blockhash"])), [keypair])
-        sig = str(tx.signatures[0])
-        detail = {"to": to, "lamports": lam, "sol": lam / LAMPORTS, "signature": sig, "last_valid_block_height": bh["last_valid_block_height"], "status": "signed"}
-        with transaction() as conn:                                     # recorded before the network ever sees it
-            eid = conn.execute("INSERT INTO wallet_events (kind, pubkey, detail) VALUES ('withdrawal', %s, %s) RETURNING id", (me, Jsonb(detail))).fetchone()["id"]
+    with _advisory_lock(me, LOCK_WAIT_S):
+        if not _INFLIGHT.acquire(timeout=LOCK_WAIT_S):
+            raise WithdrawRefused("a swap is still in flight: try again in a minute")
         try:
-            rpc.send_transaction(base64.b64encode(bytes(tx)).decode())
-        except RpcError as e:                                           # refused by the node (preflight): never broadcast
+            if unresolved := pending_withdrawals(me):
+                sig0 = (unresolved[0].get("detail") or {}).get("signature", "?")
+                raise WithdrawRefused(f"an earlier withdrawal ({str(sig0)[:12]}) is still unresolved in status 'signed'")
+            lam, why = plan(limits(rpc, me, to), sol)
+            if why:
+                raise WithdrawRefused(why)
+            bh = rpc.get_latest_blockhash()
+            ix = transfer(TransferParams(from_pubkey=keypair.pubkey(), to_pubkey=Pubkey.from_string(to), lamports=lam))
+            tx = VersionedTransaction(MessageV0.try_compile(keypair.pubkey(), [ix], [], Hash.from_string(bh["blockhash"])), [keypair])
+            sig = str(tx.signatures[0])
+            detail = {"to": to, "lamports": lam, "sol": lam / LAMPORTS, "signature": sig, "last_valid_block_height": bh["last_valid_block_height"], "status": "signed"}
+            with transaction() as conn:                                     # recorded before the network ever sees it
+                eid = conn.execute("INSERT INTO wallet_events (kind, pubkey, detail) VALUES ('withdrawal', %s, %s) RETURNING id", (me, Jsonb(detail))).fetchone()["id"]
+            try:
+                rpc.send_transaction(base64.b64encode(bytes(tx)).decode())
+            except RpcError as e:                                           # refused by the node (preflight): never broadcast
+                with transaction() as conn:
+                    conn.execute("UPDATE wallet_events SET detail = detail || %s WHERE id = %s", (Jsonb({"status": "rejected", "error": scrub(str(e))[:300]}), eid))
+                raise WithdrawRefused(f"the network refused it: {scrub(str(e))[:200]}") from None
+            except RpcTransportError as e:                                  # it may have gone out: its status decides
+                log.warning("withdrawal %s: send failed in transport (%s); polling its status", sig, e)
+            status, st = await_confirmation(rpc, sig, bh["last_valid_block_height"])
+            slot = int((st or {}).get("slot") or 0)
             with transaction() as conn:
-                conn.execute("UPDATE wallet_events SET detail = detail || %s WHERE id = %s", (Jsonb({"status": "rejected", "error": scrub(str(e))[:300]}), eid))
-            raise WithdrawRefused(f"the network refused it: {scrub(str(e))[:200]}") from None
-        except RpcTransportError as e:                                  # it may have gone out: its status decides
-            log.warning("withdrawal %s: send failed in transport (%s); polling its status", sig, e)
-        status, st = await_confirmation(rpc, sig, bh["last_valid_block_height"])
-        slot = int((st or {}).get("slot") or 0)
-        with transaction() as conn:
-            conn.execute("UPDATE wallet_events SET detail = detail || %s WHERE id = %s", (Jsonb({"status": status, "slot": slot}), eid))
-            if status == "confirmed":
-                rails.record_withdrawal(conn, {"sol": lam / LAMPORTS, "to": to, "signature": sig})
-    finally:
-        _INFLIGHT.release()
+                conn.execute("UPDATE wallet_events SET detail = detail || %s WHERE id = %s", (Jsonb({"status": status, "slot": slot}), eid))
+                if status == "confirmed":
+                    rails.record_withdrawal(conn, {"sol": lam / LAMPORTS, "to": to, "signature": sig})
+        finally:
+            _INFLIGHT.release()
     record_event("info" if status == "confirmed" else "warning", "wallet", f"withdrawal of {lam / LAMPORTS:.6f} SOL to {to}: {status}",
                  {"signature": sig, "slot": slot})
     return {"status": status, "signature": sig, "lamports": lam, "to": to, "slot": slot}

@@ -9,7 +9,7 @@ import { useFeedback } from '../components/feedback'
 import { Callout, Caption, Card, Empty, Expander, Icon, KVList, Loaded, Md, Metric, Metrics, ProgressList, RowGroup, Segmented, Toggle, Widget, WidgetGrid,
   type WidgetColor } from '../components/ui'
 import { useStored, useTopic } from '../lib/hooks'
-import { ago, amount, dt, hm, int, num, pct, plain, shortAddr, tone, usd } from '../lib/format'
+import { ago, amount, dt, hm, int, num, pct, plain, safeHref, shortAddr, tone, usd } from '../lib/format'
 
 type Scored = { ts: string; strategy: string; side?: string; score: number | null; frozen_score: number | null; line: number | null; label: number | null; state: string; teacher_allow?: boolean | null }
 type Latest = Scored & { hold_min?: number | null; frozen_line?: number | null; bootstrap_id?: number | null }
@@ -61,7 +61,13 @@ function Copy({ value, show }: { value: string; show?: ReactNode }) {
     <span className="d-inline-flex align-items-center gap-1">
       <code className="mono" title={value} style={{ color: 'var(--text-primary)' }}>{show ?? value}</code>
       <button type="button" className="btn btn-sm btn-light py-0 px-1" title="Copy" aria-label="Copy"
-        onClick={() => { void navigator.clipboard?.writeText(value); fb.toast('Copied', 'info', 1500) }}><Icon name="copy" /></button>
+        onClick={() => {
+          if (!navigator.clipboard) { fb.toast('Clipboard unavailable', 'error', 2000); return }
+          void navigator.clipboard.writeText(value).then(
+            () => fb.toast('Copied', 'info', 1500),
+            () => fb.toast('The browser refused the clipboard', 'error', 2000),
+          )
+        }}><Icon name="copy" /></button>
     </span>
   )
 }
@@ -245,7 +251,7 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
               {d.graduated_at && <span className="caption m-0">· graduated {ago(d.graduated_at)}</span>}
               <span className="ms-auto d-flex gap-2 align-items-center">
                 <Copy value={d.mint} show={shortAddr(d.mint, 8, 6)} />
-                <a className="btn btn-sm btn-light" href={d.explorer} target="_blank" rel="noreferrer"><Icon name="external" />{chain === 'sol' ? 'Solscan' : 'Explorer'}</a>
+                {(() => { const href = safeHref(d.explorer); return href ? <a className="btn btn-sm btn-light" href={href} target="_blank" rel="noreferrer"><Icon name="external" />{chain === 'sol' ? 'Solscan' : 'Explorer'}</a> : null })()}
               </span>
             </div>
             {d.minute && <><MinuteWidgets m={d.minute} unit={u} scored={d.latest.length > 0} /><div className="mt-3" /></>}
@@ -345,7 +351,7 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
                 { key: 'price_sol', label: `price (${u})`, num: true, render: (r) => (r.price_sol === null ? '—' : r.price_sol.toExponential(3)) },
                 { key: 'fee', label: `fee (${u})`, num: true, render: (r) => num(r.fee, 5) },
                 { key: 'source', label: 'source' },
-                { key: 'signature', label: 'signature', render: (r) => (r.signature ? (r.tx_url ? <a href={r.tx_url} target="_blank" rel="noreferrer">{shortAddr(r.signature, 8, 6)}</a> : shortAddr(r.signature, 8, 6)) : '—') },
+                { key: 'signature', label: 'signature', render: (r) => { const href = safeHref(r.tx_url); return r.signature ? (href ? <a href={href} target="_blank" rel="noreferrer">{shortAddr(r.signature, 8, 6)}</a> : shortAddr(r.signature, 8, 6)) : '—' } },
               ]} />
             </Card>
 

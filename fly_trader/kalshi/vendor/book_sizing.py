@@ -7,6 +7,7 @@ threshold falls out of break-even. Pure functions over a levels list; the
 Kalshi fetch lives in ``kalshi_client``.
 """
 import logging
+import math
 from dataclasses import dataclass, replace
 from typing import Sequence, Tuple
 
@@ -237,9 +238,11 @@ def fill_budget(book, side, p, budget_cents, *, min_payout_cents,
                        ticker=book.ticker)
 
     vwap = cost / taken
+    fee_ceiled = int(math.ceil(round(fee, 6))) if fee > 0 else 0
+    principal_cents = int(round(cost - fee))
     fill = BookFill(
-        quantity=int(taken), vwap_cents=vwap, cost_cents=int(round(cost)),
-        fee_cents=int(round(fee)), stopped_reason=reason,
+        quantity=int(taken), vwap_cents=vwap, cost_cents=principal_cents + fee_ceiled,
+        fee_cents=fee_ceiled, stopped_reason=reason,
         levels_taken=levels_taken, best_ask_cents=best_ask,
         limit_price_cents=limit_price, ticker=book.ticker)
 
@@ -323,9 +326,11 @@ def walk_book(book, side, p, bankroll_cents, *, kelly_fraction,
                        ticker=book.ticker)
 
     vwap = cost / taken
+    fee_ceiled = int(math.ceil(round(fee, 6))) if fee > 0 else 0
+    principal_cents = int(round(cost - fee))
     fill = BookFill(
-        quantity=int(taken), vwap_cents=vwap, cost_cents=int(round(cost)),
-        fee_cents=int(round(fee)), stopped_reason=reason,
+        quantity=int(taken), vwap_cents=vwap, cost_cents=principal_cents + fee_ceiled,
+        fee_cents=fee_ceiled, stopped_reason=reason,
         levels_taken=levels_taken, best_ask_cents=best_ask,
         ticker=book.ticker)
 

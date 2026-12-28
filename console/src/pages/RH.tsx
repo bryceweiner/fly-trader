@@ -6,7 +6,7 @@ import { BarChart } from '../components/Charts'
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { Address, Callout, Caption, Card, Icon, Loaded, Metric, Metrics, RowGroup, Segmented, Widget, WidgetGrid, type WidgetColor } from '../components/ui'
 import { useApp } from '../context'
-import { ago, amount, dt, hm, int, num, pct, shortAddr, sig } from '../lib/format'
+import { ago, amount, dt, hm, int, num, pct, safeHref, shortAddr, sig } from '../lib/format'
 import { useNow, useStored, useTopic, type TopicState } from '../lib/hooks'
 
 type EvmChain = 'rh' | 'ely'
@@ -192,7 +192,7 @@ function Wallet({ cfg, s }: { cfg: ChainCfg; s: TopicState<WalletData> }) {
         {(d) => isOff(d) ? off(d, cfg.off) : (
           <>
             {d.address ? <Address value={d.address} /> : <code className="addr">{cfg.envAddr} is not set</code>}
-            {d.address_url && <div className="caption"><a href={d.address_url} target="_blank" rel="noreferrer">On the explorer <Icon name="external" /></a></div>}
+            {(() => { const href = safeHref(d.address_url); return href && <div className="caption"><a href={href} target="_blank" rel="noreferrer">On the explorer <Icon name="external" /></a></div> })()}
             <div className="mt-3">
               <Metrics min={150}>
                 <Metric compact label={`Native ${cfg.unit}`} value={amount(d.native_eth, cfg.unit, 6)} icon="wallet"
@@ -216,8 +216,14 @@ function Activity({ cfg }: { cfg: ChainCfg }) {
   const view: View = VIEWS.includes(stored) ? stored : 'Intents'
   const s = useTopic<ActivityData>(`${cfg.chain}.activity`, { view })
   const u = cfg.unit.toLowerCase()
-  const txLink = (base: string, h: unknown): ReactNode =>
-    h ? <a href={`${base}${String(h)}`} target="_blank" rel="noreferrer" className="mono" title={String(h)}>{shortAddr(String(h), 10, 6)}</a> : null
+  const txLink = (base: string, h: unknown): ReactNode => {
+    if (!h) return null
+    const href = safeHref(`${base}${encodeURIComponent(String(h))}`)
+    const label = shortAddr(String(h), 10, 6)
+    return href
+      ? <a href={href} target="_blank" rel="noreferrer" className="mono" title={String(h)}>{label}</a>
+      : <span className="mono" title={String(h)}>{label}</span>
+  }
   const cols = (d: Exclude<ActivityData, Off>): Col<Record<string, unknown>>[] => {
     if (d.view === 'Transactions') return [
       { key: 'created_at', label: 'created_at', render: (r) => dt(r.created_at as string, true) },

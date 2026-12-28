@@ -19,7 +19,7 @@ from .connection import connect, database_name, database_url
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 14          # 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
+SCHEMA_VERSION = 17          # 17: persistent ata_closes, circuit_state.kill_kind & id=5 seed, processes.create_time; 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
 _LOCK_KEY = 0x666C795F6D6967  # "fly_mig"
 # Applying the DDL takes ACCESS EXCLUSIVE on the tables it touches (Postgres takes it for ALTER TABLE ... ADD COLUMN IF NOT
 # EXISTS even when the column exists) and holds it to the end of the transaction, while live workers write those tables.
@@ -391,6 +391,24 @@ MIGRATIONS: dict[int, list[str]] = {
          "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS whale_buy_sol double precision",
          "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS whale_sell_sol double precision",
          "ALTER TABLE pump_minutes ADD COLUMN IF NOT EXISTS skill_sell real[]"],
+    # 17: persistent ata_closes, circuit_state.kill_kind & id=5 seed, processes.create_time
+    # (versions 15 and 16 belonged to retired/non-public branches; skipped cleanly here while keeping version 17 aligned)
+    17: ["""CREATE TABLE IF NOT EXISTS ata_closes (
+            signature text PRIMARY KEY,
+            owner text NOT NULL,
+            last_valid_block_height bigint NOT NULL,
+            accounts jsonb NOT NULL,
+            status text NOT NULL DEFAULT 'pending',
+            settling boolean NOT NULL DEFAULT false,
+            settling_at timestamptz,
+            slot bigint,
+            error text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now())""",
+         "CREATE INDEX IF NOT EXISTS ata_closes_status_idx ON ata_closes (status)",
+         "ALTER TABLE circuit_state ADD COLUMN IF NOT EXISTS kill_kind text",
+         "INSERT INTO circuit_state (id) VALUES (5) ON CONFLICT DO NOTHING",
+         "ALTER TABLE processes ADD COLUMN IF NOT EXISTS create_time double precision"],
 }
 
 
@@ -403,7 +421,7 @@ def ensure_database(url: str | None = None) -> bool:
         row = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
         if row:
             return False
-        conn.execute(f'CREATE DATABASE "{name}"')
+        conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         log.info("created database %s", name)
         return True
 
@@ -490,11 +508,17 @@ def apply_schema(url: str | None = None) -> int:
             conn.commit()
             return target
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception as rb_err:
+                log.warning("schema: rollback failed: %s: %s", type(rb_err).__name__, rb_err)
             raise
         finally:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
-            conn.commit()
+            try:
+                conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                conn.commit()
+            except Exception as ul_err:
+                log.warning("schema: pg_advisory_unlock failed: %s: %s", type(ul_err).__name__, ul_err)
 
 
 def _partition_name(base: str, start: datetime, granularity: str) -> str:

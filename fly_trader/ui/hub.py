@@ -24,8 +24,16 @@ from ..db.queries import reuse_connection_in_this_thread
 from ..logging_setup import scrub
 from . import runtime
 from .jsonio import dumps, loads
+from .security import is_remote_restricted, set_current_remote_restricted
 
 log = logging.getLogger(__name__)
+MAX_WS_CLIENTS = 32
+MAX_SUBS_PER_CLIENT = 64
+MAX_POLLERS = 256
+MAX_PARAMS_BYTES = 4096
+MAX_SID_LEN = 128
+WS_RATE_PER_S = 60.0
+WS_RATE_BURST = 120.0
 
 
 @dataclass
@@ -85,13 +93,17 @@ def run_topic(name: str, params: dict | None) -> Any:
     return t.fn(dict(params or {}))
 
 
-def run_action(name: str, body: dict | None) -> dict:
+def run_action(name: str, body: dict | None, *, remote_restricted: bool = False) -> dict:
     a = ACTIONS.get(name)
     if a is None:
         raise ActionError(f"no action {name}", 404)
     if isinstance(runtime.sup(), runtime.Observer):   # a preview changes nothing: every write belongs to the hosting console
         raise runtime.ObserverMode("this console only observes (fly-trader ui --observe): act from the console that hosts the workers")
-    return a.fn(dict(body or {})) or {}
+    set_current_remote_restricted(remote_restricted)
+    try:
+        return a.fn(dict(body or {})) or {}
+    finally:
+        set_current_remote_restricted(False)
 
 
 # ---------------------------------------------------------------- pushing
@@ -99,11 +111,24 @@ class Client:
     """One WebSocket. Outgoing frames go through a bounded queue drained by its own task, so a slow tab never holds up a
     poller; a tab that falls 256 frames behind is disconnected (it reconnects and resubscribes)."""
 
-    def __init__(self, ws):
+    def __init__(self, ws, *, remote_restricted: bool = False):
         self.ws = ws
+        self.remote_restricted = remote_restricted
         self.q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=256)
         self.subs: dict[str, str] = {}            # client sub id → poller key
         self.dead = False
+        self._tokens = WS_RATE_BURST
+        self._last_refill = time.monotonic()
+        self._last_rate_err = 0.0
+
+    def allow_msg(self) -> bool:
+        now = time.monotonic()
+        self._tokens = min(WS_RATE_BURST, self._tokens + (now - self._last_refill) * WS_RATE_PER_S)
+        self._last_refill = now
+        if self._tokens < 1.0:
+            return False
+        self._tokens -= 1.0
+        return True
 
     def send(self, frame: str) -> None:
         if self.dead:
@@ -113,8 +138,14 @@ class Client:
         except asyncio.QueueFull:
             self.dead = True
             while not self.q.empty():
-                self.q.get_nowait()
-            self.q.put_nowait(None)               # the pump closes the socket
+                try:
+                    self.q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                self.q.put_nowait(None)           # the pump closes the socket
+            except asyncio.QueueFull:
+                pass
 
     async def pump(self) -> None:
         while True:
@@ -199,21 +230,46 @@ class Poller:
 
 
 class Hub:
-    def __init__(self, workers: int = 8):
+    def __init__(self, workers: int = 8, control_workers: int = 4):
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="console-hub", initializer=reuse_connection_in_this_thread)
+        self.control_executor = ThreadPoolExecutor(max_workers=control_workers, thread_name_prefix="console-ctl", initializer=reuse_connection_in_this_thread)
         self.pollers: dict[str, Poller] = {}
+        self.clients: set[Client] = set()
 
     @staticmethod
     def key(name: str, params: dict) -> str:
         return name + "?" + dumps(dict(sorted(params.items()))).decode()
 
     def subscribe(self, client: Client, sid: str, name: str, params: dict) -> None:
+        if len(sid) > MAX_SID_LEN:
+            client.send(_frame("error", sid[:MAX_SID_LEN], dumps("subscription id too long")))
+            return
         t = TOPICS.get(name)
         if t is None:
             client.send(_frame("error", sid, dumps(f"no topic {name}")))
             return
+        try:
+            raw_encoded_params = dumps(dict(sorted(params.items())))
+        except Exception:
+            client.send(_frame("error", sid, dumps("params must be JSON-serializable")))
+            return
+        if len(raw_encoded_params) > MAX_PARAMS_BYTES:
+            client.send(_frame("error", sid, dumps(f"params too large (max {MAX_PARAMS_BYTES} bytes)")))
+            return
+        if name == "meta":
+            params = {"remote_restricted": client.remote_restricted}
+            encoded_params = dumps(dict(sorted(params.items())))
+        else:
+            encoded_params = raw_encoded_params
+        if sid not in client.subs and len(client.subs) >= MAX_SUBS_PER_CLIENT:
+            client.send(_frame("error", sid, dumps(f"too many subscriptions (max {MAX_SUBS_PER_CLIENT})")))
+            return
+        k = name + "?" + encoded_params.decode()
+        p = self.pollers.get(k)
+        if (p is None or p.task is None or p.task.done()) and len(self.pollers) >= MAX_POLLERS:
+            client.send(_frame("error", sid, dumps(f"too many active pollers (max {MAX_POLLERS})")))
+            return
         self.unsubscribe(client, sid)
-        k = self.key(name, params)
         p = self.pollers.get(k)
         if p is None or p.task is None or p.task.done():
             p = self.pollers[k] = Poller(self, t, params, k)
@@ -231,6 +287,7 @@ class Hub:
     def drop(self, client: Client) -> None:
         for sid in list(client.subs):
             self.unsubscribe(client, sid)
+        self.clients.discard(client)
 
     def poke(self) -> None:
         """Recompute every watched topic now (after an action)."""
@@ -238,7 +295,11 @@ class Hub:
             p.wake.set()
 
     async def serve(self, ws) -> None:
-        client = Client(ws)
+        if len(self.clients) >= MAX_WS_CLIENTS:
+            await ws.close(code=1013, reason="too many clients")
+            return
+        client = Client(ws, remote_restricted=is_remote_restricted(ws.scope))
+        self.clients.add(client)
         pump = asyncio.get_running_loop().create_task(client.pump())
         try:
             while not client.dead:
@@ -247,9 +308,21 @@ class Hub:
                 if pump in done:
                     recv.cancel()
                     break
+                raw = recv.result()
+                if not client.allow_msg():
+                    now = time.monotonic()
+                    if now - client._last_rate_err >= 1.0:
+                        client._last_rate_err = now
+                        client.send('{"op":"error","id":"","error":"rate limit exceeded"}')
+                    continue
+                if len(raw.encode("utf-8")) > MAX_PARAMS_BYTES * 2:
+                    client.send('{"op":"error","id":"","error":"message too large"}')
+                    continue
                 try:
-                    msg = loads(recv.result())
+                    msg = loads(raw)
                 except ValueError:
+                    continue
+                if not isinstance(msg, dict):
                     continue
                 op = msg.get("op")
                 if op == "sub" and isinstance(msg.get("id"), str) and isinstance(msg.get("topic"), str):
@@ -270,4 +343,6 @@ class Hub:
             if p.task:
                 p.task.cancel()
         self.pollers.clear()
+        self.clients.clear()
         self.executor.shutdown(wait=False, cancel_futures=True)
+        self.control_executor.shutdown(wait=False, cancel_futures=True)

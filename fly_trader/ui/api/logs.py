@@ -37,7 +37,7 @@ def _info(name: str) -> dict:
 
 @topic("logs.files", every=10)
 def files(params: dict) -> dict:
-    return {"files": [_info(n) for n in names()], "dir": str(config.LOG_DIR)}
+    return {"files": [_info(n) for n in names()], "dir": config.LOG_DIR.name}
 
 
 @topic("logs.tail", every=1)

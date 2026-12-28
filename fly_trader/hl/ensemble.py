@@ -44,7 +44,7 @@ from sklearn.linear_model import Ridge
 from .. import config
 from ..db.connection import transaction
 from . import DATA_VERSION, GATE_FINGERPRINT
-from .alpha import MODEL_DIR, compute_signal_panels
+from .alpha import MODEL_DIR, compute_signal_panels, cumulative_neff_with_trials, load_verified_hl_artifact
 from .features import (
     KalmanPairFilter,
     RobustZScaler,
@@ -276,8 +276,9 @@ def build_feature_bundle(mats: dict[str, pd.DataFrame], has_warmup: pd.DataFrame
 
     # Venue-scale-invariant taker flow & liquidity estimators (immune to Binance -> HL volume shift!)
     delta_ratio = signed_delta_ratio(buy_v, sell_v)
-    dr_filled = delta_ratio.fillna(0.0)
-    cvd_imbalance = _xs_z(dr_filled.ewm(span=6, min_periods=2).mean() - dr_filled.ewm(span=36, min_periods=6).mean(), mask_ok)
+    has_flow = delta_ratio.notna()
+    dr_ewm = delta_ratio.ewm(span=6, min_periods=2).mean() - delta_ratio.ewm(span=36, min_periods=6).mean()
+    cvd_imbalance = _xs_z(dr_ewm.where(has_flow), mask_ok & has_flow)
     rel_vol = relative_volume_norm(vol, window=42).fillna(1.0)
 
     hrs = idx.hour.to_numpy()
@@ -689,13 +690,24 @@ def fit_m2_recency(fb: dict, y_cs: np.ndarray, raw_fwd: np.ndarray, end_i: int) 
         ym[0] = 1 - ym[0]
     sc_m = RobustZScaler(clip=4.0).fit(Xm)
     Zm = sc_m.transform(Xm)
+    leaf_sz = min(200, max(10, len(ym) // 10))
+    split_oof = int(len(ym) * 0.70)
+    if split_oof >= 80 and (len(ym) - split_oof) >= 30 and len(np.unique(ym[:split_oof])) == 2:
+        sc_oof = RobustZScaler(clip=4.0).fit(Xm[:split_oof])
+        clf_oof = HistGradientBoostingClassifier(
+            max_depth=3, max_iter=120, learning_rate=0.05,
+            min_samples_leaf=min(200, max(10, split_oof // 10)),
+            l2_regularization=50.0, random_state=42,
+        ).fit(sc_oof.transform(Xm[:split_oof]), ym[:split_oof], sample_weight=swm[:split_oof])
+        probs_oof = clf_oof.predict_proba(sc_oof.transform(Xm[split_oof:]))[:, 1]
+        p_min = float(np.clip(np.quantile(probs_oof, 0.35), 0.45, 0.62))
+    else:
+        p_min = 0.50
     clf = HistGradientBoostingClassifier(
         max_depth=3, max_iter=120, learning_rate=0.05,
-        min_samples_leaf=min(200, max(10, len(ym) // 10)),
+        min_samples_leaf=leaf_sz,
         l2_regularization=50.0, random_state=42,
     ).fit(Zm, ym, sample_weight=swm)
-    probs = clf.predict_proba(Zm)[:, 1]
-    p_min = float(np.clip(np.quantile(probs, 0.35), 0.45, 0.62))
     return {"sc_r": sc_r, "coef_r": coef_r, "sc_m": sc_m, "clf": clf, "p_min": p_min, "mu_z": mu_z, "sd_z": sd_z}
 
 
@@ -1272,6 +1284,9 @@ def train_and_validate_ensemble(
     min_d = min((len(r.daily_returns) for r in dev_reps), default=0)
     R_mat = np.column_stack([np.asarray(r.daily_returns[-min_d:], dtype=np.float64) for r in dev_reps]) if min_d >= 5 else np.zeros((0, len(cand_names)))
     neff = effective_trial_count(R_mat) if R_mat.size else float(len(cand_names))
+    if persist_trials:
+        with transaction() as conn:
+            neff = cumulative_neff_with_trials(conn, data_version=DATA_VERSION, cur_neff=neff, cur_returns=R_mat)
     spa_p = hansen_spa_pvalue(R_mat) if R_mat.size else 1.0
     rw_surv = romano_wolf_stepdown(R_mat) if R_mat.size else []
 
@@ -1482,16 +1497,11 @@ def train_and_validate_ensemble(
 
 def load_latest_ensemble(*, require_deployable: bool = True) -> tuple[int, HLV3EnsembleModel] | None:
     from ..db.queries import q
-    sql = ("SELECT id, artifact_path, deployable FROM hl_models WHERE family = %s AND data_version = %s AND gate_fingerprint = %s "
+    sql = ("SELECT id, artifact_path, sha256, deployable FROM hl_models WHERE family = %s AND data_version = %s AND gate_fingerprint = %s "
            + ("AND deployable = true " if require_deployable else "")
            + "ORDER BY id DESC LIMIT 10")
     for r in q(sql, (ENSEMBLE_FAMILY, DATA_VERSION, GATE_FINGERPRINT)):
-        p = Path(r["artifact_path"] or "")
-        if p.is_file():
-            try:
-                m = joblib.load(p)
-                if isinstance(m, HLV3EnsembleModel):
-                    return int(r["id"]), m
-            except Exception as e:
-                log.warning("failed to load hl_model #%s: %s", r["id"], e)
+        m = load_verified_hl_artifact(r, HLV3EnsembleModel)
+        if m is not None:
+            return int(r["id"]), m
     return None

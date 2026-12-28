@@ -14,10 +14,12 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -28,10 +30,18 @@ from .signing import (
     build_cancel_by_cloid_action,
     build_order_action,
     build_schedule_cancel_action,
+    build_update_leverage_action,
     make_cloid,
     sign_l1_action,
 )
-from .venue import MIN_NOTIONAL_USD, QuotaTracker, format_price_wire, format_size, format_size_wire
+from .venue import (
+    MIN_NOTIONAL_USD,
+    SCHEDULE_CANCEL_DAILY_LIMIT,
+    QuotaTracker,
+    format_price_wire,
+    format_size,
+    format_size_wire,
+)
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +83,8 @@ class OrderRouter:
         wallet: str | None = None,
         private_key: str | None = None,
         is_mainnet: bool | None = None,
+        vault_address: str | None = None,
+        expires_after_ms: int | None = None,
         quota: QuotaTracker | None = None,
         min_rest_s: float = 2.0,
         max_cancel_to_fill: float = 25.0,
@@ -84,10 +96,24 @@ class OrderRouter:
         self.wallet = (wallet if wallet is not None else config.HL_WALLET_ADDRESS).strip()
         self.private_key = (private_key if private_key is not None else config.HL_PRIVATE_KEY).strip()
         self.is_mainnet = config.HL_IS_MAINNET if is_mainnet is None else bool(is_mainnet)
+        raw_vault = vault_address if vault_address is not None else os.getenv("HL_VAULT_ADDRESS", "")
+        self.vault_address: str | None = raw_vault.strip() or None
+        if expires_after_ms is not None:
+            self.expires_after_ms: int | None = max(1000, int(expires_after_ms))
+        else:
+            raw_exp = os.getenv("HL_EXPIRES_AFTER_MS", "").strip()
+            self.expires_after_ms = max(1000, int(raw_exp)) if raw_exp.isdigit() else None
         self.quota = quota or QuotaTracker()
         self.min_rest_s = float(min_rest_s)
         self.max_cancel_to_fill = float(max_cancel_to_fill)
-        self._resting: dict[str, dict] = {}  # cloid -> {asset, asset_idx, side, px, ts}
+        self._lock = threading.Lock()
+        self._nonce_lock = threading.Lock()
+        self._last_nonce = 0
+        self._resting: dict[str, dict] = {}  # cloid -> {asset, asset_idx, side, px, qty, filled_qty, reduce_only, strategy, ts, sz_decimals}
+        self._sc_day = datetime.now(timezone.utc).date()
+        self._sc_count = 0
+        self.clock_skew_ms: float | None = None
+        self.clock_skew_ok: bool = True
         self._agent_addr: str | None = None
         if self.private_key:
             try:
@@ -96,6 +122,44 @@ class OrderRouter:
                     log.warning("hl router: HL_PRIVATE_KEY matches main wallet address — use a delegated API/agent wallet without withdrawal permissions!")
             except Exception as e:
                 log.warning("hl router: invalid HL_PRIVATE_KEY format: %s", e)
+
+    def _next_nonce(self) -> int:
+        with self._nonce_lock:
+            now_ms = int(time.time() * 1000)
+            nonce = max(now_ms, self._last_nonce + 1)
+            self._last_nonce = nonce
+            return nonce
+
+    def _check_clock_skew(self, resp: httpx.Response, sent_wall_ms: float) -> None:
+        raw_date = resp.headers.get("Date") or resp.headers.get("date")
+        if not raw_date:
+            return
+        try:
+            srv_ms = parsedate_to_datetime(raw_date).timestamp() * 1000.0
+            recv_ms = time.time() * 1000.0
+            skew = 0.5 * (sent_wall_ms + recv_ms) - srv_ms
+            self.clock_skew_ms = round(skew, 1)
+            # HTTP Date header has 1s granularity; add 1000ms slack only for header rounding? No, compare directly against config limit + log!
+            self.clock_skew_ok = abs(skew) <= max(float(config.HL_CLOCK_SKEW_MS), 1500.0)
+            if not self.clock_skew_ok:
+                log.warning("hl router clock skew %.0fms exceeds threshold %.0fms", skew, float(config.HL_CLOCK_SKEW_MS))
+        except Exception as e:
+            log.debug("hl router failed to parse Date header %r: %s", raw_date, e)
+
+    def _sign_and_envelope(self, action: dict, nonce: int) -> dict:
+        expires_after = (nonce + self.expires_after_ms) if self.expires_after_ms is not None else None
+        sig = sign_l1_action(
+            self.private_key, action, nonce,
+            vault_address=self.vault_address,
+            expires_after=expires_after,
+            is_mainnet=self.is_mainnet,
+        )
+        payload: dict = {"action": action, "nonce": nonce, "signature": sig}
+        if self.vault_address:
+            payload["vaultAddress"] = self.vault_address
+        if expires_after is not None:
+            payload["expiresAfter"] = expires_after
+        return payload
 
     # ---------------------------------------------------------------- WAL persistence (BEFORE network send!)
     def _wal_insert(self, intent: OrderIntent) -> dict:
@@ -136,7 +200,9 @@ class OrderRouter:
     # ---------------------------------------------------------------- Internal STP & anti-spoofing guards
     def check_stp(self, asset: str, side: int, limit_px: float) -> bool:
         """Return True if submitting ``(asset, side, limit_px)`` would cross one of our own resting quotes."""
-        for r in self._resting.values():
+        with self._lock:
+            snapshot = list(self._resting.values())
+        for r in snapshot:
             if r["asset"] != asset or r["side"] == side:
                 continue
             if side > 0 and limit_px >= r["px"]:
@@ -148,7 +214,8 @@ class OrderRouter:
     def can_cancel(self, cloid: str, *, urgent: bool = False) -> tuple[bool, str]:
         if urgent:
             return True, "urgent"
-        r = self._resting.get(cloid)
+        with self._lock:
+            r = self._resting.get(cloid)
         if r and (time.monotonic() - r["ts"]) < self.min_rest_s:
             return False, f"min resting time {self.min_rest_s:.1f}s not elapsed"
         if self.quota.should_throttle():
@@ -157,22 +224,117 @@ class OrderRouter:
             return False, f"cancel-to-fill ratio {self.quota.cancel_to_fill_ratio():.1f} > {self.max_cancel_to_fill:.1f}"
         return True, "ok"
 
+    def mark_resting_removed(self, cloid: str) -> dict | None:
+        with self._lock:
+            return self._resting.pop(cloid, None)
+
+    def get_resting_snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._resting.items()}
+
+    def _parse_order_status(self, st: dict, fallback_qty: float, fallback_px: float,
+                            *, maker_fee: float = 0.00015, taker_fee: float = 0.00045, tif: str = "Ioc") -> dict:
+        status_obj = st.get("order") or {}
+        s = str(status_obj.get("status") or st.get("status") or "").lower()
+        o_info = status_obj.get("order") or {}
+        oid = o_info.get("oid")
+        orig_sz = float(o_info.get("origSz") or fallback_qty or 0.0)
+        rem_sz_raw = o_info.get("sz")
+        if rem_sz_raw is not None:
+            try:
+                filled_qty = max(0.0, orig_sz - float(rem_sz_raw))
+            except (TypeError, ValueError):
+                filled_qty = 0.0
+        elif "filled" in s:
+            filled_qty = orig_sz
+        else:
+            filled_qty = 0.0
+        avg_px_raw = o_info.get("avgPx") or o_info.get("limitPx") or fallback_px
+        try:
+            avg_px = float(avg_px_raw) if avg_px_raw is not None else float(fallback_px)
+        except (TypeError, ValueError):
+            avg_px = float(fallback_px)
+        fee_raw = o_info.get("fee") or st.get("fee")
+        if fee_raw is not None:
+            try:
+                fee_usd = abs(float(fee_raw))
+            except (TypeError, ValueError):
+                fee_usd = filled_qty * avg_px * (maker_fee if tif == "Alo" else taker_fee)
+        else:
+            fee_usd = filled_qty * avg_px * (maker_fee if tif == "Alo" else taker_fee)
+        if "filled" in s:
+            mapped = "filled"
+        elif "open" in s:
+            mapped = "partial" if filled_qty > 1e-12 else "acked"
+        elif "cancel" in s:
+            mapped = "partial" if filled_qty > 1e-12 and filled_qty + 1e-12 < orig_sz and "margin" in s else "cancelled"
+        elif "reject" in s:
+            mapped = "rejected"
+        else:
+            mapped = "unknown"
+        return {
+            "remote_status": s,
+            "state": mapped,
+            "oid": oid,
+            "orig_sz": orig_sz,
+            "filled_qty": filled_qty,
+            "avg_fill_px": avg_px if math.isfinite(avg_px) and avg_px > 0 else float(fallback_px),
+            "fee_usd": fee_usd if math.isfinite(fee_usd) else 0.0,
+            "o_info": o_info,
+        }
+
     # ---------------------------------------------------------------- Exchange status lookup by cloid
     def query_order_status(self, cloid: str, *, timeout: float = 8.0) -> dict | None:
         if not self.wallet:
             return None
         try:
+            t0 = time.time() * 1000.0
             with httpx.Client(timeout=timeout) as cli:
                 self.quota.record_ip(2)
                 r = cli.post(self.api_url, json={"type": "orderStatus", "user": self.wallet, "oid": cloid})
+                self._check_clock_skew(r, t0)
                 r.raise_for_status()
                 return r.json()
         except Exception as e:
             log.warning("hl orderStatus(%s) failed: %s", cloid, e)
             return None
 
+    def query_user_fills_by_cloid(self, cloid: str, *, start_ms: int | None = None, timeout: float = 8.0) -> tuple[float, float, float] | None:
+        """Fetch actual ``(filled_qty, vwap_px, total_fee_usd)`` from ``userFillsByTime`` for a ``cloid``."""
+        if not self.wallet:
+            return None
+        try:
+            payload: dict = {"type": "userFillsByTime", "user": self.wallet, "startTime": int(start_ms or (time.time() - 86400.0) * 1000.0)}
+            with httpx.Client(timeout=timeout) as cli:
+                self.quota.record_ip(20)
+                r = cli.post(self.api_url, json=payload)
+                r.raise_for_status()
+                fills = r.json() or []
+            if not isinstance(fills, list):
+                return None
+            cid = cloid.lower()
+            tot_sz = 0.0
+            tot_ntl = 0.0
+            tot_fee = 0.0
+            for fl in fills:
+                if str(fl.get("cloid") or "").lower() != cid:
+                    continue
+                sz = abs(float(fl.get("sz") or 0.0))
+                px = float(fl.get("px") or 0.0)
+                fee = abs(float(fl.get("fee") or 0.0))
+                if sz > 0 and px > 0:
+                    tot_sz += sz
+                    tot_ntl += sz * px
+                    tot_fee += fee
+            if tot_sz <= 0:
+                return None
+            return tot_sz, (tot_ntl / tot_sz), tot_fee
+        except Exception as e:
+            log.warning("hl userFillsByTime(%s) failed: %s", cloid, e)
+            return None
+
     def reconcile_pending_intents(self) -> list[dict]:
-        """Reconcile any non-terminal ``pending``/``unknown`` intents in Postgres via ``orderStatus(cloid)``."""
+        """Reconcile any non-terminal ``pending``/``unknown``/``acked``/``partial`` intents via ``orderStatus`` + fills."""
         with transaction() as conn:
             rows = conn.execute(
                 "SELECT * FROM hl_order_intents WHERE book = %s AND state IN ('pending','unknown','acked','partial')",
@@ -186,18 +348,57 @@ class OrderRouter:
             st = self.query_order_status(cloid)
             if not st:
                 continue
-            status_obj = st.get("order") or {}
-            s = str(status_obj.get("status") or st.get("status") or "").lower()
-            o_info = status_obj.get("order") or {}
-            if "filled" in s:
-                self._wal_update(cloid, state="filled", oid=o_info.get("oid"), filled_qty=float(o_info.get("origSz") or r["qty"]), acked_at=datetime.now(timezone.utc))
-                self._resting.pop(cloid, None)
-            elif "canceled" in s or "cancelled" in s or "rejected" in s:
-                self._wal_update(cloid, state="cancelled" if "cancel" in s else "rejected", oid=o_info.get("oid"))
-                self._resting.pop(cloid, None)
-            elif "open" in s:
-                self._wal_update(cloid, state="acked", oid=o_info.get("oid"))
-            out.append({"cloid": cloid, "remote_status": s})
+            parsed = self._parse_order_status(st, float(r["qty"] or 0.0), float(r["limit_px"] or 0.0), tif=str(r.get("tif") or "Ioc"))
+            f_qty = parsed["filled_qty"]
+            f_px = parsed["avg_fill_px"]
+            f_fee = parsed["fee_usd"]
+            if f_qty > 0 or parsed["state"] in ("filled", "partial"):
+                fill_info = self.query_user_fills_by_cloid(
+                    cloid, start_ms=int(r["created_at"].timestamp() * 1000) - 60_000 if r.get("created_at") else None
+                )
+                if fill_info is not None:
+                    f_qty, f_px, f_fee = fill_info
+            state_new = parsed["state"]
+            if state_new == "filled" or (f_qty > 0 and f_qty + 1e-12 >= float(r["qty"] or 0.0)):
+                self._wal_update(
+                    cloid, state="filled", oid=parsed["oid"],
+                    filled_qty=f_qty, avg_fill_px=f_px, fee_usd=f_fee,
+                    acked_at=datetime.now(timezone.utc),
+                )
+                self.mark_resting_removed(cloid)
+            elif state_new == "cancelled" or state_new == "rejected":
+                self._wal_update(
+                    cloid, state=state_new, oid=parsed["oid"],
+                    filled_qty=f_qty, avg_fill_px=f_px if f_qty > 0 else None, fee_usd=f_fee,
+                )
+                self.mark_resting_removed(cloid)
+            elif state_new in ("acked", "partial"):
+                self._wal_update(
+                    cloid, state=state_new, oid=parsed["oid"],
+                    filled_qty=f_qty, avg_fill_px=f_px if f_qty > 0 else None, fee_usd=f_fee,
+                    acked_at=datetime.now(timezone.utc),
+                )
+                with self._lock:
+                    self._resting[cloid] = {
+                        "asset": str(r["asset"]).upper(),
+                        "asset_idx": int(r["asset_idx"]),
+                        "side": int(r["side"]),
+                        "px": float(r["limit_px"]),
+                        "qty": float(r["qty"]),
+                        "filled_qty": f_qty,
+                        "reduce_only": bool(r["reduce_only"]),
+                        "strategy": str(r.get("strategy") or ""),
+                        "ts": time.monotonic(),
+                    }
+            out.append({
+                "cloid": cloid,
+                "remote_status": parsed["remote_status"],
+                "state": state_new,
+                "oid": parsed["oid"],
+                "filled_qty": f_qty,
+                "avg_fill_px": f_px if f_qty > 0 else None,
+                "fee_usd": f_fee,
+            })
         return out
 
     # ---------------------------------------------------------------- Submit order (WAL -> STP -> send/shadow)
@@ -222,6 +423,34 @@ class OrderRouter:
 
         cloid = intent.resolve_cloid()
         row = self._wal_insert(intent)
+        # Treat already-sent pending WAL rows as ambiguous ('unknown') and check orderStatus BEFORE re-submitting!
+        if row["state"] == "pending" and row.get("sent_at") is not None:
+            self._wal_update(cloid, state="unknown", error="found pending row with sent_at set; querying orderStatus before retry")
+            row = {**row, "state": "unknown"}
+        if row["state"] == "unknown" and live_broadcast and self.book == "live_hl_v2" and config.HL_LIVE_ENABLED:
+            st = self.query_order_status(cloid)
+            if st:
+                parsed = self._parse_order_status(st, sz_q, intent.limit_px, maker_fee=maker_fee, taker_fee=taker_fee, tif=intent.tif)
+                if parsed["state"] in ("filled", "acked", "partial"):
+                    self._wal_update(
+                        cloid, state=parsed["state"], oid=parsed["oid"],
+                        filled_qty=parsed["filled_qty"], avg_fill_px=parsed["avg_fill_px"],
+                        fee_usd=parsed["fee_usd"], acked_at=datetime.now(timezone.utc),
+                    )
+                    if parsed["state"] in ("acked", "partial"):
+                        with self._lock:
+                            self._resting[cloid] = {
+                                "asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side,
+                                "px": float(intent.limit_px), "qty": sz_q, "filled_qty": parsed["filled_qty"],
+                                "reduce_only": intent.reduce_only, "strategy": intent.strategy,
+                                "sz_decimals": intent.sz_decimals, "ts": time.monotonic(),
+                            }
+                    return {
+                        "ok": True, "state": parsed["state"], "cloid": cloid, "oid": parsed["oid"],
+                        "filled_qty": parsed["filled_qty"], "avg_fill_px": parsed["avg_fill_px"],
+                        "fee_usd": parsed["fee_usd"], "recovered_via_cloid": True,
+                    }
+            return {"ok": False, "state": "unknown", "cloid": cloid, "reason": "ambiguous prior send; refusing duplicate submit"}
         if row["state"] not in ("pending",):
             # Idempotent hit: this deterministic cloid already reached a later state!
             return {"ok": row["state"] in ("acked", "filled", "partial"), "state": row["state"], "cloid": cloid, "idempotent_replay": True, "row": row}
@@ -240,14 +469,15 @@ class OrderRouter:
         px_wire = format_price_wire(intent.limit_px, intent.sz_decimals, rounding="down" if intent.side > 0 else "up")
         sz_wire = format_size_wire(sz_q, intent.sz_decimals)
         action = build_order_action(intent.asset_idx, intent.side > 0, px_wire, sz_wire, intent.reduce_only, intent.tif, cloid)
-        nonce = int(time.time() * 1000)
-        sig = sign_l1_action(self.private_key, action, nonce, is_mainnet=self.is_mainnet)
-        payload = {"action": action, "nonce": nonce, "signature": sig}
+        nonce = self._next_nonce()
+        payload = self._sign_and_envelope(action, nonce)
         self._wal_update(cloid, sent_at=datetime.now(timezone.utc))
         try:
+            t0 = time.time() * 1000.0
             with httpx.Client(timeout=timeout) as cli:
                 self.quota.record_action(is_cancel=False)
                 r = cli.post(self.exchange_url, json=payload)
+                self._check_clock_skew(r, t0)
                 if r.status_code >= 500:
                     raise httpx.HTTPStatusError(f"HTTP {r.status_code}", request=r.request, response=r)
                 r.raise_for_status()
@@ -256,11 +486,27 @@ class OrderRouter:
             # Ambiguous outcome: MUST check orderStatus by cloid BEFORE ever retrying!
             self._wal_update(cloid, state="unknown", error=f"{type(e).__name__}: {e}")
             st = self.query_order_status(cloid)
-            if st and (st.get("order") or {}).get("status") in ("open", "filled"):
-                remote_s = str(st["order"]["status"]).lower()
-                new_st = "filled" if "filled" in remote_s else "acked"
-                self._wal_update(cloid, state=new_st, acked_at=datetime.now(timezone.utc))
-                return {"ok": True, "state": new_st, "cloid": cloid, "recovered_via_cloid": True}
+            if st:
+                parsed = self._parse_order_status(st, sz_q, float(px_wire), maker_fee=maker_fee, taker_fee=taker_fee, tif=intent.tif)
+                if parsed["state"] in ("acked", "filled", "partial"):
+                    self._wal_update(
+                        cloid, state=parsed["state"], oid=parsed["oid"],
+                        filled_qty=parsed["filled_qty"], avg_fill_px=parsed["avg_fill_px"],
+                        fee_usd=parsed["fee_usd"], acked_at=datetime.now(timezone.utc),
+                    )
+                    if parsed["state"] in ("acked", "partial"):
+                        with self._lock:
+                            self._resting[cloid] = {
+                                "asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side,
+                                "px": float(px_wire), "qty": sz_q, "filled_qty": parsed["filled_qty"],
+                                "reduce_only": intent.reduce_only, "strategy": intent.strategy,
+                                "sz_decimals": intent.sz_decimals, "ts": time.monotonic(),
+                            }
+                    return {
+                        "ok": True, "state": parsed["state"], "cloid": cloid, "oid": parsed["oid"],
+                        "filled_qty": parsed["filled_qty"], "avg_fill_px": parsed["avg_fill_px"],
+                        "fee_usd": parsed["fee_usd"], "recovered_via_cloid": True,
+                    }
             return {"ok": False, "state": "unknown", "cloid": cloid, "reason": f"timeout/5xx reconciled via cloid: {type(e).__name__}"}
 
         st_top = str(body.get("status") or "").lower()
@@ -272,13 +518,20 @@ class OrderRouter:
             f_px = float(fl.get("avgPx") or intent.limit_px)
             fee_u = f_sz * f_px * (maker_fee if intent.tif == "Alo" else taker_fee)
             self.quota.record_action(filled_usd=f_sz * f_px)
-            self._wal_update(cloid, state="filled", oid=fl.get("oid"), filled_qty=f_sz, avg_fill_px=f_px, fee_usd=fee_u, acked_at=datetime.now(timezone.utc))
-            self._resting.pop(cloid, None)
-            return {"ok": True, "state": "filled", "cloid": cloid, "oid": fl.get("oid"), "filled_qty": f_sz, "avg_fill_px": f_px, "fee_usd": fee_u}
+            st_name = "filled" if f_sz + 1e-12 >= sz_q else "partial"
+            self._wal_update(cloid, state=st_name, oid=fl.get("oid"), filled_qty=f_sz, avg_fill_px=f_px, fee_usd=fee_u, acked_at=datetime.now(timezone.utc))
+            self.mark_resting_removed(cloid)
+            return {"ok": True, "state": st_name, "cloid": cloid, "oid": fl.get("oid"), "filled_qty": f_sz, "avg_fill_px": f_px, "fee_usd": fee_u}
         if st_top == "ok" and isinstance(first, dict) and "resting" in first:
             oid = first["resting"].get("oid")
             self._wal_update(cloid, state="acked", oid=oid, acked_at=datetime.now(timezone.utc))
-            self._resting[cloid] = {"asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side, "px": float(px_wire), "ts": time.monotonic()}
+            with self._lock:
+                self._resting[cloid] = {
+                    "asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side,
+                    "px": float(px_wire), "qty": sz_q, "filled_qty": 0.0,
+                    "reduce_only": intent.reduce_only, "strategy": intent.strategy,
+                    "sz_decimals": intent.sz_decimals, "ts": time.monotonic(),
+                }
             return {"ok": True, "state": "acked", "cloid": cloid, "oid": oid}
         err_msg = first.get("error") if isinstance(first, dict) else str(body)
         self._wal_update(cloid, state="rejected", error=str(err_msg)[:300])
@@ -290,10 +543,11 @@ class OrderRouter:
         now = datetime.now(timezone.utc)
         if intent.tif == "Ioc":
             fill_px = (best_ask if intent.side > 0 else best_bid) if (best_bid and best_ask) else intent.limit_px
-            if intent.side > 0 and fill_px > intent.limit_px * 1.0001:
+            # Strict limit collar check (no 1 bp fudge)
+            if intent.side > 0 and fill_px > intent.limit_px:
                 self._wal_update(cloid, state="cancelled", error="Ioc collar missed", sent_at=now)
                 return {"ok": False, "state": "cancelled", "cloid": cloid, "reason": "Ioc collar missed"}
-            if intent.side < 0 and fill_px < intent.limit_px * 0.9999:
+            if intent.side < 0 and fill_px < intent.limit_px:
                 self._wal_update(cloid, state="cancelled", error="Ioc collar missed", sent_at=now)
                 return {"ok": False, "state": "cancelled", "cloid": cloid, "reason": "Ioc collar missed"}
             fee_u = sz_q * fill_px * taker_fee
@@ -305,11 +559,13 @@ class OrderRouter:
                 self._wal_update(cloid, state="rejected", error="Alo would cross touch", sent_at=now)
                 return {"ok": False, "state": "rejected", "cloid": cloid, "reason": "Alo would cross touch"}
         self._wal_update(cloid, state="acked", sent_at=now, acked_at=now)
-        self._resting[cloid] = {
-            "asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side,
-            "px": intent.limit_px, "qty": sz_q, "reduce_only": bool(intent.reduce_only),
-            "strategy": intent.strategy, "maker_fee": maker_fee, "ts": time.monotonic(),
-        }
+        with self._lock:
+            self._resting[cloid] = {
+                "asset": intent.asset, "asset_idx": intent.asset_idx, "side": intent.side,
+                "px": float(intent.limit_px), "qty": sz_q, "filled_qty": 0.0,
+                "reduce_only": bool(intent.reduce_only), "strategy": intent.strategy,
+                "sz_decimals": intent.sz_decimals, "maker_fee": maker_fee, "ts": time.monotonic(),
+            }
         return {"ok": True, "state": "acked", "cloid": cloid, "shadow": True}
 
     def fill_shadow_resting(self, mids: dict[str, float], *, max_age_s: float = 900.0) -> list[dict]:
@@ -317,7 +573,9 @@ class OrderRouter:
         fills: list[dict] = []
         now_m = time.monotonic()
         now = datetime.now(timezone.utc)
-        for cloid, r in list(self._resting.items()):
+        with self._lock:
+            items = [(c, dict(v)) for c, v in self._resting.items()]
+        for cloid, r in items:
             a = r["asset"]
             side = int(r["side"])
             px = float(r["px"])
@@ -325,90 +583,278 @@ class OrderRouter:
             mid = mids.get(a)
             crossed = mid is not None and math.isfinite(mid) and ((side > 0 and mid <= px) or (side < 0 and mid >= px))
             if crossed:
-                qty = float(r.get("qty") or 0.0)
+                qty = max(0.0, float(r.get("qty") or 0.0) - float(r.get("filled_qty") or 0.0))
+                if qty <= 1e-12:
+                    self.mark_resting_removed(cloid)
+                    continue
                 mf = float(r.get("maker_fee") or 0.00015)
+                cum_qty = float(r.get("filled_qty") or 0.0) + qty
                 fee_u = qty * px * mf
-                self._wal_update(cloid, state="filled", filled_qty=qty, avg_fill_px=px, fee_usd=fee_u, acked_at=now)
-                self._resting.pop(cloid, None)
+                self._wal_update(cloid, state="filled", filled_qty=cum_qty, avg_fill_px=px, fee_usd=cum_qty * px * mf, acked_at=now)
+                self.mark_resting_removed(cloid)
                 fills.append({
                     "cloid": cloid, "asset": a, "side": side, "qty": qty, "fill_px": px,
                     "fee_usd": fee_u, "reduce_only": bool(r.get("reduce_only")),
                     "strategy": str(r.get("strategy") or "alo"), "fill_ts": now,
                 })
             elif age >= max_age_s:
-                self._resting.pop(cloid, None)
+                self.mark_resting_removed(cloid)
                 self._wal_update(cloid, state="cancelled", error=f"Alo expired after {int(age)}s")
         return fills
 
+    def simulate_trade_through(
+        self,
+        asset: str,
+        trade_px: float,
+        trade_sz: float,
+        *,
+        maker_fee: float = 0.00015,
+    ) -> list[dict]:
+        """Fill resting shadow ``Alo`` orders strictly on subsequent trade-throughs (never passive touch)."""
+        if not (math.isfinite(trade_px) and trade_px > 0 and math.isfinite(trade_sz) and trade_sz > 0):
+            return []
+        fills: list[dict] = []
+        a = asset.upper()
+        with self._lock:
+            items = [(c, dict(v)) for c, v in self._resting.items() if v["asset"] == a]
+        for cloid, r in items:
+            side = int(r["side"])
+            lim_px = float(r["px"])
+            # Strict trade-through: buy fills only if trade prints strictly below bid; sell strictly above ask
+            crossed = (side > 0 and trade_px < lim_px) or (side < 0 and trade_px > lim_px)
+            if not crossed:
+                continue
+            rem = max(0.0, float(r.get("qty", 0.0)) - float(r.get("filled_qty", 0.0)))
+            if rem <= 1e-12:
+                self.mark_resting_removed(cloid)
+                continue
+            f_sz = min(rem, float(trade_sz))
+            f_sz = format_size(f_sz, int(r.get("sz_decimals", 5))) if r.get("sz_decimals") is not None else f_sz
+            if f_sz <= 0:
+                continue
+            new_filled = float(r.get("filled_qty", 0.0)) + f_sz
+            mf = float(r.get("maker_fee", maker_fee))
+            fee_u = f_sz * lim_px * mf
+            done = new_filled + 1e-12 >= float(r.get("qty", 0.0))
+            st_new = "filled" if done else "partial"
+            self._wal_update(
+                cloid, state=st_new, filled_qty=new_filled, avg_fill_px=lim_px,
+                fee_usd=new_filled * lim_px * mf,
+            )
+            with self._lock:
+                if done:
+                    self._resting.pop(cloid, None)
+                elif cloid in self._resting:
+                    self._resting[cloid]["filled_qty"] = new_filled
+            self.quota.record_action(filled_usd=f_sz * lim_px)
+            fills.append({
+                "cloid": cloid, "asset": a, "asset_idx": int(r["asset_idx"]), "side": side,
+                "filled_qty": f_sz, "cum_filled_qty": new_filled, "fill_px": lim_px,
+                "fee_usd": fee_u, "reduce_only": bool(r.get("reduce_only", False)),
+                "strategy": str(r.get("strategy") or ""), "state": st_new,
+            })
+        return fills
+
+    def expire_resting(self, max_ttl_s: float, *, live_broadcast: bool = False) -> list[str]:
+        now_m = time.monotonic()
+        expired: list[str] = []
+        with self._lock:
+            items = [(c, dict(v)) for c, v in self._resting.items()]
+        for cloid, info in items:
+            if (now_m - float(info.get("ts", now_m))) >= max_ttl_s:
+                res = self.cancel_by_cloid(int(info["asset_idx"]), cloid, urgent=True, live_broadcast=live_broadcast)
+                if res.get("ok"):
+                    expired.append(cloid)
+        return expired
     def cancel_by_cloid(self, asset_idx: int, cloid: str, *, urgent: bool = False, live_broadcast: bool = False) -> dict:
         ok, why = self.can_cancel(cloid, urgent=urgent)
         if not ok:
             return {"ok": False, "reason": why}
         if not live_broadcast or self.book != "live_hl_v2" or not config.HL_LIVE_ENABLED:
-            self._resting.pop(cloid, None)
+            self.mark_resting_removed(cloid)
             self._wal_update(cloid, state="cancelled")
             self.quota.record_action(is_cancel=True)
             return {"ok": True, "state": "cancelled", "cloid": cloid, "shadow": True}
         from ..netguard import refuse_broadcast
         refuse_broadcast(self.exchange_url, f"Hyperliquid cancel {cloid}")
         action = build_cancel_by_cloid_action(asset_idx, cloid)
-        nonce = int(time.time() * 1000)
-        sig = sign_l1_action(self.private_key, action, nonce, is_mainnet=self.is_mainnet)
-        with httpx.Client(timeout=8.0) as cli:
-            self.quota.record_action(is_cancel=True)
-            r = cli.post(self.exchange_url, json={"action": action, "nonce": nonce, "signature": sig})
-            r.raise_for_status()
-        self._resting.pop(cloid, None)
-        self._wal_update(cloid, state="cancelled")
-        return {"ok": True, "state": "cancelled", "cloid": cloid}
+        nonce = self._next_nonce()
+        payload = self._sign_and_envelope(action, nonce)
+        try:
+            t0 = time.time() * 1000.0
+            with httpx.Client(timeout=8.0) as cli:
+                self.quota.record_action(is_cancel=True)
+                r = cli.post(self.exchange_url, json=payload)
+                self._check_clock_skew(r, t0)
+                r.raise_for_status()
+                body = r.json() or {}
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            log.error("hl cancel_by_cloid(%s) HTTP error (leaving in _resting): %s", cloid, err)
+            return {"ok": False, "state": "unknown", "cloid": cloid, "reason": err}
+        st_top = str(body.get("status") or "").lower()
+        statuses = ((body.get("response") or {}).get("data") or {}).get("statuses") or []
+        first = statuses[0] if statuses else None
+        if st_top == "ok" and first == "success":
+            self.mark_resting_removed(cloid)
+            self._wal_update(cloid, state="cancelled")
+            return {"ok": True, "state": "cancelled", "cloid": cloid}
+        err_msg = str(first if first is not None else body)[:300]
+        log.error("hl cancel_by_cloid(%s) exchange error (leaving in _resting): %s", cloid, err_msg)
+        return {"ok": False, "state": "rejected", "cloid": cloid, "reason": err_msg}
 
     def cancel_all_resting(self, *, live_broadcast: bool = False) -> int:
         n = 0
-        for cloid, info in list(self._resting.items()):
+        with self._lock:
+            items = list(self._resting.items())
+        for cloid, info in items:
             res = self.cancel_by_cloid(info["asset_idx"], cloid, urgent=True, live_broadcast=live_broadcast)
             if res.get("ok"):
                 n += 1
         return n
 
+    def update_leverage(self, asset_idx: int, leverage: int, *, is_cross: bool = True, live_broadcast: bool = False) -> dict:
+        """Configure Hyperliquid leverage via signed ``updateLeverage`` L1 action."""
+        lev = max(1, int(leverage))
+        if not live_broadcast or not config.HL_LIVE_ENABLED or not self.private_key:
+            return {"ok": False, "reason": "live trading disabled or key unset"}
+        from ..netguard import refuse_broadcast
+        refuse_broadcast(self.exchange_url, f"Hyperliquid updateLeverage asset={asset_idx}")
+        action = build_update_leverage_action(asset_idx, is_cross, lev)
+        nonce = self._next_nonce()
+        payload = self._sign_and_envelope(action, nonce)
+        try:
+            t0 = time.time() * 1000.0
+            with httpx.Client(timeout=8.0) as cli:
+                self.quota.record_action(is_cancel=False)
+                r = cli.post(self.exchange_url, json=payload)
+                self._check_clock_skew(r, t0)
+                r.raise_for_status()
+                body = r.json() or {}
+            ok = str(body.get("status") or "").lower() == "ok"
+            if not ok:
+                log.error("hl updateLeverage(asset=%d, lev=%d) failed: %s", asset_idx, lev, body)
+            return {"ok": ok, "body": body}
+        except Exception as e:
+            log.error("hl updateLeverage(asset=%d, lev=%d) error: %s", asset_idx, lev, e)
+            return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+
     def schedule_cancel(self, lead_s: float = 15.0) -> dict:
-        """Send server-side dead-man's switch (``time_ms >= now + 5000``); fails gracefully below volume cap."""
+        """Send server-side dead-man's switch (``time_ms >= now + 5000``), respecting Hyperliquid's daily limit."""
         if not config.HL_LIVE_ENABLED or not self.private_key:
             return {"ok": False, "reason": "live trading disabled or key unset"}
+        today = datetime.now(timezone.utc).date()
+        with self._lock:
+            if today != self._sc_day:
+                self._sc_day = today
+                self._sc_count = 0
+            if self._sc_count >= SCHEDULE_CANCEL_DAILY_LIMIT:
+                return {"ok": False, "reason": f"scheduleCancel daily limit reached ({SCHEDULE_CANCEL_DAILY_LIMIT}/day)"}
+            self._sc_count += 1
         from ..netguard import refuse_broadcast
         refuse_broadcast(self.exchange_url, "Hyperliquid scheduleCancel")
         time_ms = int((time.time() + max(6.0, lead_s)) * 1000)
         action = build_schedule_cancel_action(time_ms)
-        nonce = int(time.time() * 1000)
-        sig = sign_l1_action(self.private_key, action, nonce, is_mainnet=self.is_mainnet)
+        nonce = self._next_nonce()
+        payload = self._sign_and_envelope(action, nonce)
         try:
+            t0 = time.time() * 1000.0
             with httpx.Client(timeout=8.0) as cli:
-                r = cli.post(self.exchange_url, json={"action": action, "nonce": nonce, "signature": sig})
+                r = cli.post(self.exchange_url, json=payload)
+                self._check_clock_skew(r, t0)
                 body = r.json() or {}
             ok = r.status_code == 200 and str(body.get("status") or "").lower() == "ok"
+            if not ok:
+                with self._lock:
+                    self._sc_count = max(0, self._sc_count - 1)
             return {"ok": ok, "body": body}
         except Exception as e:
+            with self._lock:
+                self._sc_count = max(0, self._sc_count - 1)
             return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
 
-    def execute_pair_atomic(self, leg_a: OrderIntent, leg_b: OrderIntent, **submit_kw) -> dict:
-        """Atomic multi-leg execution with immediate orphan-leg unwind SLA if Leg B fails after Leg A fills."""
-        res_a = self.submit(leg_a, **submit_kw)
-        if res_a.get("state") != "filled":
+    def execute_pair_atomic(
+        self,
+        leg_a: OrderIntent,
+        leg_b: OrderIntent,
+        *,
+        leg_a_bbo: tuple[float, float] | None = None,
+        leg_b_bbo: tuple[float, float] | None = None,
+        **submit_kw,
+    ) -> dict:
+        """Atomic multi-leg execution with immediate escalating-collar orphan-leg unwind SLA if Leg B fails."""
+        kw_a = dict(submit_kw)
+        if leg_a_bbo is not None:
+            kw_a["best_bid"], kw_a["best_ask"] = leg_a_bbo
+        res_a = self.submit(leg_a, **kw_a)
+        if res_a.get("state") not in ("filled", "partial"):
             return {"ok": False, "leg_a": res_a, "leg_b": None, "orphan_unwound": False}
-        res_b = self.submit(leg_b, **submit_kw)
+        kw_b = dict(submit_kw)
+        if leg_b_bbo is not None:
+            kw_b["best_bid"], kw_b["best_ask"] = leg_b_bbo
+        res_b = self.submit(leg_b, **kw_b)
         if res_b.get("state") == "filled":
             return {"ok": True, "leg_a": res_a, "leg_b": res_b, "orphan_unwound": False}
-        # Leg B failed/rejected/cancelled -> IMMEDIATELY unwind Leg A reduceOnly (orphan-leg SLA!)
-        unwind = OrderIntent(
-            book=leg_a.book, run_id=leg_a.run_id, asset=leg_a.asset, asset_idx=leg_a.asset_idx,
-            sz_decimals=leg_a.sz_decimals, side=-leg_a.side, qty=float(res_a.get("filled_qty") or leg_a.qty),
-            limit_px=leg_a.limit_px * (0.99 if leg_a.side > 0 else 1.01),
-            tif="Ioc", reduce_only=True, strategy=f"{leg_a.strategy}_orphan_unwind",
-            signal_ts_ms=int(time.time() * 1000), leg_idx=99, seq=leg_a.seq + 1,
-        )
-        uw_res = self.submit(unwind, live_broadcast=submit_kw.get("live_broadcast", False))
-        log.error("hl orphan-leg SLA triggered: %s filled, %s failed (%s); unwind=%s",
-                  leg_a.asset, leg_b.asset, res_b.get("reason"), uw_res.get("state"))
-        return {"ok": False, "leg_a": res_a, "leg_b": res_b, "orphan_unwound": True, "unwind": uw_res}
+        # Leg B failed/rejected/cancelled -> IMMEDIATELY unwind Leg A reduceOnly with escalating collars
+        rem_qty = float(res_a.get("filled_qty") or leg_a.qty)
+        uw_kw = {
+            k: submit_kw[k]
+            for k in ("maker_fee", "taker_fee", "live_broadcast", "timeout")
+            if k in submit_kw
+        }
+        if leg_a_bbo is not None:
+            uw_kw["best_bid"], uw_kw["best_ask"] = leg_a_bbo
+        elif "best_bid" in submit_kw and "best_ask" in submit_kw:
+            bb, ba = submit_kw["best_bid"], submit_kw["best_ask"]
+            px_ref = float(leg_a.limit_px)
+            same_asset = leg_a.asset == leg_b.asset
+            plausible = (
+                bb is not None and ba is not None and px_ref > 0
+                and 0.5 * px_ref <= float(bb) <= float(ba) <= 1.5 * px_ref
+            )
+            if same_asset or plausible:
+                uw_kw["best_bid"] = bb
+                uw_kw["best_ask"] = ba
+            else:
+                log.warning(
+                    "execute_pair_atomic: ignoring cross-asset BBO (%s/%s) for %s unwind (limit_px=%.4f)",
+                    bb, ba, leg_a.asset, px_ref,
+                )
+        uw_res: dict = {"ok": False, "state": "not_attempted"}
+        unwound_total = 0.0
+        for attempt, slip in enumerate((0.01, 0.025, 0.05)):
+            if rem_qty <= 1e-12:
+                break
+            unwind = OrderIntent(
+                book=leg_a.book, run_id=leg_a.run_id, asset=leg_a.asset, asset_idx=leg_a.asset_idx,
+                sz_decimals=leg_a.sz_decimals, side=-leg_a.side, qty=rem_qty,
+                limit_px=leg_a.limit_px * ((1.0 - slip) if leg_a.side > 0 else (1.0 + slip)),
+                tif="Ioc", reduce_only=True, strategy=f"{leg_a.strategy}_orphan_unwind",
+                signal_ts_ms=int(time.time() * 1000), leg_idx=99, seq=leg_a.seq + 1 + attempt,
+            )
+            uw_res = self.submit(unwind, **uw_kw)
+            f_q = float(uw_res.get("filled_qty") or 0.0)
+            if uw_res.get("state") in ("filled", "partial") and f_q > 0:
+                unwound_total += f_q
+                rem_qty = max(0.0, rem_qty - f_q)
+            if rem_qty <= 1e-12:
+                break
+        fully_unwound = rem_qty <= 1e-12
+        if not fully_unwound:
+            log.critical(
+                "hl orphan-leg SLA FAILED: %s residual qty=%.8f remains open after Leg B %s failure (%s)",
+                leg_a.asset, rem_qty, leg_b.asset, res_b.get("reason"),
+            )
+        else:
+            log.error(
+                "hl orphan-leg SLA triggered: %s filled, %s failed (%s); unwound %.8f",
+                leg_a.asset, leg_b.asset, res_b.get("reason"), unwound_total,
+            )
+        return {
+            "ok": False, "leg_a": res_a, "leg_b": res_b,
+            "orphan_unwound": fully_unwound, "unwound_qty": unwound_total,
+            "residual_qty": rem_qty, "unwind": uw_res,
+        }
 
 
 class LocalCancelWatchdog:

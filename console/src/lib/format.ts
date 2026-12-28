@@ -105,3 +105,16 @@ export function tone(x: Num): 'pos' | 'neg' | '' {
   const v = n(x)
   return v === null || v === 0 ? '' : v > 0 ? 'pos' : 'neg'
 }
+
+/** Allow only explicit http(s) URLs without control characters on external links. */
+export function safeHref(u: string | null | undefined): string | null {
+  if (!u || typeof u !== 'string') return null
+  const s = u.trim()
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return null
+  try {
+    const parsed = new URL(s)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null
+  } catch {
+    return null
+  }
+}

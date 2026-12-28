@@ -6,7 +6,9 @@ DATABASE_URL at fly_trader_test).
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 
@@ -15,6 +17,11 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
 from .. import config
+
+log = logging.getLogger(__name__)
+_TEST_DB_RE = re.compile(r"(?:^|[_-])test(?:[_-].*|\d*)\Z", re.IGNORECASE)
+DEFAULT_STATEMENT_TIMEOUT_MS = 30_000
+DEFAULT_IDLE_IN_TX_TIMEOUT_MS = 60_000
 
 
 class ProductionDatabaseUnderPytest(RuntimeError):
@@ -31,20 +38,29 @@ def database_name(url: str | None = None) -> str:
 
 def _refuse_production_under_pytest(url: str) -> None:
     from ..netguard import under_test                  # pytest's per-test variable, or FLY_TRADER_TESTING from conftest's first line
-    if under_test() and "test" not in database_name(url):
+    name = database_name(url)
+    if under_test() and not _TEST_DB_RE.search(name):
         raise ProductionDatabaseUnderPytest(
-            f"refusing to open non-test database {database_name(url)!r} under pytest"
+            f"refusing to open non-test database {name!r} under pytest"
         )
 
 
-def connect(url: str | None = None, *, autocommit: bool = False) -> psycopg.Connection:
+def connect(url: str | None = None, *, autocommit: bool = False,
+            statement_timeout_ms: int | None = DEFAULT_STATEMENT_TIMEOUT_MS,
+            idle_in_tx_timeout_ms: int | None = DEFAULT_IDLE_IN_TX_TIMEOUT_MS) -> psycopg.Connection:
     url = url or database_url()
     _refuse_production_under_pytest(url)
+    opts = ["-c timezone=UTC"]
+    if statement_timeout_ms is not None and int(statement_timeout_ms) > 0:
+        opts.append(f"-c statement_timeout={int(statement_timeout_ms)}")
+    if idle_in_tx_timeout_ms is not None and int(idle_in_tx_timeout_ms) > 0:
+        opts.append(f"-c idle_in_transaction_session_timeout={int(idle_in_tx_timeout_ms)}")
+    opt_str = " ".join(opts)
     last: Exception | None = None
     for attempt in range(3):          # a busy machine can refuse one connection; a long training run must not die for it,
         # but an unreachable database must still report in seconds, not half a minute: three short attempts, ~10 s in all
         try:
-            return psycopg.connect(url, autocommit=autocommit, row_factory=dict_row, options="-c timezone=UTC", connect_timeout=3)
+            return psycopg.connect(url, autocommit=autocommit, row_factory=dict_row, options=opt_str, connect_timeout=3)
         except psycopg.OperationalError as e:
             last = e
             if attempt < 2:
@@ -54,16 +70,22 @@ def connect(url: str | None = None, *, autocommit: bool = False) -> psycopg.Conn
 
 @contextmanager
 def transaction(url: str | None = None):
-    """One transaction; commits on success, rolls back on exception."""
+    """One transaction; commits on success, rolls back on exception without masking the original error."""
     conn = connect(url)
     try:
         yield conn
         conn.commit()
-    except Exception:
-        conn.rollback()
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception as rb_err:
+            log.warning("transaction rollback failed: %s: %s", type(rb_err).__name__, rb_err)
         raise
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception as cl_err:
+            log.warning("transaction close failed: %s: %s", type(cl_err).__name__, cl_err)
 
 
 def fetch_all(sql: str, params=None, url: str | None = None) -> list[dict]:

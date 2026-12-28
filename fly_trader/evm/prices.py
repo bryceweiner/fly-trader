@@ -40,13 +40,18 @@ def chain_route(spec: EvmChainSpec, asset: str, route: list) -> list[dict]:
     return out
 
 
+def _same_or_wrapped(a: str, b: str, wnat: str) -> bool:
+    al, bl = a.lower(), b.lower()
+    return al == bl or {al, bl} == {ZERO, wnat}
+
+
 def path_reaches_native(spec: EvmChainSpec, asset: str, hops: list[dict]) -> bool:
     wnat = spec.wrapped_native()
     cur = asset.lower()
     for h in hops or []:
-        if h["token_in"].lower() != cur:
+        if not _same_or_wrapped(h["token_in"], cur, wnat):
             return False
-        cur = h["token1"].lower() if h["token_in"].lower() == h["token0"].lower() else h["token0"].lower()
+        cur = h["token1"].lower() if _same_or_wrapped(h["token_in"], h["token0"], wnat) else h["token0"].lower()
     return bool(hops) and cur in (wnat, ZERO)
 
 
@@ -74,16 +79,22 @@ def discover(conn, rpc, spec: EvmChainSpec, asset: str, decimals: int, kyber: K.
         is_v4_id = _is_id(pool)
         if is_v4_id:
             emitter = spec.pool_manager()
-            # Determine actual currency0/currency1 for v4 pool (0x0 if native HYPE/ETH vs wrapped)
-            c0_cand = ZERO if tout == spec.wrapped_native() else tout
-            t0, t1 = sorted([tin, c0_cand if h.get("poolType") == "uniswap-v4" else tout], key=lambda a: int(a, 16))
+            # Map both tin and tout from wrapped_native to ZERO for native Uniswap v4 pools
+            if h.get("poolType") == "uniswap-v4":
+                c_in = ZERO if tin == spec.wrapped_native() else tin
+                c_out = ZERO if tout == spec.wrapped_native() else tout
+            else:
+                c_in, c_out = tin, tout
+            tin_hop = c_in
+            t0, t1 = sorted([c_in, c_out], key=lambda a: int(a, 16))
         else:
             emitter = pool
+            tin_hop = tin
             t0, t1 = sorted([tin, tout], key=lambda a: int(a, 16))
         dec = {}
         for t in (t0, t1):
             dec[t] = 18 if int(t, 16) == 0 else abi.decode(["uint8"], bytes.fromhex(rpc.eth_call(t, "0x" + abi.selector("decimals()").hex())[2:]))[0]
-        hops.append({"pool": pool, "emitter": emitter, "token0": t0, "token1": t1, "dec0": dec[t0], "dec1": dec[t1], "token_in": tin})
+        hops.append({"pool": pool, "emitter": emitter, "token0": t0, "token1": t1, "dec0": dec[t0], "dec1": dec[t1], "token_in": tin_hop})
     if not path_reaches_native(spec, asset, hops):
         raise K.KyberError(f"route for {asset} does not end at {spec.market.unit}")
     conn.execute(f"UPDATE {spec.t('assets')} SET ref_path = %s, ref_pool = %s, ref_kind = %s, updated_at = now() WHERE asset = %s",

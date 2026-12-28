@@ -238,5 +238,13 @@ def decode_call(signature: str, calldata: bytes) -> list:
     return decode(signature_types(signature), calldata[4:])
 
 
+def decode_call_exact(signature: str, calldata: bytes) -> list:
+    """Decode calldata of ``signature``; refuses another selector, trailing bytes, or non-canonical length."""
+    vals = decode_call(signature, calldata)
+    if len(encode_call(signature, *vals)) != len(calldata):
+        raise ValueError(f"calldata for {signature.split('(')[0]} has trailing or non-canonical bytes")
+    return vals
+
+
 def event_topic(signature: str) -> str:
     return "0x" + keccak256(signature.encode()).hex()

@@ -10,33 +10,71 @@ import collections
 import json
 import logging
 import logging.handlers
+import os
 import re
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 from . import config
 
 _B58_SECRET = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{87,88}\b")
-_API_KEY_QS = re.compile(r"(api[-_]?key=)[^&\s\"']+", re.IGNORECASE)
+_JSON_KEY64 = re.compile(r"\[\s*\d{1,3}(?:\s*,\s*\d{1,3}){63}\s*\]")
+_URL_PASS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)")
+_QS_SECRET = re.compile(r"([?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key)=)[^&\s\"']+", re.IGNORECASE)
 _API_KEY_HDR = re.compile(r"(['\"]?x-api-key['\"]?\s*[:=]\s*['\"]?)[^'\",\s}]+", re.IGNORECASE)
+_BEARER = re.compile(r"(bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_KV_SECRET = re.compile(
+    r"(\b(?:password|passwd|pwd|secret|token|private[-_]?key|privkey|api[-_]?key)['\"]?\s*[:=]\s*['\"]?)[^\s,'\";&}]+",
+    re.IGNORECASE,
+)
+_CTX_HEX64 = re.compile(
+    r"(\b(?:private[-_]?key|privkey|secret|seed)['\"]?\s*[:=]\s*['\"]?)(?:0x)?[0-9a-fA-F]{64}\b",
+    re.IGNORECASE,
+)
 RING: dict[str, collections.deque] = {}
 _configured: set[str] = set()
 _lock = threading.Lock()
 
 
-def scrub(text: str) -> str:
-    text = _B58_SECRET.sub("<secret>", text)
-    text = _API_KEY_QS.sub(r"\1<redacted>", text)
-    text = _API_KEY_HDR.sub(r"\1<redacted>", text)
+def _secret_literals() -> list[str]:
+    found: set[str] = set()
     for name in config.SECRET_ENV_NAMES:
         val = config.env_str(name)
         if not val:
             continue
         parts = [p.strip() for p in val.split(",")] if name.endswith("_URLS") else [val]
         for part in parts:
-            if len(part) >= 8 and part in text:
-                text = text.replace(part, "<redacted>")
+            if len(part) >= 8:
+                found.add(part)
+                found.add(urllib.parse.quote(part, safe=""))
+                if part.startswith(("0x", "0X")) and len(part) == 66:
+                    found.add(part[2:])
+                if name == "DATABASE_URL" or "://" in part:
+                    try:
+                        parsed = urllib.parse.urlsplit(part)
+                        if parsed.password and len(parsed.password) >= 4:
+                            found.add(parsed.password)
+                            found.add(urllib.parse.unquote(parsed.password))
+                    except Exception:
+                        pass
+    return sorted(found, key=len, reverse=True)
+
+
+def scrub(text: str) -> str:
+    text = str(text)
+    text = _URL_PASS.sub(r"\1<redacted>\2", text)
+    text = _QS_SECRET.sub(r"\1<redacted>", text)
+    text = _API_KEY_HDR.sub(r"\1<redacted>", text)
+    text = _BEARER.sub(r"\1<redacted>", text)
+    text = _CTX_HEX64.sub(r"\1<redacted>", text)
+    text = _KV_SECRET.sub(r"\1<redacted>", text)
+    text = _JSON_KEY64.sub("<secret>", text)
+    text = _B58_SECRET.sub("<secret>", text)
+    for part in _secret_literals():
+        if part in text:
+            text = text.replace(part, "<redacted>")
     return text
 
 
@@ -106,7 +144,16 @@ def setup(name: str, level: int = logging.INFO, to_file: bool = True) -> logging
             tf = _ThreadFilter(name)
             if to_file:
                 config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-                fh = logging.handlers.RotatingFileHandler(Path(config.LOG_DIR) / f"{name}.log", maxBytes=50_000_000, backupCount=5)
+                log_path = Path(config.LOG_DIR) / f"{name}.log"
+                if os.name == "posix" and not log_path.exists():
+                    fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                    os.close(fd)
+                fh = logging.handlers.RotatingFileHandler(log_path, maxBytes=50_000_000, backupCount=5)
+                if os.name == "posix" and not log_path.is_symlink():
+                    try:
+                        os.chmod(log_path, 0o600)
+                    except OSError:
+                        pass
                 fh.setFormatter(fmt)
                 fh.addFilter(_ScrubFilter())
                 fh.addFilter(tf)

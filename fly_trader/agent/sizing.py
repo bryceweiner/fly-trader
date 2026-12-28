@@ -24,6 +24,7 @@ from ..market.exit_cost import label_size
 
 N_BANDS = 4
 MIN_BAND_TRADES = 50
+RANDOM_REMOVAL_CAP = 3.0     # mirrors train.strategies.RANDOM_REMOVAL_CAP without circular import
 _F_GRID = np.linspace(0.0, 0.99, 100)
 
 
@@ -31,7 +32,10 @@ def kelly_fraction(r: np.ndarray) -> float:
     """Fraction of the bankroll per bet that maximises mean log growth over the empirical net returns ``r`` (0 if no edge)."""
     r = np.asarray(r, dtype=float)
     r = r[np.isfinite(r)]
-    if len(r) == 0 or r.mean() <= 0:
+    if len(r) == 0:
+        return 0.0
+    r = np.clip(r, -1.0, RANDOM_REMOVAL_CAP)
+    if r.mean() <= 0:
         return 0.0
     growth = np.log1p(np.clip(_F_GRID[:, None] * r[None, :], -0.999999, None)).mean(axis=1)
     return float(_F_GRID[int(np.argmax(growth))])
@@ -41,7 +45,7 @@ def build_table(margins: np.ndarray, returns: np.ndarray, n_bands: int = N_BANDS
     """Bands of score margin (score − the model's threshold) over out-of-sample trades, lowest first:
     [{lo, n, mean, win, kelly}] where ``lo`` is the band's lowest margin (the first band starts at 0)."""
     m = np.asarray(margins, dtype=float); r = np.asarray(returns, dtype=float)
-    ok = np.isfinite(m) & np.isfinite(r); m, r = m[ok], r[ok]
+    ok = np.isfinite(m) & np.isfinite(r); m, r = m[ok], np.clip(r[ok], -1.0, RANDOM_REMOVAL_CAP)
     if len(r) < MIN_BAND_TRADES:
         return []
     k = max(1, min(n_bands, len(r) // MIN_BAND_TRADES))
@@ -80,6 +84,17 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
         rotator_mult = 1.0
     if rotator_mult <= 0.0:
         return 0.0, "strategy paused by rotator"
+    try:
+        score = float(score); threshold = float(threshold)
+        bankroll_sol = float(bankroll_sol); cash_sol = float(cash_sol)
+        held_cost = float(held_cost)
+    except (TypeError, ValueError):
+        return 0.0, "invalid non-numeric sizing input"
+    if not (np.isfinite(score) and np.isfinite(threshold) and np.isfinite(bankroll_sol) and np.isfinite(cash_sol) and np.isfinite(held_cost)):
+        return 0.0, "non-finite sizing input"
+    if res_quote_sol is not None and not np.isfinite(float(res_quote_sol)):
+        return 0.0, "non-finite pool reserve"
+    held_cost = max(0.0, held_cost)
     mk = market or markets.SOL
     rh = mk.chain != "sol"; unit = mk.unit if rh else "SOL"
     kf = mk.kelly_fraction()                             # the chain's own (fly_trader/markets: KELLY_FRACTION, RH_KELLY_FRACTION)
@@ -94,9 +109,9 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
     else:
         by_c = margin is not None and np.isfinite(margin)
         b = band_for(table, float(margin) if by_c else score - threshold)
-        if b is None or b["kelly"] <= 0:
+        if b is None or not np.isfinite(float(b["kelly"])) or b["kelly"] <= 0:
             return 0.0, "no edge in this correctness band" if by_c else "no edge in this score band"
-        size = kf * b["kelly"] * deployable
+        size = kf * float(b["kelly"]) * deployable
         why = (f"correctness band from +{b['lo']:.3f}" if by_c else f"band from +{b['lo']:.3f} over the line") + f": Kelly {b['kelly']:.2f} × {kf:g} of {deployable:.2f} {unit}"
     if stake_x != 1.0:
         size *= stake_x; why += f" × {stake_x:g}"
@@ -110,8 +125,8 @@ def size_position(score: float, threshold: float, table: list[dict] | None, bank
     limit = min(caps, key=caps.get)
     if caps[limit] < size:
         size = caps[limit]; why += f", capped by {limit}"
-    if size < min_pos:
-        return 0.0, why + f" → {max(size, 0.0):.6f} is below the {min_pos:g} minimum"
+    if not np.isfinite(size) or size < min_pos:
+        return 0.0, why + f" → {max(size, 0.0) if np.isfinite(size) else 0.0:.6f} is below the {min_pos:g} minimum"
     return float(size), why + f" → {size:.3f} {unit}"
 
 

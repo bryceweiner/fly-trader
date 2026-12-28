@@ -42,6 +42,11 @@ class _Worker:
         out, self.results = self.results, []
         return out
 
+    def take_emptied(self):
+        out = set(self.emptied)
+        self.emptied.clear()
+        return out
+
     def stop(self):
         pass
 
@@ -416,7 +421,12 @@ def test_the_clock_sends_every_live_chain_and_survives_a_failure(monkeypatch):
         return {"exited": 1}
     monkeypatch.setattr(live_first, "chain_exits", exits)
     books = [SimpleNamespace(name="selector", chain="sol", run_id="S"), SimpleNamespace(name="fly", LIVE=True, chain="sol", run_id="F")]
-    live_first.LiveClock(books, ["rh", "sol"], True).tick(1_800_000_000.0)                    # the RH fly's book has not loaded yet
+    clock = live_first.LiveClock(books, ["rh", "sol"], True)
+    clock.tick(1_800_000_000.0)                                                                # the RH fly's book has not loaded yet
+    deadline = time.monotonic() + 5.0
+    while clock._inflight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not clock._inflight
     assert sorted(calls) == [("rh", 1_800_000_000.0, True, None), ("sol", 1_800_000_000.0, True, "F")]   # the chains side by side
     assert live_first.may_mark(600.0 + 10) and not live_first.may_mark(600.0 + 58)
     assert live_first.mid_minute(600.0 + 25) and not live_first.mid_minute(600.0 + 5) and not live_first.mid_minute(600.0 + 45)

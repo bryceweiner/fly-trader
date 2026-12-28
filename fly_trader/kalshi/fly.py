@@ -12,6 +12,7 @@ labels are the arm's realised returns (taker at the ask, maker one tick inside i
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -21,6 +22,7 @@ import torch
 
 from .. import config
 from ..agent import sizing
+from ..brain import device as brain_device
 from ..brain.connectome import Connectome, SubConnectome, VISUAL_SUB, photoreceptor_rows
 from ..db.apilog import record_event
 from ..db.connection import transaction
@@ -100,6 +102,7 @@ class KalshiTeacher(F.StackTeacher):
     stack would trade and, where a filter blocks it, a p̂ one score-spread below the line (so the fly learns the decision)."""
 
     def __init__(self, models: dict, scaler: RobustScaler, cols: list[str]):
+        self.chain = "kalshi"
         self.models, self.scaler, self.cols = models, scaler, list(cols)
         self.strategies = list(models.get("strategies") or {})
         self.rules = {k: {"thr": dict(v["thr"]), "high": v["high"], "hold_min": str(v["hold_min"])} for k, v in models["strategies"].items()}
@@ -150,16 +153,22 @@ def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | Non
     seen = ""
     if calib_start is not None:
         last_ok = calib_start - timedelta(days=PURGE_DAYS + 1)
+        label_ok = last_ok - timedelta(days=int(math.ceil(config.KALSHI_MAX_DAYS_TO_CLOSE)))
         blind = getattr(m, "blind", None) or {}
         through = str(getattr(m, "trained_through", "") or "")
-        if blind.get("models", {}).get("strategies") and blind.get("fit_through") and date.fromisoformat(str(blind["fit_through"])) <= last_ok:
-            st = blind["models"]; seen = f", refit through {blind['fit_through']} (blind to calibration from {calib_start})"
-        elif through and date.fromisoformat(through) <= last_ok:
-            seen = f", fit through {through} (before calibration from {calib_start})"
+        if blind.get("models", {}).get("strategies") and blind.get("fit_through"):
+            fit_d = date.fromisoformat(str(blind["fit_through"]))
+            lbl_d = date.fromisoformat(str(blind["label_through"])) if blind.get("label_through") else None
+            if fit_d <= last_ok and (lbl_d is None or lbl_d <= last_ok):
+                st = blind["models"]; seen = f", refit through {blind['fit_through']} (blind to calibration from {calib_start})"
+            else:
+                return None, (f"kalshi selector #{r['id']} blind model saw calibration from {calib_start} (fit={fit_d}, label={lbl_d}); {TEACHER_NOTE}"), None
+        elif through and date.fromisoformat(through) <= label_ok:
+            seen = f", fit through {through} (labels <= {last_ok}, before calibration from {calib_start})"
         else:
             fit = blind.get("fit_through") or through or "an unknown day"
             return None, (f"kalshi selector #{r['id']} saw the calibration week from {calib_start} (its fit reaches {fit}"
-                          f"{'' if blind else ', and it has no blind models'}); {TEACHER_NOTE}"), None
+                          f"{'' if blind else ', and it has no blind models'}; max label cutoff {label_ok}); {TEACHER_NOTE}"), None
     missing = sorted({c for v in st["strategies"].values() for c in v["cols"]} - set(ds.cols))
     if missing:
         return None, f"kalshi selector #{r['id']} wants columns the corpus lacks ({', '.join(missing[:4])}); {TEACHER_NOTE}", None
@@ -189,9 +198,10 @@ def kalshi_decide(fly: KalshiFlyModel, X: np.ndarray, cols: list[str], edges: np
 
 
 def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threading.Event | None = None, seed: int = 0, g=None, device=None,
-              teacher=None, teacher_note: str | None = None) -> tuple[KalshiFlyModel | None, dict]:
+              teacher=None, teacher_note: str | None = None, segment: str | None = None) -> tuple[KalshiFlyModel | None, dict]:
     """A Kalshi fly ready to trade from day ``Sday`` on: distilled from its teacher on the days before ``Sday − 8``, its
     edge lines and sizing calibrated on the week before ``Sday`` from the positions that had settled by then."""
+    seg = (segment or "all").strip().lower()
     train_end = Sday - timedelta(days=CALIB_DAYS + PURGE_DAYS)
     train = (ds.day < train_end) & S.known_before(ds, datetime(train_end.year, train_end.month, train_end.day, tzinfo=timezone.utc).timestamp())   # settled before the purge
     uni = in_universe(ds.X, ds.cols)
@@ -203,13 +213,15 @@ def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threadi
         teacher, stack = _stack_teacher(ds, train, stop)
         stack_info = {"components": stack.components, "deployable": stack.deployable, "reason": stack.reason}
         if teacher is None:
-            return None, {"S": str(Sday), "gates_ok": False, "gate_failures": ["the teacher stack has no strategy on the training days"], "teacher_stack": stack_info}
+            return None, {"S": str(Sday), "segment": seg, "gates_ok": False, "gate_failures": ["the teacher stack has no strategy on the training days"], "teacher_stack": stack_info}
     g = g if g is not None else graph()
     fly, fit_info = F.train_fly(ds, train & uni, teacher, epochs=epochs, stop=stop, seed=seed, graph=g, device=device, net_kwargs=net_kwargs(g),
                                 model_cls=KalshiFlyModel, target_clip=(0.0, 1.0), horizon_min=0,
                                 distil_sample=KALSHI_DISTIL_SAMPLE, val_min_rows=KALSHI_VAL_MIN_ROWS)
     if fly is None:
         return None, {"stopped": True, **fit_info}
+    fly.segment = seg
+    fly.teacher = teacher        # kept in memory (not saved) so kalshi/fly_replay can run rule='match' without refitting
     s_epoch = datetime(Sday.year, Sday.month, Sday.day, tzinfo=timezone.utc).timestamp()
     week = (ds.day >= Sday - timedelta(days=CALIB_DAYS)) & (ds.day < Sday) & uni
     prog.update("kalshi fly: calibrating its own edge lines", 0, 1, force=True)
@@ -222,11 +234,26 @@ def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threadi
             P[act] = fly.score_all(ds.X[wi[act]])
     E = fly.edge_all(ds.X[wi], P) if len(wi) else P
     settled = ds.ts[wi] + ds.hold_s[wi] + 60.0 <= s_epoch                    # labels known at S
+    calib_rule = getattr(config, "KALSHI_FLY_CALIB_RULE", "significance")
+    teacher_allow_w = None
+    if calib_rule == "match" and isinstance(teacher, KalshiTeacher) and len(wi):
+        per_w = S.decide_all(teacher.models, ds.X[wi], ds.cols, ds.ts[wi], spec=KALSHI)
+        teacher_allow_w = np.column_stack([per_w[k]["allow"] for k in fly.strategies])
     per = {}
     for j, name in enumerate(fly.strategies):
         arm = fly.arm(j); y = label(ds, arm); hs = arm_hold_s(ds, arm)
         known = trig[:, j] & settled; ci = wi[known]
-        cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], hs[ci], E[known, j], y[ci], rule="significance", allow_unfilled=(arm == "maker"))
+        if calib_rule == "match" and teacher_allow_w is not None:
+            # Match teacher order selectivity on the calibration week (avoids 7-day rule='significance'
+            # falling through to volume-chasing rule='total').
+            al_w = teacher_allow_w[known, j]
+            target = len(taken_idx(ds.ts[ci], ds.mint[ci], hs[ci], np.flatnonzero(al_w)))
+            cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], hs[ci], E[known, j], y[ci],
+                                          rule="match", target_trades=target, allow_unfilled=(arm == "maker"))
+        else:
+            eff_rule = calib_rule if calib_rule != "match" else "selector"
+            cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], hs[ci], E[known, j], y[ci],
+                                          rule=eff_rule, allow_unfilled=(arm == "maker"))
         fly.lines[name], fly.sizings[name] = cal.line, cal.sizing
         per[name] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "arm": arm}
     d = kalshi_decide(fly, ds.X[wi], ds.cols, E, ds.hold_s[wi]) if len(wi) else {"strategy": np.array([], dtype=object)}
@@ -236,7 +263,7 @@ def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threadi
     comb_hold = np.array([hs_by_arm[fly.arm(fly.strategies.index(x))][i] if x is not None else 0.0 for i, x in zip(wi, d["strategy"])], dtype=np.float64)
     known = picked & settled
     tr = taken_idx(ds.ts[wi], ds.mint[wi], comb_hold, np.flatnonzero(known))
-    r_raw = ret[tr]; r = np.clip(r_raw[np.isfinite(r_raw)], -1.0, S.RANDOM_REMOVAL_CAP)
+    r_raw = ret[tr]; r = np.clip(r_raw[np.isfinite(r_raw)], -1.0, 99.0)  # natural bounded $0/$1 binary return range [-1.0, 99.0]
     comb = {"trades": int(len(r)), "mean": float(np.mean(r)) if len(r) else None, "total": float(np.sum(r)) if len(r) else 0.0, "per_strategy": per}
     ci = wi[settled]
     di = ci if len(ci) <= F.DIAG_ROWS else np.sort(np.random.default_rng(seed).choice(ci, F.DIAG_ROWS, replace=False))
@@ -245,7 +272,8 @@ def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threadi
         ok_t = np.isfinite(t_sc).any(1); di, t_sc = di[ok_t], t_sc[ok_t]
     diag = F.diagnose(fly, ds.X[di], t_sc) if len(di) else {"mbon_share": 0.0, "mbon_saturated": 1.0, "kc_active": 0.0, "rows": 0}
     ok, why = F.gate_check(diag)
-    info = {"S": str(Sday), "train_through": str(train_end - timedelta(days=1)), "calibration_days": [str(Sday - timedelta(days=CALIB_DAYS)), str(Sday - timedelta(days=1))],
+    brain_device.empty_cache(fly.net.dev)
+    info = {"S": str(Sday), "segment": seg, "train_through": str(train_end - timedelta(days=1)), "calibration_days": [str(Sday - timedelta(days=CALIB_DAYS)), str(Sday - timedelta(days=1))],
             "line": fly.threshold, "sizing": fly.sizing, "lines": fly.lines, "calibration": comb, "strategies": fly.strategies, "rules": fly.rules,
             "diagnostics": diag, "gates_ok": ok, "gate_failures": why, "fit": fit_info, "teacher": teacher_note or TEACHER_NOTE, "teacher_line": getattr(teacher, "threshold", None),
             "teacher_stack": stack_info, "photoreceptors": int(len(fly.net.aff_rows)), "neurons": int(fly.net.N)}

@@ -21,6 +21,8 @@ MARKET_PAYEES = 3
 MIN_SHARE = 0.002
 BIG = 0.05
 AFTER_INIT = 600
+AFTER_L = 300
+WINDOWS = (36_000, 360_000, 3_600_000)
 MAX_COINS = 20
 CODE_BATCH = 8
 
@@ -87,20 +89,40 @@ def _transfers(rpc, token: str, lo: int, hi: int) -> list[tuple]:
             for x in logs if len(x.get("topics") or []) >= 3]
 
 
+def _find_launch(rpc, token: str, init_block: int, head: int, codes: Codes, pm: str) -> dict | None:
+    """Scan full token transfer history from block 0 (matching rh/v4_facts.py) with progressive window expansion."""
+    hi = min(head, init_block + AFTER_INIT)
+    rows = _transfers(rpc, token, 0, hi)
+    info = launch(token, rows, codes, pm)
+    for w in WINDOWS:
+        if info is None or info["L"] is not None or hi >= head:
+            break
+        to = min(head, init_block + w)
+        if to > hi:
+            rows += _transfers(rpc, token, hi + 1, to)
+            hi = to
+            info = launch(token, rows, codes, pm)
+    if info is not None and info["L"] is not None and info["L"] + AFTER_L > hi and hi < head:
+        to = min(head, info["L"] + AFTER_L)
+        rows += _transfers(rpc, token, hi + 1, to)
+        info = launch(token, rows, codes, pm)
+    return info
+
+
 def run_once(spec: EvmChainSpec, limit: int = MAX_COINS, rpc=None) -> dict:
     rpc = rpc or logs_rpc(spec); pm = spec.pool_manager()
-    m_tbl, v4_tbl, i_tbl, s_tbl = spec.t("meta"), spec.t("v4_tokens"), spec.t("insiders"), spec.t("swaps")
+    m_tbl, v4_tbl, p_tbl, i_tbl, s_tbl = spec.t("meta"), spec.t("v4_tokens"), spec.t("pools"), spec.t("insiders"), spec.t("swaps")
     with transaction() as conn:
         todo = conn.execute(
             f"SELECT m.mint, v.first_block, v.quote_asset FROM {m_tbl} m JOIN {v4_tbl} v ON v.token = m.mint "
             f"WHERE m.source = 'v4' AND COALESCE(m.curve_known, 0) < 0.5 AND v.status = 'ok' AND v.first_block IS NOT NULL "
             f"ORDER BY m.graduated_at DESC LIMIT %s", (limit,)).fetchall()
     codes = Codes(rpc, pm); done = refused = 0
+    head = rpc.block_number() if todo else 0
     for r in todo:
         tok = r["mint"]; fb = int(r["first_block"])
         try:
-            rows = _transfers(rpc, tok, max(spec.start_block(), fb - 5000), fb + AFTER_INIT)
-            info = launch(tok, rows, codes, pm)
+            info = _find_launch(rpc, tok, fb, head, codes, pm)
             if not info or info["L"] is None:
                 continue
             tx = rpc.tx_by_hash(info["mint_tx"])
@@ -108,6 +130,7 @@ def run_once(spec: EvmChainSpec, limit: int = MAX_COINS, rpc=None) -> dict:
             if creator and token_check.creator_can_move(rpc, tok, creator, pm):
                 with transaction() as conn:
                     conn.execute(f"UPDATE {v4_tbl} SET status = 'refused', reason = 'creator can move holder tokens' WHERE token = %s", (tok,))
+                    conn.execute(f"UPDATE {p_tbl} SET indexed = false WHERE token = %s AND NOT is_launchpad", (tok,))
                 refused += 1; continue
             blk_L = rpc.block(info["L"]); blk_m = rpc.block(info["mint_block"])
             ts_L = datetime.fromtimestamp(int(blk_L["timestamp"], 16), timezone.utc)

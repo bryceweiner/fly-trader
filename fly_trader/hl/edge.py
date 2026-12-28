@@ -99,8 +99,8 @@ def evaluate_edge(
             return EdgeDecision("skip", 0, e_make, e_take, impact, fund_cost, hyst, throttled, f"SaR {sar_bps:.1f}bps > {max_sar_bps:.1f}bps")
         if not math.isfinite(spread_bps) or spread_bps > max_spread_bps:
             return EdgeDecision("skip", 0, e_make, e_take, impact, fund_cost, hyst, throttled, f"spread {spread_bps:.1f}bps > {max_spread_bps:.1f}bps")
-        if math.isfinite(cex_oracle_div_bps) and abs(cex_oracle_div_bps) > max_oracle_div_bps:
-            return EdgeDecision("skip", 0, e_make, e_take, impact, fund_cost, hyst, throttled, f"CEX-oracle divergence {cex_oracle_div_bps:.1f}bps > {max_oracle_div_bps:.1f}bps")
+        if not math.isfinite(cex_oracle_div_bps) or abs(cex_oracle_div_bps) > max_oracle_div_bps:
+            return EdgeDecision("skip", 0, e_make, e_take, impact, fund_cost, hyst, throttled, f"CEX-oracle divergence {cex_oracle_div_bps:.1f}bps invalid or > {max_oracle_div_bps:.1f}bps")
 
     # Symmetric action rule:
     if e_make > max(theta_margin_bps, e_take) and alpha_half_life_s >= expected_fill_wait_s:

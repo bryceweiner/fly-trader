@@ -142,10 +142,17 @@ class _StatusRpc:
 def test_await_confirmation_keeps_polling_a_processed_signature(monkeypatch):
     monkeypatch.setattr(broker_live.time, "sleep", lambda s: None)
     proc = {"err": None, "confirmationStatus": "processed"}
-    rpc = _StatusRpc([proc, proc, {"err": None, "confirmationStatus": "confirmed"}])
+
+    class _NearHeightRpc(_StatusRpc):
+        def get_block_height(self):
+            return 100 + broker_live.PROCESSED_MAX_BLOCKS
+
+    rpc = _NearHeightRpc([proc, proc, {"err": None, "confirmationStatus": "confirmed"}])
     assert broker_live.await_confirmation(rpc, "sig", 100)[0] == "confirmed"
-    rpc = _StatusRpc([proc, None])
+    rpc = _NearHeightRpc([proc, None])
     assert broker_live.await_confirmation(rpc, "sig", 100)[0] == "expired"
+    # Past PROCESSED_MAX_BLOCKS ceiling, processed-only status returns 'unknown' instead of looping forever.
+    assert broker_live.await_confirmation(_StatusRpc([proc]), "sig", 100)[0] == "unknown"
 
 
 

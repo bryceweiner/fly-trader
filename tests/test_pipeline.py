@@ -137,8 +137,8 @@ def test_only_a_profitable_selector_that_beats_random_is_deployable():
     assert not deploy_decision({"n": 500, "mean": 0.01}, {"mean": 0.02})[0]                       # no better than random
     assert not deploy_decision({"n": 20, "mean": 0.05}, {"mean": -0.03})[0]                       # too few trades
     assert is_deployable({"data": DATA_VERSION, "deployable": True}) and not is_deployable({"data": {"agg": 1}, "deployable": True})
-    legacy = {**{k: v for k, v in DATA_VERSION.items() if k != "cols"}, "fly": "flynet-1"}       # saved before the split and the column hash
-    assert is_deployable({"data": legacy, "deployable": True})
+    legacy = {**{k: v for k, v in DATA_VERSION.items() if k != "cols"}, "fly": "flynet-1"}       # missing cols hash: rejected by H-27
+    assert not is_deployable({"data": legacy, "deployable": True})
     assert not is_deployable({"data": {**DATA_VERSION, "cols": "00000000"}, "deployable": True})   # other input columns
     assert not is_deployable({"data": {**legacy, "features": -1}, "deployable": True})
 

@@ -29,7 +29,8 @@ class _Pool:
 @pytest.fixture()
 def watch(monkeypatch):
     w = crash_exit.Watch(); pool = _Pool()
-    monkeypatch.setattr(crash_exit, "_POOL", pool)
+    monkeypatch.setattr(crash_exit, "_SELL_POOL", pool)
+    monkeypatch.setattr(crash_exit, "_REFRESH_POOL", pool)
     w.held = {"COIN": (T0, 1.0)}; w.refreshed = T0 + 10 ** 6                 # no re-read in these tests
     return w, pool
 
@@ -44,7 +45,7 @@ def test_a_25_percent_fall_within_5_minutes_sells_at_once(watch):
         w.observe("COIN", T0 + dt, px, now=T0 + dt)
     assert not _sales(pool)
     w.observe("COIN", T0 + 230, 0.89, now=T0 + 230)                        # 26 % under 1.2, 170 s after it
-    assert _sales(pool) == [("COIN", 0.89, 1.2, True)] and w.crashed("COIN", datetime.fromtimestamp(T0, timezone.utc)) == (T0 + 230, 0.89)
+    assert _sales(pool) == [("COIN", 0.89, 1.2, True, "sol")] and w.crashed("COIN", datetime.fromtimestamp(T0, timezone.utc)) == (T0 + 230, 0.89)
 
 
 def test_a_slower_fall_prices_before_the_entry_and_coins_not_held_do_not_count(watch):
@@ -59,7 +60,7 @@ def test_a_slower_fall_prices_before_the_entry_and_coins_not_held_do_not_count(w
 def test_the_entry_price_counts_inside_the_window(watch):
     w, pool = watch
     w.observe("COIN", T0 + 10, 0.74, now=T0 + 10)                           # the first price seen, 26 % under the entry
-    assert _sales(pool) == [("COIN", 0.74, 1.0, True)]
+    assert _sales(pool) == [("COIN", 0.74, 1.0, True, "sol")]
     w2 = crash_exit.Watch(); w2.held = {"COIN": (T0, 1.0)}; w2.refreshed = T0 + 10 ** 6
     w2.observe("COIN", T0 + 400, 0.74, now=T0 + 400)                        # the entry is out of the window by then
     assert len(_sales(pool)) == 1
@@ -81,7 +82,7 @@ def test_the_live_sale_is_tried_again_while_the_crash_stands(watch):
     w.observe("COIN", T0 + 10, 1.2, now=T0 + 10); w.observe("COIN", T0 + 20, 0.8, now=T0 + 20)
     w.observe("COIN", T0 + 25, 0.85, now=T0 + 25)                           # 5 s later: not yet
     w.observe("COIN", T0 + 40, 0.95, now=T0 + 40)                           # 20 s later: again, the crash's own price
-    assert _sales(pool) == [("COIN", 0.8, 1.2, True), ("COIN", 0.8, 1.2, False)]
+    assert _sales(pool) == [("COIN", 0.8, 1.2, True, "sol"), ("COIN", 0.8, 1.2, False, "sol")]
 
 
 def test_the_refresh_watches_every_open_solana_position(db_conn, monkeypatch):

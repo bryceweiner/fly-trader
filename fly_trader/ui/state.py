@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from .. import config, markets
 from ..db.queries import q, q1
+from ..logging_setup import scrub
 from ..train.selector import chain_ok, data_version, is_current, is_deployable
 from . import runtime
 from .cache import ttl_cache
@@ -205,7 +206,11 @@ def external_workers() -> frozenset[str]:
     return frozenset(r["name"] for r in q("SELECT name, pid FROM processes WHERE stopped_at IS NULL AND cmd[1] <> 'thread'") if _is_ours(r["pid"], r["name"]))
 
 
-ENGINE_LOCKS = {"runner": ("agent.runner", "RUNNER_LOCK_KEY"), "kalshi_runner": ("kalshi.engine", "KALSHI_LOCK_KEY")}
+ENGINE_LOCKS = {
+    "runner": ("agent.runner", "RUNNER_LOCK_KEY"),
+    "kalshi_runner": ("kalshi.engine", "KALSHI_LOCK_KEY"),
+    "hl_engine": ("hl.engine", "HL_ENGINE_LOCK_KEY"),
+}
 
 
 def runs_elsewhere(name: str) -> str | None:
@@ -554,5 +559,5 @@ def status_rows() -> list[dict]:
         try:
             rows.append({"key": key, "label": label, "widgets": fn(), "error": None})
         except Exception as e:
-            rows.append({"key": key, "label": label, "widgets": [], "error": f"{label} status unavailable: {type(e).__name__}: {e}"})
+            rows.append({"key": key, "label": label, "widgets": [], "error": scrub(f"{label} status unavailable: {type(e).__name__}: {e}")[:300]})
     return rows

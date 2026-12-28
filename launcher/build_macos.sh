@@ -46,15 +46,16 @@ fi
 # 2. Bottom-up Developer ID signing (never rely on --deep alone for notarization)
 if [ -n "$IDENTITY" ]; then
   echo "==> Signing nested binaries and frameworks with: $IDENTITY"
-  sign_file() {
+  sign_nested() {
     local target=$1
-    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" \
+    codesign --force --options runtime --timestamp \
       --sign "$IDENTITY" "${KEYCHAIN_ARGS[@]}" "$target"
   }
 
   # Sign nested .dylib, .so, and standalone Mach-O executables (deepest paths first, portable on BSD macOS)
+  # Entitlements are applied only to the main executable below, never to nested libraries.
   while IFS= read -r -d '' f; do
-    sign_file "$f"
+    sign_nested "$f"
   done < <(python3 - "$APP" <<'PY'
 import os, subprocess, sys
 app = sys.argv[1]
@@ -68,7 +69,7 @@ for root, _, files in os.walk(os.path.join(app, "Contents")):
         if name.endswith((".dylib", ".so")):
             targets.append(full)
         elif os.access(full, os.X_OK):
-            out = subprocess.check_output(["file", "-b", full], text=True)
+            out = subprocess.check_output(["file", "-b", "--", full], text=True)
             if "Mach-O" in out:
                 targets.append(full)
 targets.sort(key=lambda p: (p.count(os.sep), len(p)), reverse=True)
@@ -77,14 +78,15 @@ for t in targets:
 PY
 )
 
-  # Sign nested .framework and .app bundles (deepest first)
+  # Sign nested .framework and .app bundles (deepest first, without main-app entitlements)
   while IFS= read -r -d '' d; do
-    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" \
+    codesign --force --options runtime --timestamp \
       --sign "$IDENTITY" "${KEYCHAIN_ARGS[@]}" "$d"
   done < <(find "$APP/Contents" -depth -type d \( -name "*.framework" -o -name "*.app" \) -print0)
 
-  # Sign main executable and outer .app bundle
-  sign_file "$APP/Contents/MacOS/fly-trader-launcher"
+  # Sign main executable and outer .app bundle (outer bundle signing sets entitlements on the main executable)
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" \
+    --sign "$IDENTITY" "${KEYCHAIN_ARGS[@]}" "$APP/Contents/MacOS/fly-trader-launcher"
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" \
     --sign "$IDENTITY" "${KEYCHAIN_ARGS[@]}" "$APP"
 
@@ -124,7 +126,8 @@ if [ -n "$IDENTITY" ] && [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
   echo "==> Stapling notarization ticket"
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
-  xcrun stapler staple "$APP" || true
+  xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
   echo "==> Gatekeeper assessment"
   spctl --assess --type open --context context:primary-signature -vv "$DMG"
   spctl --assess --type execute -vv "$APP"

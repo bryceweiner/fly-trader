@@ -26,11 +26,58 @@ from .. import config
 from ..agent import live_first
 from ..logging_setup import scrub
 from . import runtime
-from .hub import ActionError, Hub, run_action, run_topic
+from .hub import ACTIONS, MAX_PARAMS_BYTES, MAX_WS_CLIENTS, ActionError, Hub, run_action, run_topic
 from .jsonio import dumps, loads
-from .security import Guard
+from .security import Guard, REMOTE_ALLOWED_ACTIONS, is_action_allowed, is_remote_restricted
 
 log = logging.getLogger(__name__)
+MAX_BODY_BYTES = 65_536
+SECURITY_HEADERS = (
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+)
+
+
+class SecurityHeaders:
+    """ASGI middleware setting strict security headers on every HTTP response."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                existing = {k.lower() for k, _ in headers}
+                for k, v in SECURITY_HEADERS:
+                    if k not in existing:
+                        headers.append((k, v))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        return await self.app(scope, receive, send_with_headers)
+
+
+async def _read_bounded_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes | None:
+    """Read request body up to ``limit`` bytes; returns ``None`` if oversized."""
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > limit:
+                return None
+        except ValueError:
+            raise ValueError("invalid content-length") from None
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > limit:
+            return None
+        chunks.extend(chunk)
+    return bytes(chunks)
 STATIC_DIR = Path(__file__).parent / "static"
 CONSOLE_DIR = STATIC_DIR / "console"
 GEOMETRY_DIR = STATIC_DIR / "brain"
@@ -66,13 +113,24 @@ def create_app(*, hosts_workers: bool = True) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, default_response_class=JSONBytes)
     app.add_middleware(Guard)
+    app.add_middleware(SecurityHeaders)
 
     @app.get("/api/meta")
     async def meta(request: Request):
-        return await _in_thread(request, api.meta.meta, {})
+        restricted = is_remote_restricted(request.scope)
+        data = await _in_thread(request, api.meta.meta, {"remote_restricted": restricted})
+        if isinstance(data, Response):
+            return data
+        return {
+            **data,
+            "remote_restricted": restricted,
+            "allowed_actions": sorted(REMOTE_ALLOWED_ACTIONS) if restricted else sorted(ACTIONS),
+        }
 
     @app.get("/api/topic/{name}")
     async def get_topic(name: str, request: Request, params: str | None = None):
+        if params is not None and len(params.encode("utf-8")) > MAX_PARAMS_BYTES:
+            return JSONResponse({"ok": False, "error": f"params too large (max {MAX_PARAMS_BYTES} bytes)"}, status_code=413)
         try:
             p = loads(params) if params else {}
         except ValueError:
@@ -81,11 +139,27 @@ def create_app(*, hosts_workers: bool = True) -> FastAPI:
 
     @app.post("/api/action/{name}")
     async def post_action(name: str, request: Request):
+        restricted = is_remote_restricted(request.scope)
+        if not is_action_allowed(request.scope, name):
+            return JSONResponse({"ok": False, "error": f"action {name!r} is not allowed on remote or HTTPS connections"}, status_code=403)
         try:
-            body = loads(await request.body() or b"{}")
+            raw = await _read_bounded_body(request, MAX_BODY_BYTES)
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "invalid Content-Length header"}, status_code=400)
+        if raw is None:
+            return JSONResponse({"ok": False, "error": f"body too large (max {MAX_BODY_BYTES} bytes)"}, status_code=413)
+        try:
+            body = loads(raw or b"{}")
         except ValueError:
             return JSONResponse({"ok": False, "error": "body must be JSON"}, status_code=400)
-        res = await _in_thread(request, run_action, name, body if isinstance(body, dict) else {})
+        res = await _in_thread(
+            request,
+            lambda n, b, r: run_action(n, b, remote_restricted=r),
+            name,
+            body if isinstance(body, dict) else {},
+            restricted,
+            executor=request.app.state.hub.control_executor,
+        )
         if isinstance(res, Response):
             return res
         request.app.state.hub.poke()
@@ -93,6 +167,9 @@ def create_app(*, hosts_workers: bool = True) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
+        if len(websocket.app.state.hub.clients) >= MAX_WS_CLIENTS:
+            await websocket.close(code=1013, reason="too many clients")
+            return
         await websocket.accept()
         await websocket.app.state.hub.serve(websocket)
 
@@ -124,12 +201,13 @@ async def stop_workers() -> None:
         await asyncio.to_thread(supervisor._SUP.stop_all)
 
 
-async def _in_thread(request: Request, fn, *args):
+async def _in_thread(request: Request, fn, *args, executor=None):
     """Run a read or a write in the hub's threads (psycopg is synchronous); refusals and errors become JSON with a status."""
     import asyncio
     loop = asyncio.get_running_loop()
+    pool = executor if executor is not None else request.app.state.hub.executor
     try:
-        return await loop.run_in_executor(request.app.state.hub.executor, fn, *args)
+        return await loop.run_in_executor(pool, fn, *args)
     except runtime.ObserverMode as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=409)
     except ActionError as e:
@@ -154,6 +232,7 @@ def run(port: int = 8501, host: str | None = None, observe: bool = False) -> Non
     SIGINT/SIGTERM, then stop every worker. ``observe`` serves the dashboard without hosting workers (a preview)."""
     import uvicorn
     host = host or default_host()
+    runtime.PORT = int(port)
     sup = None
     if not observe:
         from ..db import schema

@@ -18,6 +18,7 @@ process at the lowest CPU priority (``mature.loop_once_apart(meta=True)``), neve
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -120,12 +121,24 @@ def assemble_day(d: date) -> tuple[int, int]:
             upd["candles_1m"] = int((c["interval"] == "1m").sum()); upd["candles_5m"] = int((c["interval"] == "5m").sum())
             upd["life_h"] = max(0.0, (c["ts"].max().timestamp() - g_dt.timestamp()) / 3600.0)
             if not cpath.exists():
-                pq.write_table(pa.Table.from_pandas(c, schema=CANDLE_SCHEMA_R, preserve_index=False), cpath, compression="zstd")
+                tmp_c = cpath.with_name(f"{cpath.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    pq.write_table(pa.Table.from_pandas(c, schema=CANDLE_SCHEMA_R, preserve_index=False), tmp_c, compression="zstd")
+                    tmp_c.replace(cpath)
+                except Exception:
+                    tmp_c.unlink(missing_ok=True)
+                    raise
         if tr_by is not None and mint in tr_by.groups:
             t = tr_by.get_group(mint).drop(columns=["mint"]); t.insert(2, "tx", None)
             upd["trades"] = len(t)
             if not tpath.exists():
-                pq.write_table(pa.Table.from_pandas(t, schema=TRADE_SCHEMA, preserve_index=False), tpath, compression="zstd")
+                tmp_t = tpath.with_name(f"{tpath.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    pq.write_table(pa.Table.from_pandas(t, schema=TRADE_SCHEMA, preserve_index=False), tmp_t, compression="zstd")
+                    tmp_t.replace(tpath)
+                except Exception:
+                    tmp_t.unlink(missing_ok=True)
+                    raise
         rows.append((mint, g_dt, int(slot or 0), "replay", "done" if cpath.exists() else "empty", upd["life_h"], upd["candles_1m"], upd["candles_5m"], upd["trades"],
                      g_dt + timedelta(milliseconds=trades_ms) if upd["trades"] else None, str(cpath) if cpath.exists() else None, str(tpath) if tpath.exists() else None))
         n_written += 1

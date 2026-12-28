@@ -8,8 +8,10 @@ are checked again before anything is signed, one withdrawal per chain is in flig
 most once. Every other guard the page shows by disabling a button (a tripped switch, a stopped engine) is enforced here too."""
 from __future__ import annotations
 
+import json
 import math
 import threading
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
 
@@ -41,8 +43,38 @@ CIRCUIT_NAME = {rails.SOLANA_CIRCUIT: "Solana", rails.RH_CIRCUIT: "Robinhood Cha
 _WD = threading.Lock()                     # guards the two sets below
 _WD_INFLIGHT: set[str] = set()             # chains with a withdrawal being sent right now
 _WD_USED: OrderedDict[str, None] = OrderedDict()     # dialog openings that already sent (one withdrawal per opening)
+_WD_USED_KEY = "wd_used_openings"
+_WD_USED_MAX = 512
+_WD_USED_LOCK_KEY = 0x666C795F77647573     # "fly_wdus": serializes cross-process opening id claims
 _RAILS = threading.Lock()                  # a rails check and its write happen together
 _RESET = threading.Lock()                  # one reset at a time, and never while an engine starts (processes.start)
+_RESET_LOCK_KEY = 0x666C795F72657365       # "fly_rese": cross-process reset / engine-start exclusion
+
+
+def _claim_opening(opening: str) -> None:
+    """Atomically check and persist a withdrawal dialog opening id across process restarts."""
+    now = time.time()
+    with transaction() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (_WD_USED_LOCK_KEY,))
+        row = conn.execute("SELECT value FROM ui_settings WHERE key = %s FOR UPDATE", (_WD_USED_KEY,)).fetchone()
+        raw = row["value"] if row else {}
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = {}
+        used = dict(raw) if isinstance(raw, dict) else {}
+        if opening in _WD_USED or opening in used:
+            raise ActionError("This withdraw window already sent one withdrawal: close it and open a new one to send another.")
+        used[opening] = now
+        if len(used) > _WD_USED_MAX:
+            keep = sorted(used.items(), key=lambda kv: float(kv[1]) if isinstance(kv[1], (int, float)) else 0.0)[-_WD_USED_MAX:]
+            used = dict(keep)
+        conn.execute(
+            "INSERT INTO ui_settings (key, value) VALUES (%s, %s::jsonb) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            (_WD_USED_KEY, json.dumps(used)),
+        )
 
 
 @ttl_cache(15)
@@ -191,8 +223,9 @@ def withdraw(body: dict) -> dict:
             raise ActionError("This withdraw window already sent one withdrawal: close it and open a new one to send another.")
         if c in _WD_INFLIGHT:
             raise ActionError(f"A withdrawal from the {spec.name} wallet is already in flight: wait for its outcome before sending another.")
+        _claim_opening(opening)
         _WD_INFLIGHT.add(c); _WD_USED[opening] = None
-        while len(_WD_USED) > 512:
+        while len(_WD_USED) > _WD_USED_MAX:
             _WD_USED.popitem(last=False)
     try:
         try:
@@ -208,7 +241,8 @@ def withdraw(body: dict) -> dict:
             _WD_INFLIGHT.discard(c)
         wallet_summary.cache_clear(); withdraw_limits.cache_clear()
     status = r.get("status") if r.get("status") in ("confirmed", "pending", "expired", "failed", "refused", "error") else "error"
-    res = {"status": status, "error": r.get("error") or (None if status != "error" else f"unexpected outcome {r.get('status')!r}"),
+    err_txt = scrub(str(r["error"]))[:500] if r.get("error") else None
+    res = {"status": status, "error": err_txt or (None if status != "error" else f"unexpected outcome {r.get('status')!r}"),
            "tx": r.get("tx"), "tx_url": wallets.explorer(c, "tx", r["tx"]) if r.get("tx") else None, "amount": r.get("amount"),
            "to": r.get("to") or to, "to_short": short(r.get("to") or to), "unit": spec.unit}
     return {"message": RESULT_MESSAGE.get(status, "Whether the withdrawal went out is unknown"), "result": res}
@@ -244,6 +278,26 @@ def _open_live_count(cid: int) -> int:
         return 0
 
 
+def _rh_mr_status() -> dict:
+    from ...rh import mr_1h
+    with transaction() as conn:
+        enabled, source = mr_1h.enabled_state(conn)
+        dep = mr_1h.latest_current(conn, require_deployable=True)
+        latest = dep or mr_1h.latest_current(conn, require_deployable=False)
+        n_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'paper_rh_mr' AND status = 'open'").fetchone() or {}).get("n") or 0)
+    note = (latest or {}).get("note") or {}
+    return {
+        "enabled": bool(enabled),
+        "source": source,
+        "deployable": dep is not None,
+        "open_positions": n_open,
+        "strategy": note.get("strategy"),
+        "stop_loss_frac": note.get("stop_loss_frac"),
+        "snapshot_id": (latest or {}).get("id"),
+        "reason": note.get("reason"),
+    }
+
+
 @topic("safety.rails", every=2)
 def rails_panel(params: dict) -> dict:
     cids = _circuits()
@@ -255,13 +309,16 @@ def rails_panel(params: dict) -> dict:
         c = rows.get(cid) or {}; section, title, scope = CIRCUITS[cid]; pol = pols[cid]
         ks = bool(c.get("kill_switch")); kr = c.get("kill_reason")
         st = rails.CircuitState(kill_switch=ks, kill_reason=kr)
-        out.append({"id": cid, "chain": CIRCUIT_CHAIN[cid], "network": CIRCUIT_NAME[cid], "section": section, "title": title, "scope": scope,
-                    "kill_switch": ks, "kill_reason": kr, "drawdown_kill": rails.is_drawdown_kill(st),
-                    "tripped": bool(c.get("tripped")), "fail_count": int(c.get("fail_count") or 0), "entries_paused": bool(c.get("entries_paused")),
-                    "open_live": _open_live_count(cid), "can_liquidate": cid != rails.KALSHI_CIRCUIT,
-                    "halted": [b for b in halted if _in_circuit(b["book"], cid)],
-                    "drawdown_limit": float(pol["limit"]), "drawdown_default": float(pol["default"]),
-                    "drawdown_custom": pol["custom_limit"], "drawdown_ignored": bool(pol["ignore"])})
+        item = {"id": cid, "chain": CIRCUIT_CHAIN[cid], "network": CIRCUIT_NAME[cid], "section": section, "title": title, "scope": scope,
+                "kill_switch": ks, "kill_reason": kr, "drawdown_kill": rails.is_drawdown_kill(st),
+                "tripped": bool(c.get("tripped")), "fail_count": int(c.get("fail_count") or 0), "entries_paused": bool(c.get("entries_paused")),
+                "open_live": _open_live_count(cid), "can_liquidate": cid != rails.KALSHI_CIRCUIT,
+                "halted": [b for b in halted if _in_circuit(b["book"], cid)],
+                "drawdown_limit": float(pol["limit"]), "drawdown_default": float(pol["default"]),
+                "drawdown_custom": pol["custom_limit"], "drawdown_ignored": bool(pol["ignore"])}
+        if cid == rails.RH_CIRCUIT:
+            item["rh_mr"] = _rh_mr_status()
+        out.append(item)
     return {"circuits": out, "observer": _observer()}
 
 
@@ -339,6 +396,28 @@ def entries(body: dict) -> dict:
     return {"message": "New entries paused" if paused else "New entries resumed"}
 
 
+@action("safety.rh_mr")
+def rh_mr_toggle(body: dict) -> dict:
+    """Enable or disable Robinhood Chain 1-hour mean-reversion trading (``paper_rh_mr``). Loopback-only, off by default."""
+    _hosting("toggle Robinhood Chain 1h mean reversion")
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ActionError("enabled must be true or false", 400)
+    from ...rh import mr_1h
+    with _RAILS, transaction() as conn:
+        cur, _src = mr_1h.enabled_state(conn)
+        if cur == enabled:
+            raise ActionError("RH 1h mean reversion is already enabled." if enabled else "RH 1h mean reversion is already disabled.")
+        mr_1h.set_enabled(conn, enabled, source="safety")
+        dep = mr_1h.latest_current(conn, require_deployable=True)
+    record_event("info", "rh_mr", f"RH 1h mean reversion {'enabled' if enabled else 'disabled'} from Safety page",
+                 {"enabled": enabled, "deployable": dep is not None})
+    if enabled and dep is None:
+        return {"message": "RH 1h mean reversion enabled (waiting for a deployable rh_mr_1h snapshot before opening trades).", "enabled": True, "deployable": False}
+    return {"message": "RH 1h mean reversion enabled." if enabled else "RH 1h mean reversion disabled (open positions still exit on schedule).",
+            "enabled": enabled, "deployable": dep is not None}
+
+
 @action("safety.network_trading")
 def network_trading(body: dict) -> dict:
     """Per-network emergency Stop / Start switch for immediate operator capital protection.
@@ -383,9 +462,9 @@ def network_trading(body: dict) -> dict:
                 if res.get("booked"):
                     sold += 1
                 else:
-                    errors.append(f"#{pid}: {res.get('error') or 'not filled yet'}")
+                    errors.append(f"#{pid}: {scrub(str(res.get('error') or 'not filled yet'))[:200]}")
             except Exception as e:
-                errors.append(f"#{pid}: {e}")
+                errors.append(f"#{pid}: {scrub(str(e))[:200]}")
         extra = f"; liquidated {sold}/{len(pids)} open live position(s)" if pids else "; no open live positions"
         if errors:
             extra += f" ({len(errors)} failed: {'; '.join(errors[:3])})"
@@ -511,8 +590,11 @@ def _sol_settings(pol: dict) -> list[dict]:
 def _rh_settings(pol: dict) -> list[dict]:
     missing = config.rh_live_prerequisites_missing()
     mv, mm = _money(not missing, "ETH")
+    mr = _rh_mr_status()
     return _rows([("Money", mv if not missing else "paper; live gated: " + ", ".join(missing), mm),
                   ("RH_LIVE_ENABLED", "1" if config.RH_LIVE_ENABLED else "0", "On by default: trades the Robinhood Chain wallet live whenever configured and funded (set 0 or Stop above to turn off)."),
+                  ("1h mean reversion", ("enabled" if mr["enabled"] else "off") + ("" if mr["deployable"] else " (no deployable snapshot)"),
+                   "Off by default; toggle live in the Robinhood Chain trading rails card above (paper_rh_mr)."),
                   ("Chain", f"{config.RH_EXPECTED_CHAIN_ID}" + (" (testnet)" if config.RH_TESTNET else ""), "The guard refuses any other chain id."),
                   ("Bot address", config.RH_BOT_ADDRESS or "not set", "RH_BOT_PRIVATE_KEY must derive to it."),
                   ("Starting capital", f"{config.RH_CAPITAL_ETH:g} ETH", "The RH paper books start here."),
@@ -591,9 +673,26 @@ def no_reset():
     """Held while an engine starts (processes.start) and while a reset runs: a reset never clears books under a starting engine."""
     if not _RESET.acquire(blocking=False):
         raise ActionError("A reset is archiving and clearing books right now: wait for it to finish.")
+    lock_conn = None
+    pg_locked = False
     try:
+        from ...db.connection import connect
+        lock_conn = connect(autocommit=True)
+        pg_locked = bool(lock_conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (_RESET_LOCK_KEY,)).fetchone()["ok"])
+        if not pg_locked:
+            raise ActionError("A reset is archiving and clearing books right now in another process: wait for it to finish.")
         yield
     finally:
+        if lock_conn is not None:
+            if pg_locked:
+                try:
+                    lock_conn.execute("SELECT pg_advisory_unlock(%s)", (_RESET_LOCK_KEY,))
+                except Exception:
+                    pass
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
         _RESET.release()
 
 
@@ -611,7 +710,7 @@ def engine_stopped(name: str, what: str) -> None:
 def maintenance(params: dict) -> dict:
     sup = runtime.sup(); k = kalshi_enabled()
     return {"runner_alive": sup.alive("runner"), "kalshi": k, "kalshi_runner_alive": bool(k and sup.alive("kalshi_runner")),
-            "archive_dir": str(config.PG_ARCHIVE_DIR), "resetting": _RESET.locked(), "observer": isinstance(sup, runtime.Observer)}
+            "archive_dir": config.PG_ARCHIVE_DIR.name, "resetting": _RESET.locked(), "observer": isinstance(sup, runtime.Observer)}
 
 
 @topic("safety.api_errors", every=15)

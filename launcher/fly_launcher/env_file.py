@@ -51,9 +51,11 @@ WALLET_PRIVATE_KEY_VARS: frozenset[str] = frozenset({
 })
 
 _SECRET_NAME_RE = re.compile(r"(SECRET|TOKEN|PRIVATE_KEY|PASSWORD|API_KEY)", re.IGNORECASE)
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _B58_MAP = {c: i for i, c in enumerate(_B58_ALPHABET)}
-_B58_SECRET_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{87,88}\b")
+_B58_SECRET_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{84,88}\b")
+_BYTE_ARRAY_SECRET_RE = re.compile(r"\[\s*(?:(?:25[0-5]|2[0-4]\d|1?\d{1,2})\s*,\s*){63}(?:25[0-5]|2[0-4]\d|1?\d{1,2})\s*\]")
 _HEX_SECRET_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{64}\b")
 _QS_SECRET_RE = re.compile(r"([?&](?:api[-_]?key|token|auth|key)=)[^&\s\"']+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(r"(\b(?:password|passwd|pwd|secret|token|api[-_]?key)\s*[:=]\s*['\"]?)[^\s,'\";&]+", re.IGNORECASE)
@@ -102,6 +104,7 @@ def scrub_text(text: str, env_values: dict[str, str] | None = None) -> str:
     out = _BEARER_RE.sub(r"\1<redacted>", out)
     out = _HEADER_SECRET_RE.sub(r"\1<redacted>", out)
     out = _B58_SECRET_RE.sub("<redacted-secret>", out)
+    out = _BYTE_ARRAY_SECRET_RE.sub("<redacted-key-array>", out)
     out = _HEX_SECRET_RE.sub("<redacted-hex>", out)
     secrets: set[str] = set()
     for k, v in (env_values or {}).items():
@@ -175,15 +178,23 @@ def validate_evm_private_key(raw: str) -> str | None:
     return None
 
 
-def validate_http_url(url: str, allow_empty: bool = True) -> str | None:
+def _is_localhost_host(host: str | None) -> bool:
+    return (host or "").strip().lower() in ("localhost", "127.0.0.1", "::1")
+
+
+def validate_http_url(url: str, allow_empty: bool = True, require_https_remote: bool = False) -> str | None:
     s = url.strip()
     if not s:
         return None if allow_empty else "URL is required"
+    if any(ch in s for ch in ("\r", "\n", "\0")):
+        return "URL must not contain control characters"
     p = urlsplit(s)
     if p.scheme not in ("http", "https") or not p.netloc:
         return "URL must start with http:// or https:// and include a hostname"
     if any(ch.isspace() for ch in s):
         return "URL must not contain whitespace"
+    if require_https_remote and p.scheme == "http" and not _is_localhost_host(p.hostname):
+        return "non-localhost RPC URL must use https:// (plaintext http:// is allowed only for localhost)"
     return None
 
 
@@ -244,17 +255,22 @@ def validate_address_list(val: str, chain: str) -> str | None:
 def validate_settings(values: dict[str, str]) -> list[str]:
     """Validate syntax and cross-field financial invariants for ``.env`` values."""
     errors: list[str] = []
+    for k, v in values.items():
+        if not _ENV_KEY_RE.match(k):
+            errors.append(f"Invalid environment variable name: {k!r}")
+        if any(ch in str(v) for ch in ("\r", "\n", "\0")):
+            errors.append(f"{k}: value must not contain newlines or NUL bytes.")
     for k in ("HELIUS_API_KEY", "JUPITER_API_KEY"):
         if not (values.get(k) or "").strip():
             errors.append(f"{k} is required.")
     for k in ("SIGNER_RPC_URL", "RH_RPC_URL", "RH_RPC_URL_BLOCKS", "QUICKNODE_RH_API_URL", "ELY_RPC_URL", "ELY_RPC_URL_TX"):
-        err = validate_http_url(values.get(k, ""), allow_empty=True)
+        err = validate_http_url(values.get(k, ""), allow_empty=True, require_https_remote=True)
         if err:
             errors.append(f"{k}: {err}")
     for k in ("SIGNER_RPC_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS"):
         for u in (values.get(k) or "").split(","):
             if u.strip():
-                err = validate_http_url(u, allow_empty=False)
+                err = validate_http_url(u, allow_empty=False, require_https_remote=True)
                 if err:
                     errors.append(f"{k}: {err}")
     if (values.get("BOT_PRIVATE_KEY") or "").strip():
@@ -344,8 +360,25 @@ def masked_diff(old_values: dict[str, str], new_values: dict[str, str], removed_
 
 def _strip_matching_quotes(v: str) -> str:
     if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        return v[1:-1]
+        inner = v[1:-1]
+        if v[0] == '"':
+            return inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner
     return v
+
+
+def _format_env_value(val: str) -> str:
+    """Quote values with whitespace, '#', quotes, or leading/trailing spaces aligned with python-dotenv."""
+    if not val:
+        return ""
+    needs_quotes = (
+        val != val.strip()
+        or any(ch.isspace() or ch in ("#", "'", '"', "\\") for ch in val)
+    )
+    if not needs_quotes:
+        return val
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 @dataclass
@@ -380,7 +413,7 @@ class EnvDocument:
                 body = lstripped[7:]
             k_part, v_part = body.split("=", 1)
             key = k_part.strip()
-            if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            if not key or not _ENV_KEY_RE.match(key):
                 doc.lines.append(_Line(raw=raw_line))
                 continue
             doc.lines.append(_Line(raw=raw_line, key=key, export_prefix=prefix))
@@ -405,6 +438,14 @@ class EnvDocument:
     def render(self, updates: dict[str, str], remove_keys: set[str] | None = None) -> str:
         """Render updated LF-terminated ``.env`` text preserving comments, order, and unknown keys."""
         remove = remove_keys or set()
+        for k, v in updates.items():
+            if not _ENV_KEY_RE.match(k):
+                raise ValueError(f"invalid .env key: {k!r}")
+            if any(ch in str(v) for ch in ("\r", "\n", "\0")):
+                raise ValueError(f"invalid control character in value for {k}")
+        for k in remove:
+            if not _ENV_KEY_RE.match(k):
+                raise ValueError(f"invalid .env key to remove: {k!r}")
         written: set[str] = set()
         out_lines: list[str] = []
         for line in self.lines:
@@ -415,7 +456,7 @@ class EnvDocument:
                 continue
             if line.key in updates:
                 if line.key not in written:
-                    out_lines.append(f"{line.export_prefix}{line.key}={updates[line.key]}")
+                    out_lines.append(f"{line.export_prefix}{line.key}={_format_env_value(updates[line.key])}")
                     written.add(line.key)
                 # Drop duplicate occurrences of an updated key
                 continue
@@ -423,7 +464,7 @@ class EnvDocument:
             written.add(line.key)
         for k, v in updates.items():
             if k not in written and k not in remove:
-                out_lines.append(f"{k}={v}")
+                out_lines.append(f"{k}={_format_env_value(v)}")
                 written.add(k)
         return "\n".join(out_lines) + ("\n" if out_lines else "")
 
@@ -464,10 +505,20 @@ def write_inplace(path: Path, content: str) -> dict:
     """Write LF-terminated ``.env`` in place, preserving the inode for Docker single-file bind-mounts."""
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     data = normalized.encode("utf-8")
-    existed = path.exists()
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
+    existed = os.path.lexists(path)
+    if existed and path.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {path}")
     inode_before = path.stat().st_ino if existed else None
     if existed:
-        with open(path, "r+b") as f:
+        fd = os.open(path, os.O_RDWR | nofollow | binary)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise OSError(f"Refusing to write non-regular file: {path}")
+        inode_before = st.st_ino
+        with os.fdopen(fd, "r+b") as f:
             f.seek(0)
             f.write(data)
             f.truncate()
@@ -475,9 +526,7 @@ def write_inplace(path: Path, content: str) -> dict:
             os.fsync(f.fileno())
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | binary
         fd = os.open(path, flags, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(data)

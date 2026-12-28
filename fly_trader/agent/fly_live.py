@@ -95,6 +95,11 @@ class LiveMirror(LiveMirrorBase):
             from ..execution.worker import ExecutionWorker
             worker = ExecutionWorker(broker)
         self.broker, self.worker = broker, worker
+        if getattr(self.broker, "rpc", None) is not None and hasattr(self.worker, "reconcile_startup"):
+            try:
+                self.worker.reconcile_startup()
+            except Exception:
+                log.exception("live sol startup reconcile failed")
         self.last_close = 0.0
         self.last_reconcile = 0.0
         self.last_reconciled: dict | None = None
@@ -126,25 +131,30 @@ class LiveMirror(LiveMirrorBase):
         return int(self.broker.rpc.get_balance(self.broker.pubkey))
 
     def _funds(self, conn, ctx, opens: list, m1: datetime) -> tuple[float, float]:
-        """SOL balance + open live positions at cost as the bankroll, the SOL balance as cash (the gas reserve is never
-        spent, agent/sizing.py)."""
+        """SOL balance + open live positions at cost as the bankroll, the SOL balance less committed in-flight buys as
+        cash (the gas reserve is never spent, agent/sizing.py)."""
         sol_free = live_first.take_balance(self, ctx.m1_epoch) / config.LAMPORTS_PER_SOL; self.wallet_sol = sol_free
+        committed = self.worker.committed_lamports() / config.LAMPORTS_PER_SOL if hasattr(self.worker, "committed_lamports") else 0.0
         # sized on the whole book (not a dead-bag ``after`` writes off this minute), spent only from the trading wallet's own float (cash)
-        return sol_free + self._at_cost(opens, m1), sol_free
+        return sol_free + self._at_cost(opens, m1), sol_free - committed
 
     def _liquidate(self, conn) -> bool:
         """The kill switch with ``KILL_SWITCH_LIQUIDATE``."""
         return rails.load_circuit(conn).kill_switch and config.KILL_SWITCH_LIQUIDATE
 
     def _buy(self, e: dict, size: float, route=None, retry: int = 0) -> bool:
+        d = e["info"]["decimals"]
+        dec = 6 if d is None else int(d)
         return self.worker.submit(ExecRequest(decision_id=e["decision_id"], mint=e["mint"], pool=e["info"]["pool"], side="buy", amount_in=int(size * config.LAMPORTS_PER_SOL),
-                                              slippage_bps=config.SLIPPAGE_ENTRY_BPS, max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS, decimals=int(e["info"]["decimals"] or 6),
+                                              slippage_bps=config.SLIPPAGE_ENTRY_BPS, max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS, decimals=dec,
                                               size_sol=size, hold_s=e.get("hold_s"), strategy=e.get("strategy"), ref_price=e.get("ref_price"), retry=retry,
                                               add=e.get("of_entry") is not None))
 
     def _sell(self, conn, p: dict, did: int | None, slip: int, forced_kind: str | None = None) -> bool:
+        d = p.get("decimals")
+        dec = 6 if d is None else int(d)
         return self.worker.submit(ExecRequest(decision_id=did, mint=p["mint"], pool=p["pool"], side="sell", amount_in=int(p["qty"]), slippage_bps=slip,
-                                              max_slippage_bps=config.SLIPPAGE_FORCED_BPS, decimals=int(p.get("decimals") or 6), position_id=int(p["id"]),
+                                              max_slippage_bps=config.SLIPPAGE_FORCED_BPS, decimals=dec, position_id=int(p["id"]),
                                               forced_kind=forced_kind))
 
     def _stake(self, e: dict) -> dict:
@@ -279,11 +289,13 @@ class LiveMirror(LiveMirrorBase):
             snap = snapshot_balances(self.broker.rpc, self.broker.pubkey)
             with transaction() as conn:
                 self.sweep(conn, snap, self.worker.pending(), datetime.now(timezone.utc))
-        if (self.worker.emptied or now - self.last_close >= CLOSE_S) and live_first.mid_minute(now) and not self.worker.pending() \
+        if live_first.mid_minute(now) and not self.worker.pending() \
                 and not (self.closer is not None and self.closer.is_alive()):
-            self.last_close = now; self.worker.emptied.clear()
-            self.closer = threading.Thread(target=self.close_accounts, args=(now,), name="runner-close", daemon=True)
-            self.closer.start()
+            emptied = self.worker.take_emptied()
+            if emptied or now - self.last_close >= CLOSE_S:
+                self.last_close = now
+                self.closer = threading.Thread(target=self.close_accounts, args=(now, emptied), name="runner-close", daemon=True)
+                self.closer.start()
         elif now - self.last_reconcile >= RECONCILE_S and live_first.mid_minute(now) and not self.worker.pending() \
                 and self.worker.busy.acquire(blocking=False):
             try:
@@ -296,27 +308,28 @@ class LiveMirror(LiveMirrorBase):
             finally:
                 self.worker.busy.release()
 
-    def close_accounts(self, now: float | None = None) -> dict | None:
-        """Close the wallet's empty token accounts, their rent back to it and booked (execution/broker_live.close_empty_atas:
-        a deposit's return, the fee onto the sale that emptied the account), under the worker's ``busy`` so a mark never
-        reads the wallet and the books apart. Never in front of an order: it starts mid-minute with nothing queued, and an
-        order queued meanwhile, or ``CLOSE_GUARD_S`` before the next boundary, ends the wait on the close in flight (it is
-        settled later; until then swaps take their deltas from their own transactions). Then the wallet is marked again."""
+    def close_accounts(self, now: float | None = None, emptied: set[str] | None = None) -> dict | None:
+        """Close the wallet's empty token accounts, their rent back to it and booked (execution/broker_live.close_empty_atas).
+        Does NOT hold ``worker.busy`` across RPC/signer/send calls; takes ``worker.busy`` only briefly during DB booking.
+        Re-checks ``until`` before signing, before sending, and while awaiting confirmation."""
         from ..execution.broker_live import close_empty_atas
         now = time.time() if now is None else now
         deadline = math.floor(now / 60.0) * 60.0 + 60.0 - CLOSE_GUARD_S
-        if self.worker.pending() or not self.worker.busy.acquire(blocking=False):
+        if self.worker.pending():
+            if emptied:
+                self.worker.restore_emptied(emptied)
             return None
         try:
             with transaction() as conn:
                 held = {p["mint"] for p in ledger.open_positions(conn, BOOK)}
             out = close_empty_atas(rpc=self.broker.rpc, signer=self.broker.signer, skip_mints=held | self.worker.pending(),
-                                   until=lambda: self.stopping or time.time() >= deadline or bool(self.worker.pending()))
+                                   until=lambda: self.stopping or time.time() >= deadline or bool(self.worker.pending()),
+                                   book_lock=self.worker.busy)
         except Exception as e:
             log.warning("closing the empty token accounts failed (tried again within the hour): %s: %s", type(e).__name__, e)
+            if emptied:
+                self.worker.restore_emptied(emptied)
             return None
-        finally:
-            self.worker.busy.release()
         if out["closed"] or out["failed"]:
             record_event("info" if not out["failed"] else "warning", "fly_live",
                          f"closed {out['closed']} empty token account(s): {out['credited']:+.6f} SOL booked" + (f", {len(out['failed'])} failed" if out["failed"] else ""),
@@ -362,7 +375,8 @@ class LiveMirror(LiveMirrorBase):
             opens = ledger.open_positions(conn, BOOK); gross_v = exit_cost = exposure = 0.0
             for p in opens:
                 px = float(p.get("last_mark_price") or p["entry_price"] or 0.0)
-                gross = int(p["qty"]) / 10 ** int(p.get("decimals") or 6) * px
+                d = p.get("decimals")
+                gross = int(p["qty"]) / 10 ** (6 if d is None else int(d)) * px
                 gross_v += gross; exposure += float(p["cost_sol"])
                 exit_cost += gross * exit_cost_fraction(gross, ctx.resqs.get(p["mint"]) or ctx.last_resq(p["mint"]), ctx.mcap(p["mint"], px), p.get("program_label"), ctx.fee(p["mint"]))
             return lamports, gross_v, exit_cost, exposure, len(opens), ledger.deposits_held(conn, BOOK)
@@ -383,8 +397,10 @@ class LiveMirror(LiveMirrorBase):
                               (BOOK, m1 - timedelta(days=7))).fetchall():
             amt = snap.token(r["mint"])
             if amt > 0 and r["mint"] not in inflight and r["mint"] not in held:
+                d = snap.decimals.get(r["mint"])
+                dec = 6 if d is None else int(d)
                 n += bool(self.worker.submit(ExecRequest(decision_id=None, mint=r["mint"], pool=None, side="sell", amount_in=amt, slippage_bps=config.SLIPPAGE_FORCED_BPS,
-                                                         max_slippage_bps=config.SLIPPAGE_FORCED_BPS, decimals=int(snap.decimals.get(r["mint"], 6)), forced_kind="dead_bag_sweep")))
+                                                         max_slippage_bps=config.SLIPPAGE_FORCED_BPS, decimals=dec, forced_kind="dead_bag_sweep")))
         return n
 
     def stop(self) -> None:

@@ -3,11 +3,14 @@ by the trainer every few seconds (stage, step/total, ETA, latest metrics), plus 
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from datetime import datetime, timezone
 
 from ..db.connection import transaction
+
+log = logging.getLogger(__name__)
 
 _state: dict = {}
 _lock = threading.Lock()
@@ -56,8 +59,8 @@ def update(stage: str, step: int | None = None, total: int | None = None, force:
         with transaction() as conn:
             conn.execute("INSERT INTO ui_settings (key, value) VALUES ('training_status', %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                          (json.dumps(payload, default=str),))
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning("training progress DB write failed: %s", e)
 
 
 def clear() -> None:

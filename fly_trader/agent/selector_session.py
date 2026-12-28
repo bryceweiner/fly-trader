@@ -9,8 +9,10 @@ side of the race the seat review reads every day, so it never stops for the fly.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,17 +73,33 @@ def pinned_snapshot(chain: str | None = None) -> int | None:
         return chain_pin(conn, chain)
 
 
+def _load_selector_verified(r: dict):
+    """Load selector snapshot ``r`` passing ``expected_sha256`` and ``allow_root=config.BRAIN_DIR`` to ``model_io``."""
+    from ..train import model_io
+    fn = model_io.load_selector
+    params = inspect.signature(fn).parameters
+    if "expected_sha256" in params and "allow_root" in params:
+        return fn(r["path"], expected_sha256=r.get("sha256"), allow_root=config.BRAIN_DIR)
+    return fn(r["path"])
+
+
 def deployed(conn, chain: str) -> dict | None:
-    """The selector ``chain`` trades -- {id, path} of its pin (``chain_pin``), else of the newest snapshot that may go to
+    """The selector ``chain`` trades -- {id, path, sha256} of its pin (``chain_pin``), else of the newest snapshot that may go to
     work on it (train/selector.latest_current(conn, chain)) -- or None. Each chain its own selector (Bryce, 2026-11-28):
     the selector book and the fly's gate on a chain both trade this one."""
     from ..train import selector as sel
     pin = chain_pin(conn, chain)
     if pin is not None:
-        r = conn.execute("SELECT id, path FROM brain_snapshots WHERE id = %s AND kind = 'selector'", (pin,)).fetchone()
+        r = conn.execute("SELECT id, path, sha256 FROM brain_snapshots WHERE id = %s AND kind = 'selector'", (pin,)).fetchone()
         return dict(r) if r else None
     r = sel.latest_current(conn, chain)
-    return {"id": r["id"], "path": r["path"]} if r else None
+    if not r:
+        return None
+    sha = r.get("sha256")
+    if sha is None and r.get("id") is not None:
+        srow = conn.execute("SELECT sha256 FROM brain_snapshots WHERE id = %s", (r["id"],)).fetchone()
+        sha = srow.get("sha256") if srow else None
+    return {"id": r["id"], "path": r["path"], "sha256": sha}
 
 
 def chain_deployable(model, chain: str, *, pinned: bool = False) -> tuple[bool, str]:
@@ -119,14 +137,14 @@ class SelectorBook:
         self.LIVE = False
         self._phase: dict | None = None
         self._rising_live = False
-        from ..train import model_io
+        self._swap_lock = threading.Lock()
         with transaction() as conn:
             pin = chain_pin(conn, chain)
             r = deployed(conn, chain)                    # this chain's own selector: its pin, else its newest deployable one
             if self._can_live and self.market.has("rising_clean"):
                 from . import rising_clean
                 self._rising_live = rising_clean.wallet_doubles(conn)
-        self.model = model_io.load_selector(r["path"]) if r and Path(r["path"]).exists() else None
+        self.model = _load_selector_verified(r) if r and Path(r["path"]).exists() else None
         if self.model is None:
             raise NoModel("no model has qualified to trade yet (trained on the current data, with a backtest that made money after costs and beat random picks)")
         ok, why = chain_deployable(self.model, chain, pinned=(pin is not None))
@@ -149,13 +167,12 @@ class SelectorBook:
         else the newest that may go to work on it (``deployed``). While a snapshot is pinned (``pin_key``: this chain's,
         else the shared one) the book stays on it, so a forward test measures one model instead of a blend of every
         retrain that lands during it; a NEW pin (a release, ``fly-trader pin-selector``) switches to it."""
-        from ..train import model_io
         with transaction() as conn:
             pin = chain_pin(conn, self.chain)
             r = deployed(conn, self.chain)
         if not r or r["id"] == self.snapshot_id:
             return False
-        m = model_io.load_selector(r["path"])
+        m = _load_selector_verified(r)
         try:
             idx = _columns(m)
         except RuntimeError as e:
@@ -165,7 +182,9 @@ class SelectorBook:
         if not ok:
             log.error("model #%d may not trade %s (%s); keeping #%s", r["id"], self.market.name, why, self.snapshot_id)
             return False
-        old = self.snapshot_id; self.model, self.idx, self.snapshot_id, self.horizon_s = m, idx, r["id"], m.horizon_min * 60
+        with self._swap_lock:
+            old = self.snapshot_id
+            self.model, self.idx, self.snapshot_id, self.horizon_s = m, idx, r["id"], m.horizon_min * 60
         with transaction() as conn:
             conn.execute("UPDATE runs SET brain_snapshot_id = %s, config = %s WHERE run_id = %s",
                          (r["id"], json.dumps({"threshold": m.threshold, "horizon_min": m.horizon_min, "book": self.BOOK, "chain": self.chain}, default=str), self.run_id))
@@ -183,11 +202,13 @@ class SelectorBook:
         """The strategy stack's per-row decision (train/strategies.decide), with the live fail-closed rules: rows whose
         inputs training had but live lacks are blocked — the skill table of the day missing while skill inputs are used, a
         token graduated inside the archive whose curve facts are not known yet while rug inputs are used."""
-        if not (getattr(self.model, "stack", None) or {}).get("strategies") or not len(ctx.mints):
+        with self._swap_lock:
+            model = self.model
+        if not (getattr(model, "stack", None) or {}).get("strategies") or not len(ctx.mints):
             return None
-        d = (self.model.decide(ctx.X, X_COLS, ctx.t_start, chain=self.chain)
-             if self.chain not in ("sol", "rh") else self.model.decide(ctx.X, X_COLS, ctx.t_start))
-        return fail_closed(set((getattr(self.model, "metrics", None) or {}).get("groups") or []), ctx.infos, d)
+        d = (model.decide(ctx.X, X_COLS, ctx.t_start, chain=self.chain)
+             if self.chain not in ("sol", "rh") else model.decide(ctx.X, X_COLS, ctx.t_start))
+        return fail_closed(set((getattr(model, "metrics", None) or {}).get("groups") or []), ctx.infos, d)
 
     def _marks(self, ctx) -> list | None:
         """Per row, what the book adds to its picks (agent/paper_trading.Rows.marks)."""
@@ -241,16 +262,18 @@ class SelectorBook:
             return {"bookkeeping": f"failed: {type(e).__name__}"}
 
     def _score_summary(self, ctx) -> tuple[dict | None, np.ndarray, object, dict]:
+        with self._swap_lock:
+            model, idx, snap_id = self.model, self.idx, self.snapshot_id
         d = self._decide(ctx)
         if d is not None:
             scores = np.where(np.isfinite(d["score"]), d["score"], -1.0); thr = d["threshold"]
         else:
-            scores = self.model.score(ctx.X[:, self.idx]) if len(ctx.mints) else np.array([]); thr = self.model.threshold
+            scores = model.score(ctx.X[:, idx]) if len(ctx.mints) else np.array([]); thr = model.threshold
         summary = {"minute": ctx.m1.isoformat(), "mints_traded": len(ctx.agg), "eligible": len(ctx.mints),
                    "picks": int((scores >= thr).sum()) if len(scores) else 0,
                    "score_p99": float(np.percentile(scores, 99)) if len(scores) else None, "score_max": float(scores.max()) if len(scores) else None,
-                   "threshold": self.model.threshold, "snapshot": self.snapshot_id,
-                   "strategies": sorted(((getattr(self.model, "stack", None) or {}).get("strategies") or {"ev": None}).keys())}
+                   "threshold": model.threshold, "snapshot": snap_id,
+                   "strategies": sorted(((getattr(model, "stack", None) or {}).get("strategies") or {"ev": None}).keys())}
         return d, scores, thr, summary
 
     def on_minute(self, ctx) -> dict:

@@ -72,6 +72,6 @@ def test_the_rh_engine_never_buys_a_refused_v4_coin_and_still_prices_it(db_conn,
     import numpy as np
     info = {"open": 1.0, "price": 1.0, "ec": 0.01, "broken": False, "resq": 100.0, "logvol_15m": 100.0, "source": "v4", "seen_h": 10.0}
     monkeypatch.setattr(e, "_features", lambda conn, mint, a, t_end: (np.zeros(len(me.X_COLS), np.float32), dict(info)))
-    monkeypatch.setattr(me, "in_universe", lambda X, cols: np.array([True]))
+    monkeypatch.setattr(me, "in_universe", lambda X, cols, chain=None, farm_flag=None: np.array([True]))
     X, infos, mints, bars = e._minute_rows(db_conn, {TOKEN: {"buy": 1.0, "sell": 0.0}, "0xother": {"buy": 1.0, "sell": 0.0}}, t)
     assert mints == ["0xother"] and TOKEN in bars

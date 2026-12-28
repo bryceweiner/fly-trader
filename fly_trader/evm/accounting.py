@@ -1,8 +1,9 @@
 """Live EVM book accounting, wealth mark, and chain reconciler parameterized by ``EvmChainSpec``."""
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 
 from ..db.apilog import record_event
 from ..execution import ledger
@@ -15,6 +16,10 @@ WEI = 10 ** 18
 NATIVE_ZERO = "0x" + "00" * 20
 TRANSFER = abi.event_topic("Transfer(address,address,uint256)").lower()
 DUST_NATIVE = 1e-5
+
+
+def _db_now(conn) -> datetime:
+    return conn.execute("SELECT now() AS t").fetchone()["t"]
 
 
 def _addr_topic(a: str) -> str:
@@ -122,49 +127,206 @@ def charge_gas(conn, spec: EvmChainSpec, intent_id: int, position_id: int | None
     if gas <= 0:
         return 0.0
     if position_id is not None:
-        conn.execute("UPDATE positions SET cost_sol = cost_sol + %s, fees_sol = fees_sol + %s, gas_q = gas_q + %s, "
+        conn.execute("UPDATE positions SET cost_sol = cost_sol + %s, fees_sol = fees_sol + %s, gas_q = COALESCE(gas_q, 0) + %s, "
                      "realized_sol = CASE WHEN status = 'closed' THEN COALESCE(realized_sol, 0) - %s ELSE realized_sol END WHERE id = %s",
                      (gas, gas, gas, gas, position_id))
         return gas
-    it = conn.execute(f"SELECT token, quote_asset, decision_id FROM {spec.t('intents')} WHERE id = %s", (intent_id,)).fetchone()
-    if it and it["token"]:
+    it = conn.execute(f"SELECT token, quote_asset, decision_id, kind FROM {spec.t('intents')} WHERE id = %s", (intent_id,)).fetchone()
+    if not it:
+        return gas
+    dead = ledger.last_dead_bag(conn, spec.market.live_book, it["token"]) if it["kind"] == "sweep" and it["token"] else None
+    if dead is not None:
+        ledger.credit(conn, dead, -gas)
+        conn.execute("UPDATE positions SET fees_sol = fees_sol + %s, gas_q = COALESCE(gas_q, 0) + %s WHERE id = %s", (gas, gas, dead))
+        conn.execute(f"UPDATE {spec.t('intents')} SET position_id = %s WHERE id = %s", (dead, intent_id))
+        return gas
+    now = _db_now(conn)
+    if it["token"] and conn.execute("SELECT 1 FROM positions WHERE book = %s AND mint = %s AND status = 'open'",
+                                    (spec.market.live_book, it["token"])).fetchone():
         aborted_beside(conn, spec, intent_id=intent_id, token=it["token"], pool=None, quote_asset=it["quote_asset"],
-                       cost=gas, gas=gas, ts=datetime.now(timezone.utc), decision_id=it["decision_id"], strategy=None)
+                       cost=gas, gas=gas, ts=now, decision_id=it["decision_id"], strategy=None)
+        return gas
+    pid = ledger.open_position(conn, book=spec.market.live_book, mint=it["token"] or "gas", pool=None, qty_raw=0, cost_sol=gas,
+                               entry_price=0.0, decision_id=None, fees_sol=gas, ts=now)
+    conn.execute("UPDATE positions SET chain = %s, quote_asset = %s, gas_q = %s WHERE id = %s", (spec.chain, it["quote_asset"], gas, pid))
+    ledger.close_position(conn, position_id=pid, exit_price=0.0, proceeds_sol=0.0, fees_sol=0.0, decision_id=None, forced_kind="aborted", ts=now)
     return gas
 
 
-def wealth(conn, spec: EvmChainSpec, native_wei: int, reserved_wei: int = 0) -> dict:
+def open_lot(conn, spec: EvmChainSpec, *, asset: str, qty_raw: int, basis: float, source: str,
+             position_id: int | None = None, intent_id: int | None = None) -> int:
+    u = spec.u
+    return int(conn.execute(
+        f"INSERT INTO {spec.t('base_lots')} (asset, qty_raw, basis_{u}, position_id, intent_id, source) VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+        (asset.lower(), int(qty_raw), float(basis), position_id, intent_id, source),
+    ).fetchone()["id"])
+
+
+def consume_lot(conn, spec: EvmChainSpec, lot_id: int, position_id: int | None) -> float:
+    u = spec.u
+    r = conn.execute(
+        f"UPDATE {spec.t('base_lots')} SET status = 'consumed', position_id = COALESCE(%s, position_id), closed_at = now() "
+        f"WHERE id = %s AND status = 'open' RETURNING basis_{u} AS basis",
+        (position_id, lot_id),
+    ).fetchone()
+    return float(r["basis"]) if r else 0.0
+
+
+def open_lots(conn, spec: EvmChainSpec) -> list[dict]:
+    return [dict(r) for r in conn.execute(f"SELECT * FROM {spec.t('base_lots')} WHERE status = 'open' ORDER BY id").fetchall()]
+
+
+def liquidate_lot(conn, spec: EvmChainSpec, lot_id: int, proceeds: float, fee: float) -> float:
+    u = spec.u
+    r = conn.execute(
+        f"UPDATE {spec.t('base_lots')} SET status = 'liquidated', proceeds_{u} = %s, fee_{u} = %s, closed_at = now() "
+        f"WHERE id = %s AND status = 'open' RETURNING basis_{u} AS basis, position_id",
+        (proceeds, fee, lot_id),
+    ).fetchone()
+    if r is None:
+        return 0.0
+    diff = proceeds - fee - float(r["basis"])
+    if r["position_id"] is not None:
+        conn.execute(
+            "UPDATE positions SET realized_sol = COALESCE(realized_sol, 0) + %s, gas_q = COALESCE(gas_q, 0) + %s WHERE id = %s",
+            (diff, fee, r["position_id"]),
+        )
+    return diff
+
+
+def _decimals(conn, spec: EvmChainSpec, asset: str) -> int:
+    r = conn.execute(f"SELECT decimals FROM {spec.t('assets')} WHERE asset = %s", (asset.lower(),)).fetchone()
+    return int(r["decimals"]) if r else 18
+
+
+def base_mark(conn, spec: EvmChainSpec, asset: str | None, stale_after_s: float = 600.0) -> tuple[float | None, bool]:
+    """(native units per whole unit of ``asset``, stale). Native asset is 1 and never stale."""
+    a = (asset or NATIVE_ZERO).lower()
+    if a in (NATIVE_ZERO, "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", spec.u, spec.wrapped_native()):
+        return 1.0, False
+    u = spec.u
+    r = conn.execute(
+        f"SELECT price_{u} AS px, stale, EXTRACT(EPOCH FROM (now() - ts)) AS age_s "
+        f"FROM {spec.t('base_prices')} WHERE asset = %s AND price_{u} IS NOT NULL ORDER BY ts DESC LIMIT 1",
+        (a,),
+    ).fetchone()
+    if r is None:
+        return None, True
+    return float(r["px"]), bool(r["stale"]) or float(r["age_s"]) > stale_after_s
+
+
+def wealth(conn, spec: EvmChainSpec, native_wei: int, reserved_wei: int = 0,
+           prices: dict | None = None, resqs=None, fees=None) -> dict:
     book = spec.market.live_book; u = spec.u; mn_tbl = spec.t("minutes"); m_tbl = spec.t("meta")
-    opens = conn.execute("SELECT id, mint, qty, cost_sol, entry_price, quote_asset FROM positions WHERE book = %s AND status = 'open'", (book,)).fetchall()
-    pos_val = 0.0; ec_tot = 0.0
+    rq_fn = resqs.get if isinstance(resqs, dict) else resqs
+    fee_fn = fees.get if isinstance(fees, dict) else fees
+    opens = ledger.open_positions(conn, book)
+    pos_val = 0.0; ec_tot = 0.0; exposure = 0.0
     for p in opens:
-        r = conn.execute(f"SELECT close, resq_{u} AS rq, fee_rate, quote_class FROM {mn_tbl} WHERE mint = %s ORDER BY ts DESC LIMIT 1", (p["mint"],)).fetchone()
-        px = float(r["close"]) if (r and r["close"]) else float(p["entry_price"] or 0.0)
-        gross = (int(p["qty"]) / WEI) * px
-        qc = (r["quote_class"] if r else None) or (conn.execute(f"SELECT quote_class FROM {m_tbl} WHERE mint = %s", (p["mint"],)).fetchone() or {}).get("quote_class")
+        exposure += float(p["cost_sol"] or 0.0)
+        dec = int(p.get("decimals") or 18)
+        px = prices.get(p["mint"]) if prices is not None else None
+        rq = rq_fn(p["mint"]) if rq_fn is not None else None
+        fee_r = fee_fn(p["mint"]) if fee_fn is not None else None
+        qc = None
+        if px is None or rq is None or fee_r is None:
+            r = conn.execute(f"SELECT close, resq_{u} AS rq, fee_rate, quote_class FROM {mn_tbl} WHERE mint = %s ORDER BY ts DESC LIMIT 1", (p["mint"],)).fetchone()
+            if r:
+                if px is None and r["close"]:
+                    px = float(r["close"])
+                if rq is None and r["rq"] is not None:
+                    rq = float(r["rq"])
+                if fee_r is None and r["fee_rate"] is not None:
+                    fee_r = float(r["fee_rate"])
+                qc = r["quote_class"]
+        if px is None:
+            px = float(p.get("last_mark_price") or p["entry_price"] or 0.0)
+        gross = (int(p["qty"]) / 10 ** dec) * float(px)
+        if qc is None:
+            qc = (conn.execute(f"SELECT quote_class FROM {m_tbl} WHERE mint = %s", (p["mint"],)).fetchone() or {}).get("quote_class")
         lbl = cost_label(spec.market.program_label, qc)
-        ec = exit_cost_fraction(gross, float(r["rq"]) if (r and r["rq"]) else None, None, lbl,
-                                pool_fee=float(r["fee_rate"]) if (r and r["fee_rate"] is not None) else None, market=spec.market, quote_class=qc)
+        ec = exit_cost_fraction(gross, float(rq) if rq is not None else None, None, lbl,
+                                pool_fee=float(fee_r) if fee_r is not None else None, market=spec.market, quote_class=qc)
         pos_val += gross * max(0.0, 1.0 - ec); ec_tot += gross * ec
-    lots_val = float(conn.execute(f"SELECT COALESCE(sum(basis_{u}), 0) AS s FROM {spec.t('base_lots')} WHERE status = 'open'").fetchone()["s"])
-    native = max(0, native_wei - reserved_wei) / WEI
-    tot = native + pos_val + lots_val
-    return {"native": native, "positions": pos_val, "lots": lots_val, "exit_cost": ec_tot, "wealth": tot}
+    lots_val = 0.0
+    stale_lots: list[str] = []
+    for lot in open_lots(conn, spec):
+        dec = _decimals(conn, spec, lot["asset"])
+        mark, is_stale = base_mark(conn, spec, lot["asset"])
+        if is_stale or mark is None:
+            stale_lots.append(lot["asset"])
+            log.warning("%s wealth: stale/missing base mark for open lot %s (%s); marking conservatively at 0", spec.chain, lot["id"], lot["asset"])
+            continue
+        lots_val += (int(lot["qty_raw"]) / 10 ** dec) * mark
+    native = native_wei / WEI; reserved = reserved_wei / WEI
+    tot = max(0.0, native - reserved) + pos_val + lots_val
+    return {"native": native, "reserved": reserved, "positions": pos_val, "lots": lots_val,
+            "exit_cost": ec_tot, "exposure": exposure, "n_open": len(opens), "wealth": tot,
+            "stale": bool(stale_lots), "stale_lots": stale_lots}
 
 
-def reconcile(conn, spec: EvmChainSpec, w) -> dict:
-    """Check wallet on-chain native & token balances against open positions."""
-    native = w.balance(); book = spec.market.live_book; u = spec.u
-    opens = conn.execute("SELECT id, mint, qty FROM positions WHERE book = %s AND status = 'open'", (book,)).fetchall()
-    missing = []
-    for p in opens:
-        bal = w.balance_of(p["mint"])
-        if bal + 10 < int(p["qty"]):
-            missing.append({"id": int(p["id"]), "mint": p["mint"], "book": int(p["qty"]), "chain": bal})
+def booked_native_since(conn, spec: EvmChainSpec, since: datetime) -> int:
+    u = spec.u
+    legs = conn.execute(
+        f"SELECT COALESCE(sum(CASE WHEN asset_out = %s THEN amount_out_raw ELSE 0 END), 0) - "
+        f"COALESCE(sum(CASE WHEN asset_in = %s THEN amount_in_raw ELSE 0 END), 0) AS d FROM {spec.t('legs')} WHERE ts > %s",
+        (u, u, since),
+    ).fetchone()["d"]
+    gas = conn.execute(
+        f"SELECT COALESCE(sum(fee_wei), 0) AS g FROM {spec.t('txs')} WHERE fee_wei IS NOT NULL AND fee_at > %s",
+        (since,),
+    ).fetchone()["g"]
+    flows = conn.execute(
+        f"SELECT COALESCE(sum(CASE WHEN direction = 'in' THEN wei ELSE -wei END), 0) AS f FROM {spec.t('wallet_flows')} "
+        "WHERE ts > %s AND kind <> 'unknown_outbound' AND kind <> 'unexplained_in'",
+        (since,),
+    ).fetchone()["f"]
+    return int(legs) - int(gas) + int(flows)
+
+
+def reconcile(conn, spec: EvmChainSpec, w, now: datetime | None = None) -> dict:
+    """Chain vs books: open positions + open base lots + native flow reconciliation."""
+    now = now or _db_now(conn)
+    before = now - timedelta(microseconds=1)
+    native = w.balance(); book = spec.market.live_book; u = spec.u; cid = spec.market.circuit_id
+    held: dict[str, int] = {}
+    for p in ledger.open_positions(conn, book):
+        held[p["mint"].lower()] = held.get(p["mint"].lower(), 0) + int(p["qty"])
+    for lot in open_lots(conn, spec):
+        if lot["asset"] not in (u, NATIVE_ZERO):
+            held[lot["asset"].lower()] = held.get(lot["asset"].lower(), 0) + int(lot["qty_raw"])
+    gaps = []
+    for token, want in held.items():
+        have = w.balance_of(token)
+        if have < want:
+            gaps.append({"token": token, "books": want, "chain": have})
+    last = conn.execute(f"SELECT ts, native_wei FROM {spec.t('wallet_marks')} ORDER BY ts DESC LIMIT 1").fetchone()
+    gap_native = 0.0
+    if last is None:
+        conn.execute(f"INSERT INTO {spec.t('wallet_flows')} (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: opening balance')",
+                     (before, native))
+    elif last["native_wei"] is not None:
+        expected = int(last["native_wei"]) + booked_native_since(conn, spec, last["ts"])
+        gap_native = (native - expected) / WEI
+        if gap_native > DUST_NATIVE:
+            conn.execute(f"INSERT INTO {spec.t('wallet_flows')} (ts, direction, kind, wei, note) VALUES (%s, 'in', 'deposit', %s, 'reconciler: unexplained increase')",
+                         (before, native - expected))
+        elif gap_native < -DUST_NATIVE:
+            conn.execute(f"INSERT INTO {spec.t('wallet_flows')} (ts, direction, kind, wei, note) VALUES (%s, 'out', 'unknown_outbound', %s, 'reconciler')",
+                         (before, expected - native))
+    ok = not gaps and gap_native >= -DUST_NATIVE
     wm = wealth(conn, spec, native)
     conn.execute(f"INSERT INTO {spec.t('wallet_marks')} (ts, native_wei, positions_{u}, lots_{u}, exit_cost_{u}, reserved_wei, wealth_{u}, consistent) "
-                 "VALUES (now(), %s, %s, %s, %s, 0, %s, %s)",
-                 (native, wm["positions"], wm["lots"], wm["exit_cost"], wm["wealth"], not missing))
-    if missing:
-        record_event("warning", f"{spec.chain}_live", f"{spec.market.name} reconcile found missing token balances", {"missing": missing})
-    return {"ok": not missing, "native_wei": native, "wealth": wm["wealth"], "missing": missing}
+                 "VALUES (%s, %s, %s, %s, %s, 0, %s, %s) ON CONFLICT (ts) DO NOTHING",
+                 (now, native, wm["positions"], wm["lots"], wm["exit_cost"], wm["wealth"], ok))
+    if not ok:
+        detail = {"token_gaps": gaps, f"native_gap_{u}": gap_native}
+        conn.execute("UPDATE circuit_state SET entries_paused = true, updated_at = now() WHERE id = %s", (cid,))
+        if gap_native < -DUST_NATIVE:
+            conn.execute("UPDATE circuit_state SET kill_switch = true, kill_kind = 'reconcile', kill_reason = %s, updated_at = now() WHERE id = %s",
+                         (f"{-gap_native:.6f} {spec.market.unit} left the {spec.chain.upper()} wallet unexplained", cid))
+        conn.execute("INSERT INTO circuit_events (kind, detail) VALUES (%s, %s)",
+                     (f"{spec.chain}_reconcile", json.dumps({**detail, "circuit": cid}, default=str)))
+        record_event("error", f"{spec.chain}_live", f"{spec.market.name} wallet does not match the books: entries paused", detail)
+    return {"ok": ok, "native_wei": native, "wealth": wm["wealth"], f"native_gap_{u}": gap_native,
+            "native_gap": gap_native, "token_gaps": gaps, "missing": gaps}

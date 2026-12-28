@@ -35,7 +35,7 @@ from sklearn.linear_model import Ridge
 
 from .. import config
 from ..db.connection import transaction
-from .alpha import MODEL_DIR
+from .alpha import MODEL_DIR, cumulative_neff_with_trials, load_verified_hl_artifact
 from .ensemble import compute_rolling_betas
 from .features import (
     RobustZScaler,
@@ -253,9 +253,9 @@ def compute_mtf_feature_bundle(mats: dict[str, pd.DataFrame]) -> dict:
     # BTC lead-lag catch-up on the latest COMPLETED bar t (decision/entry executes at t+1; zero extra lag)
     ref_col = "BTC" if "BTC" in cols else cols[0]
     btc_15 = rets[ref_col].fillna(0.0)
-    btc_1h = close[ref_col].pct_change(4).fillna(0.0)
+    btc_1h = close[ref_col].pct_change(4).replace([np.inf, -np.inf], np.nan).fillna(0.0)
     alt_15 = rets.fillna(0.0)
-    alt_1h = close.pct_change(4).fillna(0.0)
+    alt_1h = close.pct_change(4).replace([np.inf, -np.inf], np.nan).fillna(0.0)
     btc_lead_15m = _xs_z((alt_15.rsub(btc_15, axis=0) / sd_15).clip(-4.0, 4.0).fillna(0.0))
     btc_lead_1h = _xs_z((alt_1h.rsub(btc_1h, axis=0) / (sd_15 * 2.0)).clip(-4.0, 4.0).fillna(0.0))
 
@@ -279,8 +279,8 @@ def compute_mtf_feature_bundle(mats: dict[str, pd.DataFrame]) -> dict:
         "btc_lead_1h": btc_lead_1h,
         "premium_cs_z": premium_cs_z,
     }
-    X = np.stack([np.nan_to_num(sig_map[nm].to_numpy(dtype=np.float64), nan=0.0) for nm in SIGNAL_NAMES], axis=2)
-    rets_np = np.nan_to_num(rets.to_numpy(dtype=np.float64), nan=0.0)
+    X = np.stack([np.nan_to_num(sig_map[nm].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0) for nm in SIGNAL_NAMES], axis=2)
+    rets_np = np.nan_to_num(rets.to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     # Causal bipower jump ratio for context/meta-filter
     jump_arr = np.zeros((n_t, n_a), dtype=np.float64)
     for j in range(n_a):
@@ -332,7 +332,7 @@ def _build_ctx_matrix(
 
 
 def _demean_haircut(pred_mat: np.ndarray, valid_mask: np.ndarray, haircut: float = 0.74) -> np.ndarray:
-    out = np.clip(np.nan_to_num(pred_mat, nan=0.0) * haircut, -0.08, 0.08)
+    out = np.clip(np.nan_to_num(pred_mat, nan=0.0, posinf=0.0, neginf=0.0) * haircut, -0.08, 0.08)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
         rm = np.nanmean(np.where(valid_mask, out, np.nan), axis=1, keepdims=True)
@@ -348,7 +348,10 @@ def _fit_intraday_ridge_meta(
     ridge_lambda: float = 1.0,
 ) -> dict:
     purge = horizon_bars + 2
-    tr_end = max(120, int(end_i) - purge)
+    # Strict causal purge: never clamp tr_end upward past end_i - purge!
+    tr_end = int(end_i) - purge
+    if tr_end < 60:
+        raise RuntimeError(f"insufficient purged intraday history (end_i={end_i}, purge={purge}, tr_end={tr_end})")
     X = fb["X"][:tr_end]
     n_a = X.shape[1]
     ok = np.isfinite(y_cs[:tr_end]) & fb["valid_mask"][:tr_end]
@@ -387,14 +390,24 @@ def _fit_intraday_ridge_meta(
     p_min = 0.45
     if int(mk.sum()) >= 200 and len(np.unique(y_bin[mk])) == 2:
         Xm, ym, swm = ctx_tr[mk], y_bin[mk].astype(int), sw_2d[mk]
+        split_oof = int(len(ym) * 0.70)
+        if split_oof >= 80 and (len(ym) - split_oof) >= 30 and len(np.unique(ym[:split_oof])) == 2:
+            sc_oof = RobustZScaler(clip=4.0).fit(Xm[:split_oof])
+            clf_oof = HistGradientBoostingClassifier(
+                max_depth=3, max_iter=100, learning_rate=0.05,
+                min_samples_leaf=min(200, max(15, split_oof // 10)),
+                l2_regularization=40.0, random_state=42,
+            ).fit(sc_oof.transform(Xm[:split_oof]), ym[:split_oof], sample_weight=swm[:split_oof])
+            probs_oof = clf_oof.predict_proba(sc_oof.transform(Xm[split_oof:]))[:, 1]
+            p_min = float(np.clip(np.quantile(probs_oof, 0.40), 0.30, 0.58))
+        else:
+            p_min = 0.45
         meta_sc = RobustZScaler(clip=4.0).fit(Xm)
         meta_clf = HistGradientBoostingClassifier(
             max_depth=3, max_iter=100, learning_rate=0.05,
             min_samples_leaf=min(200, max(15, len(ym) // 10)),
             l2_regularization=40.0, random_state=42,
         ).fit(meta_sc.transform(Xm), ym, sample_weight=swm)
-        probs = meta_clf.predict_proba(meta_sc.transform(Xm))[:, 1]
-        p_min = float(np.clip(np.quantile(probs, 0.40), 0.30, 0.58))
     return {"sc": sc, "coef": coef, "meta_sc": meta_sc, "meta_clf": meta_clf, "p_min": p_min}
 
 
@@ -450,7 +463,7 @@ def _intraday_weights_from_scores(
                 r_win = rets_full[lo:gi]
                 cur_cov = blended_covariance(r_win)
                 cur_betas = compute_rolling_betas(r_win, ref_idx)
-        mu_p = np.clip(np.nan_to_num(pred_mat[gi], nan=0.0) * haircut, -0.08, 0.08)
+        mu_p = np.clip(np.nan_to_num(pred_mat[gi], nan=0.0, posinf=0.0, neginf=0.0) * haircut, -0.08, 0.08)
         mu_p = mu_p - float(np.mean(mu_p[valid_full[gi]])) if np.any(valid_full[gi]) else mu_p
         mu_hist[li] = mu_p
         # Hold existing positions between epoch-anchored rebalance bars to prevent 15m fee churn
@@ -589,7 +602,7 @@ class HLV2IntradayModel:
         weights = {cols[j]: float(final_row[j]) for j in range(n_a)}
         mu_bps = {cols[j]: float(mu_p[j] * 1e4) for j in range(n_a)}
         sigmas = {
-            c: max(0.01, float(fb["sd_15"][-1, j]) * math.sqrt(self.horizon_bars))
+            c: max(0.01, (float(fb["sd_15"][-1, j]) if math.isfinite(float(fb["sd_15"][-1, j])) else 0.01) * math.sqrt(self.horizon_bars))
             for j, c in enumerate(cols)
         }
         risk_info = {"gross_lev": gross_lev, "net_beta": net_beta, "cvar_99_frac": cvar_99_frac, "bar_key": bar_key}
@@ -637,7 +650,10 @@ def train_and_validate_intraday(
     n_dev = int((idx < cutoff_ts).sum())
     if n_dev < 300 or (n_t - n_dev) < 96:
         n_dev = max(240, int(n_t * 0.78))
-    start_eval = max(120, int(n_dev * 0.35))
+    # Guarantee strict purged training floor (min 60 rows + max horizon purge 34 bars = 94)
+    start_eval = max(120 + 34, int(n_dev * 0.35))
+    if start_eval >= n_dev - 40:
+        start_eval = max(96, n_dev - 48)
 
     grid = [
         {"horizon_bars": hb, "ridge_lambda": 0.25, "entry_bps": eb, "rebal_bars": rb}
@@ -693,6 +709,9 @@ def train_and_validate_intraday(
     min_d = min((len(r.daily_returns) for r in cand_dev_reps), default=0)
     R_mat = np.column_stack([np.asarray(r.daily_returns[-min_d:], dtype=np.float64) for r in cand_dev_reps]) if min_d >= 5 else np.zeros((0, len(grid)))
     neff = effective_trial_count(R_mat) if R_mat.size else float(len(grid))
+    if persist_trials:
+        with transaction() as conn:
+            neff = cumulative_neff_with_trials(conn, data_version=INTRADAY_DATA_VERSION, cur_neff=neff, cur_returns=R_mat)
     spa_p = hansen_spa_pvalue(R_mat) if R_mat.size else 1.0
     rw_surv = romano_wolf_stepdown(R_mat) if R_mat.size else []
 
@@ -875,16 +894,11 @@ def train_and_validate_intraday(
 
 def load_latest_intraday(*, require_deployable: bool = True) -> tuple[int, HLV2IntradayModel] | None:
     from ..db.queries import q
-    sql = ("SELECT id, artifact_path, deployable FROM hl_models WHERE family = %s AND data_version = %s AND gate_fingerprint = %s "
+    sql = ("SELECT id, artifact_path, sha256, deployable FROM hl_models WHERE family = %s AND data_version = %s AND gate_fingerprint = %s "
            + ("AND deployable = true " if require_deployable else "")
            + "ORDER BY id DESC LIMIT 10")
     for r in q(sql, (INTRADAY_FAMILY, INTRADAY_DATA_VERSION, INTRADAY_GATE_FINGERPRINT)):
-        p = Path(r["artifact_path"] or "")
-        if p.is_file():
-            try:
-                m = joblib.load(p)
-                if isinstance(m, HLV2IntradayModel):
-                    return int(r["id"]), m
-            except Exception as e:
-                log.warning("failed to load intraday hl_model #%s: %s", r["id"], e)
+        m = load_verified_hl_artifact(r, HLV2IntradayModel)
+        if m is not None:
+            return int(r["id"]), m
     return None

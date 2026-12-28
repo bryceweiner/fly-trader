@@ -73,25 +73,36 @@ def _q(d: dict, new: str, old: str):
     return v if v is not None else d.get(old)
 
 
-def parse_hour(path: Path) -> tuple[pa.Table, pa.Table, int]:
+def parse_hour(path: Path, max_decompressed_bytes: int = 16 << 30) -> tuple[pa.Table, pa.Table, int]:
     """Stream-decompress one hour file into (trades, events, n_events)."""
-    T = {name: [] for name in TRADE_SCHEMA.names}; E = {name: [] for name in EVENT_SCHEMA.names}; n = 0
+    T = {name: [] for name in TRADE_SCHEMA.names}; E = {name: [] for name in EVENT_SCHEMA.names}; n = 0; total_bytes = 0
     dctx = zstandard.ZstdDecompressor()
     with open(path, "rb") as fh, dctx.stream_reader(fh) as reader:
         for line in io.BufferedReader(reader, buffer_size=8 << 20):
+            total_bytes += len(line)
+            if total_bytes > max_decompressed_bytes:
+                raise ValueError(f"replay hour {path.name} exceeded decompressed byte cap ({max_decompressed_bytes})")
             if not line.strip():
                 continue
             try:
                 e = orjson.loads(line)
             except orjson.JSONDecodeError:
                 continue
+            if not isinstance(e, dict):
+                continue
             n += 1
             # the archive before 2026-05-21 names fields txType / solAmount / solInPool / vSolInBondingCurve; later: action / quote*
             a = e.get("action") or e.get("txType"); pool = e.get("pool")
             ts = e.get("timestamp")
-            if ts is None:
+            if ts is None or isinstance(ts, bool):
                 continue
-            tsdt = datetime.fromtimestamp(int(ts) / 1000, timezone.utc)
+            try:
+                ts_ms = int(ts)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not (0 <= ts_ms <= 4_102_444_800_000):
+                continue
+            tsdt = datetime.fromtimestamp(ts_ms / 1000, timezone.utc)
             if a in ("buy", "sell"):
                 if pool not in TRADE_POOLS and not (pool and e.get("quoteMint") == WSOL):
                     continue

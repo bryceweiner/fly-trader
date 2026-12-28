@@ -39,7 +39,7 @@ class FakeRpc:
         self.acc: dict[Pubkey, dict] = {}
         self.post: dict[Pubkey, dict | None] = {}
         self.sim_err = None
-        self.prices = {}
+        self.prices = {str(NATIVE_MINT): 150.0, str(MEME): 7.5}
 
     def account(self, k, commitment="confirmed"):
         return self.acc.get(k)
@@ -68,13 +68,31 @@ def signer(rpc=None, **cfg) -> core.Signer:
     return core.Signer(TRADING, rpc or FakeRpc(), core.SignerConfig(**cfg), Ledger())
 
 
-def swap_tx(extra: list[Instruction] | None = None, price_micro: int = 1000, route_accounts=None) -> str:
+def _jup_route_v2_data(in_amount=50_000_000, quoted_out=1_000_000, slip_bps=300, plat_bps=10, extra_bps=0, n_steps=1) -> bytes:
+    return (policy.JUP_DISC_ROUTE_V2
+            + struct.pack("<QQHHHI", in_amount, quoted_out, slip_bps, plat_bps, extra_bps, n_steps)
+            + b"\x11\x01\x10\x27\x00\x01" * n_steps)
+
+
+def swap_tx(extra: list[Instruction] | None = None, price_micro: int = 1000, route_accounts=None, *,
+            in_amount: int = 50_000_000) -> str:
     wsol = policy.ata(ME, NATIVE_MINT)
+    out_ata = policy.ata(ME, MEME)
+    jup_accs = [
+        AccountMeta(ME, True, True),
+        AccountMeta(wsol, False, True),
+        AccountMeta(out_ata, False, True),
+        AccountMeta(NATIVE_MINT, False, False),
+        AccountMeta(MEME, False, False),
+        AccountMeta(TOKEN, False, False),
+        AccountMeta(TOKEN, False, False),
+        *(route_accounts or []),
+    ]
     ixs = [Instruction(policy.COMPUTE_BUDGET, bytes([2]) + struct.pack("<I", 300_000), []),
            Instruction(policy.COMPUTE_BUDGET, bytes([3]) + struct.pack("<Q", price_micro), []),
-           transfer(TransferParams(from_pubkey=ME, to_pubkey=wsol, lamports=50_000_000)),
+           transfer(TransferParams(from_pubkey=ME, to_pubkey=wsol, lamports=in_amount)),
            Instruction(TOKEN, bytes([17]), [AccountMeta(wsol, False, True)]),
-           Instruction(JUPITER_V6, bytes(8), route_accounts or [AccountMeta(ME, True, True), AccountMeta(wsol, False, True)]),
+           Instruction(JUPITER_V6, _jup_route_v2_data(in_amount=in_amount), jup_accs),
            Instruction(TOKEN, bytes([9]), [AccountMeta(wsol, False, True), AccountMeta(ME, False, True), AccountMeta(ME, True, False)]),
            *(extra or [])]
     msg = MessageV0.try_compile(ME, ixs, [], Hash.from_string(BH))
@@ -207,8 +225,7 @@ def test_a_fee_vault_the_route_opens_at_the_buyers_expense_is_not_an_overspend()
     vaults = [Keypair.from_seed(bytes([20 + i]) * 32).pubkey() for i in range(3)]
 
     def tx(n=1):
-        wsol = policy.ata(ME, NATIVE_MINT)
-        return swap_tx(route_accounts=[AccountMeta(ME, True, True), AccountMeta(wsol, False, True)] + [AccountMeta(v, False, True) for v in vaults[:n]])
+        return swap_tx(route_accounts=[AccountMeta(v, False, True) for v in vaults[:n]])
 
     def chain(n=1, owner=vault_owner, amount=0, existed=False, lamports=rent):
         rpc = FakeRpc(); wallet(rpc); after_buy(rpc)

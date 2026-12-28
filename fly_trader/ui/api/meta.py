@@ -7,13 +7,18 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from ... import config, markets
 from ...db.queries import q
 from .. import runtime
-from ..hub import topic
-from ..state import market_info, setting
+from ..hub import ACTIONS, topic
+from ..security import REMOTE_ALLOWED_ACTIONS
+from ..state import hl_enabled, market_info, setting
+
+_CODE_LOCK = threading.Lock()
+_CODE_CACHE: dict | None = None
 
 
 def _version() -> str:
@@ -58,7 +63,13 @@ def code_version() -> dict:
     return {"label": v, "commit": None, "release": None, "changed": False, "source": "package", "detail": f"fly-trader {v}"}
 
 
-CODE = code_version()
+def get_code_version() -> dict:
+    """Lazily read and cache ``code_version()`` on first request so import never spawns git."""
+    global _CODE_CACHE
+    with _CODE_LOCK:
+        if _CODE_CACHE is None:
+            _CODE_CACHE = code_version()
+        return _CODE_CACHE
 
 
 def _model(snapshot_id, kind: str | None = None) -> dict | None:
@@ -100,8 +111,13 @@ def model_versions() -> list[dict]:
 def meta(params: dict) -> dict:
     from ...hl import HL_BOOKS
     from ...ops import autoupdate
-    return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": False, "rh": bool(config.RH_ENABLED),
-            "ely": bool(config.ELY_ENABLED), "hyperliquid": bool(config.HL_ENABLED), "hl_books": HL_BOOKS,
-            "markets": [market_info(m) for m in markets.enabled()],
-            "kalshi_books": {}, "version": _version(), "versions": {"code": CODE, "models": model_versions()},
+    restricted = bool((params or {}).get("remote_restricted", False))
+    allowed = sorted(REMOTE_ALLOWED_ACTIONS) if restricted else sorted(ACTIONS)
+    return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": False, "hyperliquid": hl_enabled(),
+            "perp_venue": "hyperliquid", "perp_books": HL_BOOKS, "hl_books": HL_BOOKS, "rh": bool(config.RH_ENABLED),
+            "ely": bool(config.ELY_ENABLED), "markets": [market_info(m) for m in markets.enabled()],
+            "kalshi_books": {}, "kalshi_default_book": None,
+            "kalshi_segment": None, "kalshi_live": False,
+            "remote_restricted": restricted, "allowed_actions": allowed,
+            "version": _version(), "versions": {"code": get_code_version(), "models": model_versions()},
             "update": autoupdate.update_status(check_remote=False)}

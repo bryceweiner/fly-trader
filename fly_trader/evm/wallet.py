@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 GAS_MARGIN_NUM, GAS_MARGIN_DEN, GAS_MARGIN_ADD = 13, 10, 10_000
 RECEIPT_POLL_S = 1.0
 MAX_UINT = 2 ** 256 - 1
+KNOWN_TX_PHRASES = ("already known", "known transaction", "already in mempool", "transaction already imported")
 
 
 class FeeTooHigh(RuntimeError):
@@ -25,6 +26,10 @@ class FeeTooHigh(RuntimeError):
 
 class SendFailed(RuntimeError):
     pass
+
+
+class NoReceipt(RuntimeError):
+    """Sent, no receipt within the wait: left to ``recover`` (the intent stays open, its token pending)."""
 
 
 class WalletLock:
@@ -92,8 +97,8 @@ class EvmWallet:
         self.address = (address or "").lower()
         self.lock = wallet_lock(spec.chain, self.address)
 
-    def balance(self) -> int:
-        return self.rpc.get_balance(self.address)
+    def balance(self, block: str = "latest") -> int:
+        return self.rpc.get_balance(self.address, block)
 
     def balance_of(self, token: str, owner: str | None = None, block: str = "latest") -> int:
         return abi.decode(["uint256"], bytes.fromhex(self.rpc.eth_call(token, "0x" + abi.encode_call("balanceOf(address)", owner or self.address).hex(), block)[2:]))[0]
@@ -117,10 +122,34 @@ class EvmWallet:
         g = self.rpc.estimate_gas({"from": self.address, "to": to, "data": "0x" + data.hex(), "value": hex(value)})
         return g * GAS_MARGIN_NUM // GAS_MARGIN_DEN + GAS_MARGIN_ADD
 
-    def simulate(self, to: str, data: bytes, value: int = 0, block: str = "latest") -> str:
-        return self.rpc.call("eth_call", [{"from": self.address, "to": to, "data": "0x" + data.hex(), "value": hex(value)}, block])
+    def simulate(self, to: str, data: bytes, value: int = 0, block: str = "latest", state_overrides: dict | None = None) -> str:
+        params: list = [{"from": self.address, "to": to, "data": "0x" + data.hex(), "value": hex(value)}, block]
+        if state_overrides is not None:
+            params.append(state_overrides)
+        return self.rpc.call("eth_call", params)
+
+    def _settle_unconfirmed(self, conn) -> None:
+        tbl = self.spec.t("txs")
+        rows = conn.execute(f"SELECT id, hash, nonce FROM {tbl} WHERE from_addr = %s AND status IN ('signed', 'sent') ORDER BY nonce, id",
+                            (self.address,)).fetchall()
+        for row in rows:
+            try:
+                rc = self.rpc.receipt(row["hash"])
+                if rc is not None and rc.get("blockNumber"):
+                    self.record_receipt(conn, int(row["id"]), rc)
+                    continue
+                if self.rpc.tx_count(self.address, "latest") > int(row["nonce"]):
+                    rc2 = self.rpc.receipt(row["hash"])
+                    if rc2 is not None and rc2.get("blockNumber"):
+                        self.record_receipt(conn, int(row["id"]), rc2)
+                    else:
+                        conn.execute(f"UPDATE {tbl} SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s AND status IN ('signed', 'sent')",
+                                     (int(row["id"]),))
+            except EvmRpcError as e:
+                log.warning("%s next_nonce: could not check unconfirmed tx %s: %s", self.spec.chain, row["hash"], e)
 
     def next_nonce(self, conn) -> int:
+        self._settle_unconfirmed(conn)
         chain = self.rpc.tx_count(self.address, "pending")
         r = conn.execute(f"SELECT max(nonce) AS n FROM {self.spec.t('txs')} WHERE from_addr = %s AND status NOT IN ('dropped', 'replaced')",
                          (self.address,)).fetchone()
@@ -151,7 +180,7 @@ class EvmWallet:
                 self.rpc.send_raw(stx.raw_hex)
             except EvmRpcError as e:
                 msg = (e.message or "").lower()
-                if "already known" not in msg and "known transaction" not in msg:
+                if not any(p in msg for p in KNOWN_TX_PHRASES):
                     with transaction() as conn:
                         conn.execute(f"UPDATE {tbl} SET status = 'dropped', error = %s, updated_at = now() WHERE id = %s", (str(e)[:300], tid))
                     raise SendFailed(str(e)) from None
@@ -175,7 +204,7 @@ class EvmWallet:
         gas_used = int(rc["gasUsed"], 16); price = int(rc.get("effectiveGasPrice") or "0x0", 16); fee = gas_used * price
         ok = int(rc.get("status", "0x0"), 16) == 1
         row = conn.execute(f"UPDATE {tbl} SET status = %s, block = %s, block_hash = %s, gas_used = %s, eff_gas_price_wei = %s, fee_wei = %s, "
-                           "fee_at = COALESCE(fee_at, clock_timestamp()), updated_at = now() WHERE id = %s RETURNING kind",
+                           "fee_at = COALESCE(fee_at, now()), updated_at = now() WHERE id = %s RETURNING kind",
                            ("mined_ok" if ok else "reverted", int(rc["blockNumber"], 16), rc.get("blockHash"), gas_used, price, fee, tx_id)).fetchone()
         if row is not None and row["kind"] == "transfer":
             from .withdraw import book
@@ -211,9 +240,13 @@ class EvmWallet:
                 except EvmRpcError:
                     z = self.send_and_wait(to=token, data=abi.encode_call("approve(address,uint256)", spender, 0), kind="approve",
                                            intent_id=intent_id, position_id=position_id)
+                    if z.get("ok") is None:
+                        raise NoReceipt(z["hash"])
                     if not z.get("ok"):
                         raise SendFailed(f"resetting the allowance of {token} failed")
             r = self.send_and_wait(to=token, data=data, kind="approve", intent_id=intent_id, position_id=position_id)
+            if r.get("ok") is None:
+                raise NoReceipt(r["hash"])
             if not r.get("ok"):
-                raise SendFailed(f"approve {token} -> {spender} failed")
+                raise SendFailed(f"approve {token} -> {spender} reverted")
             return r

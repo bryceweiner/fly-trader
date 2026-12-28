@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from ..db.apilog import record_event
 from ..execution import ledger
@@ -39,6 +39,10 @@ NATIVE_ZERO = "0x" + "00" * 20                                   # positions.quo
 WEI = 10 ** 18
 TRANSFER = abi.event_topic("Transfer(address,address,uint256)").lower()
 DUST_ETH = 1e-6                                                  # reconciliation tolerance on native ETH
+
+
+def _db_now(conn) -> datetime:
+    return conn.execute("SELECT now() AS t").fetchone()["t"]
 
 
 def _addr_topic(a: str) -> str:
@@ -161,8 +165,9 @@ def charge_gas(conn, intent_id: int, position_id: int | None) -> float:
     if gas <= 0:
         return 0.0
     if position_id is not None:
-        conn.execute("UPDATE positions SET cost_sol = cost_sol + %s, fees_sol = fees_sol + %s, gas_q = gas_q + %s WHERE id = %s",
-                     (gas, gas, gas, position_id))
+        conn.execute("UPDATE positions SET cost_sol = cost_sol + %s, fees_sol = fees_sol + %s, gas_q = COALESCE(gas_q, 0) + %s, "
+                     "realized_sol = CASE WHEN status = 'closed' THEN COALESCE(realized_sol, 0) - %s ELSE realized_sol END WHERE id = %s",
+                     (gas, gas, gas, gas, position_id))
         return gas
     it = conn.execute("SELECT token, decision_id, kind FROM rh_intents WHERE id = %s", (intent_id,)).fetchone()
     dead = ledger.last_dead_bag(conn, BOOK, it["token"]) if it["kind"] == "sweep" and it["token"] else None
@@ -171,7 +176,7 @@ def charge_gas(conn, intent_id: int, position_id: int | None) -> float:
         conn.execute("UPDATE positions SET fees_sol = fees_sol + %s, gas_q = gas_q + %s WHERE id = %s", (gas, gas, dead))
         conn.execute("UPDATE rh_intents SET position_id = %s WHERE id = %s", (dead, intent_id))
         return gas
-    now = datetime.now(timezone.utc)
+    now = _db_now(conn)
     if it["token"] and conn.execute("SELECT 1 FROM positions WHERE book = %s AND mint = %s AND status = 'open'", (BOOK, it["token"])).fetchone():
         # a failed buy of a held token can only be a re-pick add (rh/exec.py refuses every other buy of one before its intent opens)
         aborted_beside(conn, intent_id=intent_id, token=it["token"], pool=None, quote_asset=None, cost=gas, gas=gas, ts=now, decision_id=it["decision_id"], strategy=None)
@@ -217,12 +222,12 @@ def base_mark(conn, asset: str, stale_after_s: float = 600.0) -> tuple[float | N
     """(ETH per whole unit of ``asset``, stale). Native ETH is 1 and never stale."""
     if asset in (NATIVE, "0x0000000000000000000000000000000000000000"):
         return 1.0, False
-    r = conn.execute("SELECT ts, price_eth, stale FROM rh_base_prices WHERE asset = %s AND price_eth IS NOT NULL ORDER BY ts DESC LIMIT 1",
+    r = conn.execute("SELECT price_eth, stale, EXTRACT(EPOCH FROM (now() - ts)) AS age_s "
+                     "FROM rh_base_prices WHERE asset = %s AND price_eth IS NOT NULL ORDER BY ts DESC LIMIT 1",
                      (asset.lower(),)).fetchone()
     if r is None:
         return None, True
-    age = (datetime.now(timezone.utc) - r["ts"]).total_seconds()
-    return float(r["price_eth"]), bool(r["stale"]) or age > stale_after_s
+    return float(r["price_eth"]), bool(r["stale"]) or float(r["age_s"]) > stale_after_s
 
 
 def wealth(conn, native_wei: int, reserved_wei: int, prices: dict, resqs, fees) -> dict:
@@ -238,13 +243,18 @@ def wealth(conn, native_wei: int, reserved_wei: int, prices: dict, resqs, fees) 
         label = PONS_LABEL if (p.get("quote_asset") or NATIVE_ZERO) in (NATIVE_ZERO, NATIVE) else PONS_MULTIHOP_LABEL
         exit_cost += g * exit_cost_fraction(g, rq(p["mint"]), None, label, fee(p["mint"]))
     lots_v = 0.0
+    stale_lots: list[str] = []
     for lot in open_lots(conn):
         dec = _decimals(conn, lot["asset"])
-        mark, _ = base_mark(conn, lot["asset"])
-        lots_v += int(lot["qty_raw"]) / 10 ** dec * (mark if mark is not None else 0.0)
+        mark, is_stale = base_mark(conn, lot["asset"])
+        if is_stale or mark is None:
+            stale_lots.append(lot["asset"])
+            log.warning("rh wealth: stale/missing base mark for open lot %s (%s); marking conservatively at 0", lot["id"], lot["asset"])
+            continue
+        lots_v += int(lot["qty_raw"]) / 10 ** dec * mark
     native = native_wei / WEI; reserved = reserved_wei / WEI
     return {"native": native, "reserved": reserved, "positions": gross_v - exit_cost, "exit_cost": exit_cost, "lots": lots_v, "exposure": exposure, "n_open": n,
-            "wealth": native - reserved + gross_v - exit_cost + lots_v}
+            "wealth": native - reserved + gross_v - exit_cost + lots_v, "stale": bool(stale_lots), "stale_lots": stale_lots}
 
 
 def _decimals(conn, asset: str) -> int:
@@ -268,7 +278,7 @@ def reconcile(conn, wallet, now: datetime | None = None) -> dict:
     """Chain vs books. Records a wallet mark; returns {ok, native_gap_eth, token_gaps}. Tokens short of the books or
     native ETH gone unexplained pause circuit 3 (unexplained outbound also trips its kill switch); an unexplained native
     increase is recorded as a deposit."""
-    now = now or datetime.now(timezone.utc)
+    now = now or _db_now(conn)
     before = now - timedelta(microseconds=1)                     # flows found now belong before this mark, never after it
     native = wallet.balance()
     gaps = []
@@ -300,7 +310,7 @@ def reconcile(conn, wallet, now: datetime | None = None) -> dict:
         detail = {"token_gaps": gaps, "native_gap_eth": gap_eth}
         conn.execute("UPDATE circuit_state SET entries_paused = true, updated_at = now() WHERE id = %s", (RH_CIRCUIT,))
         if gap_eth < -DUST_ETH:
-            conn.execute("UPDATE circuit_state SET kill_switch = true, kill_reason = %s, updated_at = now() WHERE id = %s",
+            conn.execute("UPDATE circuit_state SET kill_switch = true, kill_kind = 'reconcile', kill_reason = %s, updated_at = now() WHERE id = %s",
                          (f"{-gap_eth:.6f} ETH left the RH wallet unexplained", RH_CIRCUIT))
         conn.execute("INSERT INTO circuit_events (kind, detail) VALUES ('rh_reconcile', %s)", (json.dumps({**detail, "circuit": RH_CIRCUIT}, default=str),))
         record_event("error", "rh_live", "RH wallet does not match the books: entries paused", detail)

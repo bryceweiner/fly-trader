@@ -9,6 +9,7 @@ from sklearn.inspection import permutation_importance
 
 from fly_trader.train.decisions import build, summarize, trades_from_picks
 from fly_trader.train.selector import fold
+from fly_trader.train.strategies import clip_returns
 
 
 def _pct(v) -> str:
@@ -18,20 +19,21 @@ def _pct(v) -> str:
 def main(days: int | None = None, test_days: int = 21, chain: str = "sol") -> None:
     t0 = time.time()
     ds = build(days=days, chain=chain)
-    print(f"decision points {len(ds.y):,} over {len(ds.days)} days, universe mean {ds.fwd_pess.mean()*100:+.2f}% ({time.time()-t0:.0f}s)", flush=True)
+    print(f"decision points {len(ds.y):,} over {len(ds.days)} days, universe mean {clip_returns(ds.fwd_pess).mean()*100:+.2f}% ({time.time()-t0:.0f}s)", flush=True)
     close_r, pess_r, picked = [], [], []; last = None
     for k, D in enumerate(ds.days[-test_days:]):
         fo = fold(ds, D, seed=k)
         if fo is None:
             print(f"{D}: skipped (train or test too small)", flush=True); continue
         last = fo; pick = fo.test & (fo.scores >= fo.model.threshold)
-        rc = trades_from_picks(ds, pick, returns=ds.fwd); rp = trades_from_picks(ds, pick)
+        rc = clip_returns(trades_from_picks(ds, pick, returns=ds.fwd))
+        rp = clip_returns(trades_from_picks(ds, pick))
         close_r.append(rc); pess_r.append(rp); picked.append(np.flatnonzero(pick))
         sm = summarize(rp)
         print(f"{D}: IC {fo.ic if fo.ic is not None else float('nan'):.3f} | n={sm['n']:4d} close-fill mean {_pct(summarize(rc)['mean'])} | "
               f"next-open fill mean {_pct(sm['mean'])} median {_pct(sm['median'])} win {_pct(sm['win'])}", flush=True)
     for name, rs in (("close fill", close_r), ("next-open fill", pess_r)):
-        r = np.concatenate(rs) if rs else np.array([]); sm = summarize(r)
+        r = clip_returns(np.concatenate(rs)) if rs else np.array([]); sm = summarize(r)
         if not sm["n"]:
             print(f"\nALL [{name}]: no trades"); continue
         print(f"\nALL [{name}]: n={sm['n']} mean {_pct(sm['mean'])} median {_pct(sm['median'])} win {_pct(sm['win'])} PF {sm['pf'] if sm['pf'] is not None else float('inf'):.2f} "

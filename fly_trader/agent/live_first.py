@@ -29,33 +29,51 @@ import logging
 import math
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 
-from .. import config
+from .. import config, markets
 from ..db.apilog import record_event
 from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
 MARK_QUIET_S = 3.0            # no wallet read for a mark this close to a minute boundary: the clock's sales must not wait for it
 MID_MINUTE = (20.0, 40.0)     # seconds into a minute when slow wallet bookkeeping may start
+BALANCE_PREFETCH_TIMEOUT_S = 10.0
 _MIRRORS: dict[str, object] = {}
 _MIRRORS_LOCK = threading.Lock()
 _LISTENERS: list = []
-_PUBLISHED = threading.Event()
-_PREFETCH = ThreadPoolExecutor(max_workers=2, thread_name_prefix="runner-prefetch")   # the live minutes' wallet reads
-_CLOCK = ThreadPoolExecutor(max_workers=4, thread_name_prefix="runner-live-clock")    # every chain's boundary sales at once
+_PUB_COND = threading.Condition()
+_PUB_SEQ = 0
+_CONSUMED_SEQ = 0
+_PREFETCH = ThreadPoolExecutor(max_workers=max(3, len(markets.MARKETS)), thread_name_prefix="runner-prefetch")   # one worker per market minimum
+_CLOCK = ThreadPoolExecutor(max_workers=max(4, len(markets.MARKETS)), thread_name_prefix="runner-live-clock")    # every chain's boundary sales at once
+
+
+def published_seq() -> int:
+    """Monotonic sequence number incremented on every ``minute_published()`` (prevents lost wakeups)."""
+    with _PUB_COND:
+        return _PUB_SEQ
 
 
 def minute_published() -> None:
     """A chain's stream has written a minute (ingest/pumpstream.py, rh/minutes.py): the engine's loop wakes at once."""
-    _PUBLISHED.set()
+    global _PUB_SEQ
+    with _PUB_COND:
+        _PUB_SEQ += 1
+        _PUB_COND.notify_all()
 
 
-def wait_published(timeout: float) -> None:
-    """The engine's loop between polls: back at the next published minute, else after ``timeout``."""
-    _PUBLISHED.wait(timeout)
-    _PUBLISHED.clear()
+def wait_published(timeout: float, last_seq: int | None = None) -> int:
+    """The engine's loop between polls: returns immediately if a publish arrived since ``last_seq`` (or since the
+    previous unsequenced wait), else after ``timeout``."""
+    global _CONSUMED_SEQ
+    with _PUB_COND:
+        target = _CONSUMED_SEQ if last_seq is None else last_seq
+        if _PUB_SEQ == target:
+            _PUB_COND.wait(timeout)
+        _CONSUMED_SEQ = _PUB_SEQ
+        return _PUB_SEQ
 
 
 def prefetch(chain: str, live: bool, m1_epoch: float) -> None:
@@ -67,10 +85,17 @@ def prefetch(chain: str, live: bool, m1_epoch: float) -> None:
     m.balance_ahead = (m1_epoch, _PREFETCH.submit(m.read_balance))
 
 
-def take_balance(m, m1_epoch: float):
-    """The balance ``prefetch`` started for this minute (its error raised here), else read now."""
+def take_balance(m, m1_epoch: float, timeout: float = BALANCE_PREFETCH_TIMEOUT_S):
+    """The balance ``prefetch`` started for this minute (bounded wait; falls back to direct read on timeout), else read now."""
     ahead, m.balance_ahead = getattr(m, "balance_ahead", None), None
-    return ahead[1].result() if ahead is not None and ahead[0] == m1_epoch else m.read_balance()
+    if ahead is not None and ahead[0] == m1_epoch:
+        fut = ahead[1]
+        try:
+            return fut.result(timeout=timeout)
+        except FuturesTimeoutError:
+            fut.cancel()
+            log.warning("balance prefetch timed out after %.1fs; reading balance directly", timeout)
+    return m.read_balance()
 
 
 def may_mark(now: float | None = None) -> bool:
@@ -174,6 +199,20 @@ def chain_take_profits(chain: str, m1_epoch: float, prices: dict, live: bool, ru
         return m.take_profits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), prices=prices, run_id=run_id)
 
 
+def chain_stop_losses(chain: str, m1_epoch: float, prices: dict, live: bool, run_id: str | None = None) -> int:
+    """The chain's live sales of positions whose minute closed at or below their ``stop_loss_frac`` line (``prices``: the
+    minute's closes; its mirror's ``stop_losses``), in a transaction of their own while its wallet trades; how many went out."""
+    if not live or signing_refused(chain):
+        return 0
+    m = mirror_of(chain)
+    if m is None or not hasattr(m, "stop_losses"):
+        return 0
+    with transaction() as conn:
+        if not trades_live(conn, chain, live):
+            return 0
+        return m.stop_losses(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), prices=prices, run_id=run_id)
+
+
 SELL_NOW_WAIT_S = 90.0        # how long the operator's Sell Now waits for its sale to be booked (an RH sale can take a minute)
 
 
@@ -237,6 +276,8 @@ class LiveClock:
     def __init__(self, books: list, chains: list[str], live: bool, stop_event: threading.Event | None = None):
         self.books, self.chains, self.live = books, list(chains), bool(live)
         self.outer, self.stop_flag = stop_event, threading.Event()
+        self._inflight: set[str] = set()
+        self._inflight_lock = threading.Lock()
         self.thread = threading.Thread(target=self._loop, name="runner-live-clock", daemon=True)   # routed to the runner's log
 
     def start(self) -> "LiveClock":
@@ -251,15 +292,34 @@ class LiveClock:
         while not self.stopped():
             nxt = math.floor(time.time() / 60.0) * 60.0 + 60.0
             while not self.stopped() and time.time() < nxt:
-                self.stop_flag.wait(nxt - time.time())
+                # Poll in short slices so setting self.outer wakes _loop promptly instead of sleeping up to 60 s.
+                self.stop_flag.wait(min(0.25, max(0.0, nxt - time.time())))
             if self.stopped():
                 break
             self.tick(math.floor(time.time() / 60.0) * 60.0)        # the boundary just passed (a late wake takes the newest)
 
+    def _run_tick(self, chain: str, m1_epoch: float) -> None:
+        try:
+            self._tick(chain, m1_epoch)
+        finally:
+            with self._inflight_lock:
+                self._inflight.discard(chain)
+
     def tick(self, m1_epoch: float) -> None:
-        """Every live chain's sales due at the boundary, the chains side by side: one chain's slow reads never hold
-        another's sales back."""
-        list(_CLOCK.map(lambda chain: self._tick(chain, m1_epoch), self.chains))
+        """Dispatch each live chain's boundary sales non-blockingly with a per-chain in-flight guard so a slow chain
+        never blocks another chain or stalls the next minute's boundary."""
+        for chain in self.chains:
+            with self._inflight_lock:
+                if chain in self._inflight:
+                    log.warning("%s: previous live-clock exit tick still in flight; skipping overlapping tick", chain)
+                    continue
+                self._inflight.add(chain)
+            try:
+                _CLOCK.submit(self._run_tick, chain, m1_epoch)
+            except Exception:
+                with self._inflight_lock:
+                    self._inflight.discard(chain)
+                raise
 
     def _tick(self, chain: str, m1_epoch: float) -> None:
         run_id = next((b.run_id for b in list(self.books) if getattr(b, "LIVE", False) and getattr(b, "chain", "sol") == chain), None)

@@ -23,6 +23,8 @@ import base64
 import hashlib
 import json
 import logging
+import math
+import re
 import ssl
 import time
 from collections import Counter
@@ -31,6 +33,7 @@ import base58
 import certifi
 import orjson
 import websockets
+from solders.pubkey import Pubkey
 
 from .. import config
 
@@ -38,35 +41,68 @@ log = logging.getLogger(__name__)
 PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"          # pump.fun bonding curves
 AMM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"           # PumpSwap
 WSOL = "So11111111111111111111111111111111111111112"
+EVENT_AUTHORITY = {
+    PUMP: str(Pubkey.find_program_address([b"__event_authority"], Pubkey.from_string(PUMP))[0]),
+    AMM: str(Pubkey.find_program_address([b"__event_authority"], Pubkey.from_string(AMM))[0]),
+}
+_INVOKE_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]+) invoke \[\d+\]$")
+_EXIT_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]+) (?:success|failed)")
 TS_OFFSET_S = 0.9            # PumpAPI's stamp after the block's second (archive ts - blockTime: p05 0.79, p50 0.90, p95 1.12 s)
 EVENT_IX_TAG = bytes.fromhex("e445a52e51cb9a1d")              # Anchor's self-CPI event instruction
 EVENTS = ("BuyEvent", "SellEvent", "CreatePoolEvent", "InitBoostEvent", "TradeEvent", "CreateEvent", "CompletePumpAmmMigrationEvent")
 DISC = {hashlib.sha256(f"event:{n}".encode()).digest()[:8]: n for n in EVENTS}
 BACKFILL_RETRY_S, BACKFILL_GIVE_UP_S, BACKFILL_BATCH = 0.3, 8.0, 25
 RESOLVE_BATCH, STALE_S = 100, 5.0
+MAX_FETCHING, MAX_WAITING, MAX_POOLS = 10_000, 10_000, 200_000
 
 
 def _u64(b: bytes, o: int) -> int:
+    if o < 0 or o + 8 > len(b):
+        raise ValueError(f"truncated u64 at {o} (len={len(b)})")
     return int.from_bytes(b[o:o + 8], "little")
 
 
 def _pk(b: bytes, o: int) -> str:
+    if o < 0 or o + 32 > len(b):
+        raise ValueError(f"truncated pubkey at {o} (len={len(b)})")
     return base58.b58encode(b[o:o + 32]).decode()
 
 
 def _str(b: bytes, o: int) -> tuple[str, int]:
+    if o < 0 or o + 4 > len(b):
+        raise ValueError(f"truncated string len at {o} (len={len(b)})")
     n = int.from_bytes(b[o:o + 4], "little")
-    return b[o + 4:o + 4 + n].decode("utf-8", "replace").replace("\x00", ""), o + 4 + n
+    end = o + 4 + n
+    if end > len(b):
+        raise ValueError(f"truncated string body at {o} (need={n}, avail={len(b) - o - 4})")
+    return b[o + 4:end].decode("utf-8", "replace").replace("\x00", ""), end
 
 
 def log_events(logs: list[str]) -> list[tuple[str, bytes]]:
-    """(event name, payload) of every known event in a transaction's logs, in order."""
+    """(event name, payload) of every known event emitted directly by PUMP or AMM in a transaction's logs, in order."""
     out = []
+    stack: list[str] = []
     for line in logs or ():
+        if not isinstance(line, str):
+            continue
+        m_in = _INVOKE_RE.match(line)
+        if m_in:
+            stack.append(m_in.group(1))
+            continue
+        m_out = _EXIT_RE.match(line)
+        if m_out:
+            prog = m_out.group(1)
+            if stack and stack[-1] == prog:
+                stack.pop()
+            continue
         if line.startswith("Program data: "):
+            if not stack or stack[-1] not in (PUMP, AMM):
+                continue
             try:
                 b = base64.b64decode(line[14:])
             except ValueError:
+                continue
+            if len(b) < 8:
                 continue
             n = DISC.get(b[:8])
             if n:
@@ -79,17 +115,36 @@ def cpi_events(tx: dict) -> list[tuple[str, bytes]]:
     which the 10 KB log limit never cuts."""
     meta = tx.get("meta") or {}
     la = meta.get("loadedAddresses") or {}
-    keys = list(tx["transaction"]["message"]["accountKeys"]) + list(la.get("writable") or []) + list(la.get("readonly") or [])
+    raw_keys = list(tx["transaction"]["message"]["accountKeys"]) + list(la.get("writable") or []) + list(la.get("readonly") or [])
+    keys = [k.get("pubkey") if isinstance(k, dict) else k for k in raw_keys]
     out = []
     for grp in sorted(meta.get("innerInstructions") or [], key=lambda g: g.get("index", 0)):
         for ix in grp.get("instructions") or []:
-            if keys[ix["programIdIndex"]] not in (PUMP, AMM):
+            idx = ix.get("programIdIndex")
+            if not isinstance(idx, int) or isinstance(idx, bool) or not (0 <= idx < len(keys)):
                 continue
-            d = base58.b58decode(ix["data"])
-            if d[:8] == EVENT_IX_TAG:
-                n = DISC.get(d[8:16])
-                if n:
-                    out.append((n, d[16:]))
+            prog = keys[idx]
+            if prog not in (PUMP, AMM):
+                continue
+            raw_data = ix.get("data")
+            if not isinstance(raw_data, str):
+                continue
+            try:
+                d = base58.b58decode(raw_data)
+            except (ValueError, TypeError):
+                continue
+            if len(d) < 16 or d[:8] != EVENT_IX_TAG:
+                continue
+            if "accounts" in ix:
+                accts = ix.get("accounts")
+                if (not isinstance(accts, list) or not accts
+                        or not isinstance(accts[0], int) or isinstance(accts[0], bool)
+                        or not (0 <= accts[0] < len(keys))
+                        or keys[accts[0]] != EVENT_AUTHORITY[prog]):
+                    continue
+            n = DISC.get(d[8:16])
+            if n:
+                out.append((n, d[16:]))
     return out
 
 
@@ -97,15 +152,28 @@ def amm_trade(name: str, p: bytes) -> dict:
     """A PumpSwap Buy/SellEvent: the fields PumpAPI's trade needs (raw units). The virtual quote reserve sits after the
     buy's variable-length instruction name; a sale has none."""
     if name == "SellEvent":
+        if len(p) < 384:
+            raise ValueError(f"truncated SellEvent (len={len(p)})")
         vq_at = 384
+    elif name == "BuyEvent":
+        if len(p) < 397:
+            raise ValueError(f"truncated BuyEvent (len={len(p)})")
+        name_len = int.from_bytes(p[393:397], "little")
+        vq_at = 397 + name_len + 32
+        if vq_at > len(p):
+            raise ValueError(f"truncated BuyEvent name/offset (len={len(p)}, vq_at={vq_at})")
     else:
-        vq_at = 397 + int.from_bytes(p[393:397], "little") + 32
-    vq = int.from_bytes(p[vq_at:vq_at + 16], "little", signed=True) if len(p) >= vq_at + 16 else 0
+        raise ValueError(f"unexpected AMM trade event {name!r}")
+    if len(p) < vq_at + 16:
+        raise ValueError(f"truncated {name} vq (len={len(p)}, need={vq_at + 16})")
+    vq = int.from_bytes(p[vq_at:vq_at + 16], "little", signed=True)
     return {"side": "buy" if name == "BuyEvent" else "sell", "ts": _u64(p, 0), "base": _u64(p, 8), "pbr": _u64(p, 40), "pqr": _u64(p, 48),
             "q": _u64(p, 56), "fee_bps": _u64(p, 64) + _u64(p, 80) + _u64(p, 336), "pool": _pk(p, 112), "user": _pk(p, 144), "vq": max(vq, 0)}
 
 
 def curve_trade(p: bytes) -> dict:
+    if len(p) <= 48:
+        raise ValueError(f"truncated TradeEvent (len={len(p)})")
     return {"mint": _pk(p, 0), "sol": _u64(p, 32), "token": _u64(p, 40), "buy": bool(p[48]), "user": _pk(p, 49), "ts": _u64(p, 81)}
 
 
@@ -152,8 +220,13 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
                 boost = init_boost(p)
         except (IndexError, ValueError):
             log.warning("undecodable %s in %s", n, sig[:12])
-    for c in cpools:                                     # a pool created here names its mints for the trades after it
-        pools[c["pool"]] = (c["base"], c["quote"])
+    for c in cpools:                                     # never overwrite a known pool with a different pair unless confirmed on-chain
+        pair = (c["base"], c["quote"])
+        existing = pools.get(c["pool"])
+        if existing is None:
+            pools[c["pool"]] = pair
+        elif existing != pair:
+            log.warning("helius: ignoring conflicting CreatePoolEvent for %s (have %s, got %s)", c["pool"][:12], existing, pair)
     unknown = {t["pool"] for t in trades if t["pool"] not in pools}
     if unknown:
         return [], unknown
@@ -178,9 +251,15 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
         base, quote = pools[pool]
         last = legs[-1]; sgn = 1 if last["side"] == "buy" else -1
         post_q, post_b = last["pqr"] + sgn * last["q"], last["pbr"] - sgn * last["base"]
+        if post_q < 0 or post_b <= 0:
+            log.warning("helius: skipping invalid AMM post-trade reserves for %s in %s (post_q=%d post_b=%d)", pool[:12], sig[:12], post_q, post_b)
+            continue
         dec = 6 if (pumpfun(base) if pumpfun is not None else base.endswith("pump")) else None   # only pump.fun coins (6 decimals) are priced: the minutes keep no other
+        px = ((post_q + last["vq"]) / 1e9) / (post_b / 10 ** dec) if dec is not None else None
+        if px is not None and not math.isfinite(px):
+            px = None
         out.append({"action": legs[0]["side"], "pool": "pump-amm", "mint": base, "quoteMint": quote, "poolId": pool, "timestamp": _ms(legs[0]["ts"]),
-                    "price": ((post_q + last["vq"]) / 1e9) / (post_b / 10 ** dec) if dec is not None and post_b > 0 else None,
+                    "price": px,
                     "quoteInPool": post_q / 1e9, "quoteAmount": legs[0]["q"] / 1e9, "txSigner": legs[0]["user"], "poolFeeRate": last["fee_bps"] / 1e4,
                     "signature": sig, "block": slot,
                     "breakdown": [{"action": t["side"], "trader": t["user"], "quoteAmount": t["q"] / 1e9} for t in legs]})
@@ -237,10 +316,15 @@ class Pools:
             for pool, acc in zip(chunk, v):
                 if acc and acc.get("owner") == AMM:
                     d = base64.b64decode(acc["data"][0])
-                    self.map[pool] = (_pk(d, 43), _pk(d, 75)) if len(d) >= 107 else ("", "")
-                else:
+                    if len(d) >= 107:
+                        self.map[pool] = (_pk(d, 43), _pk(d, 75))
+                    elif pool not in self.map:
+                        self.map[pool] = ("", "")
+                elif pool not in self.map:
                     self.map[pool] = ("", "")
                 n += 1
+        while len(self.map) > MAX_POOLS:
+            self.map.pop(next(iter(self.map)))
         return n
 
 
@@ -302,6 +386,12 @@ class HeliusFeed:
         evs = log_events(logs)
         if any("Log truncated" in line for line in logs):         # its events are fetched whole: the logs lost some
             if sig not in self.fetching:
+                if len(self.fetching) >= MAX_FETCHING:
+                    old_sig, old_f = next(iter(self.fetching.items()))
+                    self.fetching.pop(old_sig, None)
+                    if old_f.get("minute") is not None:
+                        self.pending[old_f["minute"]] -= 1
+                    self.stats["fetch_dropped"] += 1
                 m = minute_of(evs)
                 self.fetching[sig] = {"slot": slot, "minute": m, "first": time.time(), "n": 0}
                 if m is not None:
@@ -312,6 +402,11 @@ class HeliusFeed:
             return
         m = minute_of(evs)
         if not self._deliver(sig, slot, evs, None, m):
+            if len(self.waiting) >= MAX_WAITING:
+                dropped = self.waiting.pop(0)
+                if dropped.get("minute") is not None:
+                    self.pending[dropped["minute"]] -= 1
+                self.stats["waiting_dropped"] += 1
             self.waiting.append({"sig": sig, "slot": slot, "evs": evs, "payer": None, "minute": m})
             if m is not None:
                 self.pending[m] += 1
@@ -344,6 +439,11 @@ class HeliusFeed:
                 if f["minute"] is not None:
                     self.pending[f["minute"]] -= 1
                 if evs and not self._deliver(sig, int(tx.get("slot") or f["slot"]), evs, payer, m):
+                    if len(self.waiting) >= MAX_WAITING:
+                        dropped = self.waiting.pop(0)
+                        if dropped.get("minute") is not None:
+                            self.pending[dropped["minute"]] -= 1
+                        self.stats["waiting_dropped"] += 1
                     self.waiting.append({"sig": sig, "slot": int(tx.get("slot") or f["slot"]), "evs": evs, "payer": payer, "minute": m})
                     if m is not None:
                         self.pending[m] += 1
@@ -364,8 +464,17 @@ class HeliusFeed:
         """Transactions waiting for their pools' mints: the unknown pools read in one batch, then built again."""
         if not self.waiting:
             return
-        need = sorted({t["pool"] for w in self.waiting for n, p in w["evs"] if n in ("BuyEvent", "SellEvent")
-                       for t in (amm_trade(n, p),) if t["pool"] not in self.pools.map})
+        need_set = set()
+        for w in self.waiting:
+            for n, p in w["evs"]:
+                if n in ("BuyEvent", "SellEvent"):
+                    try:
+                        t = amm_trade(n, p)
+                    except (IndexError, ValueError):
+                        continue
+                    if t["pool"] not in self.pools.map:
+                        need_set.add(t["pool"])
+        need = sorted(need_set)
         if need:
             try:
                 self.stats["pools_read"] += await asyncio.to_thread(self.pools.resolve, self.rpc, need)

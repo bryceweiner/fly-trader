@@ -32,6 +32,7 @@ import copy
 import json
 import math
 import threading
+import time
 from datetime import datetime, timezone
 
 import numpy as np
@@ -41,13 +42,14 @@ from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..execution import ledger
 from . import live_first, rails, regime, sizing
-from .paper_trading import at_take_profit, cooling
+from .paper_trading import at_stop_loss, at_take_profit, cooling
 
 DEAD_BAG_S, OVERDUE_S, SWEEP_S = 3 * 3600.0, 600.0, 3600.0
 GAP_TRADES, GAP_MAX = 50, 0.02
 MARK_WAIT_S = 2.0             # how long the wealth mark waits for the wallet and the books to agree (no order between its fill and its booking)
 MAX_CATCHUP_ATTEMPTS = 3      # cap missed-entry catch-ups per paper position (avoids hammering an unbuyable coin)
 CATCHUP_COOLDOWN_S = 600.0    # minimum gap between catch-up attempts for the same paper position (10 min)
+SALE_WAIT_MAX_S = 300.0       # stale operator sell_now waiters purged after 5 min
 HELD = "an order of this token is queued or in flight"
 ADD_WHY = {"held": HELD, "add: no such position": "the wallet holds no position of this add's entry",
            "v4 paper only": "a plain v4 coin: the wallet waits for the operator (RH_V4_WALLET)"}
@@ -106,7 +108,8 @@ class LiveMirrorBase:
         self.mark_lock = threading.Lock()     # the queue's thread and the engine's both mark
         self.last_mark: dict | None = None
         setattr(self, self.WALLET, None)
-        self.sale_waits: dict[int, list] = {}   # decision id -> [Event, result]: an operator's Sell Now waiting for its sale (``sell_now``)
+        self.sale_waits: dict[int, list] = {}   # decision id -> [Event, result, created_monotonic]
+        self.sale_waits_lock = threading.Lock()
         self.orders.on_done = self._after_order
 
     # ---- the chain's hooks
@@ -236,6 +239,7 @@ class LiveMirrorBase:
         detail = {"book": self.book, "live_only": True, "catchup_of": paper_did, "score": sc, "threshold": thr, "size_sol": float(size),
                   "sizing": why, "resq": info.get("resq"), "age_h": info.get("age_h"), "price": info.get("price"), "strategy": strat,
                   "hold_s": e.get("hold_s"), "take_profit_x": e.get("take_profit_x"), "tp_base_x": e.get("tp_base_x"),
+                  "stop_loss_frac": e.get("stop_loss_frac"),
                   **{k: e[k] for k in ("correctness", "size_margin", "stake_x", "rotator_mult") if k in e}}
         return int(conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) "
                                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,%s,%s,%s) RETURNING id",
@@ -266,8 +270,19 @@ class LiveMirrorBase:
                GROUP BY 1""",
             (mints, self._enter_kind(), self.book, paper_dids)).fetchall()}
         unknown = {self._key(r["mint"]) for r in conn.execute(
-            "SELECT DISTINCT mint FROM fills WHERE book = %s AND side = 'buy' AND verified_by = 'unknown' AND mint = ANY(%s) AND ts > %s - interval '1 day'",
+            """SELECT DISTINCT mint FROM fills
+               WHERE book = %s AND side = 'buy' AND mint = ANY(%s) AND ts > %s - interval '1 day'
+                 AND (verified_by IN ('unknown', 'unverified')
+                      OR (verified_by = 'balance_delta'
+                          AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.book = fills.book AND p.mint = fills.mint
+                                          AND p.opened_at >= fills.ts - interval '5 minutes')))""",
             (self.book, mints, m1)).fetchall()}
+        unsettled = {self._key(r["mint"]) for r in conn.execute(
+            """SELECT DISTINCT output_mint AS mint FROM orders
+               WHERE book = %s AND side = 'buy' AND output_mint = ANY(%s)
+                 AND status IN ('ordered', 'executed', 'execute_error')""",
+            (self.book, mints)).fetchall()}
+        unknown |= unsettled
         tp_cool, crash_cool = cooling(conn, self.book, self.market, m1, self.H or 0.0)
         cooled = {self._key(x) for x in tp_cool | crash_cool}
         out = []
@@ -343,11 +358,36 @@ class LiveMirrorBase:
                 n += self._sell(conn, p, did, config.SLIPPAGE_EXIT_BPS, "take_profit")
         return n
 
+    def stop_losses(self, conn, *, m1: datetime, prices: dict, run_id: str | None, beat_id: int | None = None) -> int:
+        """The positions whose minute ``m1`` closed at or below their ``stop_loss_frac`` line (``prices``: the minute's closes),
+        sold at forced exit slippage as 'stop_loss' exits; how many went out. A position due by its hold is the clock's to
+        sell, one in flight the queue's."""
+        n = 0
+        with self.exit_lock:
+            inflight = self.orders.pending()
+            for p in ledger.open_positions(conn, self.book):
+                px = prices.get(p["mint"])
+                if self._key(p["mint"]) in inflight or not at_stop_loss(p, px):
+                    continue
+                held, H = self._held(p, m1)
+                if held >= H:
+                    continue
+                did = self._decision(conn, m1, run_id, beat_id, p, f"stop loss: {px / float(p['entry_price']) - 1:+.0%} from its entry (its -{float(p['stop_loss_frac']):.0%} stop)", True)
+                n += self._sell(conn, p, did, config.SLIPPAGE_FORCED_BPS, "stop_loss")
+        return n
+
+    def _prune_sale_waits(self, now_mono: float | None = None) -> None:
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        with self.sale_waits_lock:
+            for k in [k for k, v in self.sale_waits.items() if len(v) >= 3 and now_mono - v[2] >= SALE_WAIT_MAX_S]:
+                self.sale_waits.pop(k, None)
+
     def sell_now(self, conn, position_id: int) -> int:
         """The operator's Sell Now (the console's open positions, agent/live_first.sell_now): one open position of this book
         sold at once, at the exit's slippage stepping up to the forced one, and booked by the queue like any exit, as a
         forced 'operator' exit (the live-vs-paper gap and the fly's fill pathway leave it out). Its decision id; ValueError
         with the reason when nothing was sent (the caller's transaction then rolls its decision back)."""
+        self._prune_sale_waits()
         with self.exit_lock:                     # the clock's boundary sales check the same in-flight set: one sale per position
             p = next((p for p in ledger.open_positions(conn, self.book) if int(p["id"]) == int(position_id)), None)
             if p is None:
@@ -355,20 +395,26 @@ class LiveMirrorBase:
             if self._key(p["mint"]) in self.orders.pending():
                 raise ValueError("an order of this token is already queued or in flight")
             did = self._decision(conn, datetime.now(timezone.utc), None, None, p, "sold now by the operator", True)
-            self.sale_waits[did] = [threading.Event(), None]
+            with self.sale_waits_lock:
+                self.sale_waits[did] = [threading.Event(), None, time.monotonic()]
             if not self._sell(conn, p, did, config.SLIPPAGE_EXIT_BPS, "operator"):
-                self.sale_waits.pop(did, None)
+                with self.sale_waits_lock:
+                    self.sale_waits.pop(did, None)
                 raise ValueError("an order of this token is already queued or in flight")
         return did
 
     def sale_result(self, did: int, timeout: float):
         """The queue's result of a ``sell_now`` sale once booked, waiting at most ``timeout`` s (None: not yet)."""
-        w = self.sale_waits.get(did)
+        with self.sale_waits_lock:
+            w = self.sale_waits.get(did)
         if w is None:
             return None
-        w[0].wait(timeout)
-        self.sale_waits.pop(did, None)
-        return w[1]
+        try:
+            w[0].wait(timeout)
+            return w[1]
+        finally:
+            with self.sale_waits_lock:
+                self.sale_waits.pop(did, None)
 
     def _minute(self, ctx, *, run_id: str, beat_id: int, entries: list, rebuy: dict | None, line: float, table: list | None) -> dict:
         """The minute's entries, sent the moment the fly has decided (agent/fly_session.FlyBook.on_minute): the queue's
@@ -392,7 +438,10 @@ class LiveMirrorBase:
         n_enter = n_retry = n_add = n_catchup = 0; skipped = []
         retry_mints = {self._key(f["e"]["mint"]) for f in self.failed.values()}
         entry_mints = {self._key(e["mint"]) for e in entries}
-        stale = ctx.lag_s > config.ENTRY_MAX_LAG_S
+        def _cur_lag() -> float:
+            return ctx.current_lag_s() if hasattr(ctx, "current_lag_s") else ctx.lag_s
+
+        stale = _cur_lag() > config.ENTRY_MAX_LAG_S
         catchups = [] if (blocked or stale or not rebuy) else [
             (m, v) for m, v in rebuy.items()
             if "ref_price" in v and v.get("info") is not None and v.get("paper_entry_id") is not None
@@ -403,6 +452,8 @@ class LiveMirrorBase:
         if self.failed or entries or catchups:
             rot = regime.rotator_for(ctx, self.book)
             bankroll, cash = self._funds(conn, ctx, opens, m1)
+            # Recompute lag right before submitting live entries in case drain/exits/_funds spent seconds.
+            stale = _cur_lag() > config.ENTRY_MAX_LAG_S
             for did, f in list(self.failed.items()):     # failed entries first (older decisions), each against every rail again
                 e = f["e"]; mint = self._key(e["mint"]); over = self._retry_over(conn, ctx, did, f)
                 if over:
@@ -414,6 +465,7 @@ class LiveMirrorBase:
                 rot_rail = "rotator_paused" if rot_mult <= 0.0 else None
                 rot_detail = {"rotator_mult": rot_mult} if rot is not None else {}
                 route = self._route(conn, e)
+                stale = _cur_lag() > config.ENTRY_MAX_LAG_S
                 rail = (blocked or ("stale minute" if stale else None) or ("held" if mint in held_mints else None) or (None if "ref_price" in v else "no longer a buy")
                         or ("base mark stale" if self._base_stale(conn, route) else None) or rot_rail)
                 size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, ctx.resqs.get(e["mint"]) or e["info"]["resq"], rotator_mult=rot_mult)
@@ -428,6 +480,9 @@ class LiveMirrorBase:
                 rot_mult = rot.multiplier(e.get("strategy")) if rot is not None else 1.0
                 rot_rail = "rotator_paused" if rot_mult <= 0.0 else None
                 rot_detail = {"rotator_mult": rot_mult} if rot is not None else {}
+                stale = _cur_lag() > config.ENTRY_MAX_LAG_S
+                if stale and not blocked:
+                    skipped.append((mint, "stale minute")); self._blocked(conn, ctx, run_id, beat_id, e, "stale minute", "lag exceeded ENTRY_MAX_LAG_S before submit"); continue
                 if e.get("of_entry") is not None:            # a paper re-pick add: into the wallet's position of the same entry decision
                     p = next((q for q in opens if self._key(q["mint"]) == mint), None)
                     route = self._route(conn, e)
@@ -463,6 +518,8 @@ class LiveMirrorBase:
                 else:
                     skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size, **rot_detail)
             for m, v in catchups:                        # missed-entry catch-up: fresh buy on a paper position the wallet never filled
+                if _cur_lag() > config.ENTRY_MAX_LAG_S:
+                    break
                 mint = self._key(m)
                 if mint in held_mints:
                     continue
@@ -475,6 +532,7 @@ class LiveMirrorBase:
                 e = {"mint": m, "score": float(v["score"]), "threshold": float(v.get("threshold", line)), "table": v.get("table"),
                      "info": info, "ref_price": v["ref_price"], "hold_s": hold_s, "strategy": v.get("strategy"),
                      "take_profit_x": v.get("take_profit_x"), "tp_base_x": v.get("tp_base_x"),
+                     "stop_loss_frac": v.get("stop_loss_frac"),
                      "catchup_of": paper_did, "live_only": True,
                      **{k: v[k] for k in ("size_margin", "correctness", "stake_x") if k in v},
                      **({"rotator_mult": rot_mult} if rot is not None else {})}
@@ -528,7 +586,9 @@ class LiveMirrorBase:
             except Exception:
                 self.log.warning("%s mark after an %s failed", self.LOG_NAME, self.ORDER, exc_info=True)
         live_first.changed()
-        w = self.sale_waits.get(res.request.decision_id) if res is not None else None
+        self._prune_sale_waits()
+        with self.sale_waits_lock:
+            w = self.sale_waits.get(res.request.decision_id) if res is not None else None
         if w is not None:                        # an operator's Sell Now waiting for this sale (``sell_now``)
             w[1] = res; w[0].set()
 

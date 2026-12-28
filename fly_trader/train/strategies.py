@@ -32,6 +32,7 @@ import functools
 import hashlib
 import itertools
 import logging
+import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -39,7 +40,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
-from scipy.stats import binom
+from scipy.stats import binom, t as student_t
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
 from .. import config, markets
@@ -74,6 +75,18 @@ class StackSpec:
     train_label: object = None       # optional (ds, name, H) -> training target (None: same as label; used by Phase 3 ev_tb)
 EV_HOLD = 120
 WIN_MIN, PF_MIN, SIGN_ALPHA = 0.65, 1.3, 0.05
+# Memecoin day-clustered significance gate (prevents a single lucky UTC day or simultaneous correlated pumps from
+# carrying a thin/noisy strategy past PF >= 1.30 on full horizons). Scales cleanly to split length on small fixtures.
+MEMECOIN_T_ALPHA = 0.05
+MEMECOIN_MIN_DAYS = 14
+MEMECOIN_EVAL_MIN_DAYS = 7
+# Perp-specific gate ("perps"): continuous unbounded symmetric returns with cross-asset correlation (BTC/ETH/SOL).
+# Keeps PF >= PF_MIN (1.30) net of fees/slippage/funding (NO memecoin 65% win-rate bar, NO Kalshi binary weekly sign test),
+# and requires a daily-clustered one-sided Student t-test p_day <= PERP_T_ALPHA (0.025, strictly tighter than 0.05) across
+# >= PERP_MIN_DAYS distinct UTC trading days (so simultaneous correlated entries across majors are never pseudo-replicated).
+PERP_T_ALPHA = 0.025
+PERP_MIN_DAYS = 15
+PERP_EVAL_MIN_DAYS = 8
 # The bars a setting must clear, as a key: results fitted under another objective (train/wallet_skill.py's saved candidates)
 # are discarded rather than compared with these. The weekly sign test is recorded but no longer required — with 9 weeks in
 # each walk-forward half it demanded 8 winning weeks (89 %), a stricter bar than the 65 % winners it was meant to protect,
@@ -112,6 +125,12 @@ CLEAN_RET, CLEAN_DD = 0.05, -0.15
 RANDOM_REMOVAL_CAP = 3.0
 
 
+def clip_returns(r) -> np.ndarray:
+    """Clip memecoin net returns to [-100 %, +RANDOM_REMOVAL_CAP] so extreme tail prints never hijack selection,
+    calibration, sizing, or random baselines. For memecoins ONLY (never Kalshi or perpetual futures)."""
+    return np.clip(np.asarray(r, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP)
+
+
 def _rss_gb() -> float:
     """The process's resident size now (ru_maxrss is a high-water mark and hides a climb)."""
     import psutil
@@ -139,9 +158,13 @@ class Score:
     weeks: int = 0
     weeks_pos: int = 0
     sign_ok: bool = False
-    gate: str = "memecoin"           # "significance": the bars are a positive mean and the weekly sign test (see OBJECTIVE)
+    gate: str = "memecoin"           # "memecoin" | "significance" (Kalshi) | "perps" (PF + daily-clustered t-test)
     min_n: int | None = None         # the trade minimum (None: selector.MIN_LINE_TRADES); an evaluation half's is EVAL_MIN_TRADES (_on_eval)
     pf_min: float | None = None      # optional per-chain PF bar override (None: global PF_MIN)
+    days: int = 0                    # distinct active UTC trading days (daily-clustered test for gate == "perps")
+    t_stat: float | None = None      # daily-clustered Student t-statistic of summed daily net returns
+    p_val: float | None = None       # one-sided p-value for H0: E[daily_net_return] <= 0
+    min_days: int | None = None      # optional distinct-day minimum override (PERP_EVAL_MIN_DAYS on eval half)
 
     @property
     def base_ok(self) -> bool:
@@ -149,17 +172,39 @@ class Score:
         if self.gate == "significance":
             return self.n >= need and self.mean is not None and self.mean > 0 and self.sign_ok
         pf_bar = PF_MIN if self.pf_min is None else self.pf_min
-        return self.n >= need and self.pf is not None and self.pf >= pf_bar
+        if self.gate == "perps":
+            min_d = PERP_MIN_DAYS if self.min_days is None else self.min_days
+            return (
+                self.n >= need and self.mean is not None and self.mean > 0
+                and self.pf is not None and self.pf >= pf_bar
+                and self.days >= min_d and self.p_val is not None and self.p_val <= PERP_T_ALPHA
+            )
+        if not (self.n >= need and self.pf is not None and self.pf >= pf_bar):
+            return False
+        if self.min_days is not None and self.days > 0 and self.days < self.min_days:
+            return False
+        if self.p_val is not None and (self.min_days is not None or self.days >= MEMECOIN_MIN_DAYS) and self.p_val > MEMECOIN_T_ALPHA:
+            return False
+        return True
 
     @property
     def admissible(self) -> bool:
-        if self.gate == "significance":
+        if self.gate in ("significance", "perps"):
             return self.base_ok
         return self.base_ok and self.win is not None and self.win >= WIN_MIN
 
     def dict(self) -> dict:
         d = {"n": self.n, "win": self.win, "pf": self.pf, "total": self.total, "mean": self.mean, "weeks": self.weeks, "weeks_pos": self.weeks_pos,
              "sign_ok": self.sign_ok, "admissible": self.admissible, "base_ok": self.base_ok, "gate": self.gate}
+        if self.gate == "perps":
+            d["days"] = self.days
+            d["t_stat"] = self.t_stat
+            d["p_val"] = self.p_val
+        elif self.gate == "memecoin" and self.days > 0:
+            # Use "active_days" (not "days") so score_holdout's date-span list out["days"] = [lo, hi] is never clobbered.
+            d["active_days"] = self.days
+            d["t_stat"] = self.t_stat
+            d["p_val"] = self.p_val
         if self.pf_min is not None:
             d["pf_min"] = self.pf_min
         return d
@@ -172,9 +217,15 @@ class Score:
 EVAL_MIN_TRADES = 30
 
 
-def _on_eval(s: "Score") -> "Score":
-    """``s`` judged as an evaluation half: the trade minimum is ``EVAL_MIN_TRADES`` (memecoins)."""
-    return s if s.gate == "significance" else replace(s, min_n=EVAL_MIN_TRADES)
+def _on_eval(s: "Score", *, eval_days: int | None = None) -> "Score":
+    """``s`` judged as an evaluation half: memecoins/perps use ``EVAL_MIN_TRADES`` (and distinct-day minimums when
+    evaluating a multi-day split via ``eval_days``)."""
+    if s.gate == "significance":
+        return s
+    if s.gate == "perps":
+        return replace(s, min_n=EVAL_MIN_TRADES, min_days=PERP_EVAL_MIN_DAYS)
+    min_d = None if eval_days is None else min(MEMECOIN_EVAL_MIN_DAYS, max(1, int(eval_days)))
+    return replace(s, min_n=EVAL_MIN_TRADES, min_days=min_d)
 
 
 def _pf_min(ds: DecisionSet | None = None) -> float | None:
@@ -185,7 +236,11 @@ def _pf_min(ds: DecisionSet | None = None) -> float | None:
 def bars(gate: str, pf_min: float | None = None) -> str:
     """The bars a setting must clear, in words."""
     pf_bar = PF_MIN if pf_min is None else pf_min
-    return f"a positive mean with a weekly sign test p ≤ {SIGN_ALPHA:g}" if gate == "significance" else f"≥{WIN_MIN:.0%} winners and PF ≥{pf_bar:g}"
+    if gate == "significance":
+        return f"a positive mean with a weekly sign test p ≤ {SIGN_ALPHA:g}"
+    if gate == "perps":
+        return f"PF ≥{pf_bar:g} and daily-clustered t-test p ≤ {PERP_T_ALPHA:g}"
+    return f"≥{WIN_MIN:.0%} winners and PF ≥{pf_bar:g}"
 
 
 def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> Score:
@@ -197,13 +252,32 @@ def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> 
     # (+226,678 % moonshot) cannot hijack strategy selection, line selection, PF, or incumbent comparisons.
     r = np.clip(r, -1.0, RANDOM_REMOVAL_CAP)
     g, l = r[r > 0].sum(), -r[r <= 0].sum()
-    wk = np.array([(d - day0).days // 7 for d in ds.day[tr]])
+    d_ords = np.array([(d - day0).days for d in ds.day[tr]], dtype=np.int64)
+    wk = d_ords // 7
     tot = np.bincount(wk - wk.min(), weights=r) if len(wk) else np.array([])
     has = np.bincount(wk - wk.min()) > 0
     weeks = int(has.sum()); pos = int(((tot > 0) & has).sum())
     p = float(binom.sf(pos - 1, weeks, 0.5)) if weeks else 1.0          # P(X ≥ pos) under no edge
+    # Daily-clustered one-sided Student t-test (sums same-day returns so correlated majors aren't pseudo-replicated)
+    d_shift = d_ords - d_ords.min()
+    d_has = np.bincount(d_shift) > 0
+    d_r = np.bincount(d_shift, weights=r)[d_has]
+    n_days = int(len(d_r))
+    t_stat: float | None = None
+    p_val: float | None = None
+    if n_days >= 2:
+        dm = float(d_r.mean())
+        sd = float(d_r.std(ddof=1))
+        if sd > 1e-12:
+            t_stat = dm / (sd / math.sqrt(n_days))
+            p_val = float(student_t.sf(t_stat, df=n_days - 1))
+        elif dm > 0:
+            t_stat, p_val = float("inf"), 0.0
+        else:
+            t_stat, p_val = float("-inf"), 1.0
     return Score(n=len(r), win=float((r > 0).mean()), pf=float(g / l) if l > 0 else float("inf"), total=float(r.sum()), mean=float(r.mean()),
-                 weeks=weeks, weeks_pos=pos, sign_ok=p <= SIGN_ALPHA, gate=gate, pf_min=pf_bar)
+                 weeks=weeks, weeks_pos=pos, sign_ok=p <= SIGN_ALPHA, gate=gate, pf_min=pf_bar,
+                 days=n_days, t_stat=t_stat, p_val=p_val)
 
 
 def score_pick(ds: DecisionSet, pick: np.ndarray, hold_s, returns: np.ndarray, day0) -> Score:
@@ -244,12 +318,19 @@ def beats_random_removal(ds: DecisionSet, pick_before: np.ndarray, pick_after: n
 
 # ---------------------------------------------------------------- walk-forward primitives
 def _cache_path(ds: DecisionSet, cols: list[str], tag: str) -> "Path":
+    from .decisions import TB_DN, TB_UP
     from .mature import AGG_VERSION
     from .selector import data_version, universe_version
     ch = tuple(sorted(set(ds.chains().tolist()))) if len(ds.y) else ()
     single = ch[0] if len(ch) == 1 else None
     dv = data_version(single or "sol")
-    extra: tuple = ()
+    extra: tuple = (
+        ("units", dv.get("units")),
+        ("meta", dv.get("meta")),
+        ("bag_seeds", int(BAG_SEEDS)),
+        ("gbm", tuple(sorted(_gbm_params().items()))),
+        ("tb", (float(TB_UP), float(TB_DN))),
+    )
     if getattr(ds, "gate", "memecoin") == "memecoin":
         extra += (("universe", universe_version(single or "sol")),)
         if ch and ch != ("sol",):
@@ -271,10 +352,12 @@ def _cache_path(ds: DecisionSet, cols: list[str], tag: str) -> "Path":
     tw = _train_window(ds)
     if tw is not None:
         extra += (("train_window", tw), ("wf_warmup", _wf_warmup(ds)))
-    # Non-Solana single-chain caches must NOT depend on Solana's AGG_VERSION so rebuilding Solana never wipes RH/ELY caches.
+    # Non-Solana single-chain caches must NOT depend on Solana's AGG_VERSION/skill/selector so rebuilding Solana never wipes RH/ELY caches.
     agg_key = AGG_VERSION if (single in (None, "sol")) else None
-    if single in (None, "sol") and dv.get("farm_guard"):
-        extra += (("farm_guard", dv.get("farm_guard")),)
+    if single in (None, "sol"):
+        extra += (("sol_skill", dv.get("skill")), ("sol_sel", dv.get("selector")))
+        if dv.get("farm_guard"):
+            extra += (("farm_guard", dv.get("farm_guard")),)
     k = repr((str(ds.days[0]), str(ds.days[-1]), int(len(ds.y)), float(ds.horizon_s), list(cols), tag,
               agg_key, dv.get("features"), dv.get("costs"), OBJECTIVE) + extra)
     return CACHE_DIR / f"{hashlib.sha256(k.encode()).hexdigest()[:20]}.npy"
@@ -716,16 +799,21 @@ def clean_label(ds: DecisionSet, H: int, spec: "StackSpec | None" = None) -> np.
 
 def rows_on_chains(X: np.ndarray, cols: list[str], chains, chain: str | np.ndarray | None = None) -> np.ndarray:
     """Which rows of ``X`` belong to ``chains`` ("sol", "rh", "ely"). When ``chain`` is given explicitly (scalar or
-    per-row array), uses it directly; otherwise falls back to ``chain_rh``."""
+    per-row array), uses it directly; otherwise inspects ``chain_ely`` and ``chain_rh`` columns."""
     X = np.atleast_2d(X)
     if chain is not None:
         if isinstance(chain, str):
             return np.full(len(X), chain in chains, dtype=bool)
         return np.isin(np.asarray(chain), list(chains))
-    if "chain_rh" not in cols:
-        return np.full(len(X), "sol" in chains)
-    rh = X[:, cols.index("chain_rh")] > 0.5
-    return np.where(rh, "rh" in chains, "sol" in chains)
+    want = set(chains)
+    out = np.full(len(X), "sol" in want, dtype=bool)
+    if "chain_rh" in cols:
+        rh = X[:, cols.index("chain_rh")] > 0.5
+        out = np.where(rh, "rh" in want, out)
+    if "chain_ely" in cols:
+        ely = X[:, cols.index("chain_ely")] > 0.5
+        out = np.where(ely, "ely" in want, out)
+    return out
 
 
 def fit_correctness(ds: DecisionSet, f: StrategyFit, uni: np.ndarray, stop=None) -> np.ndarray:
@@ -1018,7 +1106,8 @@ def _select_inputs(ds: DecisionSet, sp: StackSpec, name: str, uni: np.ndarray, s
             continue
         sel_s = _score_of(f) or Score()
         if better(sel_s, _score_of(best)):
-            evs = _on_eval(score_pick(ds, f.pick(ds, ev, uni), sp.hold_s(ds, f.hold_min), sp.label(ds, f.hold_min), day0))
+            evs = _on_eval(score_pick(ds, f.pick(ds, ev, uni), sp.hold_s(ds, f.hold_min), sp.label(ds, f.hold_min), day0),
+                           eval_days=int(len(np.unique(day_ords(ds)[ev]))))
             ok = passes(evs, fallback=not sel_s.admissible)
             comps.append(_comp(f"{prefix}: {'+'.join(add)}", ok, f"improves the {name} strategy on the selection half" + ("" if ok else ", fails on the evaluation half"),
                                f.selection, evs.dict(), {"strategy": name, "groups": add}, f.trials, best=f.best_seen))
@@ -1061,7 +1150,8 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
             continue
         f.groups = list(s_groups)
         y_r = sp.label(ds, f.hold_min)
-        evs = _on_eval(score_pick(ds, f.pick(ds, ev, uni), sp.hold_s(ds, f.hold_min), y_r, day0))
+        evs = _on_eval(score_pick(ds, f.pick(ds, ev, uni), sp.hold_s(ds, f.hold_min), y_r, day0),
+                       eval_days=len([d for d in tdays if d >= half]))
         sel_adm = f.selection.get("admissible")
         f.evaluation = evs.dict(); f.passed = passes(evs, fallback=not sel_adm)
         pf_bar = PF_MIN if evs.pf_min is None else evs.pf_min
@@ -1079,7 +1169,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
     tables = {}
     for f in fits:
         y_r = sp.label(ds, f.hold_min); t = taken_idx(ds.ts, ds.mint, sp.hold_s(ds, f.hold_min), np.flatnonzero(f.pick(ds, sel, uni)))
-        tables[f.name] = sizing.build_table(f.oos[t] - f.line, y_r[t])
+        tables[f.name] = sizing.build_table(f.oos[t] - f.line, clip_returns(y_r[t]) if sp.name == "memecoin" else y_r[t])
     # 3. the book: which passed strategies it keeps and the rule between them -- every subset under each rule, scored as one
     # book. A strategy the book does better without is dropped here, in the open: until 2026-10-19 only the rule was chosen,
     # logged as having "made more" even when no rule cleared the bars (selector #154), and the win filter then priced ev out
@@ -1170,7 +1260,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
         log.info("meta-label %s: evaluation half, filtered book (%.1f GB)", f.name, _rss_gb())
         pk1, hd1, rt1, _ = system_pick(ds, fits, ev, uni, combine, tables)
         log.info("meta-label %s: scoring the evaluation half (%.1f GB)", f.name, _rss_gb())
-        ev_s = _on_eval(score_pick(ds, pk1, hd1, rt1, day0))
+        ev_s = _on_eval(score_pick(ds, pk1, hd1, rt1, day0), eval_days=len([d for d in tdays if d >= half]))
         log.info("meta-label %s: random-removal test (%.1f GB)", f.name, _rss_gb())
         rnd_ok, rnd = beats_random_removal(ds, pk0, pk1, hd1, rt1, day0, hold_before=hd0, returns_before=rt0)
         ok = better(after_sel, before_s) and passes(ev_s, fallback=not after_sel.admissible) and rnd_ok
@@ -1195,7 +1285,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
             t = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(f.pick(ds, sel, uni) & on & np.isfinite(p)))
             if len(t) < 2 * sizing.MIN_BAND_TRADES:
                 comps.append(_comp(f"correctness: {f.name}", False, f"{len(t)} selection-half trades on {'+'.join(clean_chains)}: too few for two bands")); continue
-            p0 = float(np.min(p[t])); table = sizing.build_table(p[t] - p0, y_r[t])
+            p0 = float(np.min(p[t])); table = sizing.build_table(p[t] - p0, clip_returns(y_r[t]))
             first = next((b for b in table if b["kelly"] > 0), None)
             if len(table) < 2 or first is None:
                 comps.append(_comp(f"correctness: {f.name}", False, "its trades make a single band, or no band has an edge: nothing to size by")); continue
@@ -1203,8 +1293,9 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
             # Evaluate EV bands on pre-cut trades te0, and correctness bands on post-cut trades te1 (recomputing
             # taken_idx so blocked minutes properly allow re-entries rather than sitting as 0-return placeholders),
             # plus require the correctness cut itself to beat random removal when it blocks any trades.
+            # NaN clean_p passes neutrally (EV-sized), matching StrategyFit.pick() and decide_all()/decide().
             pk_ev_base = f.pick(ds, ev, uni) & on
-            pk_ev_cut = pk_ev_base & np.isfinite(p) & (p >= clean["cut"])
+            pk_ev_cut = pk_ev_base & ~(np.isfinite(p) & (p < clean["cut"]))
             te0 = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(pk_ev_base))
             te1 = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(pk_ev_cut))
             k_ev = _band_kelly(tables.get(f.name) or [], f.oos[te0] - f.line)
@@ -1219,7 +1310,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
             f.clean_p, f.clean_on, f.clean = p, on, clean
             sel_s = score_pick(ds, *system_pick(ds, fits, sel, uni, combine, tables)[:3], day0)
             pk1, hd1, rt1, _ = system_pick(ds, fits, ev, uni, combine, tables)
-            ev_s = _on_eval(score_pick(ds, pk1, hd1, rt1, day0))                    # the book with its cut, on the evaluation half
+            ev_s = _on_eval(score_pick(ds, pk1, hd1, rt1, day0), eval_days=len([d for d in tdays if d >= half]))                    # the book with its cut, on the evaluation half
             ok = (g_ev is not None and g_c is not None and g_c > g_ev and len(te0) >= EVAL_MIN_TRADES and len(te1) >= EVAL_MIN_TRADES
                   and rnd_ok and passes(ev_s, fallback=not sel_s.admissible))
             bp = lambda g: "-" if g is None else f"{1e4 * g:+.1f}"                   # noqa: E731
@@ -1254,7 +1345,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
     if v is not None and v.get("cut") is not None:
         before_sel = score_pick(ds, pk & sel, hd, rt, day0); after_sel = score_pick(ds, pk & sel & ~(v["p"] >= v["cut"]), hd, rt, day0)
         ev_before = pk & ev; ev_after = ev_before & ~(v["p"] >= v["cut"])
-        ev_s = _on_eval(score_pick(ds, ev_after, hd, rt, day0)); rnd_ok, rnd = beats_random_removal(ds, ev_before, ev_after, hd, rt, day0)
+        ev_s = _on_eval(score_pick(ds, ev_after, hd, rt, day0), eval_days=len([d for d in tdays if d >= half])); rnd_ok, rnd = beats_random_removal(ds, ev_before, ev_after, hd, rt, day0)
         ok = better(after_sel, before_sel) and passes(ev_s, fallback=not after_sel.admissible) and rnd_ok
         comps.append(_comp("dump veto", ok, "improves the book on the selection half, passes on the evaluation half and beats random removal" if ok else "rejected",
                            after_sel.dict(), {**ev_s.dict(), "random_removal": rnd}, {"dump": v["dump"], "cut": v["cut"]}, v["trials"], best=v.get("best_seen")))
@@ -1269,13 +1360,14 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
     # still carry empty ``hours``/``regimes`` so models saved with gates keep working.)
     keep = ~(veto["p"] >= veto["cut"]) if veto else np.ones(len(ds.y), bool)
     # the whole book
-    pk, hd, rt, _ = system_pick(ds, fits, tested, uni, combine, tables); pk &= keep
-    s_sel = score_pick(ds, pk & sel, hd, rt, day0); s_ev = _on_eval(score_pick(ds, pk & ev, hd, rt, day0))
+    pk, hd, rt, who = system_pick(ds, fits, tested, uni, combine, tables); pk &= keep
+    s_sel = score_pick(ds, pk & sel, hd, rt, day0); s_ev = _on_eval(score_pick(ds, pk & ev, hd, rt, day0), eval_days=len([d for d in tdays if d >= half]))
     tr_ev = taken_idx(ds.ts, ds.mint, hd, np.flatnonzero(pk & ev))
-    from .decisions import random_trades, summarize
-    rnd = summarize(random_trades(ds, ev & uni, max(1, len(tr_ev)), hold_s=sp.random_hold(ds) if sp.random_hold else None,
-                                  returns=sp.label(ds, sp.ev_hold) if sp.random_hold else None))
-    dep, why = deploy_decision({"n": s_ev.n, "mean": s_ev.mean}, rnd)
+    ev_arms = np.array([fits[int(who[i])].hold_min for i in tr_ev], dtype=object) if len(tr_ev) else np.array([], dtype=object)
+    rnd = _arm_matched_random(ds, sp, ev & uni, tr_ev, rt[tr_ev], ev_arms)
+    ev_min_days = min(MEMECOIN_EVAL_MIN_DAYS, len([d for d in tdays if d >= half])) if s_ev.gate == "memecoin" else None
+    dep, why = deploy_decision({"n": s_ev.n, "mean": s_ev.mean, "days": s_ev.days, "p_val": s_ev.p_val}, rnd,
+                               min_days=ev_min_days, p_val=s_ev.p_val if s_ev.gate == "memecoin" else None)
     strict = s_sel.admissible and s_ev.admissible
     fb = (not strict) and s_sel.base_ok and s_ev.base_ok
     deployable = dep and (strict or fb)
@@ -1284,6 +1376,29 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
                  holdout_days=holdout_days)
 
 
+def _arm_matched_random(ds: DecisionSet, sp: StackSpec, eligible: np.ndarray, tr: np.ndarray, rets: np.ndarray, arms: np.ndarray) -> dict:
+    """Random baseline matched to the book's actual execution arms (maker vs random maker, taker vs random taker) when
+    the spec supplies per-arm holds (Kalshi); clipped memecoin random baseline otherwise."""
+    from .decisions import random_trades, summarize
+    if not sp.random_hold:
+        rr = random_trades(ds, eligible, max(1, len(tr)))
+        return summarize(clip_returns(rr) if sp.name == "memecoin" else rr)
+    fin = np.isfinite(rets) if len(rets) else np.zeros(0, dtype=bool)
+    arms_f = arms[fin] if len(arms) else np.array([], dtype=object)
+    parts = []
+    for arm in sorted({a for a in arms_f.tolist() if a is not None}, key=str):
+        n_a = int(np.sum(arms_f == arm))
+        if n_a <= 0:
+            continue
+        rr = random_trades(ds, eligible, n_a, hold_s=sp.hold_s(ds, arm), returns=sp.label(ds, arm))
+        rr = rr[np.isfinite(rr)]
+        if len(rr):
+            parts.append(np.clip(rr, -1.0, RANDOM_REMOVAL_CAP))
+    if not parts:
+        rr = random_trades(ds, eligible, max(1, len(tr)), hold_s=sp.random_hold(ds), returns=sp.label(ds, sp.ev_hold))
+        rr = rr[np.isfinite(rr)]
+        return summarize(np.clip(rr, -1.0, RANDOM_REMOVAL_CAP))
+    return summarize(np.concatenate(parts))
 def _without_meta(f: StrategyFit, old) -> StrategyFit:
     import copy
     g = copy.copy(f); g.meta_p, g.meta_cut = old
@@ -1429,7 +1544,7 @@ def decide_all(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "Sta
             pr = cl["model"].predict_proba(cl["scaler"].transform(X[np.ix_(idx, ci)]))
             pc[idx] = pr[:, cls.index(1)] if 1 in cls else 0.0
             on = rows_on_chains(X, cols, cl["chains"], chain=chain)
-            low = ok & on & (pc < cl["cut"]) & (why == "")
+            low = ok & on & np.isfinite(pc) & (pc < cl["cut"]) & (why == "")
             why[low] = [f"correctness {v * 100:.0f} % below {cl['cut'] * 100:.0f} % (no band with an edge below it)" for v in pc[low]]
         gated = ok & np.isin(hour, m.get("hours", [])) & (why == "")
         why[gated] = [f"hour {h} UTC gated" for h in hour[gated]]

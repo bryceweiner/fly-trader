@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -43,12 +45,16 @@ APP = Path(os.environ.get("APP_DIR", "/app"))
 PREV = APP.with_name(APP.name + ".prev")
 REPO = os.environ.get("HF_REPO", "bryceweiner/fly-trader")
 INTERVAL_S = float(os.environ.get("UPDATE_INTERVAL_S", "3600"))
+# Optional delay before applying newly verified code releases (e.g. 86400 for 24 h). Defaults to 0 so
+# self-hosted installs preserve immediate apply unless the operator opts into a hold window.
+CODE_DELAY_S = max(0.0, float(os.environ.get("UPDATE_CODE_DELAY_S", "0")))
 PORT = os.environ.get("PORT", "8501")
 HEALTH_WAIT_S = float(os.environ.get("UPDATE_HEALTH_WAIT_S", "300"))
 TORCH_INDEX = os.environ.get("TORCH_INDEX", "cpu")
 REV_FILE = APP / "data" / "hf_revision"                      # the revision this install runs; on the data volume, survives recreates
 BAD_FILE = APP / "data" / "hf_bad_revisions"
 RELEASE_FILE = APP / "data" / "hf_release.json"              # {"seq", "manifest_sha256"} of the installed signed release
+PENDING_FILE: Path | None = None                             # None -> APP / "data" / "hf_pending.json"
 STATUS_FILE: Path | None = None                              # None -> APP / "data" / "autoupdate_status.json"
 IMAGE_INFRA_FILE = Path(os.environ.get("IMAGE_INFRA_DIGEST_FILE", "/etc/fly-image-infra-digest"))
 STAGE = APP / "data" / "updates"                             # verified downloads, before they replace the tree
@@ -163,6 +169,32 @@ def _verifier():
     return mod
 
 
+def _pending_path() -> Path:
+    return PENDING_FILE if PENDING_FILE is not None else (APP / "data" / "hf_pending.json")
+
+
+def load_pending() -> dict:
+    try:
+        data = json.loads(_pending_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+
+
+def save_pending(pend: dict) -> None:
+    p = _pending_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(pend, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(p)
+
+
+def clear_pending() -> None:
+    p = _pending_path()
+    if p.exists():
+        p.unlink()
+
+
 def fetch_verified(sha: str) -> tuple[dict, Path, bytes, str]:
     """Download and verify the release at ``sha``; returns (manifest, directory, manifest bytes, signer)."""
     keys = signers()
@@ -170,16 +202,29 @@ def fetch_verified(sha: str) -> tuple[dict, Path, bytes, str]:
         raise Refused("no release keys in release/allowed_signers: this install accepts no update")
     fu = _verifier()
     c = {"repo": REPO, "allowed_signers": str(keys), "principals": PRINCIPALS, "namespace": NAMESPACE, "root": str(STAGE)}
-    try:
-        m, d, raw, who = fu.fetch(c, sha)                      # signature, manifest, paths, sizes, sha256
-    except SystemExit as e:                                   # fly_update reports refusals as SystemExit
-        raise Refused(str(e)) from None
     rec = installed_release()
     have = int(rec.get("seq") or 0)
+    want_prev = rec.get("manifest_sha256")
+    lags = tree_lags()
+    sig = inspect.signature(fu.fetch)
+    kwargs = {}
+    if "installed_seq" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        kwargs["installed_seq"] = have
+        kwargs["installed_manifest_sha256"] = want_prev if lags else None
+    try:
+        m, d, raw, who = fu.fetch(c, sha, **kwargs)            # signature, manifest, paths, sizes, sha256
+    except SystemExit as e:                                   # fly_update reports refusals as SystemExit
+        raise Refused(str(e)) from None
+    msha = hashlib.sha256(raw).hexdigest()
     # the one release that may come again is the recorded one, byte for byte, onto a tree that lags it: not a rollback
-    again = int(m["seq"]) == have and hashlib.sha256(raw).hexdigest() == rec.get("manifest_sha256") and tree_lags()
+    again = int(m["seq"]) == have and want_prev is not None and msha == want_prev and lags
     if int(m["seq"]) <= have and not again:
         raise Refused(f"release {m['seq']} is not newer than the installed {have}")
+    if not again and have > 0 and want_prev:
+        pend = load_pending()
+        chain = {want_prev, pend.get("manifest_sha256")} - {None}
+        if m.get("prev_sha256") not in chain:
+            raise Refused("release does not chain from the installed one (prev_sha256 mismatch)")
     return m, d, raw, who
 
 
@@ -587,12 +632,52 @@ def _write_settled_status(upstream_sha: str | None = None, upstream_seq: int | N
         write_status("up_to_date", f"Up to date (release {inst_seq})." if inst_seq else "Up to date.", **extra)
 
 
-def update(sha: str, proc: subprocess.Popen | None) -> subprocess.Popen | None:
-    """Verify, stop, replace, reinstall, bootstrap, start; on a failure after the swap put the previous tree back."""
+def _apply_verified(sha: str | None, seq: int, d: Path, raw: bytes, who: str, proc: subprocess.Popen | None,
+                    record_rev: bool = True) -> subprocess.Popen | None:
+    label = sha[:12] if sha else f"cached-{seq}"
+    log.info("release %s (%s), signed by %s: updating", seq, label, who)
+    write_status("updating", f"Installing signed release {seq} ({label})...", upstream_sha=sha, upstream_seq=seq)
+    stop_console(proc); backup()
+    try:
+        install_tree(d); reinstall(); bootstrap()
+        p = start_console()
+        if healthy():
+            if record_rev and sha:
+                record(sha)
+            RELEASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            RELEASE_FILE.write_text(json.dumps({"seq": seq, "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
+            clear_pending()
+            keep_only(d)
+            log.info("updated to release %s", seq)
+            _write_settled_status(upstream_sha=sha, upstream_seq=seq)
+            return p
+        log.error("the new console did not answer within %.0fs", HEALTH_WAIT_S); stop_console(p)
+        last_err = f"new console did not answer within {HEALTH_WAIT_S:.0f}s"
+    except Exception as e:
+        log.exception("update to %s failed", label)
+        last_err = f"{type(e).__name__}"
+    if sha:
+        mark_bad(sha)
+    clear_pending()
+    log.error("restoring the previous install; %s will not be tried again", label)
+    restore(); reinstall(); bootstrap()
+    p = start_console()
+    write_status("update_failed", f"Update to release {seq} failed ({last_err}); rolled back to previous install.", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, upstream_seq=seq, last_error=last_err[:300])
+    return p
+
+
+def update(sha: str, proc: subprocess.Popen | None, now: float | None = None) -> subprocess.Popen | None:
+    """Verify, optionally hold for ``CODE_DELAY_S``, stop, replace, reinstall, bootstrap, start; on failure restore."""
+    now = time.time() if now is None else now
+    pend = load_pending()
+    if CODE_DELAY_S > 0 and pend.get("sha") == sha and now < float(pend.get("due_at") or 0):
+        return proc
     try:
         m, d, raw, who = fetch_verified(sha)
     except Refused as e:
         log.error("Hugging Face %s @ %s refused: %s", REPO, sha[:12], e)
+        if pend.get("sha") == sha:
+            clear_pending()
         mark_bad(sha)
         write_status("update_failed", f"Update {sha[:12]} refused: {e}", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, last_error=str(e)[:300])
         return proc
@@ -601,30 +686,70 @@ def update(sha: str, proc: subprocess.Popen | None) -> subprocess.Popen | None:
         write_status("update_failed", f"Could not fetch update {sha[:12]}: {type(e).__name__}. Will retry.", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, last_error=f"{type(e).__name__}"[:300])
         return proc
     seq = int(m["seq"])
-    log.info("release %s (Hugging Face %s), signed by %s: updating", seq, sha[:12], who)
-    write_status("updating", f"Installing signed release {seq} ({sha[:12]})...", upstream_sha=sha, upstream_seq=seq)
-    stop_console(proc); backup()
-    try:
-        install_tree(d); reinstall(); bootstrap()
-        p = start_console()
-        if healthy():
-            record(sha)
-            RELEASE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            RELEASE_FILE.write_text(json.dumps({"seq": seq, "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
-            keep_only(d)
-            log.info("updated to release %s", seq)
-            _write_settled_status(upstream_sha=sha, upstream_seq=seq)
-            return p
-        log.error("the new console did not answer within %.0fs", HEALTH_WAIT_S); stop_console(p)
-        last_err = f"new console did not answer within {HEALTH_WAIT_S:.0f}s"
-    except Exception as e:
-        log.exception("update to %s failed", sha[:12])
-        last_err = f"{type(e).__name__}"
-    mark_bad(sha); log.error("restoring the previous install; %s will not be tried again", sha[:12])
-    restore(); reinstall(); bootstrap()
-    p = start_console()
-    write_status("update_failed", f"Update to release {seq} failed ({last_err}); rolled back to previous install.", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, upstream_seq=seq, last_error=last_err[:300])
-    return p
+    msha = hashlib.sha256(raw).hexdigest()
+    rec = installed_release()
+    reinstalling_same = seq == int(rec.get("seq") or 0) and msha == rec.get("manifest_sha256") and tree_lags()
+    if CODE_DELAY_S > 0 and not reinstalling_same:
+        if pend.get("manifest_sha256") != msha:
+            due_at = now + CODE_DELAY_S
+            save_pending({"sha": sha, "seq": seq, "manifest_sha256": msha, "first_seen": now, "due_at": due_at})
+            log.info("release %s verified; holding for %.0fs until %s", seq, CODE_DELAY_S,
+                     datetime.fromtimestamp(due_at, timezone.utc).isoformat(timespec="seconds"))
+            write_status("update_available", f"Release {seq} verified; held for {CODE_DELAY_S:.0f}s before applying.",
+                         upstream_sha=sha, upstream_seq=seq, due_at=due_at)
+            return proc
+        if now < float(pend.get("due_at") or 0):
+            return proc
+    return _apply_verified(sha, seq, d, raw, who, proc, record_rev=True)
+
+
+def _install_cached_release() -> subprocess.Popen | None:
+    """Offline boot fallback: verify and install the recorded release retained in ``STAGE/releases``."""
+    rec = installed_release()
+    want_seq = int(rec.get("seq") or 0)
+    want_msha = rec.get("manifest_sha256")
+    if not want_seq or not isinstance(want_msha, str) or not re.fullmatch(r"[0-9a-f]{64}", want_msha):
+        return None
+    keys = signers()
+    if keys is None:
+        log.warning("offline boot fallback skipped: no release keys in release/allowed_signers")
+        return None
+    releases_root = STAGE / "releases"
+    if not releases_root.is_dir():
+        return None
+    candidates: list[Path] = []
+    for name in (f"{want_seq}-{want_msha[:12]}", str(want_seq)):
+        p = releases_root / name
+        if p.exists():
+            candidates.append(p)
+    for p in sorted(releases_root.iterdir()):
+        if p not in candidates:
+            candidates.append(p)
+    fu = _verifier()
+    c = {"repo": REPO, "allowed_signers": str(keys), "principals": PRINCIPALS, "namespace": NAMESPACE, "root": str(STAGE)}
+    for d in candidates:
+        if d.is_symlink() or not d.is_dir():
+            continue
+        mf, sf = d / "release.json", d / "release.json.sig"
+        if not mf.is_file() or not sf.is_file() or mf.is_symlink() or sf.is_symlink():
+            continue
+        try:
+            raw, sig = mf.read_bytes(), sf.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != want_msha:
+                continue
+            who = fu.verify_signature(c, raw, sig)
+            m = json.loads(raw)
+            if int(m["seq"]) != want_seq:
+                continue
+            fu.check_manifest(m)
+            fu.verify_dir(d, m)
+        except (SystemExit, OSError, ValueError, KeyError) as e:
+            log.warning("cached release %s failed verification: %s", d.name, e)
+            continue
+        log.info("offline boot: reinstalling verified cached release %s from %s", want_seq, d)
+        return _apply_verified(installed(), want_seq, d, raw, who, None, record_rev=False)
+    log.warning("offline boot: no verified cached copy of release %s found in %s", want_seq, releases_root)
+    return None
 
 
 def boot() -> subprocess.Popen:
@@ -636,6 +761,10 @@ def boot() -> subprocess.Popen:
         head = head_sha()
         if wants_update(head, None, bad()):
             p = update(head, None)
+            if p is not None:
+                return p
+        elif head is None:
+            p = _install_cached_release()
             if p is not None:
                 return p
     bootstrap()
@@ -669,11 +798,16 @@ def main(argv: list[str] | None = None) -> None:
         time.sleep(5)
         if proc is None or proc.poll() is not None:
             log.error("console exited; restarting it"); proc = start_console(); continue
-        if time.time() - last < INTERVAL_S:
+        pend = load_pending()
+        now = time.time()
+        if CODE_DELAY_S > 0 and pend.get("sha") and now >= float(pend.get("due_at") or 0):
+            proc = update(pend["sha"], proc, now=now)
             continue
-        last = time.time(); head = head_sha()
+        if now - last < INTERVAL_S:
+            continue
+        last = now; head = head_sha()
         if wants_update(head, current(), bad()):
-            proc = update(head, proc)
+            proc = update(head, proc, now=now)
         else:
             _write_settled_status(upstream_sha=head)
     stop_console(proc)

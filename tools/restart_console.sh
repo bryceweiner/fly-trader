@@ -5,18 +5,38 @@
 # waits until it exits, then starts a fresh console detached under logs/console.log.
 #
 # Usage:
-#   ./tools/restart_console.sh [--port 8501] [--wait 60]
+#   ./tools/restart_console.sh [--port 8501] [--wait 60] [--restart-feeds | --no-feeds] [--allow-proxy] [--force-unsafe-restart]
 set -euo pipefail
 
 PORT=8501
 WAIT_S=60
 ALLOW_PROXY=0
+ENSURE_FEEDS=1
+RESTART_FEEDS=0
+FORCE_UNSAFE=0
+
+validate_int() {
+  local name="$1" val="$2" lo="$3" hi="$4"
+  if ! [[ "$val" =~ ^[0-9]+$ ]] || (( val < lo || val > hi )); then
+    echo "Invalid $name value: '$val' (expected integer in $lo..$hi)" >&2
+    exit 2
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --port) PORT="$2"; shift 2 ;;
-    --wait) WAIT_S="$2"; shift 2 ;;
+    --port)
+      [[ $# -ge 2 ]] || { echo "Missing value for --port" >&2; exit 2; }
+      validate_int --port "$2" 1 65535
+      PORT="$2"; shift 2 ;;
+    --wait)
+      [[ $# -ge 2 ]] || { echo "Missing value for --wait" >&2; exit 2; }
+      validate_int --wait "$2" 1 3600
+      WAIT_S="$2"; shift 2 ;;
+    --no-feeds) ENSURE_FEEDS=0; shift ;;
+    --restart-feeds) ENSURE_FEEDS=1; RESTART_FEEDS=1; shift ;;
     --allow-proxy) ALLOW_PROXY=1; shift ;;
+    --force-unsafe-restart) FORCE_UNSAFE=1; shift ;;
     -h|--help)
       sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -35,31 +55,64 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOG_FILE="$REPO_ROOT/logs/console.log"
 mkdir -p "$REPO_ROOT/logs"
 
-# Collect running console PIDs matching `fly-trader ui` / `fly_trader ui` on this port,
-# plus any process listening on $PORT whose command contains fly[-_]trader.
+cd "$REPO_ROOT"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+# Force native arm64 on Apple Silicon so running from a Rosetta (x86_64) terminal tab
+# never launches universal2 Python in x86_64 mode against arm64 .venv/libpq binaries.
+LAUNCH=("$REPO_ROOT/.venv/bin/fly-trader" ui --port "$PORT")
+PY=("$REPO_ROOT/.venv/bin/python")
+if [[ "$(uname -s)" == "Darwin" && "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
+  LAUNCH=(arch -arm64 "${LAUNCH[@]}")
+  PY=(arch -arm64 "${PY[@]}")
+fi
+
+# AGENTS.md: check all workers for open live positions within 60 minutes of exit (or unknown/in-flight state)
+# before bouncing the console.
+if [[ "$FORCE_UNSAFE" -eq 0 ]]; then
+  if ! "${PY[@]}" - <<'PY'
+import json
+import sys
+from fly_trader.ops.safety_check import positions_near_exit
+
+chk = positions_near_exit(workers=None)
+if not chk.get("safe") or chk.get("unknown_state"):
+    print("Refusing console restart: open positions within 60m of exit, in-flight orders, or unknown state:", file=sys.stderr)
+    print(json.dumps(chk, indent=2, default=str), file=sys.stderr)
+    print("Pass --force-unsafe-restart only with explicit operator approval.", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  then
+    exit 1
+  fi
+fi
+
+# Collect running console PIDs owned by the current user matching exact `fly-trader ui` / `fly_trader ui`
+# argv tokens on this port.
 find_pids() {
-  local pids=()
+  local my_uid pids=()
+  my_uid="$(id -u)"
   local p cmd
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     p="${line%% *}"
     cmd="${line#* }"
     [[ -z "$p" || "$p" == "$$" ]] && continue
-    if [[ "$cmd" == *"fly-trader ui"* || "$cmd" == *"fly_trader ui"* ]]; then
-      if [[ "$cmd" == *"--port $PORT"* || "$cmd" == *"--port=$PORT"* || ( "$PORT" == "8501" && "$cmd" != *"--port"* ) ]]; then
+    if [[ "$cmd" =~ (^|[[:space:]/])(fly-trader|fly_trader)[[:space:]]+ui([[:space:]]|$) ]]; then
+      if [[ "$cmd" =~ --port[[:space:]=]${PORT}([[:space:]]|$) || ( "$PORT" == "8501" && "$cmd" != *"--port"* ) ]]; then
         pids+=("$p")
       fi
     fi
-  done < <(ps -eo pid=,command= | sed 's/^[[:space:]]*//')
+  done < <(ps -u "$my_uid" -o pid=,command= | sed 's/^[[:space:]]*//')
 
   if command -v lsof >/dev/null 2>&1; then
     while IFS= read -r p; do
       [[ -z "$p" || "$p" == "$$" ]] && continue
-      cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
-      if [[ "$cmd" == *"fly-trader"* || "$cmd" == *"fly_trader"* ]]; then
+      cmd="$(ps -u "$my_uid" -p "$p" -o command= 2>/dev/null || true)"
+      if [[ "$cmd" =~ (^|[[:space:]/])(fly-trader|fly_trader)[[:space:]]+ui([[:space:]]|$) ]]; then
         pids+=("$p")
       fi
-    done < <(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)
+    done < <(lsof -a -u "$my_uid" -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)
   fi
 
   if [[ ${#pids[@]} -gt 0 ]]; then
@@ -97,14 +150,58 @@ else
   echo "No running fly-trader console found on port $PORT; starting fresh."
 fi
 
-cd "$REPO_ROOT"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-# Force native arm64 on Apple Silicon so running from a Rosetta (x86_64) terminal tab
-# never launches universal2 Python in x86_64 mode against arm64 .venv/libpq binaries.
-LAUNCH=("$REPO_ROOT/.venv/bin/fly-trader" ui --port "$PORT")
-if [[ "$(uname -s)" == "Darwin" && "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
-  LAUNCH=(arch -arm64 "${LAUNCH[@]}")
+
+# Migrate any external CLI workers into the console BEFORE starting it, so the
+# console autostarts every enabled worker cleanly inside as a supervised thread
+# with zero race conditions or duplicate-worker errors.
+if [[ "$ENSURE_FEEDS" -eq 1 ]]; then
+  FEED_NAMES=()
+  if grep -qiE '^HL_ENABLED=(1|true|yes|on)[[:space:]]*$' "$REPO_ROOT/.env" 2>/dev/null; then
+    FEED_NAMES+=(hl_engine)
+  fi
+  if grep -qiE '^PERPS_ENABLED=(1|true|yes|on)[[:space:]]*$' "$REPO_ROOT/.env" 2>/dev/null; then
+    FEED_NAMES+=(hl_engine)
+  fi
+  "${PY[@]}" - "$RESTART_FEEDS" ${FEED_NAMES[@]+"${FEED_NAMES[@]}"} <<'PY'
+import json
+import sys
+from fly_trader.db.connection import transaction
+from fly_trader.ops import procs
+
+restart_all_ext = sys.argv[1] == "1"
+feeds = sys.argv[2:]
+stopped = []
+check_names = list(procs.WORKERS) if restart_all_ext else list(dict.fromkeys(feeds + list(procs.WORKERS)))
+for w in check_names:
+    a = procs.alive(w)
+    if a is not None:
+        if procs.stop(w):
+            stopped.append(w)
+            print(f"Stopped external {w} (pid {a.get('pid')}) so the console hosts it inside.")
+
+enable = list(dict.fromkeys(feeds + stopped))
+with transaction() as conn:
+    r = conn.execute("SELECT value FROM ui_settings WHERE key = 'autostart'").fetchone()
+    val = r["value"] if r and isinstance(r["value"], dict) else json.loads((r["value"] if r else "{}") or "{}")
+    changed = False
+    for k in [k for k in val if k.startswith("kalshi_")]:
+        del val[k]
+        changed = True
+        print(f"Removed deprecated {k} from autostart.")
+    for w in enable:
+        if not val.get(w):
+            val[w] = True
+            changed = True
+    if changed or (r is None and enable):
+        conn.execute(
+            "INSERT INTO ui_settings (key, value) VALUES ('autostart', %s) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            (json.dumps(val),),
+        )
+PY
 fi
+
 nohup "${LAUNCH[@]}" > "$LOG_FILE" 2>&1 < /dev/null &
 NEW_PID=$!
 

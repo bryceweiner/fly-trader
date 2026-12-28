@@ -125,18 +125,20 @@ def _outcomes(rows: list[dict]) -> list[tuple]:
 
 
 def rebuild(outcome_batch: int = 20000) -> int:
-    t0 = time.time(); con = duckdb.connect(); ev = str(config.REPLAY_DIR / "*" / "*_events.parquet")
-    if not list(config.REPLAY_DIR.glob("*/*_events.parquet")):
+    t0 = time.time(); con = duckdb.connect()
+    ev_files = sorted(str(p) for p in config.REPLAY_DIR.glob("*/*_events.parquet"))
+    if not ev_files:
+        con.close()
         return 0
     n_pp = backfill_pump_pools()               # before mature.loop_once aggregates the new days
-    creates =con.execute(f"""SELECT mint, min(ts) AS create_ts, arg_min(signer, ts) AS creator, arg_min(quote_amount, ts) AS dev_sol,
+    creates = con.execute("""SELECT mint, min(ts) AS create_ts, arg_min(signer, ts) AS creator, arg_min(quote_amount, ts) AS dev_sol,
                               arg_min(initial_buy, ts) AS dev_tokens, arg_min(supply, ts) AS supply, arg_min(mayhem, ts) AS mayhem, arg_min(uri, ts) AS uri,
-                              arg_min(name, ts) AS name, arg_min(symbol, ts) AS symbol, arg_min(sig, ts) AS sig FROM read_parquet('{ev}', union_by_name = true)
-                              WHERE action = 'create' AND pool = 'pump' GROUP BY mint""").df()
-    ev_cols = [c[0] for c in con.execute(f"SELECT * FROM read_parquet('{ev}', union_by_name = true) LIMIT 0").description]
+                              arg_min(name, ts) AS name, arg_min(symbol, ts) AS symbol, arg_min(sig, ts) AS sig FROM read_parquet(?, union_by_name = true)
+                              WHERE action = 'create' AND pool = 'pump' GROUP BY mint""", [ev_files]).df()
+    ev_cols = [c[0] for c in con.execute("SELECT * FROM read_parquet(?, union_by_name = true) LIMIT 0", [ev_files]).description]
     gq = "arg_min(quote_mint, ts) FILTER (WHERE quote_mint IS NOT NULL)" if "quote_mint" in ev_cols else "NULL::VARCHAR"     # kept since 2026-10-23
     migr = con.execute(f"""SELECT mint, min(ts) AS g, arg_min(quote_in_pool, ts) AS rq0, arg_min(pool_id, ts) AS pool_id, {gq} AS grad_quote
-                           FROM read_parquet('{ev}', union_by_name = true) WHERE action = 'migrate' AND pool = 'pump-amm' GROUP BY mint""").df()
+                           FROM read_parquet(?, union_by_name = true) WHERE action = 'migrate' AND pool = 'pump-amm' GROUP BY mint""", [ev_files]).df()
     con.close()
     meta = migr.merge(creates, on="mint", how="left")
     meta["ttg_min"] = (meta["g"] - meta["create_ts"]).dt.total_seconds() / 60.0
@@ -158,20 +160,22 @@ def rebuild(outcome_batch: int = 20000) -> int:
     hist["moon"] = (hist["own_max60"] >= 1.0).astype(float).where(hist["own_max60"].notna())
     hist["prior_grads"] = hist.groupby("creator").cumcount()
     # outcomes of an earlier graduation A are known 60 min after g_A; B may only count A when g_A + 60 min <= g_B (no look-ahead)
-    known = np.zeros(len(hist), int); rugs = np.zeros(len(hist)); moons = np.zeros(len(hist))
+    known = np.zeros(len(hist), int); known_m = np.zeros(len(hist), int); rugs = np.zeros(len(hist)); moons = np.zeros(len(hist))
     g_s = (hist["g"] - pd.Timestamp(0, tz="UTC")).dt.total_seconds().to_numpy(); rug_v = hist["rug"].to_numpy(); moon_v = hist["moon"].to_numpy()
     for _, idx in hist.groupby("creator").indices.items():
         idx = np.asarray(idx); gs = g_s[idx]; order = np.argsort(gs, kind="stable"); idx = idx[order]; gs = gs[order]
-        j = 0; k_cnt = 0; r_sum = 0.0; m_sum = 0.0
+        j = 0; k_cnt = 0; km_cnt = 0; r_sum = 0.0; m_sum = 0.0
         for b in range(len(idx)):
             while j < b and gs[j] + 3600.0 <= gs[b]:
                 if not np.isnan(rug_v[idx[j]]):
-                    k_cnt += 1; r_sum += rug_v[idx[j]]; m_sum += moon_v[idx[j]]
+                    k_cnt += 1; r_sum += rug_v[idx[j]]
+                if not np.isnan(moon_v[idx[j]]):
+                    km_cnt += 1; m_sum += moon_v[idx[j]]
                 j += 1
-            known[idx[b]] = k_cnt; rugs[idx[b]] = r_sum; moons[idx[b]] = m_sum
+            known[idx[b]] = k_cnt; known_m[idx[b]] = km_cnt; rugs[idx[b]] = r_sum; moons[idx[b]] = m_sum
     hist["prior_known"] = known
     hist["prior_rug_share"] = np.where(known > 0, rugs / np.maximum(known, 1), np.nan)
-    hist["prior_moon_share"] = np.where(known > 0, moons / np.maximum(known, 1), np.nan)
+    hist["prior_moon_share"] = np.where(known_m > 0, moons / np.maximum(known_m, 1), np.nan)
     meta = meta.merge(hist[["mint", "prior_grads", "prior_known", "prior_rug_share", "prior_moon_share"]], on="mint", how="left")
     meta["graduated_at"] = meta["g"]
     cols = ["mint", "graduated_at", "create_ts", "creator", "dev_sol", "dev_tokens", "dev_share", "supply", "mayhem", "uri", "name", "symbol", "ttg_min", "rq0", "pool_id",
@@ -365,7 +369,7 @@ def creator_history(conn, creator: str | None, create_ts, graduated_at) -> dict:
     r = conn.execute("""SELECT count(*) AS grads,
                                 count(*) FILTER (WHERE own_dd60 IS NOT NULL AND graduated_at + interval '60 minutes' <= %(g)s) AS known,
                                 avg(CASE WHEN own_dd60 <= -0.9 THEN 1.0 ELSE 0.0 END) FILTER (WHERE own_dd60 IS NOT NULL AND graduated_at + interval '60 minutes' <= %(g)s) AS rug,
-                                avg(CASE WHEN own_max60 >= 1.0 THEN 1.0 ELSE 0.0 END) FILTER (WHERE own_dd60 IS NOT NULL AND graduated_at + interval '60 minutes' <= %(g)s) AS moon
+                                avg(CASE WHEN own_max60 >= 1.0 THEN 1.0 ELSE 0.0 END) FILTER (WHERE own_max60 IS NOT NULL AND graduated_at + interval '60 minutes' <= %(g)s) AS moon
                          FROM corpus_meta WHERE creator = %(c)s AND graduated_at < %(g)s""", {"c": creator, "g": graduated_at}).fetchone()
     out["prior_grads"] = int(r["grads"]); out["prior_known"] = int(r["known"])
     out["prior_rug_share"] = float(r["rug"]) if r["rug"] is not None else None

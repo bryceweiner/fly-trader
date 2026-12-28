@@ -55,7 +55,8 @@ def _rows(n=4000, seed=0):
 
 
 def test_the_registry_reproduces_the_definitions_it_replaced():
-    assert S.STRATEGIES == _OLD_STRATEGIES                                # names, holds, trigger variables and high windows
+    for name, spec in _OLD_STRATEGIES.items():
+        assert S.STRATEGIES[name] == spec, name                               # original names, holds, trigger variables and high windows
     X = _rows()
     for name, st in _OLD_STRATEGIES.items():
         for high in (None, "dd_1h", "dd_3h"):

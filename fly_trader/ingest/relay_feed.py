@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import ssl
 import time
+import urllib.parse
 from collections import Counter
 
 import certifi
@@ -23,6 +25,20 @@ from .. import config
 log = logging.getLogger(__name__)
 GRACE_S = 2.0                # the events carry PumpAPI's stamps (its receive times): the grace of its own stream (pumpstream.FLUSH_GRACE_S)
 STALE_S = 5.0                # the relay heartbeats every second: silence this long means it is down
+MAX_MSG_BYTES = 8_000_000
+
+
+def _validate_relay_url(url: str) -> None:
+    p = urllib.parse.urlparse(url)
+    if p.scheme == "wss":
+        return
+    if p.scheme == "ws" and (p.hostname or "").lower() in ("localhost", "127.0.0.1", "::1"):
+        return
+    raise ValueError(f"refusing insecure stream relay URL {url!r}: wss:// required except loopback")
+
+
+def _nonneg_int(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
 class RelayFeed:
@@ -41,32 +57,78 @@ class RelayFeed:
         return self.connected and self.upstream_up and now - self.last_msg < STALE_S
 
     def on_message(self, m: dict) -> None:
+        if not isinstance(m, dict):
+            self.stats["bad_msgs"] += 1
+            log.warning("stream relay: ignoring non-dict message (%s)", type(m).__name__)
+            return
         self.last_msg = time.time()
         if "gap" in m:                                      # the relay's ring no longer holds what this client missed
-            a, b = m["gap"]; self.stats["gaps"] += 1; self.stats["lost"] += max(0, b - a); self.next_seq = b
+            g = m["gap"]
+            if not isinstance(g, (list, tuple)) or len(g) != 2:
+                self.stats["bad_msgs"] += 1
+                return
+            a, b = _nonneg_int(g[0]), _nonneg_int(g[1])
+            if a is None or b is None or b < a:
+                self.stats["bad_msgs"] += 1
+                return
+            if self.next_seq is not None and b < self.next_seq:
+                self.stats["stale_batches"] += 1
+                return
+            self.stats["gaps"] += 1; self.stats["lost"] += max(0, b - a); self.next_seq = b
             log.warning("stream relay: %d events lost while disconnected (beyond its buffer)", b - a)
             return
         if "hello" in m:
-            self.next_seq = m["hello"]["next"]
+            h = m["hello"]
+            nxt = _nonneg_int(h.get("next")) if isinstance(h, dict) else None
+            if nxt is None:
+                self.stats["bad_msgs"] += 1
+                return
+            self.next_seq = nxt
             return
-        evs = m.get("events") or []
-        if self.next_seq is not None and m["from"] != self.next_seq:
-            log.warning("stream relay: batch from %s, expected %s", m["from"], self.next_seq)
+        frm = _nonneg_int(m.get("from"))
+        evs = m.get("events") if m.get("events") is not None else []
+        if frm is None or not isinstance(evs, list):
+            self.stats["bad_msgs"] += 1
+            return
+        if self.next_seq is not None:
+            if frm < self.next_seq:
+                skip = self.next_seq - frm
+                if skip >= len(evs):
+                    self.stats["stale_batches"] += 1
+                    return
+                log.warning("stream relay: overlapping batch from %d, expected %d (skipping %d)", frm, self.next_seq, skip)
+                evs = evs[skip:]
+                frm = self.next_seq
+            elif frm > self.next_seq:
+                self.stats["gaps"] += 1
+                self.stats["lost"] += frm - self.next_seq
+                log.warning("stream relay: batch from %s, expected %s", frm, self.next_seq)
         if evs:
             self.emit(evs, self.source); self.stats["events"] += len(evs)
-        self.next_seq = m["from"] + len(evs)
-        self.wm = max(self.wm, float(m.get("wm") or 0.0)); self.upstream_up = bool(m.get("up"))
+        self.next_seq = max(self.next_seq or 0, frm + len(evs))
+        try:
+            wm = float(m.get("wm") or 0.0)
+        except (TypeError, ValueError):
+            wm = 0.0
+        if math.isfinite(wm):
+            self.wm = max(self.wm, wm)
+        self.upstream_up = bool(m.get("up"))
 
     async def run(self, stop) -> None:
         if not (config.STREAM_RELAY_URL and config.STREAM_RELAY_TOKEN):
             log.error("SOL_FEED=relay needs STREAM_RELAY_URL and STREAM_RELAY_TOKEN (stream_relay/README.md): PumpAPI's stream alone meanwhile")
             return
-        tls = ssl.create_default_context(cafile=config.STREAM_RELAY_CA_FILE or certifi.where()) if config.STREAM_RELAY_URL.startswith("wss") else None
+        try:
+            _validate_relay_url(config.STREAM_RELAY_URL)
+        except ValueError as e:
+            log.error("stream relay refused: %s", e)
+            return
+        tls = ssl.create_default_context(cafile=config.STREAM_RELAY_CA_FILE or certifi.where()) if config.STREAM_RELAY_URL.startswith("wss://") else None
         backoff = 0.5
         while not (stop is not None and stop.is_set()):
             try:
                 async with websockets.connect(config.STREAM_RELAY_URL, ssl=tls, additional_headers={"Authorization": f"Bearer {config.STREAM_RELAY_TOKEN}"},
-                                              compression="deflate", max_size=64_000_000, ping_interval=10, ping_timeout=10, open_timeout=10) as ws:
+                                              compression="deflate", max_size=MAX_MSG_BYTES, ping_interval=10, ping_timeout=10, open_timeout=10) as ws:
                     await ws.send(json.dumps({"resume": self.next_seq}))
                     self.connected = True; backoff = 0.5
                     log.info("stream relay connected (resuming at %s)", self.next_seq)

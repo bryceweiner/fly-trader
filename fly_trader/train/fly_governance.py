@@ -28,6 +28,7 @@ IC_MARGIN = 0.02             # how far the plastic fly's IC must trail its froze
 
 def shadow_check(r_plastic: np.ndarray, r_frozen: np.ndarray, min_trades: int = SHADOW_MIN_TRADES) -> tuple[bool, dict]:
     rp, rf = np.asarray(r_plastic, dtype=np.float64), np.asarray(r_frozen, dtype=np.float64)
+    rp, rf = rp[np.isfinite(rp)], rf[np.isfinite(rf)]
     d = {"n_plastic": int(len(rp)), "n_frozen": int(len(rf)), "mean_plastic": float(rp.mean()) if len(rp) else None, "mean_frozen": float(rf.mean()) if len(rf) else None}
     if len(rp) < min_trades or len(rf) < min_trades:
         return False, d
@@ -68,10 +69,17 @@ def check(shadow: tuple[np.ndarray, np.ndarray] | None, ic_rows: tuple[np.ndarra
         if t:
             out["triggers"].append("shadow")
     if ic_rows is not None:
-        t, ic = ic_check(*ic_rows); out["ic"] = ic
         if ic_frozen_rows is not None:
-            _, icf = ic_check(*ic_frozen_rows); out["ic_frozen"] = icf
+            sp, yp = np.asarray(ic_rows[0], dtype=np.float64), np.asarray(ic_rows[1], dtype=np.float64)
+            sf, yf = np.asarray(ic_frozen_rows[0], dtype=np.float64), np.asarray(ic_frozen_rows[1], dtype=np.float64)
+            if len(sp) != len(yp) or len(sf) != len(yf) or len(sp) != len(sf):
+                raise ValueError(f"ic_rows and ic_frozen_rows must have equal lengths (got {len(sp)}, {len(yp)}, {len(sf)}, {len(yf)})")
+            ok = np.isfinite(sp) & np.isfinite(yp) & np.isfinite(sf) & np.isfinite(yf)
+            t, ic = ic_check(sp[ok], yp[ok]); out["ic"] = ic
+            _, icf = ic_check(sf[ok], yf[ok]); out["ic_frozen"] = icf
             t = ic is not None and icf is not None and ic < icf - IC_MARGIN
+        else:
+            t, ic = ic_check(*ic_rows); out["ic"] = ic
         if t:
             out["triggers"].append("ic")
     if drift_check(drift):

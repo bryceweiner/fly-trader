@@ -46,7 +46,9 @@ def _keypair_from(raw: str | None) -> Keypair:
             arr = json.loads(raw)
             if not isinstance(arr, list):
                 raise ValueError("not a list")
-            data = bytes(int(x) & 0xFF for x in arr)
+            if any(not isinstance(x, int) or isinstance(x, bool) or not (0 <= x <= 255) for x in arr):
+                raise ValueError("key array elements must be integers in 0..255")
+            data = bytes(arr)
         else:
             data = base58.b58decode(raw)
     except Exception as e:  # never surface the value
@@ -67,8 +69,12 @@ def load_keypair(raw: str | None = None) -> Keypair:
     if raw is None:
         raw = os.environ.get(ENV_NAME)
         if not (raw or "").strip() and os.environ.get(FILE_ENV_NAME, "").strip():
+            key_path = Path(os.environ[FILE_ENV_NAME].strip())
             try:
-                raw = Path(os.environ[FILE_ENV_NAME].strip()).read_text(encoding="utf-8")
+                mode = key_path.stat().st_mode & 0o777
+                if mode & 0o077:
+                    log.warning("%s has overly permissive mode %04o; restrict to 0600 or 0400", FILE_ENV_NAME, mode)
+                raw = key_path.read_text(encoding="utf-8")
             except OSError as e:
                 raise WalletKeyError(f"could not read {FILE_ENV_NAME}: {type(e).__name__}") from None
     return _keypair_from(raw)

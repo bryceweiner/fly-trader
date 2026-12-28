@@ -20,7 +20,7 @@ import itertools
 import math
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -30,6 +30,7 @@ from .. import config
 from ..market.features import FEATURE_VERSION
 from .corpus_features import _epoch_s
 from .corpus_meta import load_features
+from .strategies import clip_returns
 
 SIZE = config.MAX_POSITION_SOL
 MIN_RESQ_SOL = 20.0      # entries only into pools with at least this much SOL (the live executability gate)
@@ -40,7 +41,7 @@ def load(feature_dir=None, max_tokens: int | None = None, days: int | None = Non
     root = feature_dir or (config.CORPUS_DIR / "features_mature" if universe == "mature" else config.CORPUS_FEATURES_DIR)
     files = sorted(glob.glob(str(root / "*" / "part*.parquet")))
     if days:
-        cutoff = (pd.Timestamp.utcnow() - timedelta(days=days)).date().isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
         files = [f for f in files if f.split("/")[-2] >= cutoff]
     if not files:
         raise SystemExit("no feature parts found")
@@ -53,8 +54,12 @@ def load(feature_dir=None, max_tokens: int | None = None, days: int | None = Non
         df = df[df["mint"].isin(keep)]
     # drop tokens whose series mixes price scales (secondary pools in other quotes) or carries impossible reserves
     df = df.sort_values(["mint", "ts"])
-    jump = (df["close"] / df.groupby("mint")["close"].shift(1)).fillna(1.0)
-    off = ((jump > 50) | (jump < 1 / 50) | (df["resq"] > 100000)).astype(np.int8)
+    prev_cl = df.groupby("mint")["close"].shift(1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        jump = (df["close"] / prev_cl).where(prev_cl.notna() & (prev_cl > 0), 1.0)
+    bad_px = (~np.isfinite(df["close"].to_numpy(dtype=float))) | (df["close"].to_numpy(dtype=float) <= 0)
+    bad_rq = (~np.isfinite(df["resq"].to_numpy(dtype=float))) | (df["resq"].to_numpy(dtype=float) <= 0) | (df["resq"].to_numpy(dtype=float) > 100000)
+    off = ((jump > 50) | (jump < 1 / 50) | bad_px | bad_rq).astype(np.int8)
     df["broken"] = off.groupby(df["mint"]).cummax().astype(bool)     # entries blocked from a token's first scale break on; exits still see the prices
     try:
         stale = sum(1 for f in files if (pq.read_schema(f).metadata or {}).get(b"fly_version", b"0") != str(FEATURE_VERSION).encode())
@@ -149,8 +154,10 @@ def simulate(d: pd.DataFrame, cand: np.ndarray, fee_side: float, trail: float, h
     minute's close (an AMM always fills; the close is the pool's current price), entry ``close·(1+impact)/(1−fee)``,
     exit ``close·(1−impact)·(1−fee)``. Trailing and hard stops are checked on every traded minute's close; the time stop
     exits at the last close at or before ``entry + max_hold`` when the next traded minute is past it."""
+    if not (0.0 <= fee_side < 1.0):
+        raise ValueError(f"fee_side must be in [0, 1), got {fee_side!r}")
     mints = d["mint"].to_numpy(); ts = _epoch_s(d["ts"])
-    cl, resq = d["close"].to_numpy(), d["resq"].to_numpy()
+    cl, resq = d["close"].to_numpy(dtype=float), d["resq"].to_numpy(dtype=float)
     gday = pd.to_datetime(d["grad_day"]).map(pd.Timestamp.toordinal).to_numpy()
     imp = SIZE / (SIZE + np.where(np.isfinite(resq) & (resq > 0), resq, 5.0))
     hold_s = max_hold_min * 60; out = []
@@ -162,21 +169,27 @@ def simulate(d: pd.DataFrame, cand: np.ndarray, fee_side: float, trail: float, h
         pos = False; basis = peak = 0.0; t_in = 0.0; d_in = 0; cd_until = -1.0
         for i in range(s + int(first[0]), e):
             t = ts[i]
+            if not (math.isfinite(cl[i]) and cl[i] > 0):
+                continue
             if pos and t - t_in > hold_s:        # time stop fell between traded minutes: the previous row is the last close before it
                 j = i - 1
-                out.append((d_in, cl[j] * (1 - imp[j]) * (1 - fee_side) / basis - 1)); pos = False; cd_until = t_in + hold_s + cooldown_min * 60
+                if math.isfinite(cl[j]) and cl[j] > 0 and basis > 0:
+                    out.append((d_in, cl[j] * (1 - imp[j]) * (1 - fee_side) / basis - 1))
+                pos = False; cd_until = t_in + hold_s + cooldown_min * 60
             if pos:
                 peak = max(peak, cl[i])
                 if (cl[i] / peak - 1 <= -trail) or (cl[i] / basis - 1 <= -hard) or (t - t_in >= hold_s):
                     out.append((d_in, cl[i] * (1 - imp[i]) * (1 - fee_side) / basis - 1)); pos = False; cd_until = t + cooldown_min * 60
             elif cand[i] and t >= cd_until:
                 basis = cl[i] * (1 + imp[i]) / (1 - fee_side); peak = cl[i]; t_in = t; d_in = gday[i]; pos = True
-        if pos:   # still open at the end of the rows: mark at the last close
+        if pos and math.isfinite(cl[e - 1]) and cl[e - 1] > 0 and basis > 0:   # still open at the end of the rows: mark at the last close
             out.append((d_in, cl[e - 1] * (1 - imp[e - 1]) * (1 - fee_side) / basis - 1))
     return np.array(out, dtype=float).reshape(-1, 2)
 
 
 def stats(r: np.ndarray) -> dict:
+    r = clip_returns(r)
+    r = r[np.isfinite(r)]
     if len(r) == 0:
         return dict(n=0, mean=np.nan, med=np.nan, win=np.nan, pf=np.nan, pnl=0.0, lo=np.nan, hi=np.nan, top3=np.nan)
     g = r[r > 0].sum(); l = -r[r <= 0].sum(); rng = np.random.default_rng(0)
@@ -220,7 +233,8 @@ def run(df: pd.DataFrame, fee_side: float, select_frac: float = 0.6, min_trades:
         print(f"\n=== {sname} ===  {len(rows)} configs in {time.time()-t0:.0f}s; share positive on TEST (n>=10): {pos_frac*100:.0f}%")
         print(f"  chosen on selection: {vname} | trail {trail*100:.0f}% hard {hard*100:.0f}% max hold {mh} min")
         print(f"  selection: {fmt(ss)}\n  TEST     : {fmt(st)}")
-        print(f"  random entries, same rate & exits, TEST mean: {np.nanmean(rb)*100:+.2f}%")
+        rb_fin = [x for x in rb if np.isfinite(x)]
+        print(f"  random entries, same rate & exits, TEST mean: {(np.mean(rb_fin) if rb_fin else float('nan'))*100:+.2f}%")
         for r in sorted(tested, key=lambda r: -r[5]["mean"])[:3]:
             print(f"    best-on-test (reference): {r[0]} trail {r[1]*100:.0f}% hard {r[2]*100:.0f}% hold {r[3]}m -> test n={r[5]['n']} mean {r[5]['mean']*100:+.2f}% PF {r[5]['pf']:.2f}; selection {r[4]['mean']*100:+.2f}%")
         sys.stdout.flush()

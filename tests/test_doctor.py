@@ -44,6 +44,8 @@ class _FakeConn:
         if "from hl_positions" in s:
             return _FakeCursor(self.hl_positions)
         if "information_schema.tables" in s:
+            if params:
+                return _FakeCursor([{"ok": 1}] if params[0] in self.tables else [])
             return _FakeCursor([{"n": len(self.tables)}])
         if "from processes" in s:
             return _FakeCursor([{"n": self.counts.get("workers", 3)}])

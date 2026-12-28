@@ -46,7 +46,8 @@ from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..ops.reset import kalshi_activity_dir, kalshi_fly_state_dir
 from ..train import fly_calibrate, fly_governance as gov
-from . import fly as KF, maker, paper as P
+from ..train.decisions import taken_idx
+from . import fly as KF, maker, paper as P, selector as kselector
 from .decisions import maker_filled, maker_rest
 from .features import K_COLS, KIDX
 from .strategies import effective
@@ -105,6 +106,7 @@ class KalshiFlyBook:
     def __init__(self, boot: dict, verdict: dict):
         self.done = False; self.mirror = None; self.verdict = verdict
         self._phase: dict | None = None; self._scored_rows: list = []; self._activity: tuple | None = None   # the live part's, written after it
+        self._state_dirty: bool = False
         self.state_path = kalshi_fly_state_dir() / "state.pt"
         self._load_bootstrap(boot)
         self.run_id = str(uuid.uuid4()); self.beat_no = 0
@@ -118,9 +120,28 @@ class KalshiFlyBook:
                  self.lines["plastic"], len(self.pending))
 
     # ---- model and state ----
+    def _state_path_for(self, segment: str | None) -> Path:
+        default_seg = (getattr(config, "KALSHI_SEGMENT", "all") or "all").strip().lower()
+        seg = (segment or default_seg).strip().lower()
+        fname = "state.pt" if seg == default_seg else f"state_{seg}.pt"
+        return kalshi_fly_state_dir() / fname
+
     def _load_bootstrap(self, boot: dict) -> None:
         self.boot_id = int(boot["id"])
         self.fly = KF.load(boot["path"])
+        meta = boot.get("meta") or {}
+        self.segment: str | None = getattr(self.fly, "segment", None) or meta.get("segment")
+        self.state_path = self._state_path_for(self.segment)
+        self.teacher = None
+        self.teacher_picks: dict[str, list[tuple[float, str, float]]] = {}
+        try:
+            tsid = meta.get("teacher_snapshot")
+            if tsid is not None:
+                self.teacher = kselector.load_snapshot(int(tsid))
+            elif self.segment:
+                self.teacher = kselector.load_latest(segment=self.segment)
+        except Exception:
+            log.debug("could not load teacher selector for match calibration", exc_info=True)
         try:
             self.connectome_name = current_connectome_path().name
         except Exception:
@@ -176,7 +197,13 @@ class KalshiFlyBook:
 
     def _write_state(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".tmp"); torch.save(self._state(), tmp); os.replace(tmp, self.state_path)
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp"); torch.save(self._state(), tmp); os.replace(tmp, self.state_path)
+
+    def commit_state(self) -> None:
+        """Persist ``state.pt`` after the surrounding database transaction has committed."""
+        if self._state_dirty:
+            self._write_state()
+            self._state_dirty = False
 
     def _restore_tags(self, conn) -> None:
         rows = conn.execute("SELECT ts, ticker, side, strategy, x, score, line, due_ts FROM kalshi_fly_scored WHERE state = 'pending' AND bootstrap_id = %s AND x IS NOT NULL ORDER BY ts",
@@ -282,7 +309,7 @@ class KalshiFlyBook:
         elif hour > self.last_hour:
             self.last_hour = hour; self._hourly(conn, ctx.m1_epoch)
         self._write_capture()
-        self._write_state()
+        self._state_dirty = True
         if learned.get("keys"):
             with conn.cursor() as cur:
                 cur.executemany("UPDATE kalshi_fly_scored SET label = %s, state = %s, resolved_at = now(), x = NULL WHERE ts = %s AND ticker = %s AND side = %s AND strategy = %s", learned.pop("keys"))
@@ -324,6 +351,7 @@ class KalshiFlyBook:
     def finish(self) -> None:
         try:
             self._write_state()
+            self._state_dirty = False
         except Exception:
             log.exception("kalshi fly state write failed at finish")
         with transaction() as conn:
@@ -401,7 +429,24 @@ class KalshiFlyBook:
             if self.learning_frozen or not learn.any():
                 self.bank.decay_to(now)
             else:
-                st = self.bank.update(tags.subset(learn), torch.tensor(labels[learn], dtype=torch.float32), now)
+                learn_sub = tags.subset(learn)
+                y_pred = None
+                bank_D = getattr(self.bank, "D", None)
+                if bank_D is not None and bool((bank_D[0] != 0).any()):
+                    learn_idx = np.flatnonzero(learn)
+                    xs_learn = [rows.get(tags.keys[i]) for i in learn_idx]
+                    if all(xv is not None for xv in xs_learn):
+                        with torch.no_grad():
+                            Xp = np.asarray(xs_learn, dtype=np.float32)[:, self.idx]
+                            Y_p, u_p, k_p = self.fly.parts_all(Xp, D=bank_D[0])
+                            yp_vals = []
+                            for qi, j in enumerate(learn_sub.s):
+                                jj = int(j)
+                                yp_vals.append(self.fly.net.readout(Y_p[qi:qi + 1, jj], u_p[qi:qi + 1], k_p[qi:qi + 1], D=None, s=jj).reshape(-1)[0] / self.fly.net.scale)
+                            y_pred = torch.stack(yp_vals).to(self.bank.dev).float()
+                    else:
+                        log.warning("kalshi fly _learn missing feature vector(s) for propagated y_pred; falling back to non-propagated pathway score")
+                st = self.bank.update(learn_sub, torch.tensor(labels[learn], dtype=torch.float32), now, y_pred=y_pred)
                 stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
                 h = self.hour_stats; h["n"] += stats["n"]; h["sum_delta"] += st["mean_delta"][0] * stats["n"]; h["sum_abs"] += st["mean_abs_delta"][0] * stats["n"]
                 h["step"] += st["step"][0]; h["capped"] += int(st["capped"][0])
@@ -413,6 +458,21 @@ class KalshiFlyBook:
         n = len(ctx.keys); empty = {"taker": [], "maker": [], "picks": 0}
         if not n:
             return empty
+        if self.teacher is not None:
+            try:
+                per_t = self.teacher.decide_all(ctx.X, K_COLS, np.full(n, ctx.t_start, dtype=np.float64))
+                for name in self.names:
+                    if name in per_t:
+                        al = np.flatnonzero(per_t[name]["allow"])
+                        if len(al):
+                            lst = self.teacher_picks.setdefault(name, [])
+                            arm_k = self.arms[name]
+                            ttl_s = float(config.KALSHI_MAKER_TTL_H) * 3600.0
+                            for i in al:
+                                hs = min(float(ctx.hold_s[i]), ttl_s) if arm_k == "maker" else float(ctx.hold_s[i])
+                                lst.append((float(ctx.t_start), str(ctx.keys[i][0]), max(hs, 60.0)))
+            except Exception:
+                log.debug("kalshi teacher match tracking failed this minute", exc_info=True)
         X = ctx.X[:, self.idx]
         bank_D = getattr(self.bank, "D", None)
         has_plastic_D = bool(bank_D is not None and bool((bank_D[0] != 0).any()))
@@ -507,22 +567,46 @@ class KalshiFlyBook:
                                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (ts, ticker, side, strategy) DO NOTHING", rows)
 
     # ---- daily and hourly ----
-    def _resolved(self, conn, since: float, cols: str, name: str) -> list[dict]:
-        return conn.execute(f"SELECT {cols} FROM kalshi_fly_scored WHERE state = 'resolved' AND label IS NOT NULL AND bootstrap_id = %s AND strategy = %s AND resolved_at >= %s ORDER BY ts",
+    def _resolved(self, conn, since: float, cols: str, name: str, include_unfilled: bool = False) -> list[dict]:
+        if include_unfilled:
+            return conn.execute(f"SELECT {cols} FROM kalshi_fly_scored WHERE state IN ('resolved', 'unfilled') AND bootstrap_id = %s AND strategy = %s AND COALESCE(due_ts, ts) >= %s ORDER BY ts",
+                                (self.boot_id, name, datetime.fromtimestamp(since, timezone.utc))).fetchall()
+        return conn.execute(f"SELECT {cols} FROM kalshi_fly_scored WHERE state = 'resolved' AND label IS NOT NULL AND bootstrap_id = %s AND strategy = %s AND COALESCE(due_ts, ts) >= %s ORDER BY ts",
                             (self.boot_id, name, datetime.fromtimestamp(since, timezone.utc))).fetchall()
 
     def _calibrate(self, conn, now: float) -> None:
-        """Calibrate ONCE on the frozen shadow with Kalshi's significance rule and share the line/sizing across both
-        plastic and frozen arms (matching replay so A/B shadow governance isolates plasticity rather than line drift)."""
+        """Calibrate ONCE on the frozen shadow using ``config.KALSHI_FLY_CALIB_RULE`` (defaults to 'significance')
+        and share the line/sizing across both plastic and frozen arms."""
         day = datetime.fromtimestamp(now, timezone.utc).date()
+        rule = getattr(config, "KALSHI_FLY_CALIB_RULE", "significance")
+        win_s = fly_calibrate.WINDOW_DAYS * 86400.0
         for name in self.names:
-            rows = self._resolved(conn, now - fly_calibrate.WINDOW_DAYS * 86400.0, "ts, ticker, side, score, frozen_score, label, due_ts", name)
+            allow_unfilled = (self.arms[name] == "maker")
+            rows = self._resolved(conn, now - win_s, "ts, ticker, side, score, frozen_score, label, due_ts", name, include_unfilled=allow_unfilled)
             if not rows:
                 continue
-            ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["ticker"] for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
-            hold = np.array([max((r["due_ts"].timestamp() - r["ts"].timestamp()) if r["due_ts"] else 60.0, 60.0) for r in rows])
-            cal = fly_calibrate.calibrate(ts, mint, hold, np.array([r["frozen_score"] for r in rows], dtype=np.float64), lab,
-                                          prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name], rule="significance")
+            ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["ticker"] for r in rows])
+            lab = np.array([float(r["label"]) if r["label"] is not None else math.nan for r in rows], dtype=np.float64)
+            ttl_s = float(config.KALSHI_MAKER_TTL_H) * 3600.0
+            raw_hold = np.array([max((r["due_ts"].timestamp() - r["ts"].timestamp()) if r["due_ts"] else 60.0, 60.0) for r in rows])
+            hold = np.where(np.isfinite(lab), raw_hold, np.clip(np.minimum(raw_hold, ttl_s), 60.0, None)) if allow_unfilled else raw_hold
+            if rule == "match" and self.teacher is not None:
+                tp = [p for p in self.teacher_picks.get(name, []) if (now - win_s) < (p[0] + p[2] + LABEL_LAG_S) <= now]
+                if tp:
+                    t_ts = np.array([p[0] for p in tp], dtype=np.float64)
+                    t_tk = np.array([p[1] for p in tp], dtype=object)
+                    t_hs = np.array([max(p[2], 60.0) for p in tp], dtype=np.float64)
+                    target = len(taken_idx(t_ts, t_tk, t_hs, np.arange(len(tp))))
+                else:
+                    target = 0
+                cal = fly_calibrate.calibrate(ts, mint, hold, np.array([r["frozen_score"] for r in rows], dtype=np.float64), lab,
+                                              prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name],
+                                              rule="match", target_trades=target, allow_unfilled=allow_unfilled)
+            else:
+                eff_rule = rule if (rule in fly_calibrate.RULES and rule != "match") else "significance"
+                cal = fly_calibrate.calibrate(ts, mint, hold, np.array([r["frozen_score"] for r in rows], dtype=np.float64), lab,
+                                              prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name],
+                                              rule=eff_rule, allow_unfilled=allow_unfilled)
             if cal.changed:
                 record_event("info", NAME, f"{name} shared edge line {self.lines['frozen'][name]:.3f} → {cal.line:.3f}", {"trades": cal.trades, "mean": cal.mean, "total": cal.total})
             for arm in ("plastic", "frozen"):
@@ -536,14 +620,19 @@ class KalshiFlyBook:
 
     def _checks(self, conn, now: float) -> dict:
         out = {}
+        ttl_s = float(config.KALSHI_MAKER_TTL_H) * 3600.0
         for j, name in enumerate(self.names):
-            rows = self._resolved(conn, now - gov.SHADOW_DAYS * 86400.0, "ts, ticker, side, score, line, frozen_score, frozen_line, label, due_ts, resolved_at", name)
+            allow_unfilled = (self.arms[name] == "maker")
+            rows = self._resolved(conn, now - gov.SHADOW_DAYS * 86400.0, "ts, ticker, side, score, line, frozen_score, frozen_line, label, due_ts, resolved_at",
+                                  name, include_unfilled=allow_unfilled)
             if rows:
-                ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["ticker"] for r in rows]); lab = np.array([r["label"] for r in rows], dtype=np.float64)
-                hold = np.array([max((r["due_ts"].timestamp() - r["ts"].timestamp()) if r["due_ts"] else 60.0, 60.0) for r in rows])
+                ts = np.array([r["ts"].timestamp() for r in rows]); mint = np.array([r["ticker"] for r in rows])
+                lab = np.array([float(r["label"]) if r["label"] is not None else math.nan for r in rows], dtype=np.float64)
+                raw_hold = np.array([max((r["due_ts"].timestamp() - r["ts"].timestamp()) if r["due_ts"] else 60.0, 60.0) for r in rows])
+                hold = np.where(np.isfinite(lab), raw_hold, np.clip(np.minimum(raw_hold, ttl_s), 60.0, None)) if allow_unfilled else raw_hold
                 g = lambda c: np.array([r[c] for r in rows], dtype=np.float64)
                 rp = gov.picks_returns(ts, mint, hold, g("score"), g("line"), lab); rf = gov.picks_returns(ts, mint, hold, g("frozen_score"), g("frozen_line"), lab)
-                recent = np.array([r["resolved_at"].timestamp() for r in rows]) > now - gov.IC_HOURS * 3600.0
+                recent = np.array([(r["resolved_at"].timestamp() if r["resolved_at"] is not None else (r["due_ts"].timestamp() if r["due_ts"] is not None else r["ts"].timestamp())) for r in rows]) > now - gov.IC_HOURS * 3600.0
                 out[name] = gov.check((rp, rf), (g("score")[recent], lab[recent]), self._drift(j), ic_frozen_rows=(g("frozen_score")[recent], lab[recent]))
             else:
                 out[name] = gov.check(None, None, self._drift(j))
@@ -619,7 +708,7 @@ class KalshiFlyBook:
         if count and len(self.rollbacks[name]) >= ROLLBACK_LIMIT:
             self.frozen = sorted(set(self.frozen) | {name})       # this strategy's learning only: the others keep learning
             from . import pipeline
-            pipeline.request_run(fly=True, reason=f"{name}: {len(self.rollbacks[name])} rollbacks in 7 days")
+            pipeline.request_run(fly=True, reason=f"{name}: {len(self.rollbacks[name])} rollbacks in 7 days", segment=self.segment)
             record_event("error", NAME, f"{name} learning frozen after {len(self.rollbacks[name])} rollbacks in 7 days; re-bootstrap requested",
                          {"rollbacks": self.rollbacks, "frozen": self.frozen})
 

@@ -66,11 +66,17 @@ def _save(**kv) -> dict:
     return v
 
 
-def request_run(fly: bool = False, reason: str | None = None) -> None:
-    """Run as soon as the worker sees it (the console's Retrain now); ``fly`` also re-bootstraps each chain's fly."""
-    kv = {"run_requested": True, "retry_after": None}
+def request_run(fly: bool = False, reason: str | None = None, chain: str | None = None) -> None:
+    """Run as soon as the worker sees it (the console's Retrain now); ``fly`` also re-bootstraps ``chain`` (or all chains)."""
+    kv: dict = {"run_requested": True, "retry_after": None}
     if fly:
-        kv.update(fly_requested=True, fly_reason=reason or "requested")
+        if chain is not None:
+            cur = list(state().get("fly_requested_chains") or [])
+            if chain not in cur:
+                cur.append(chain)
+            kv.update(fly_requested_chains=cur, fly_reason=reason or "requested")
+        else:
+            kv.update(fly_requested=True, fly_reason=reason or "requested")
     _save(**kv)
 
 
@@ -109,7 +115,12 @@ def _parse_note(note) -> dict:
 def _latest_selector_snap(chain: str) -> dict | None:
     from . import selector
     with transaction() as conn:
-        rows = conn.execute("SELECT id, ts, path, note FROM brain_snapshots WHERE kind = 'selector' ORDER BY id DESC LIMIT 30").fetchall()
+        rows = conn.execute(
+            "SELECT id, ts, path, note FROM brain_snapshots "
+            "WHERE kind = 'selector' AND (note LIKE %s OR note LIKE %s) "
+            "ORDER BY id DESC",
+            (f'%"chain": "{chain}"%', f'%"chain":"{chain}"%'),
+        ).fetchall()
     for r in rows:
         meta = _parse_note(r["note"])
         if selector.is_current(meta, chain=chain):
@@ -155,7 +166,7 @@ def _strategy_signature(meta: dict | None) -> tuple | None:
 
 def _fly_rebootstrap_reason(chain: str, st: dict, sel_snap: dict | None, fly_snap: dict | None) -> str | None:
     """Event-driven FlyNet re-bootstrap policy for ``chain`` (None: keep existing plastic fly untouched)."""
-    if st.get("fly_requested"):
+    if st.get("fly_requested") or chain in (st.get("fly_requested_chains") or ()):
         return str(st.get("fly_reason") or "operator requested")
     if fly_snap is None:
         return "no current fly bootstrap"
@@ -180,7 +191,7 @@ def _fly_rebootstrap_reason(chain: str, st: dict, sel_snap: dict | None, fly_sna
 
 
 def _external_training_pids(chain: str) -> list[int]:
-    """Return PIDs of any external CLI ``train-selector`` / ``train-fly-selector`` process already running for ``chain``."""
+    """Return PIDs of any external CLI training/replay process already running for ``chain``."""
     import psutil
     me = os.getpid()
     found: list[int] = []
@@ -190,7 +201,7 @@ def _external_training_pids(chain: str) -> list[int]:
             if pid == me:
                 continue
             cmd = p.info.get("cmdline") or []
-            if not any(t in ("train-selector", "train-fly-selector") for t in cmd):
+            if not any(t in ("train-selector", "train-fly-selector", "matched-pair", "fly-replay") for t in cmd):
                 continue
             # Match explicit --chain <chain>, or bare train-selector (which trains all enabled chains)
             if "--chain" in cmd:
@@ -259,15 +270,12 @@ def _spawn_child(cmd: list[str], stop_event: threading.Event | None, *, chain: s
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = config.LOG_DIR / f"train_slow_{chain}.log"
     nice_val = int(config.TRAIN_SUBPROCESS_NICE)
-
-    def _lower_priority() -> None:
-        try:
-            os.nice(nice_val)
-        except OSError:
-            pass
+    child_env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    nice_prefix = ["/usr/bin/nice", "-n", str(nice_val)] if (nice_val != 0 and os.path.exists("/usr/bin/nice")) else []
 
     with open(log_path, "ab") as logf:
-        proc = subprocess.Popen(cmd, cwd=str(config.REPO_ROOT), stdout=logf, stderr=subprocess.STDOUT, preexec_fn=_lower_priority)
+        proc = subprocess.Popen([*nice_prefix, *cmd], cwd=str(config.REPO_ROOT), stdout=logf, stderr=subprocess.STDOUT,
+                                env=child_env)
         _save(child_pid=proc.pid, active_chain=chain, stage=f"training {chain} {step} (pid {proc.pid})")
         log.info("[%s] slow-loop %s started in background subprocess pid=%d (nice +%d, log=%s)", chain, step, proc.pid, nice_val, log_path.name)
         try:
@@ -327,6 +335,22 @@ def _safe_current_fly(chain: str) -> dict | None:
         return _current_fly()
 
 
+def _chain_corpus_ready(chain: str) -> tuple[bool, str]:
+    """Verify per-chain corpus readiness before starting ``chain``'s slow-loop training."""
+    from . import decisions, mature
+    if chain == "sol":
+        return mature.build_complete()
+    roots = decisions._roots(None, chain=chain)
+    for root, _, current in roots:
+        parts = sorted(root.glob("*/part.parquet"))
+        if not parts:
+            return False, f"no {chain} feature parts found in {root}"
+        stale = [p for p in parts if not current(str(p))]
+        if stale:
+            return False, f"{len(stale)} stale {chain} feature part(s) (e.g. {stale[0].name})"
+    return True, f"{chain} corpus ready"
+
+
 def run(stop_event: threading.Event | None = None, *, isolated: bool | None = None) -> dict:
     """Execute one per-chain slow-loop refresh across all enabled chains.
 
@@ -336,11 +360,12 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
     from .. import markets
     from . import mature
     use_sub = SUBPROCESS if isolated is None else bool(isolated)
-    ok, why = mature.build_complete()
-    if not ok:
-        raise NotReady(why)
-    st = state()
     chains = [m.chain for m in markets.enabled()]
+    if "sol" in chains and len(chains) == 1:
+        ok, why = mature.build_complete()
+        if not ok:
+            raise NotReady(why)
+    st = state()
     if use_sub:
         busy = {c: pids for c in chains if (pids := _external_training_pids(c))}
         if busy:
@@ -350,8 +375,11 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
 
     sel_by_chain: dict[str, int | None] = dict(st.get("selector_by_chain") or {})
     fly_by_chain: dict[str, int | None] = dict(st.get("fly_by_chain") or {})
+    fly_req_chains = set(st.get("fly_requested_chains") or ())
+    fly_done_chains: set[str] = set()
     rebootstrap_reasons: dict[str, str] = {}
     errors: dict[str, str] = {}
+    not_ready_errs: dict[str, str] = {}
     sol_sel_id = st.get("selector_snapshot")
     sol_sel_dep = st.get("selector_deployable")
     fly_snapshot = st.get("fly_snapshot")
@@ -359,6 +387,15 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
     for c in chains:
         if stop_event is not None and stop_event.is_set():
             return _save(stage="stopped", child_pid=None, active_chain=None)
+        ok_c, why_c = _chain_corpus_ready(c)
+        if not ok_c:
+            if len(chains) == 1:
+                raise NotReady(why_c)
+            not_ready_errs[c] = why_c[:240]
+            errors[c] = f"NotReady: {why_c}"[:240]
+            log.warning("[%s] skipping slow-loop refresh (corpus not ready): %s", c, why_c)
+            record_event("warning", "pipeline", f"[{c}] slow-loop skipped: {why_c}", {"chain": c})
+            continue
         try:
             _save(stage=f"training {c} selector", active_chain=c)
             wf = _exec_selector(c, stop_event, isolated=use_sub)
@@ -380,11 +417,16 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
                     if stop_event is not None and stop_event.is_set() or boot.get("stopped"):
                         return _save(stage="stopped", child_pid=None, active_chain=None)
                     fly_by_chain[c] = boot.get("snapshot_id")
+                    fly_done_chains.add(c)
+                    if c in fly_req_chains:
+                        fly_req_chains.discard(c)
+                        _save(fly_requested_chains=sorted(fly_req_chains))
                     if c == "sol" or len(chains) == 1:
                         fly_snapshot = boot.get("snapshot_id")
                 except (RuntimeError, ValueError) as e:
                     if c == "sol" and len(chains) == 1:
                         raise
+                    errors[c] = f"fly bootstrap: {type(e).__name__}: {e}"[:240]
                     log.warning("[%s] fly bootstrap skipped: %s", c, e)
                     record_event("warning", "pipeline", f"[{c}] fly bootstrap skipped: {e}", {"chain": c, "reason": str(e)})
         except Exception as e:
@@ -394,35 +436,44 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
             if len(chains) == 1:
                 raise
 
+    if not_ready_errs and len(not_ready_errs) == len(chains):
+        raise NotReady("; ".join(f"{c}: {msg}" for c, msg in not_ready_errs.items()))
     if errors and len(errors) == len(chains):
         raise RuntimeError("; ".join(f"{c}: {msg}" for c, msg in errors.items()))
 
     now = _now()
+    chain_failed = any(c in errors for c in chains)
+    fly_req_left = bool(st.get("fly_requested") and chain_failed)
     out = _save(stage="done", last_run_at=now.isoformat(), next_run_at=(now + timedelta(days=INTERVAL_DAYS)).isoformat(),
                 selector_snapshot=sol_sel_id, selector_deployable=sol_sel_dep, selector_by_chain=sel_by_chain,
                 fly_snapshot=fly_snapshot, fly_by_chain=fly_by_chain, fly_rebootstrap_reasons=rebootstrap_reasons,
-                fly_requested=False, fly_reason=None, child_pid=None, active_chain=None,
+                fly_requested=fly_req_left, fly_requested_chains=sorted(fly_req_chains),
+                fly_reason=st.get("fly_reason") if (fly_req_left or fly_req_chains) else None,
+                child_pid=None, active_chain=None,
                 last_error="; ".join(f"{c}: {m}" for c, m in errors.items()) if errors else None)
     record_event("info", "pipeline", "training pipeline finished",
                  {k: out.get(k) for k in ("selector_snapshot", "selector_deployable", "selector_by_chain", "fly_snapshot", "fly_by_chain", "fly_rebootstrap_reasons")})
     return out
 
 
-def main(stop_event: threading.Event | None = None) -> None:
+def main(stop_event: threading.Event | None = None, lock_conn=None) -> None:
     setup("train")
-    try:
-        lock_conn = acquire_train_lock()
-    except RuntimeError as e:
-        log.error("%s", e)
-        record_event("error", "pipeline", str(e))
-        raise
+    owns_lock = lock_conn is None
+    if owns_lock:
+        try:
+            lock_conn = acquire_train_lock()
+        except RuntimeError as e:
+            log.error("%s", e)
+            record_event("error", "pipeline", str(e))
+            raise
     try:
         _main_loop(stop_event)
     finally:
-        try:
-            lock_conn.close()
-        except Exception:
-            pass
+        if owns_lock and lock_conn is not None:
+            try:
+                lock_conn.close()
+            except Exception as e:
+                log.debug("pipeline lock_conn close failed: %s", e)
 
 
 def _main_loop(stop_event: threading.Event | None = None) -> None:

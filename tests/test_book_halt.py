@@ -78,7 +78,7 @@ def test_per_network_drawdown_threshold_unhalt_and_ignore(monkeypatch):
     monkeypatch.setattr(config, "RH_KILL_SWITCH_DRAWDOWN", 0.30)
     with transaction() as conn:
         conn.execute("DELETE FROM book_state WHERE book IN ('paper_fly', 'paper_rh_fly')")
-        conn.execute("UPDATE circuit_state SET kill_switch = false, kill_reason = NULL, peak_wealth = NULL WHERE id IN (1, 3)")
+        conn.execute("UPDATE circuit_state SET kill_switch = false, kill_kind = NULL, kill_reason = NULL, peak_wealth = NULL WHERE id IN (1, 3)")
     # Per-network limits: Solana 50%, RH 15%
     rails.set_drawdown_policy(rails.SOLANA_CIRCUIT, limit=0.50)
     rails.set_drawdown_policy(rails.RH_CIRCUIT, limit=0.15)
@@ -101,7 +101,7 @@ def test_per_network_drawdown_threshold_unhalt_and_ignore(monkeypatch):
     assert res_panic == {"books": [], "kill_switch": False}
     with transaction() as conn:
         assert rails.load_circuit(conn, rails.SOLANA_CIRCUIT).kill_switch
-        conn.execute("UPDATE circuit_state SET kill_switch = false, kill_reason = NULL WHERE id = 1")
+        conn.execute("UPDATE circuit_state SET kill_switch = false, kill_kind = NULL, kill_reason = NULL WHERE id = 1")
     # Ignore drawdown halt on Solana: clears active halts and blocks future drawdown halts (live + paper)
     with transaction() as conn:
         assert rails.check_book_drawdown(conn, "paper_fly", 2.0, 5.0)                  # -60 % >= 50 %: halts

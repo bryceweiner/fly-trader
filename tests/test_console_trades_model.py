@@ -367,10 +367,10 @@ def test_backtest_days_and_their_outdated_guard(console, monkeypatch):
         eid = conn.execute("INSERT INTO events (level, source, message, detail) VALUES ('info', 'selector', %s, %s) RETURNING id",
                            (f"walk-forward {day}", json.dumps({"day": day, "half": "evaluation", "ic": 0.05, "n": 40, "mean": 0.012, "random_mean": None, "win": 0.6, "pf": 1.3}))).fetchone()["id"]
     try:
-        monkeypatch.setattr(model, "latest_snapshot", lambda kind="selector", deployable=False: {"id": 1, "meta": {}})
+        monkeypatch.setattr(model, "latest_snapshot", lambda kind="selector", deployable=False, chain="sol": {"id": 1, "meta": {}})
         row = next(r for r in _get(console, "model.results")["rows"] if r["day"] == day)
         assert row["model"] == pytest.approx(1.2) and row["random"] is None and row["winners"] == pytest.approx(60) and row["half"] == "evaluation"
-        monkeypatch.setattr(model, "latest_snapshot", lambda kind="selector", deployable=False: None)
+        monkeypatch.setattr(model, "latest_snapshot", lambda kind="selector", deployable=False, chain="sol": None)
         assert _get(console, "model.results") == {"hidden": True, "rows": []}
     finally:
         with transaction() as conn:

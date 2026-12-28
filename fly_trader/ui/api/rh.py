@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from ... import config, markets
 from ...db.queries import q, q1
+from ...logging_setup import scrub
 from ..hub import TopicError, topic
 from ..state import labels, setting, system_state
 
@@ -38,7 +39,7 @@ def indexer(params: dict) -> dict:
     mt = s.get("minutes_through")
     return {"enabled": True, "updated_at": at,
             "status": {"mode": str(s.get("mode") or "—"), "behind_blocks": int(s.get("behind_blocks") or 0), "head": s.get("head"), "index_through": s.get("index_through"),
-                       "minutes_through": datetime.fromtimestamp(int(mt), timezone.utc).strftime("%b %d %H:%M") if mt else None, "error": s.get("error") or None}}
+                       "minutes_through": datetime.fromtimestamp(int(mt), timezone.utc).strftime("%b %d %H:%M") if mt else None, "error": scrub(str(s["error"]))[:300] if s.get("error") else None}}
 
 
 @topic("rh.index_activity", every=10)
@@ -131,6 +132,8 @@ def activity(params: dict) -> dict:
         names = labels([r["token"] for r in rows if r["token"]])
         for r in rows:
             r["mint"] = r["token"]; r["token"] = names.get(r["token"], (r["token"] or "")[:10])
+            if r.get("error"):
+                r["error"] = scrub(str(r["error"]))[:300]
     elif view == "Transactions":
         rows = q("SELECT id, created_at, kind, nonce, status, gas_used, fee_wei::float / 1e18 AS fee_eth, router, hash FROM rh_txs ORDER BY id DESC LIMIT 100")
     else:
@@ -163,7 +166,7 @@ def ely_indexer(params: dict) -> dict:
     mt = s.get("minutes_through")
     return {"enabled": True, "updated_at": at,
             "status": {"mode": str(s.get("mode") or "—"), "behind_blocks": int(s.get("behind_blocks") or 0), "head": s.get("head"), "index_through": s.get("index_through"),
-                       "minutes_through": datetime.fromtimestamp(int(mt), timezone.utc).strftime("%b %d %H:%M") if mt else None, "error": s.get("error") or None}}
+                       "minutes_through": datetime.fromtimestamp(int(mt), timezone.utc).strftime("%b %d %H:%M") if mt else None, "error": scrub(str(s["error"]))[:300] if s.get("error") else None}}
 
 
 @topic("ely.index_activity", every=10)
@@ -243,6 +246,8 @@ def ely_activity(params: dict) -> dict:
         names = labels([r["token"] for r in rows if r["token"]])
         for r in rows:
             r["mint"] = r["token"]; r["token"] = names.get(r["token"], (r["token"] or "")[:10])
+            if r.get("error"):
+                r["error"] = scrub(str(r["error"]))[:300]
     elif view == "Transactions":
         rows = q("SELECT id, created_at, kind, nonce, status, gas_used, fee_wei::float / 1e18 AS fee_eth, router, hash FROM ely_txs ORDER BY id DESC LIMIT 100")
     else:

@@ -25,8 +25,8 @@ MIGRATION = [(hf.AMM, "H3QSeD5qWuG9CPkfpRpuTjuJzX59XP4Edypm8yL3riZjzD9RjRnR2teTi
 MIG_PAYER = "H8yC3CGKrNL2i7pS3FB6Z51ENeLeCVtknYP6JEtXRrEw"
 
 
-def _logs(*payloads, truncated=False):
-    return [f"Program data: {p}" for p in payloads] + (["Log truncated"] if truncated else [])
+def _logs(*payloads, program=hf.AMM, truncated=False):
+    return [f"Program {program} invoke [1]"] + [f"Program data: {p}" for p in payloads] + [f"Program {program} success"] + (["Log truncated"] if truncated else [])
 
 
 def _tx(payer, cpi):
@@ -58,7 +58,7 @@ def test_a_trade_in_a_pool_not_known_yet_waits_for_its_mints():
 
 
 def test_a_create_carries_its_creators_buy_and_a_mayhem_coins_whole_supply():
-    out, _ = hf.build("sigC", 458752890, hf.log_events(_logs(*CREATE)), {})
+    out, _ = hf.build("sigC", 458752890, hf.log_events(_logs(*CREATE, program=hf.PUMP)), {})
     c, curve = out[0], out[1:]
     assert (c["action"], c["pool"], c["mint"], c["txSigner"], c["name"], c["symbol"]) == ("create", "pump", CREATE_MINT, CREATE_SIGNER, "French Goku Hero", "PIERRE")
     assert (c["quoteAmount"], c["initialBuy"], c["supply"], c["mayhemMode"]) == (pytest.approx(0.075075987), pytest.approx(2678514.694875), 2e9, True)
@@ -110,3 +110,10 @@ def test_a_pool_first_seen_is_read_for_its_mints_before_its_trade_goes_out():
     assert seen == [] and len(feed.waiting) == 1 and sum(feed.pending.values()) == 1
     asyncio.run(feed._resolve_round())
     assert seen == [BUY_MINT] and feed.pools.map[BUY_POOL] == (BUY_MINT, hf.WSOL) and not feed.waiting and not feed.pending
+
+
+def test_bare_and_spoofed_program_data_logs_are_rejected():
+    attacker = "11111111111111111111111111111111"
+    assert hf.log_events([f"Program data: {BUY}"]) == []
+    assert hf.log_events([f"Program {attacker} invoke [1]", f"Program data: {BUY}", f"Program {attacker} success"]) == []
+    assert hf.log_events([f"Program {hf.AMM} invoke [1]", f"Program {attacker} invoke [2]", f"Program data: {BUY}", f"Program {attacker} success", f"Program {hf.AMM} success"]) == []

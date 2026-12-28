@@ -55,7 +55,7 @@ def test_selector_data_version_isolates_chains_and_refuses_cross_chain():
     v_rh = selector.data_version("rh")
     assert v_sol["chain"] == "sol" and "skill" in v_sol and "rh_skill" not in v_sol and "rh_costs" not in v_sol
     assert v_rh["chain"] == "rh" and "rh_skill" in v_rh and "rh_costs" in v_rh and "skill" not in v_rh
-    assert v_sol["selector"] == "per-chain-1" and v_rh["selector"] == "per-chain-1"
+    assert v_sol["selector"] == "per-chain-2" and v_rh["selector"] == "per-chain-2"
 
     m_sol = {"chain": "sol", "data": v_sol, "deployable": True, "chains": {"sol": {"n": 50, "mean": 0.05, "random_mean": -0.03, "deployable": True}}}
     m_rh = {"chain": "rh", "data": v_rh, "deployable": True, "chains": {"rh": {"n": 50, "mean": 0.05, "random_mean": -0.03, "deployable": True}}}
@@ -179,6 +179,7 @@ def test_pipeline_bootstraps_only_missing_chain_fly(monkeypatch):
     calls = []
     from fly_trader.train import mature
     monkeypatch.setattr(mature, "build_complete", lambda: (True, "ok"))
+    monkeypatch.setattr(pipeline, "_chain_corpus_ready", lambda chain: (True, "ok"))
     monkeypatch.setattr(pipeline, "state", lambda: dict(saved))
     monkeypatch.setattr(pipeline, "_save", lambda **kv: saved.update(kv) or dict(saved))
     monkeypatch.setattr(pipeline, "record_event", lambda *a, **k: None)
@@ -588,6 +589,7 @@ def test_fly_book_runs_paper_only_when_selector_holds_seat_and_admit_clears_stal
     )
     ctx = SimpleNamespace(conn=None, m1=datetime(2026, 12, 11, 16, 0, tzinfo=timezone.utc), m1_epoch=1_796_999_999.0,
                           lag_s=0.0, trade=True, fresh=True, mints=["M"], infos=[{}])
+    monkeypatch.setattr(fly_session.handover, "state", lambda conn, chain: None)
     res = fly_session.FlyBook.on_minute(me_paper, ctx)
     assert calls == ["plan", "after_minute"]
     assert res["stage"] == "trading"
@@ -623,7 +625,10 @@ def test_live_by_default_and_runner_respects_per_chain_live_flags(monkeypatch):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             name = node.targets[0].id
             if isinstance(node.value, ast.Call) and getattr(node.value.func, "id", None) == "env_bool" and len(node.value.args) >= 2:
-                defaults[name] = ast.literal_eval(node.value.args[1])
+                try:
+                    defaults[name] = ast.literal_eval(node.value.args[1])
+                except ValueError:
+                    pass
     for flag in ("LIVE_ENABLED", "RH_LIVE_ENABLED", "ELY_LIVE_ENABLED", "LIVE_WITHOUT_HANDOVER"):
         assert defaults[flag] is True, f"{flag} must default to True"
     assert config.KALSHI_DEPRECATED is True and config.KALSHI_ENABLED is False
@@ -638,7 +643,7 @@ def test_live_by_default_and_runner_respects_per_chain_live_flags(monkeypatch):
     monkeypatch.setattr(config, "ELY_ENABLED", False)
     monkeypatch.setattr(config, "ELY_LIVE_ENABLED", False)
     monkeypatch.setattr(runner, "record_event", lambda *a, **k: None)
-    monkeypatch.setattr(minute_engine, "main", lambda stop_event=None, live=False: seen.append(live))
+    monkeypatch.setattr(minute_engine, "main", lambda stop_event=None, live=False, check_lock=None: seen.append(live))
     runner._main()
     assert seen == [True]
 
@@ -676,7 +681,9 @@ def test_selector_book_live_first_executes_before_paper_and_respects_handover(mo
     })
     monkeypatch.setattr(paper_trading, "book_minute", lambda ctx, plan: events.append("book_minute") or {"beat_id": 42, "open": 1, "wealth": 0.3})
 
+    import threading
     sb = selector_session.SelectorBook.__new__(selector_session.SelectorBook)
+    sb._swap_lock = threading.Lock()
     sb.chain = "rh"; sb.market = markets.RH; sb.name = "selector_rh"; sb.BOOK = "paper_rh_selector"; sb.KIND = "selector_rh"
     sb.status_key = "selector_status_rh"; sb._can_live = True; sb.LIVE = True; sb._phase = None; sb._rising_live = False
     sb.horizon_s = 14400; sb.broker = None; sb.run_id = "run-1"; sb.beat_no = 0; sb.snapshot_id = 1730

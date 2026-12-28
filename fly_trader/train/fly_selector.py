@@ -89,9 +89,9 @@ TEACHER_NOTE = "a stack refit on the fly's training days (no deployed selector t
 # Per-chain FlyNet definition registries: bumping one chain's network, plasticity, teacher, or line version retires
 # ONLY that chain's bootstraps and replay verdicts, never another chain's.
 FLY_VERSIONS: dict[str, dict] = {
-    "sol": {"fly": "flynet-5-per-chain", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "lines": "per-chain-1"},
-    "rh":  {"fly": "flynet-5-per-chain", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "lines": "per-chain-1"},
-    "ely": {"fly": "flynet-5-per-chain", "plastic": "mb6-chain-prop", "teacher": "deployed-1", "lines": "per-chain-1"},
+    "sol": {"fly": "flynet-6-per-chain", "plastic": "mb7-e2e-finite", "teacher": "deployed-1", "lines": "per-chain-1"},
+    "rh":  {"fly": "flynet-6-per-chain", "plastic": "mb7-e2e-finite", "teacher": "deployed-1", "lines": "per-chain-1"},
+    "ely": {"fly": "flynet-6-per-chain", "plastic": "mb7-e2e-finite", "teacher": "deployed-1", "lines": "per-chain-1"},
 }
 
 
@@ -132,8 +132,10 @@ class FlyNet(nn.Module):
         """``aff_rows``: the neurons the features enter (default: the memecoin fly's ``AFFERENT_POPS``; the Kalshi fly passes
         the photoreceptors). ``scale``: the unit of the head's output (net return × 20 for memecoins; probability × 1 for Kalshi)."""
         super().__init__()
+        if int(k_steps) < 1:
+            raise ValueError(f"k_steps must be >= 1, got {k_steps!r}")
         dev = torch.device(device) if device else graph.device
-        self.N, self.k_steps, self.leak, self.obs_dim, self.hidden, self.kc_active = graph.N, k_steps, leak, obs_dim, hidden, kc_active
+        self.N, self.k_steps, self.leak, self.obs_dim, self.hidden, self.kc_active = graph.N, int(k_steps), leak, obs_dim, hidden, kc_active
         self.scale = float(scale)
         self.register_buffer("pre", graph.indices[1].to(dev)); self.register_buffer("post", graph.indices[0].to(dev))
         vals = graph.values_raw.float(); self.register_buffer("sign", torch.sign(vals).to(dev))
@@ -426,23 +428,26 @@ class StackTeacher:
     the net return it predicts where the stack would trade, and one typical score-spread (MAD) below that strategy's
     line where a filter (win filter, gates, dump veto) blocks it — so the fly learns the final decision, not the raw score."""
 
-    def __init__(self, models: dict, scaler: RobustScaler, cols: list[str]):
+    def __init__(self, models: dict, scaler: RobustScaler, cols: list[str], chain: str | None = None):
         self.models, self.scaler, self.cols = models, scaler, list(cols)
+        self.chain = chain
         self.strategies = list(models.get("strategies") or {})
         self.rules = {k: {"thr": dict(v["thr"]), "high": v["high"], "hold_min": int(v["hold_min"])} for k, v in models["strategies"].items()}
         self.lines = {k: float(v["line"]) for k, v in models["strategies"].items()}
         self.threshold = self.lines[self.strategies[0]] if self.strategies else selector.MIN_EV
         self.combine = models.get("combine", "score"); self.eps: dict = {}
 
-    def raw_scores(self, X: np.ndarray, ts, names: list[str]) -> np.ndarray:
+    def raw_scores(self, X: np.ndarray, ts, names: list[str], chain: str | np.ndarray | None = None) -> np.ndarray:
         """[B, S] its own score of each row per strategy (NaN off the trigger): the starting score of a fly that scores as
         its teacher plus a learned correction (config.FLY_SCORE = teacher)."""
-        return teacher_scores(self.models, X, ts, names, self.cols)
+        ch = self.chain if chain is None else chain
+        return teacher_scores(self.models, X, ts, names, self.cols, chain=ch)
 
-    def targets(self, X: np.ndarray, ts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def targets(self, X: np.ndarray, ts: np.ndarray, chain: str | np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """(targets [B, S] with NaN off each strategy's candidates, allowed [B, S])."""
         from . import strategies
-        per = strategies.decide_all(self.models, X, self.cols, ts, off=""); T = np.full((len(X), len(self.strategies)), np.nan); A = np.zeros_like(T, dtype=bool)
+        ch = self.chain if chain is None else chain
+        per = strategies.decide_all(self.models, X, self.cols, ts, off="", chain=ch); T = np.full((len(X), len(self.strategies)), np.nan); A = np.zeros_like(T, dtype=bool)
         for j, k in enumerate(self.strategies):
             d = per[k]; sc = d["score"]; trig = d["trig"]
             if k not in self.eps:
@@ -511,7 +516,7 @@ def _resume(path, fp: dict) -> dict | None:
     p = Path(path)
     if not p.exists():
         return None
-    ck = model_io.torch_load(p)
+    ck = model_io.torch_load(p, allow_root=p.parent)
     if ck.get("fingerprint") != fp:
         stale = p.with_name(p.name + ".stale"); p.replace(stale)
         log.warning("fly checkpoint %s was written for other training data (%s; now %s): set aside as %s, training starts fresh",
@@ -519,6 +524,26 @@ def _resume(path, fp: dict) -> dict | None:
         return None
     log.info("fly training resumes after epoch %d from %s", int(ck["epoch"]), p)
     return ck
+
+
+def _teacher_hash(teacher) -> str:
+    h = hashlib.sha1()
+    h.update(type(teacher).__name__.encode())
+    if isinstance(teacher, StackTeacher):
+        h.update(json.dumps({
+            "chain": getattr(teacher, "chain", None),
+            "strategies": teacher.strategies,
+            "rules": teacher.rules,
+            "lines": teacher.lines,
+            "combine": teacher.combine,
+        }, sort_keys=True, default=str).encode())
+    else:
+        h.update(str(getattr(teacher, "threshold", "")).encode())
+    sc = getattr(teacher, "scaler", None)
+    if sc is not None and hasattr(sc, "center") and hasattr(sc, "scale"):
+        h.update(np.asarray(sc.center, dtype=np.float32).tobytes())
+        h.update(np.asarray(sc.scale, dtype=np.float32).tobytes())
+    return h.hexdigest()[:16]
 
 
 def _write_checkpoint(path, obj: dict) -> None:
@@ -566,15 +591,37 @@ def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, 
                    else float(ds.horizon_s))
         tr_cand = use_t[:-n_v]
         tr_purged = tr_cand[ds.ts[idx[tr_cand]] + purge_s <= val_start]
-        use = np.sort(tr_purged if len(tr_purged) >= max(batch, len(tr_cand) // 2) else tr_cand)
+        if len(tr_purged) >= max(batch, len(tr_cand) // 2):
+            use = np.sort(tr_purged)
+        else:
+            # Never fall back to unpurged validation: disable early stopping loudly instead.
+            log.warning("fly validation purge left only %d of %d training rows (purge_s=%.0fs); disabling early stopping",
+                        len(tr_purged), len(tr_cand), purge_s)
+            val = np.empty(0, use.dtype)
+            use = np.sort(use)
     with torch.no_grad():
         for j, hd in enumerate(net.heads):
             col = T[:, j]; hd.bias.fill_(float(np.nanmean(col)) * net.scale if np.isfinite(col).any() else 0.0); hd.weight.mul_(0.1)
     batch = min(batch, net.batch_rows(ceiling=batch, training=True))      # a training step keeps every propagation step: ~4x a forward pass
     opt = torch.optim.Adam(net.param_groups(LR_GRAPH, LR_HEAD)); n_b = max(1, len(use) // batch); total = max(1, epochs * n_b); hist = []; t0 = time.time()
     best = best_v = prev_v = early = None; start = 0
-    fp = {"training_rows": int(len(idx)), "rows": int(len(use)), "val_rows": int(len(val)), "seed": int(seed), "obs_dim": int(len(ds.cols)),
-          "strategies": list(teacher.strategies) if isinstance(teacher, StackTeacher) else [], "distil_sample": distil_sample}
+    ch_vals = sorted(set(ds.chains().tolist())) if len(ds.y) else []
+    ch_key = ch_vals[0] if len(ch_vals) == 1 else ("pooled:" + ",".join(ch_vals) if ch_vals else "unknown")
+    fv_fp = fly_version(ch_vals[0]) if len(ch_vals) == 1 and ch_vals[0] in FLY_VERSIONS else None
+    fp = {
+        "training_rows": int(len(idx)), "rows": int(len(use)), "val_rows": int(len(val)),
+        "seed": int(seed), "obs_dim": int(len(ds.cols)),
+        "strategies": list(teacher.strategies) if isinstance(teacher, StackTeacher) else [],
+        "distil_sample": distil_sample,
+        "chain": ch_key,
+        "fly_version": fv_fp,
+        "first_day": str(ds.days[0]) if len(ds.y) else None,
+        "last_day": str(ds.days[-1]) if len(ds.y) else None,
+        "k_steps": int(net.k_steps),
+        "scale": float(net.scale),
+        "target_clip": [float(target_clip[0]), float(target_clip[1])],
+        "teacher_hash": _teacher_hash(teacher),
+    }
     ck = _resume(checkpoint, fp) if checkpoint is not None else None
     if ck is not None:
         net.load_state_dict(ck["state_dict"])
@@ -721,16 +768,16 @@ def gate_check(diag: dict) -> tuple[bool, list[str]]:
             if d["mbon_saturated"] > GATES["mbon_saturated_max"]:
                 why.append(f"{name}: {d['mbon_saturated']:.0%} of MBONs saturated (> {GATES['mbon_saturated_max']:.0%})")
             sl = d.get("slope")
-            if sl is not None and not (GATES["slope_min"] <= sl <= GATES["slope_max"]):
-                why.append(f"{name}: score slope {sl:.2f} against the teacher outside {GATES['slope_min']}–{GATES['slope_max']}")
+            if "slope" in d and (sl is None or not math.isfinite(sl) or not (GATES["slope_min"] <= sl <= GATES["slope_max"])):
+                why.append(f"{name}: score slope {'unavailable' if sl is None or not math.isfinite(sl) else f'{sl:.2f}'} against the teacher outside {GATES['slope_min']}–{GATES['slope_max']}")
         return not why, why
     if diag["mbon_share"] < GATES["mbon_share_min"]:
         why.append(f"MBONs carry {diag['mbon_share']:.1%} of the score (< {GATES['mbon_share_min']:.0%}): plasticity would move little")
     if diag["mbon_saturated"] > GATES["mbon_saturated_max"]:
         why.append(f"{diag['mbon_saturated']:.0%} of MBONs saturated (> {GATES['mbon_saturated_max']:.0%})")
     sl = diag.get("slope")
-    if sl is not None and not (GATES["slope_min"] <= sl <= GATES["slope_max"]):
-        why.append(f"score slope {sl:.2f} against the teacher outside {GATES['slope_min']}–{GATES['slope_max']}")
+    if "slope" in diag and (sl is None or not math.isfinite(sl) or not (GATES["slope_min"] <= sl <= GATES["slope_max"])):
+        why.append(f"score slope {'unavailable' if sl is None or not math.isfinite(sl) else f'{sl:.2f}'} against the teacher outside {GATES['slope_min']}–{GATES['slope_max']}")
     return not why, why
 
 
@@ -741,7 +788,9 @@ def _stack_teacher(ds: DecisionSet, train: np.ndarray, stop=None):
     stack = strategies.fit_stack(sub, stop, holdout_days_n=0)   # already only days before S - 8; the replay is its out-of-sample proof
     if not stack.fits:
         return None, stack
-    return StackTeacher(strategies.final_models(sub, stack), RobustScaler.fit(sub.X, seed=7), ds.cols), stack
+    ch_vals = sorted(set(sub.chains().tolist())) if len(sub.y) else []
+    ch = ch_vals[0] if len(ch_vals) == 1 else None
+    return StackTeacher(strategies.final_models(sub, stack), scaler_on(sub, np.arange(len(sub.y)), seed=7), ds.cols, chain=ch), stack
 
 
 def _call_with_chain(fn, *args, chain: str):
@@ -764,7 +813,9 @@ def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | Non
     from ..agent.selector_session import pinned_snapshot
     if chain is None:
         u_ch = sorted(set(ds.chains().tolist())) if len(ds.y) else ["sol"]
-        c = u_ch[0] if len(u_ch) == 1 else "sol"
+        if len(u_ch) > 1:
+            raise ValueError(f"deployed_teacher requires explicit chain= when DecisionSet has multiple chains ({u_ch})")
+        c = u_ch[0]
     else:
         c = chain
     sid = _call_with_chain(pinned_snapshot, chain=c)
@@ -779,7 +830,9 @@ def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | Non
         return None, f"selector #{sid} could not be loaded; {TEACHER_NOTE}", None
     m_meta = getattr(m, "metrics", None) or {}
     m_chain = m_meta.get("chain") or (m_meta.get("data") or {}).get("chain")
-    if m_chain is not None and m_chain != c:
+    if m_chain is None:
+        return None, f"selector #{sid} is missing chain provenance; {TEACHER_NOTE}", None
+    if m_chain != c:
         return None, f"selector #{sid} was trained for {m_chain}, not {c}; {TEACHER_NOTE}", None
     st = getattr(m, "stack", None) or {}
     if not st.get("strategies"):
@@ -800,16 +853,26 @@ def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | Non
     missing = sorted({col for v in st["strategies"].values() for col in v["cols"]} - set(ds.cols))
     if missing:
         return None, f"selector #{sid} wants columns the corpus lacks ({', '.join(missing[:4])}); {TEACHER_NOTE}", None
+    tr_idx = np.flatnonzero(train)
+    if not len(tr_idx):
+        return None, f"no training rows to fit teacher scaler for {c}; {TEACHER_NOTE}", None
     names = ", ".join(f"{k} (line {v['line']:.4f}, {v['hold_min']} min)" for k, v in st["strategies"].items())
-    return StackTeacher(st, RobustScaler.fit(ds.X[np.flatnonzero(train)], seed=7), list(ds.cols)), f"deployed selector #{sid}: {names}{seen}", sid
+    return StackTeacher(st, scaler_on(ds, tr_idx, seed=7), list(ds.cols), chain=c), f"deployed selector #{sid}: {names}{seen}", sid
 
 
-def row_chains(X: np.ndarray, cols: list[str]) -> np.ndarray:
-    """Each row's chain from its ``chain_rh`` input ('sol' where the column is absent or 0)."""
+def row_chains(X: np.ndarray, cols: list[str], chain: str | np.ndarray | None = None) -> np.ndarray:
+    """Each row's chain: uses explicit ``chain`` when given, else inspects ``chain_ely`` and ``chain_rh`` ('sol' default)."""
     X = np.atleast_2d(X)
-    if "chain_rh" not in cols:
-        return np.full(len(X), "sol", dtype=object)
-    return np.where(X[:, cols.index("chain_rh")] > 0.5, "rh", "sol").astype(object)
+    if chain is not None:
+        if isinstance(chain, str):
+            return np.full(len(X), chain, dtype=object)
+        return np.asarray(chain, dtype=object)
+    out = np.full(len(X), "sol", dtype=object)
+    if "chain_rh" in cols:
+        out = np.where(X[:, cols.index("chain_rh")] > 0.5, "rh", out).astype(object)
+    if "chain_ely" in cols:
+        out = np.where(X[:, cols.index("chain_ely")] > 0.5, "ely", out).astype(object)
+    return out
 
 
 def fly_decide(fly: FlyModel, X: np.ndarray, cols: list[str], values: np.ndarray | None = None, off: str | None = None,
@@ -891,7 +954,9 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
     picked = np.array([x is not None for x in d["strategy"]], bool)
     ret = np.array([ds.fwd_h.get(fly.rules[x]["hold_min"], ds.fwd_pess)[i] if x is not None else np.nan for i, x in zip(wi, d["strategy"])])
     known = picked & (ds.ts[wi] + d["hold_s"] + 60.0 <= s_epoch)
-    tr = taken_idx(ds.ts[wi], ds.mint[wi], d["hold_s"], np.flatnonzero(known & np.isfinite(ret))); r = ret[tr]       # trades with a known outcome
+    from .strategies import clip_returns
+    tr = taken_idx(ds.ts[wi], ds.mint[wi], d["hold_s"], np.flatnonzero(known & np.isfinite(ret)))
+    r = clip_returns(ret[tr]); r = r[np.isfinite(r)]       # trades with a known outcome, clipped uniformly for memecoins
     comb = {"trades": int(len(r)), "mean": float(np.mean(r)) if len(r) else None, "total": float(np.sum(r)) if len(r) else 0.0, "per_strategy": per}
     ci = np.flatnonzero(week & (ds.ts + ds.horizon_s + 60.0 <= s_epoch))
     di = ci if len(ci) <= DIAG_ROWS else np.sort(np.random.default_rng(seed).choice(ci, DIAG_ROWS, replace=False))
@@ -947,10 +1012,12 @@ def matched_teacher(ds: DecisionSet, models: dict, exclude_days: list | None = N
     if not fit.any():
         raise ValueError("the teacher stack's fit days hold no row of this set")
     days = sorted(set(ds.day[fit].tolist()))
+    ch_vals = sorted(set(ds.chains()[fit].tolist()))
+    ch = ch_vals[0] if len(ch_vals) == 1 else None
     names = ", ".join(f"{k} (line {v['line']:.4f}, {v['hold_min']} min)" for k, v in st.items())
     seen = f", blind to {min(exclude_days)}..{max(exclude_days)}" if exclude_days else ""
     note = note or f"matched stack: {names}; fit on {days[0]}..{days[-1]}{seen}"
-    return StackTeacher(models, scaler_on(ds, np.flatnonzero(fit)), list(ds.cols)), fit, note
+    return StackTeacher(models, scaler_on(ds, np.flatnonzero(fit)), list(ds.cols), chain=ch), fit, note
 
 
 def _match_lines(ds: DecisionSet, fly: FlyModel, teacher: StackTeacher, rows: np.ndarray) -> tuple[dict, int]:
@@ -1040,10 +1107,10 @@ def _book(ds: DecisionSet, picks: np.ndarray, strat: np.ndarray, holds: dict, da
             return {}
         g = strategies._kelly_growth(fracs[t], ret[t])
         return {"growth_bp": None if g is None else round(1e4 * g, 2), "sized_trades": int((fracs[t] > 0).sum())}
-    out = {"all": {**strategies.score_trades(ds, tr, ret, day0).dict(), "random_mean": summarize(random_trades(ds, pool, max(1, len(tr)))).get("mean"), **sized(tr)}}
+    out = {"all": {**strategies.score_trades(ds, tr, ret, day0).dict(), "random_mean": summarize(strategies.clip_returns(random_trades(ds, pool, max(1, len(tr))))).get("mean"), **sized(tr)}}
     for name, H in holds.items():
         ts_ = tr[who[tr] == name]
-        rnd = summarize(random_trades(ds, pool & trig[name], max(1, len(ts_)), hold_s=H * 60.0, returns=_hold_label(ds, H)))
+        rnd = summarize(strategies.clip_returns(random_trades(ds, pool & trig[name], max(1, len(ts_)), hold_s=H * 60.0, returns=_hold_label(ds, H))))
         out[name] = {**strategies.score_trades(ds, ts_, ret, day0).dict(), "random_mean": rnd.get("mean"), "hold_min": H, **sized(ts_)}
     return out
 
@@ -1105,14 +1172,17 @@ def verdict_version(chain: str | None = None) -> dict:
     return fv if config.FLY_SCORE == "own" else {**fv, "score": config.FLY_SCORE}
 
 
-def teacher_scores(models: dict, X: np.ndarray, ts, names: list[str], cols: list[str], chunk: int = 200_000) -> np.ndarray:
+def teacher_scores(models: dict, X: np.ndarray, ts, names: list[str], cols: list[str], chunk: int = 200_000, chain: str | np.ndarray | None = None) -> np.ndarray:
     """[B, S]: the teacher stack's own score of each row for each of the fly's strategies (its predicted net return; NaN
     where that strategy's trigger does not fire) -- the starting score of the fly when config.FLY_SCORE = teacher."""
     from . import strategies
     X = np.atleast_2d(X); out = np.full((len(X), len(names)), np.nan)
     tsa = np.broadcast_to(np.asarray(ts, dtype=np.float64), (len(X),))
+    cha = None if chain is None or isinstance(chain, str) else np.asarray(chain, dtype=object)
     for i in range(0, len(X), chunk):
-        out[i:i + chunk] = teacher_scores_of(strategies.decide_all(models, X[i:i + chunk], cols, tsa[i:i + chunk]), names, len(X[i:i + chunk]))
+        c_sl = chain if cha is None else cha[i:i + chunk]
+        kw = {"chain": c_sl} if c_sl is not None else {}
+        out[i:i + chunk] = teacher_scores_of(strategies.decide_all(models, X[i:i + chunk], cols, tsa[i:i + chunk], **kw), names, len(X[i:i + chunk]))
     return out
 
 
@@ -1164,8 +1234,9 @@ def save(fly: FlyModel, metrics: dict, run_id: str | None = None, kind: str = "f
     return path, int(row["id"])
 
 
-def load(path: str | Path, graph=None, device=None, model_cls=None) -> FlyModel:
-    d = model_io.torch_load(path); c = d["config"]
+def load(path: str | Path, graph=None, device=None, model_cls=None, *, expected_sha256: str | None = None, allow_root: Path | None = None) -> FlyModel:
+    root = config.BRAIN_DIR if allow_root is None else Path(allow_root)
+    d = model_io.torch_load(path, expected_sha256=expected_sha256, allow_root=root); c = d["config"]
     net = FlyNet(graph if graph is not None else _graph(), obs_dim=c["obs_dim"], k_steps=c["k_steps"], leak=c["leak"], hidden=c["hidden"],
                  kc_active=c["kc_active"], device=device or _device(), n_strategies=c.get("n_strategies", 1), aff_rows=c.get("aff_rows"), scale=c.get("scale", SCALE))
     net.load_state_dict(d["state_dict"]); net.eval()

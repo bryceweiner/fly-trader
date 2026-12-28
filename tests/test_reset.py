@@ -108,7 +108,7 @@ def test_selector_runner_resets_on_start(monkeypatch):
     calls = []
     monkeypatch.setattr(config, "LIVE_ENABLED", False); monkeypatch.setattr(config, "RESET_ON_START", True)
     monkeypatch.setattr(reset, "reset_training_state", lambda reason="": calls.append("reset"))
-    monkeypatch.setattr(minute_engine, "main", lambda stop_event=None, live=False: calls.append("session"))
+    monkeypatch.setattr(minute_engine, "main", lambda stop_event=None, live=False, check_lock=None: calls.append("session"))
     monkeypatch.setattr(runner, "record_event", lambda *a, **k: None)
     runner._main()
     assert calls == ["reset", "session"]

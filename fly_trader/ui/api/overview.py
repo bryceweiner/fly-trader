@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,7 +15,11 @@ from ...agent import rising_clean
 from ...agent.selector_session import pinned_snapshot
 from ...db.connection import transaction
 from ...db.queries import q, q1
+from ...logging_setup import scrub
 from ...ops import book_stats, wallets
+
+_SELL_LOCK = threading.Lock()
+_SELL_INFLIGHT: set[tuple[str, int]] = set()
 from .. import runtime
 from ..cache import ttl_cache
 from ..hub import ActionError, action, topic
@@ -372,15 +377,24 @@ def sell_now(body: dict) -> dict:
         raise ActionError("This position is no longer open.")
     from ...agent import live_first
     name = labels([pos["mint"]]).get(pos["mint"], pos["mint"][:6])
+    key = (mk.chain, pid)
+    with _SELL_LOCK:
+        if key in _SELL_INFLIGHT:
+            return {"booked": False, "error": None, "in_flight": True,
+                    "message": f"Selling {name}: sale already in flight"}
+        _SELL_INFLIGHT.add(key)
     try:
         out = live_first.sell_now(mk.chain, pid)
     except ValueError as e:
-        raise ActionError(f"{name} was not sold: {e}.")
+        raise ActionError(f"{name} was not sold: {scrub(str(e))[:300]}.")
+    finally:
+        with _SELL_LOCK:
+            _SELL_INFLIGHT.discard(key)
     if out["booked"]:
         r, c = out["realized"], out["cost"]
         return {**out, "message": f"Sold {name}" + (f": {r:+.6g} {mk.unit}" + (f" ({r / c * 100:+.1f}%)" if c else "") if r is not None else "")}
     if out["error"]:
-        raise ActionError(f"The sale of {name} failed: {out['error']}. The position is still open.")
+        raise ActionError(f"The sale of {name} failed: {scrub(str(out['error']))[:300]}. The position is still open.")
     return {**out, "message": f"Selling {name}: sent, booked when it fills"}
 
 

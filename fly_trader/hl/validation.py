@@ -215,46 +215,63 @@ def _stationary_indices(n: int, n_boot: int, block_len: float, rng: np.random.Ge
     return out
 
 
-def hansen_spa_pvalue(returns_matrix: np.ndarray, *, n_boot: int = 500, seed: int = 42) -> float:
-    """Hansen (2005) Superior Predictive Ability consistent p-value testing H0: max_k E[r_k] <= 0."""
+def _newey_west_se_matrix(R: np.ndarray, max_lag: int | None = None) -> np.ndarray:
+    """Columnwise Newey-West (1987) HAC standard error of the sample mean (shape ``(k,)``)."""
+    n, k = R.shape
+    if n < 5:
+        return np.maximum(R.std(axis=0, ddof=1) / math.sqrt(max(n, 1)), 1e-12)
+    mu = R.mean(axis=0, keepdims=True)
+    u = R - mu
+    L = int(max_lag) if max_lag is not None else max(1, int(math.floor(4.0 * (n / 100.0) ** (2.0 / 9.0))))
+    L = min(L, n - 1)
+    omega = (u * u).sum(axis=0) / n
+    for lag in range(1, L + 1):
+        w = 1.0 - lag / (L + 1.0)
+        gam = (u[lag:] * u[:-lag]).sum(axis=0) / n
+        omega += 2.0 * w * gam
+    return np.sqrt(np.maximum(omega / n, 1e-18))
+
+
+def hansen_spa_pvalue(returns_matrix: np.ndarray, *, n_boot: int = 500, seed: int = 42, max_lag: int | None = None) -> float:
+    """Hansen (2005) Superior Predictive Ability consistent p-value with Newey-West HAC SEs."""
     R = np.asarray(returns_matrix, dtype=np.float64)
     if R.ndim == 1:
         R = R[:, None]
-    R = np.nan_to_num(R, nan=0.0)
+    R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
     n, k = R.shape
     if n < 5 or k == 0:
         return 1.0
     mu = R.mean(axis=0)
-    sd = np.maximum(R.std(axis=0, ddof=1), 1e-12)
-    t_obs = float(np.max(np.sqrt(n) * mu / sd))
+    se = np.maximum(_newey_west_se_matrix(R, max_lag=max_lag), 1e-12)
+    t_obs = float(np.max(mu / se))
     if t_obs <= 0:
         return 1.0
-    # Hansen's consistent recentering threshold: keep only candidates not hopelessly negative
-    thresh = -sd * math.sqrt(2.0 * math.log(max(math.log(max(n, 3)), 1.01)) / n)
+    # Hansen's consistent recentering threshold using HAC SE
+    thresh = -se * math.sqrt(2.0 * math.log(max(math.log(max(n, 3)), 1.01)))
     center = np.where(mu >= thresh, mu, 0.0)
     b_len = max(2.0, min(20.0, n ** (1.0 / 3.0)))
     idx = _stationary_indices(n, n_boot, b_len, np.random.default_rng(seed))
     boot_means = R[idx].mean(axis=1) - center[None, :]
-    t_boot = np.max(np.sqrt(n) * boot_means / sd[None, :], axis=1)
+    t_boot = np.max(boot_means / se[None, :], axis=1)
     return float(np.mean(t_boot >= t_obs))
 
 
-def romano_wolf_stepdown(returns_matrix: np.ndarray, *, alpha: float = 0.05, n_boot: int = 500, seed: int = 42) -> list[int]:
-    """Romano-Wolf (2005) stepdown multiple-testing survivors (indices rejecting H0: E[r_k] <= 0 at FWER ``alpha``)."""
+def romano_wolf_stepdown(returns_matrix: np.ndarray, *, alpha: float = 0.05, n_boot: int = 500, seed: int = 42, max_lag: int | None = None) -> list[int]:
+    """Romano-Wolf (2005) stepdown multiple-testing survivors with Newey-West HAC SEs."""
     R = np.asarray(returns_matrix, dtype=np.float64)
     if R.ndim == 1:
         R = R[:, None]
-    R = np.nan_to_num(R, nan=0.0)
+    R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
     n, k = R.shape
     if n < 5 or k == 0:
         return []
     mu = R.mean(axis=0)
-    sd = np.maximum(R.std(axis=0, ddof=1), 1e-12)
-    t_stats = np.sqrt(n) * mu / sd
+    se = np.maximum(_newey_west_se_matrix(R, max_lag=max_lag), 1e-12)
+    t_stats = mu / se
     b_len = max(2.0, min(20.0, n ** (1.0 / 3.0)))
     idx = _stationary_indices(n, n_boot, b_len, np.random.default_rng(seed))
     centered = R - mu[None, :]
-    t_boot = np.sqrt(n) * centered[idx].mean(axis=1) / sd[None, :]
+    t_boot = centered[idx].mean(axis=1) / se[None, :]
     remaining = list(range(k))
     rejected: list[int] = []
     while remaining:
@@ -268,12 +285,12 @@ def romano_wolf_stepdown(returns_matrix: np.ndarray, *, alpha: float = 0.05, n_b
     return sorted(rejected)
 
 
-def model_confidence_set(returns_matrix: np.ndarray, *, alpha: float = 0.10, n_boot: int = 400, seed: int = 42) -> list[int]:
-    """Hansen-Lunde-Nason (2011) Model Confidence Set (indices statistically indistinguishable from the best)."""
+def model_confidence_set(returns_matrix: np.ndarray, *, alpha: float = 0.10, n_boot: int = 400, seed: int = 42, max_lag: int | None = None) -> list[int]:
+    """Hansen-Lunde-Nason (2011) Model Confidence Set with Newey-West HAC SEs."""
     R = np.asarray(returns_matrix, dtype=np.float64)
     if R.ndim == 1:
         return [0]
-    R = np.nan_to_num(R, nan=0.0)
+    R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
     n, k = R.shape
     if n < 5 or k <= 1:
         return list(range(k))
@@ -285,12 +302,12 @@ def model_confidence_set(returns_matrix: np.ndarray, *, alpha: float = 0.10, n_b
         avg_all = sub.mean(axis=1, keepdims=True)
         d = sub - avg_all  # positive = beats peer mean
         mu = d.mean(axis=0)
-        sd = np.maximum(d.std(axis=0, ddof=1), 1e-12)
-        t_i = np.sqrt(n) * mu / sd
+        se = np.maximum(_newey_west_se_matrix(d, max_lag=max_lag), 1e-12)
+        t_i = mu / se
         worst_pos = int(np.argmin(t_i))
         t_max = float(np.max(np.abs(t_i)))
         d_c = d - mu[None, :]
-        t_boot = np.max(np.abs(np.sqrt(n) * d_c[idx].mean(axis=1) / sd[None, :]), axis=1)
+        t_boot = np.max(np.abs(d_c[idx].mean(axis=1) / se[None, :]), axis=1)
         p_val = float(np.mean(t_boot >= t_max))
         if p_val < alpha:
             surv.pop(worst_pos)
@@ -343,8 +360,9 @@ def replay_portfolio(
     friction_mult: float = 1.0,
     funding_interval_s: int = 3600,
     use_maker: bool = False,
+    maint_margin_rate: float = 0.05,
 ) -> ReplayResult:
-    """Replay target portfolio weights with exact hourly funding, dynamic fees, square-root impact, and latency lag.
+    """Replay target portfolio weights with drifting notionals, bar-level DD, margin liquidation & exact funding.
 
     ``weights_df`` indexed by UTC timestamp holds target signed notional fraction per asset (e.g. ``+0.15`` = +15% NAV).
     Execution occurs ``latency_bars`` bars AFTER the signal timestamp (never filling on the signal close!).
@@ -357,16 +375,14 @@ def replay_portfolio(
         return ReplayResult([capital_usd], [], 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     px = close_df.to_numpy(dtype=np.float64)
-    vol = np.nan_to_num(vol_df.reindex(index=idx, columns=assets).to_numpy(dtype=np.float64), nan=1e6)
-    fr = np.nan_to_num(funding_df.reindex(index=idx, columns=assets).to_numpy(dtype=np.float64), nan=0.0)
-    wt = np.nan_to_num(weights_df.reindex(index=idx, columns=assets).to_numpy(dtype=np.float64), nan=0.0)
-    # Apply latency lag cleanly so weights decided at bar t execute at bar t + latency_bars
+    vol = np.nan_to_num(vol_df.reindex(index=idx, columns=assets).to_numpy(dtype=np.float64), nan=1e6, posinf=1e9, neginf=0.0)
+    fr = np.nan_to_num(funding_df.reindex(index=idx, columns=assets).to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    wt = np.nan_to_num(weights_df.reindex(index=idx, columns=assets).to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     lag = max(1, int(latency_bars))
     wt_exec = np.zeros_like(wt)
     if lag < n_t:
         wt_exec[lag:] = wt[:-lag]
 
-    # Vectorized strictly causal rolling bar volatility (ddof=0, shifted 1 bar so bar i never sees rets[i])
     rets = np.zeros_like(px)
     rets[1:] = np.where((px[:-1] > 0) & np.isfinite(px[:-1]) & np.isfinite(px[1:]), (px[1:] - px[:-1]) / np.maximum(px[:-1], 1e-12), 0.0)
     import pandas as _pd
@@ -379,9 +395,12 @@ def replay_portfolio(
     ts_s = np.array([t.timestamp() for t in idx], dtype=np.float64)
     days = [t.date() for t in idx]
 
-    cur_w = np.zeros(len(assets), dtype=np.float64)
+    # Track signed dollar notionals so holdings naturally drift with asset returns between rebalances
+    cur_ntl = np.zeros(len(assets), dtype=np.float64)
     has_pos = False
-    eq = capital_usd
+    liquidated = False
+    eq = float(capital_usd)
+    bar_eq = [eq]
     fee_tot = fund_tot = imp_tot = turnover_usd = 0.0
     n_trades = 0
     is_bps_samples: list[float] = []
@@ -391,46 +410,67 @@ def replay_portfolio(
     for i in range(1, n_t):
         d = days[i]
         dp = 0.0
-        if has_pos:
-            # 1. Existing position mark-to-market over bar i-1 -> i
-            dp += float(np.dot(cur_w * eq, rets[i]))
-            # 2. Exact UTC funding hours crossed (handles 15m, 1h, 4h, and irregular bars without under-counting!)
+        if has_pos and not liquidated:
+            # 1. Existing position mark-to-market & natural notional drift over bar i-1 -> i
+            asset_pnl = cur_ntl * rets[i]
+            dp += float(np.sum(asset_pnl))
+            cur_ntl = cur_ntl + asset_pnl
+            # 2. Exact UTC funding hours crossed (handles 15m, 1h, 4h, and irregular bars)
             hc = int(hrs_arr[i - 1])
             if hc > 0:
-                fc = -float(np.dot(cur_w * eq, fr[i])) * hc
+                fc = -float(np.dot(cur_ntl, fr[i])) * hc
                 dp += fc
                 fund_tot += fc
-        # 3. Rebalance toward delayed target weights
-        dw = wt_exec[i] - cur_w
-        if np.any(np.abs(dw) > 1e-6):
-            for j in np.flatnonzero(np.abs(dw) > 1e-6):
-                q_usd = abs(dw[j]) * max(eq, 0.0)
-                if q_usd < 10.0:
-                    continue
-                v_bar = max(vol[i, j], q_usd * 0.1, 1.0)
-                imp_rate = eta * sigma[i, j] * ((q_usd / v_bar) ** beta) * friction_mult
-                f_usd = q_usd * fee_rate
-                s_usd = q_usd * spread_rate
-                i_usd = q_usd * imp_rate
-                tot_c = f_usd + s_usd + i_usd
-                dp -= tot_c
-                fee_tot += f_usd
-                imp_tot += s_usd + i_usd
-                turnover_usd += q_usd
-                is_bps_samples.append((tot_c / q_usd) * 1e4)
+            # 3. Maintenance margin liquidation check on post-MtM bar equity
+            eq_post = eq + dp
+            gross_ntl = float(np.sum(np.abs(cur_ntl)))
+            if eq_post <= 0.0 or (maint_margin_rate > 0 and gross_ntl * maint_margin_rate >= eq_post):
+                liq_cost = gross_ntl * (fee_rate + spread_rate)
+                dp -= liq_cost
+                fee_tot += gross_ntl * fee_rate
+                imp_tot += gross_ntl * spread_rate
+                turnover_usd += gross_ntl
+                cur_ntl[:] = 0.0
+                has_pos = False
+                liquidated = True
                 n_trades += 1
-                cur_w[j] = wt_exec[i, j]
-            has_pos = bool(np.any(cur_w != 0.0))
-        eq = max(1.0, eq + dp)
+        # 4. Rebalance drifted notionals toward delayed target weights
+        if not liquidated:
+            eq_mid = max(0.0, eq + dp)
+            tgt_ntl = wt_exec[i] * eq_mid
+            d_ntl = tgt_ntl - cur_ntl
+            if np.any(np.abs(d_ntl) > 1e-6):
+                for j in np.flatnonzero(np.abs(d_ntl) > 1e-6):
+                    q_usd = abs(d_ntl[j])
+                    if q_usd < 10.0 and abs(tgt_ntl[j]) >= 1e-6:
+                        continue
+                    if q_usd < 1e-6:
+                        continue
+                    v_bar = max(vol[i, j], q_usd * 0.1, 1.0)
+                    imp_rate = eta * sigma[i, j] * ((q_usd / v_bar) ** beta) * friction_mult
+                    f_usd = q_usd * fee_rate
+                    s_usd = q_usd * spread_rate
+                    i_usd = q_usd * imp_rate
+                    tot_c = f_usd + s_usd + i_usd
+                    dp -= tot_c
+                    fee_tot += f_usd
+                    imp_tot += s_usd + i_usd
+                    turnover_usd += q_usd
+                    is_bps_samples.append((tot_c / q_usd) * 1e4)
+                    n_trades += 1
+                    cur_ntl[j] = tgt_ntl[j]
+                has_pos = bool(np.any(np.abs(cur_ntl) > 1e-6))
+        eq = max(0.0, eq + dp)
+        bar_eq.append(eq)
         daily_pnl[d] = daily_pnl.get(d, 0.0) + dp
 
     d_keys = sorted(daily_pnl)
-    eq_curve = [capital_usd]
+    eq_curve = [float(capital_usd)]
     d_rets: list[float] = []
     for d in d_keys:
         prev_eq = eq_curve[-1]
         d_rets.append(daily_pnl[d] / max(prev_eq, 1.0))
-        eq_curve.append(max(1.0, prev_eq + daily_pnl[d]))
+        eq_curve.append(max(0.0, prev_eq + daily_pnl[d]))
     r_arr = np.asarray(d_rets, dtype=np.float64)
     mu = float(r_arr.mean()) if len(r_arr) else 0.0
     sd = float(r_arr.std(ddof=1)) if len(r_arr) > 1 else 0.0
@@ -438,19 +478,20 @@ def replay_portfolio(
     dn_sd = float(np.sqrt(np.mean(dn * dn))) if len(dn) else 0.0
     sharpe = (mu / sd) * math.sqrt(365.0) if sd > 1e-12 else 0.0
     sortino = (mu / dn_sd) * math.sqrt(365.0) if dn_sd > 1e-12 else (sharpe if mu > 0 else 0.0)
-    ec = np.asarray(eq_curve, dtype=np.float64)
-    pk = np.maximum.accumulate(ec)
-    max_dd = float(np.max((pk - ec) / np.maximum(pk, capital_usd))) * 100.0
-    ann_ret = ((ec[-1] - capital_usd) / capital_usd) * (365.0 / max(len(d_rets), 1)) * 100.0
+    # Bar-level peak-to-trough drawdown (captures intra-day spikes and liquidations)
+    ec_bar = np.asarray(bar_eq, dtype=np.float64)
+    pk_bar = np.maximum.accumulate(ec_bar)
+    max_dd = float(np.max((pk_bar - ec_bar) / np.maximum(pk_bar, capital_usd))) * 100.0
+    ann_ret = ((eq_curve[-1] - capital_usd) / capital_usd) * (365.0 / max(len(d_rets), 1)) * 100.0
     calmar = ann_ret / max(max_dd, 2.0)
     q99 = float(np.quantile(r_arr, 0.01)) if len(r_arr) >= 5 else float(np.min(r_arr)) if len(r_arr) else 0.0
     tail = r_arr[r_arr <= q99]
     cvar99 = float(-np.mean(tail) * 100.0) if len(tail) else 0.0
-    mean_bps = float(((ec[-1] - capital_usd) / max(turnover_usd, 1.0)) * 1e4) if (n_trades and turnover_usd > 0) else 0.0
+    mean_bps = float(((eq_curve[-1] - capital_usd) / max(turnover_usd, 1.0)) * 1e4) if (n_trades and turnover_usd > 0) else 0.0
     is_bps = float(np.mean(is_bps_samples)) if is_bps_samples else 0.0
     return ReplayResult(
         equity_curve=eq_curve, daily_returns=d_rets, n_trades=n_trades, n_days=len(d_rets),
-        mean_bps=mean_bps, net_pnl_usd=float(ec[-1] - capital_usd),
+        mean_bps=mean_bps, net_pnl_usd=float(eq_curve[-1] - capital_usd),
         fee_usd=fee_tot, funding_usd=fund_tot, impact_usd=imp_tot, is_bps=is_bps,
         sharpe=sharpe, sortino=sortino, calmar=calmar, max_dd_pct=max_dd, cvar_99_pct=cvar99,
     )

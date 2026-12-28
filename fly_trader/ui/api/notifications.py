@@ -8,7 +8,7 @@ from ..hub import topic
 from ..state import kalshi_enabled, labels
 
 N_EVENTS, N_CIRCUIT, N_FILLS = 50, 30, 30
-CIRCUIT = {1: "Solana", 2: "Kalshi", 3: "Robinhood Chain", 4: "Elysium"}
+CIRCUIT = {1: "Solana", 2: "Kalshi", 3: "Robinhood Chain", 4: "Elysium", 5: "Hyperliquid"}
 
 
 def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
@@ -72,5 +72,5 @@ def recent(params: dict) -> dict:
         for r in q("SELECT trade_id, ts, book, ticker, side, action, price_cents, count FROM kalshi_fills ORDER BY ts DESC LIMIT %s", (N_FILLS,)):
             items.append({"id": f"k:{r['trade_id']}", "ts": r["ts"], "level": "live", "source": r["book"] or "live_kalshi", "ticker": r["ticker"],
                           "text": f"Live Kalshi fill: {r['action'] or 'buy'} {float(r['count'] or 0):,.0f} {str(r['side']).upper()} at {float(r['price_cents'] or 0):.0f}¢ on {r['ticker']}"})
-    items.sort(key=lambda r: (r["ts"].timestamp(), r["id"]), reverse=True)
+    items.sort(key=lambda r: (r["ts"].timestamp() if r["ts"] is not None else 0.0, r["id"]), reverse=True)
     return {"items": items}

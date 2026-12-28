@@ -5,10 +5,10 @@ import { NavLink, useLocation } from 'react-router'
 import { useApp, type ModelVersion } from '../context'
 import { InspectorDrawer } from '../fly/Inspector'
 import { LiveToasts } from '../fly/Ticker'
-import { useConn } from '../lib/hooks'
+import { useConn, useLiveError } from '../lib/hooks'
 import { Notifications } from './Notifications'
 import { SearchBox } from './SearchBox'
-import { Icon } from './ui'
+import { Callout, Icon } from './ui'
 
 export type NavItem = { to: string; label: string; icon: string }
 export type NavGroup = { label: string; icon: string; items: NavItem[]; when?: (m: NonNullable<ReturnType<typeof useApp>['meta']>) => boolean }
@@ -176,6 +176,8 @@ function TopBar({ onMenu }: { onMenu: () => void }) {
 
 export function Layout({ children }: { children: ReactNode }) {
   const { meta, inspect, closeInspector } = useApp()
+  const conn = useConn()
+  const liveErr = useLiveError()
   const [menu, setMenu] = useState(false)
   return (
     <div className="wrapper">
@@ -185,6 +187,23 @@ export function Layout({ children }: { children: ReactNode }) {
       </div>
       <div className="page-wrapper">
         <div className="page-content">
+          {conn !== 'open' && (
+            <Callout kind="warning" icon="bx-wifi-off">
+              <strong>Live stream {conn === 'connecting' ? 'connecting' : 'reconnecting'}:</strong>{' '}
+              displayed balances, positions, and statuses may be stale until the WebSocket reconnects.
+            </Callout>
+          )}
+          {liveErr && (
+            <Callout kind="error" icon="error">
+              <strong>Live update error:</strong> {liveErr}
+            </Callout>
+          )}
+          {meta?.remote_restricted && (
+            <Callout kind="info" icon="lock">
+              <strong>HTTPS remote mode:</strong> only starting/stopping processes and withdrawing to the dedicated immutable wallet are allowed here.
+              All other mutating controls are disabled.
+            </Callout>
+          )}
           {children}
         </div>
       </div>

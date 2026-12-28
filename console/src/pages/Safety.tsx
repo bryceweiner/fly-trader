@@ -3,9 +3,10 @@
 // widgets for the rails, wallet cards with widget tiles, each circuit's rails as colour state tiles with their controls beside
 // its live drawdown gauge, clean settings tables, a danger zone.
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useApp } from '../context'
 import { action, ApiError } from '../lib/api'
 import { useNow, useTopic, type TopicState } from '../lib/hooks'
-import { ago, amount, dt, int, num, pct, shortAddr, usd } from '../lib/format'
+import { ago, amount, dt, int, num, pct, safeHref, shortAddr, usd } from '../lib/format'
 import { Address, Callout, Caption, Card, Empty, Expander, Help, Icon, KVList, Loaded, Md, Metric, Metrics, ProgressList, SectionTitle, Sparkline, Tip, Toggle,
          Widget, WidgetGrid, type WidgetColor } from '../components/ui'
 import { DataTable, Pill, type Col } from '../components/DataTable'
@@ -31,10 +32,14 @@ type Plan = {
 }
 type ResultStatus = 'confirmed' | 'pending' | 'expired' | 'failed' | 'refused' | 'error'
 type Result = { status: ResultStatus; error?: string | null; tx?: string | null; tx_url?: string | null; amount?: number | null; to?: string | null; to_short?: string; unit?: string }
+type RhMrStatus = {
+  enabled: boolean; source: 'ui' | 'default'; deployable: boolean; open_positions: number
+  strategy: string | null; stop_loss_frac: number | null; snapshot_id: number | null; reason: string | null
+}
 type Circuit = {
   id: number; chain?: string; network?: string; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; drawdown_kill?: boolean
   tripped: boolean; fail_count: number; entries_paused: boolean; open_live?: number; can_liquidate?: boolean; halted: { book: string; reason: string | null }[]
-  drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean
+  drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean; rh_mr?: RhMrStatus
 }
 type SettingRow = { setting: string; value: string; meaning: string }
 type Settings = { tables: Record<string, { title: string; rows: SettingRow[] }>; caption: string }
@@ -62,6 +67,8 @@ function newId(): string {
 }
 
 export default function Safety() {
+  const { meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const wal = useTopic<{ chains: WalletChain[] }>('safety.wallets')
   const rails = useTopic<{ circuits: Circuit[]; observer: boolean }>('safety.rails')
   const settings = useTopic<Settings>('safety.settings')
@@ -73,9 +80,9 @@ export default function Safety() {
       <PageHead title="Safety & wallet" icon="bx-shield-quarter" chain={false} />
       <SafetyKpis wallets={wal.data} circuits={rails.data?.circuits} />
       <Loaded state={rails} height={110}>
-        {(d) => <NetworkControls circuits={d.circuits} observer={d.observer} onStop={(c) => setStopTarget(c)} />}
+        {(d) => <NetworkControls circuits={d.circuits} observer={d.observer} restricted={restricted} onStop={(c) => setStopTarget(c)} />}
       </Loaded>
-      {stopTarget && <EmergencyStopDialog c={stopTarget} onClose={() => setStopTarget(null)} />}
+      {stopTarget && !restricted && <EmergencyStopDialog c={stopTarget} onClose={() => setStopTarget(null)} />}
       <SectionTitle>Wallets</SectionTitle>
       <Loaded state={wal} height={240}>
         {(d) => (
@@ -94,8 +101,8 @@ export default function Safety() {
           <section key={c.id} className="mt-4">
             <SectionTitle>{c.section}</SectionTitle>
             <div className="row g-4">
-              <div className="col-12 col-xl-8"><RailsCard c={c} observer={d.observer} onStop={() => setStopTarget(c)} /></div>
-              <div className="col-12 col-xl-4"><DrawdownCard b={live.data?.books.find((b) => b.id === c.id)} c={c} observer={d.observer} loading={!live.data} /></div>
+              <div className="col-12 col-xl-8"><RailsCard c={c} observer={d.observer} restricted={restricted} onStop={() => setStopTarget(c)} /></div>
+              <div className="col-12 col-xl-4"><DrawdownCard b={live.data?.books.find((b) => b.id === c.id)} c={c} observer={d.observer} restricted={restricted} loading={!live.data} /></div>
               <div className="col-12"><SettingsCard state={settings} k={SETTINGS_KEY[c.id]} /></div>
             </div>
           </section>
@@ -103,7 +110,7 @@ export default function Safety() {
       </Loaded>
       <section className="mt-4">
         <SectionTitle>Maintenance</SectionTitle>
-        <Maintenance />
+        <Maintenance restricted={restricted} />
       </section>
     </>
   )
@@ -144,7 +151,7 @@ const histCols = (unit: string): Col<Hist>[] => [
   { key: 'amount', label: unit, num: true, render: (r) => num(r.amount, 6) },
   { key: 'to', label: 'to', render: (r) => (r.to ? <code>{r.to}</code> : '—') },
   { key: 'status', label: 'status', render: (r) => <Pill color={r.status === 'confirmed' || r.status === 'mined_ok' ? 'green' : r.status === 'signed' || r.status === 'sent' || r.status === 'pending' ? 'blue' : 'red'}>{r.status ?? '—'}</Pill> },
-  { key: 'tx', label: 'transaction', render: (r) => (r.tx_url ? <a href={r.tx_url} target="_blank" rel="noreferrer" title={r.tx ?? ''}><Icon name="external" /></a> : '—') },
+  { key: 'tx', label: 'transaction', render: (r) => { const u = safeHref(r.tx_url); return u ? <a href={u} target="_blank" rel="noreferrer" title={r.tx ?? ''}><Icon name="external" /></a> : '—' } },
 ]
 const EVENT_COLS: Col<WalletEvent>[] = [
   { key: 'ts', label: 'ts', render: (r) => dt(r.ts, true) },
@@ -156,9 +163,10 @@ function WalletCard({ c, onWithdraw }: { c: WalletChain; onWithdraw: () => void 
   const now = useNow(10000)
   const w = c.summary
   const blocked = c.blockers.length > 0
+  const explorerHref = safeHref(c.explorer)
   const actions = (
     <>
-      {c.explorer && <a className="btn btn-sm btn-light" href={c.explorer} target="_blank" rel="noreferrer"><Icon name="external" />Explorer</a>}
+      {explorerHref && <a className="btn btn-sm btn-light" href={explorerHref} target="_blank" rel="noreferrer"><Icon name="external" />Explorer</a>}
       {c.address && (
         <Tip text={blocked ? c.blockers.join('; ') : undefined}>
           <button type="button" className="btn btn-sm btn-primary" disabled={blocked} onClick={onWithdraw}><Icon name="bx-export" />Withdraw</button>
@@ -216,11 +224,13 @@ function useDebounced<T>(value: T, ms: number): T {
   return v
 }
 
-/** What the amount box holds, as the server will read it (6 decimals); null when empty or not a number ≥ 0. */
+/** Exact withdrawal amount parser: plain positive decimal, max 6 decimals, never rounds up. */
+const WD_AMT_RE = /^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/
 function parseAmount(text: string): number | null {
-  if (!text.trim()) return null
-  const v = Number(text)
-  return Number.isFinite(v) && v >= 0 ? Math.round(v * 1e6) / 1e6 : null
+  const s = text.trim()
+  if (!s || !WD_AMT_RE.test(s)) return null
+  const v = Number(s)
+  return Number.isFinite(v) && v > 0 ? v : null
 }
 
 type Frozen = { to: string; all: boolean; amount: number | null; send: string; usd: number | null | undefined }
@@ -252,7 +262,7 @@ function WithdrawDialog({ wallet, opening, onClose }: { wallet: WalletChain; ope
     if (plan.data) setLast(plan.data)
   }, [plan.data])
   const p = plan.data ?? last
-  const fresh = !!p && p.to !== null && p.to === (to ?? p.to) && p.all === all && (all || (p.amount ?? null) === typed)
+  const fresh = !!p && p.to !== null && p.to === (to ?? p.to) && p.all === all && (all || (typed !== null && typed > 0 && (p.amount ?? null) === typed))
   const ready = fresh && !p?.error && !p?.why && !(p?.blockers.length) && stage === 'form'
 
   const finish = (r: Result) => {
@@ -324,6 +334,9 @@ function WithdrawDialog({ wallet, opening, onClose }: { wallet: WalletChain; ope
                   <input id={`${wallet.chain}-wd-amt`} className="form-control num" type="number" inputMode="decimal" min={0} step={p.step}
                     placeholder={p.placeholder} value={text} disabled={locked} onChange={(e) => setText(e.target.value)}
                     onBlur={() => { const v = parseAmount(text); if (v !== null) setText(v.toFixed(6)) }} />
+                  {text.trim() !== '' && typed === null && (
+                    <div className="form-text text-danger">Enter a positive amount with at most 6 decimal places (never rounded up).</div>
+                  )}
                 </div>
               )}
               {fresh && p.show_why && p.why && <Callout kind="warning">{p.why}</Callout>}
@@ -376,7 +389,9 @@ function resultText(r: Result): string {
 }
 
 function ResultView({ r, wallet }: { r: Result; wallet: WalletChain }) {
-  const link = r.tx_url ? <> · <a href={r.tx_url} target="_blank" rel="noreferrer">transaction</a></> : null
+  const txHref = safeHref(r.tx_url)
+  const expHref = safeHref(wallet.explorer)
+  const link = txHref ? <> · <a href={txHref} target="_blank" rel="noreferrer">transaction</a></> : null
   const what = <>{amount(r.amount, r.unit ?? wallet.unit, 6)} to <code>{r.to_short ?? shortAddr(r.to)}</code></>
   switch (r.status) {
     case 'confirmed': return <Callout kind="success">Sent {what}{link}</Callout>
@@ -387,7 +402,7 @@ function ResultView({ r, wallet }: { r: Result; wallet: WalletChain }) {
     default:
       return (
         <Callout kind="error">
-          {r.error}. Whether it went out is unknown: look at the wallet on the {wallet.explorer ? <a href={wallet.explorer} target="_blank" rel="noreferrer">explorer</a> : 'explorer'} before trying again.
+          {r.error}. Whether it went out is unknown: look at the wallet on the {expHref ? <a href={expHref} target="_blank" rel="noreferrer">explorer</a> : 'explorer'} before trying again.
         </Callout>
       )
   }
@@ -416,8 +431,11 @@ function StateTile({ label, value, delta, icon, color, text, control }: {
 }
 
 const OBSERVER_HELP = 'This console only observes (fly-trader ui --observe): change the rails from the console that hosts the workers.'
+const REMOTE_RESTRICTED_HELP = 'Disabled in HTTPS remote mode; only starting/stopping processes and withdrawing to the dedicated immutable wallet are allowed.'
 
-function NetworkControls({ circuits, observer, onStop }: { circuits: Circuit[]; observer: boolean; onStop: (c: Circuit) => void }) {
+function NetworkControls({ circuits, observer, restricted, onStop }: { circuits: Circuit[]; observer: boolean; restricted: boolean; onStop: (c: Circuit) => void }) {
+  const readOnly = observer || restricted
+  const lockHelp = restricted ? REMOTE_RESTRICTED_HELP : OBSERVER_HELP
   return (
     <Card title="Network trading controls" icon="bx-power-off" sub="emergency stop or re-enable trading per network immediately">
       <div className="row g-3">
@@ -445,7 +463,7 @@ function NetworkControls({ circuits, observer, onStop }: { circuits: Circuit[]; 
                 <div className="mt-1">
                   {stopped ? (
                     <ActionButton label="Start trading" icon="play" name="safety.network_trading" body={{ circuit: c.id, active: true }}
-                      variant="primary" disabled={observer} help={observer ? OBSERVER_HELP : `Re-enable new entries on ${name}.`}
+                      variant="primary" disabled={readOnly} help={readOnly ? lockHelp : `Re-enable new entries on ${name}.`}
                       confirm={{
                         title: `Start trading on ${name}?`, confirmLabel: 'Start trading',
                         body: (
@@ -456,8 +474,8 @@ function NetworkControls({ circuits, observer, onStop }: { circuits: Circuit[]; 
                         ),
                       }} />
                   ) : (
-                    <Tip text={observer ? OBSERVER_HELP : `Emergency stop new entries on ${name} immediately.`}>
-                      <button type="button" className="btn btn-sm btn-danger w-100" disabled={observer} onClick={() => onStop(c)}>
+                    <Tip text={readOnly ? lockHelp : `Emergency stop new entries on ${name} immediately.`}>
+                      <button type="button" className="btn btn-sm btn-danger w-100" disabled={readOnly} onClick={() => onStop(c)}>
                         <Icon name="stop" />Emergency stop
                       </button>
                     </Tip>
@@ -522,16 +540,18 @@ function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }
   )
 }
 
-function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onStop: () => void }) {
+function RailsCard({ c, observer, restricted, onStop }: { c: Circuit; observer: boolean; restricted: boolean; onStop: () => void }) {
+  const readOnly = observer || restricted
+  const lockHelp = restricted ? REMOTE_RESTRICTED_HELP : OBSERVER_HELP
   const settle = c.id === 2 ? 'open positions still run to settlement' : 'open positions still exit on schedule'
   const name = c.network || c.section
   const headerAction = c.entries_paused ? (
-    <ActionButton label="Start" icon="play" name="safety.network_trading" body={{ circuit: c.id, active: true }} variant="primary" disabled={observer}
-      help={observer ? OBSERVER_HELP : `Re-enable trading on ${name}.`}
+    <ActionButton label="Start" icon="play" name="safety.network_trading" body={{ circuit: c.id, active: true }} variant="primary" disabled={readOnly}
+      help={readOnly ? lockHelp : `Re-enable trading on ${name}.`}
       confirm={{ title: `Start trading on ${name}?`, confirmLabel: 'Start trading', body: <p className="mb-0">New {c.scope} entries will be allowed again on the next minute.</p> }} />
   ) : (
-    <Tip text={observer ? OBSERVER_HELP : `Emergency stop trading on ${name}.`}>
-      <button type="button" className="btn btn-sm btn-danger" disabled={observer} onClick={onStop}><Icon name="stop" />Stop</button>
+    <Tip text={readOnly ? lockHelp : `Emergency stop trading on ${name}.`}>
+      <button type="button" className="btn btn-sm btn-danger" disabled={readOnly} onClick={onStop}><Icon name="stop" />Stop</button>
     </Tip>
   )
   return (
@@ -545,8 +565,8 @@ function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onS
               ? 'Drawdown halt is ignored for this network; uncheck "Ignore drawdown halt" to re-enable automatic drawdown protection.'
               : <>Trips when the live book falls {fmtPct(c.drawdown_limit)} below its peak wealth; blocks new entries until cleared.{c.kill_reason ? ` Reason: ${c.kill_reason}.` : ''}</>}
             control={
-              <ActionButton label="Clear kill switch" icon="reset" name="safety.kill_clear" body={{ circuit: c.id }} disabled={!c.kill_switch || observer} variant="light"
-                help={observer ? OBSERVER_HELP : 'Clears the switch and re-bases the peak at current wealth.'}
+              <ActionButton label="Clear kill switch" icon="reset" name="safety.kill_clear" body={{ circuit: c.id }} disabled={!c.kill_switch || readOnly} variant="light"
+                help={readOnly ? lockHelp : 'Clears the switch and re-bases the peak at current wealth.'}
                 confirm={{
                   title: 'Clear the kill switch?', confirmLabel: 'Clear kill switch', danger: true,
                   body: (
@@ -563,7 +583,7 @@ function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onS
             color={c.tripped ? 'danger' : c.fail_count ? 'warning' : 'success'}
             text="Trips after repeated failed or unverifiable live orders; blocks new live entries."
             control={
-              <ActionButton label="Reset circuit" icon="refresh" name="safety.circuit_reset" body={{ circuit: c.id }} disabled={(!c.tripped && !c.fail_count) || observer} variant="light" help={observer ? OBSERVER_HELP : undefined}
+              <ActionButton label="Reset circuit" icon="refresh" name="safety.circuit_reset" body={{ circuit: c.id }} disabled={(!c.tripped && !c.fail_count) || readOnly} variant="light" help={readOnly ? lockHelp : undefined}
                 confirm={{
                   title: 'Reset the circuit breaker?', confirmLabel: 'Reset circuit', danger: true,
                   body: <p className="mb-0">Resetting clears its {c.fail_count} recorded failure{c.fail_count === 1 ? '' : 's'}{c.tripped ? ` and lets new live ${c.scope} entries through again` : ''}. It trips again after repeated failed or unverifiable live orders.</p>,
@@ -575,13 +595,67 @@ function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onS
             text="Operator switch: no new positions while paused; open positions still exit on schedule."
             control={
               <ActionButton label={c.entries_paused ? 'Resume entries' : 'Pause entries'} icon={c.entries_paused ? 'play' : 'pause'} name="safety.entries" variant="light"
-                body={{ circuit: c.id, paused: !c.entries_paused }} disabled={observer} help={observer ? OBSERVER_HELP : undefined}
+                body={{ circuit: c.id, paused: !c.entries_paused }} disabled={readOnly} help={readOnly ? lockHelp : undefined}
                 confirm={c.entries_paused
                   ? { title: 'Resume new entries?', confirmLabel: 'Resume entries', body: <p className="mb-0">The engine may open new {c.scope} positions again (the kill switch, the circuit and the book halts still apply).</p> }
                   : { title: 'Pause new entries?', confirmLabel: 'Pause entries', body: <p className="mb-0">No new {c.scope} positions open while paused; {settle}.</p> }} />
             } />
         </div>
       </div>
+      {c.id === 3 && c.rh_mr && (
+        <div className="row g-3 mt-1">
+          <div className="col-12">
+            <StateTile
+              label="1h mean reversion"
+              value={c.rh_mr.enabled ? 'Enabled' : 'Off'}
+              delta={
+                [
+                  c.rh_mr.strategy ? `${c.rh_mr.strategy}${c.rh_mr.stop_loss_frac ? ` · ${fmtPct(c.rh_mr.stop_loss_frac)} SL` : ' · no SL'}` : null,
+                  c.rh_mr.deployable ? (c.rh_mr.snapshot_id ? `snapshot #${c.rh_mr.snapshot_id}` : 'deployable') : 'no deployable snapshot',
+                  c.rh_mr.open_positions > 0 ? `${c.rh_mr.open_positions} open` : null,
+                ].filter(Boolean).join(' · ')
+              }
+              icon="bx-line-chart"
+              color={c.rh_mr.enabled ? 'success' : c.rh_mr.open_positions > 0 ? 'warning' : 'dark'}
+              text={
+                <>
+                  Standalone Robinhood Chain 1h mean-reversion paper book (<code>paper_rh_mr</code>) with exact multihop quote-class costs.
+                  Off by default. Turning it off blocks new entries immediately; open positions still exit on schedule.
+                  {!c.rh_mr.deployable && c.rh_mr.reason ? ` Latest gate: ${c.rh_mr.reason}.` : ''}
+                </>
+              }
+              control={
+                <ActionButton
+                  label={c.rh_mr.enabled ? 'Disable 1h MR' : 'Enable 1h MR'}
+                  icon={c.rh_mr.enabled ? 'pause' : 'play'}
+                  name="safety.rh_mr"
+                  variant={c.rh_mr.enabled ? 'light' : 'primary'}
+                  body={{ enabled: !c.rh_mr.enabled }}
+                  disabled={readOnly}
+                  help={readOnly ? lockHelp : c.rh_mr.enabled ? 'Stops new RH 1h MR entries immediately.' : 'Allows RH 1h MR trading when a deployable snapshot is present.'}
+                  confirm={c.rh_mr.enabled
+                    ? {
+                      title: 'Disable RH 1h mean reversion?',
+                      confirmLabel: 'Disable 1h MR',
+                      body: <p className="mb-0">No new <code>paper_rh_mr</code> entries will open; any open positions continue exiting on schedule.</p>,
+                    }
+                    : {
+                      title: 'Enable RH 1h mean reversion?',
+                      confirmLabel: 'Enable 1h MR',
+                      body: (
+                        <p className="mb-0">
+                          {c.rh_mr.deployable
+                            ? <>Allows <code>paper_rh_mr</code> to trade snapshot #{c.rh_mr.snapshot_id} ({c.rh_mr.strategy ?? '1h MR'}).</>
+                            : <>Enables the toggle now. No current <code>rh_mr_1h</code> snapshot is deployable yet, so it will wait without opening trades until one passes.</>}
+                        </p>
+                      ),
+                    }}
+                />
+              }
+            />
+          </div>
+        </div>
+      )}
       <div className="mt-3">
         {c.drawdown_ignored && c.halted.length === 0
           ? <Caption><Icon name="warning" className="me-1" />Drawdown halts are ignored on this network.</Caption>
@@ -595,7 +669,7 @@ function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onS
                     <span className="caption m-0 flex-grow-1" style={{ flexBasis: 240 }}>
                       The paper book fell too far below its own peak ({b.reason ?? '—'}); its entries are blocked, the other book trades on.
                     </span>
-                    <ActionButton label="Clear" icon="reset" name="safety.clear_halt" body={{ circuit: c.id, book: b.book }} variant="light" disabled={observer} help={observer ? OBSERVER_HELP : undefined}
+                    <ActionButton label="Clear" icon="reset" name="safety.clear_halt" body={{ circuit: c.id, book: b.book }} variant="light" disabled={readOnly} help={readOnly ? lockHelp : undefined}
                       confirm={{
                         title: `Clear the halt on ${b.book}?`, confirmLabel: 'Clear halt',
                         body: <p className="mb-0">Clearing the halt lets {b.book} open new positions again; its peak re-bases from its next wealth marks. It halted because it fell too far below its own peak{b.reason ? ` (${b.reason})` : ''}.</p>,
@@ -610,7 +684,9 @@ function RailsCard({ c, observer, onStop }: { c: Circuit; observer: boolean; onS
 }
 
 /** Per-network drawdown gauge plus operator controls: un-halt due to drawdown, set the halt threshold, or ignore drawdown halts. */
-function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; observer: boolean; loading: boolean }) {
+function DrawdownCard({ b, c, observer, restricted, loading }: { b?: LiveBook; c: Circuit; observer: boolean; restricted: boolean; loading: boolean }) {
+  const readOnly = observer || restricted
+  const lockHelp = restricted ? REMOTE_RESTRICTED_HELP : OBSERVER_HELP
   const now = useNow(10000)
   const fb = useFeedback()
   const serverPct = Math.round(c.drawdown_limit * 1000) / 10
@@ -623,13 +699,13 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
   const parsed = draft.trim() === '' ? NaN : Number(draft)
   const validLimit = Number.isFinite(parsed) && parsed >= 1 && parsed <= 99
   const newFrac = validLimit ? Math.round(parsed * 100) / 10000 : NaN
-  const changed = validLimit && Math.abs(newFrac - c.drawdown_limit) >= 0.0005
+  const changed = validLimit && Math.abs(newFrac - c.drawdown_limit) >= 0.00005
 
   const haltedParts = [...(c.drawdown_kill ? ['live kill switch'] : []), ...c.halted.map((h) => h.book)]
   const hasDrawdownHalt = haltedParts.length > 0
 
   const saveLimit = async () => {
-    if (!changed || observer || busy) return
+    if (!changed || readOnly || busy) return
     const ok = await fb.confirm({
       title: `Set ${c.scope} drawdown halt to ${fmtPct(newFrac)}?`,
       confirmLabel: 'Save threshold',
@@ -653,7 +729,7 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
   }
 
   const resetDefault = async () => {
-    if (c.drawdown_custom === null || observer || busy) return
+    if (c.drawdown_custom === null || readOnly || busy) return
     const ok = await fb.confirm({
       title: `Reset ${c.scope} drawdown halt to default?`,
       confirmLabel: 'Reset to default',
@@ -672,7 +748,7 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
   }
 
   const toggleIgnore = async (next: boolean) => {
-    if (observer || busy) return
+    if (readOnly || busy) return
     const ok = await fb.confirm(next
       ? {
           title: `Ignore drawdown halt on ${c.scope}?`,
@@ -748,8 +824,8 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
             </div>
           </div>
           <ActionButton label="Un-halt fly" icon="reset" name="safety.unhalt_drawdown" body={{ circuit: c.id }}
-            variant={hasDrawdownHalt ? 'danger' : 'light'} disabled={!hasDrawdownHalt || observer}
-            help={observer ? OBSERVER_HELP : hasDrawdownHalt ? `Clears drawdown halt on ${haltedParts.join(', ')} and re-bases peaks.` : 'Nothing on this network is halted due to drawdown.'}
+            variant={hasDrawdownHalt ? 'danger' : 'light'} disabled={!hasDrawdownHalt || readOnly}
+            help={readOnly ? lockHelp : hasDrawdownHalt ? `Clears drawdown halt on ${haltedParts.join(', ')} and re-bases peaks.` : 'Nothing on this network is halted due to drawdown.'}
             confirm={{
               title: `Un-halt ${c.scope} fly?`,
               confirmLabel: 'Un-halt fly',
@@ -768,24 +844,24 @@ function DrawdownCard({ b, c, observer, loading }: { b?: LiveBook; c: Circuit; o
           </label>
           <div className="input-group input-group-sm">
             <input id={`dd-limit-${c.id}`} className="form-control num" type="number" inputMode="decimal" min={1} max={99} step={1}
-              value={draft} disabled={observer || busy} onChange={(e) => setDraft(e.target.value)}
+              value={draft} disabled={readOnly || busy} onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && changed) void saveLimit() }} />
             <span className="input-group-text">%</span>
-            <Tip text={observer ? OBSERVER_HELP : !validLimit ? 'Enter a value between 1% and 99%.' : undefined}>
-              <button type="button" className="btn btn-primary" disabled={!changed || observer || busy} onClick={() => void saveLimit()}>Save</button>
+            <Tip text={readOnly ? lockHelp : !validLimit ? 'Enter a value between 1% and 99%.' : undefined}>
+              <button type="button" className="btn btn-primary" disabled={!changed || readOnly || busy} onClick={() => void saveLimit()}>Save</button>
             </Tip>
           </div>
           <div className="d-flex align-items-center justify-content-between mt-1">
             <span className="caption m-0">Default: {fmtPct(c.drawdown_default)}</span>
             {c.drawdown_custom !== null && (
               <button type="button" className="btn btn-link btn-sm p-0" style={{ fontSize: 12, color: 'var(--text-secondary)' }}
-                disabled={observer || busy} onClick={() => void resetDefault()}>Reset default</button>
+                disabled={readOnly || busy} onClick={() => void resetDefault()}>Reset default</button>
             )}
           </div>
         </div>
         <div>
-          <label className="form-check d-flex align-items-center gap-2 mb-0" style={{ cursor: observer || busy ? 'default' : 'pointer' }}>
-            <input className="form-check-input mt-0" type="checkbox" checked={c.drawdown_ignored} disabled={observer || busy}
+          <label className="form-check d-flex align-items-center gap-2 mb-0" style={{ cursor: readOnly || busy ? 'default' : 'pointer' }}>
+            <input className="form-check-input mt-0" type="checkbox" checked={c.drawdown_ignored} disabled={readOnly || busy}
               onChange={(e) => void toggleIgnore(e.target.checked)} />
             <span className="form-check-label" style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>Ignore drawdown halt</span>
             <Help text={`Completely disables drawdown halts on ${c.scope} (live kill switch on drawdown and paper book drawdown halts). Execution circuit breakers and manual pause still apply.`} />
@@ -846,7 +922,7 @@ function DangerRow({ title, text, control }: { title: string; text: ReactNode; c
   )
 }
 
-function Maintenance() {
+function Maintenance({ restricted }: { restricted: boolean }) {
   const m = useTopic<Maint>('safety.maintenance')
   const errs = useTopic<{ rows: ApiErr[] }>('safety.api_errors')
   const [done, setDone] = useState<string | null>(null)
@@ -866,8 +942,8 @@ function Maintenance() {
                 <DangerRow title="Reset paper history"
                   text="Archive, then clear old books, their decisions and wealth marks — never the race books (selector, fly), the live book, the fly's learning or the models. Happens automatically when the trading engine starts."
                   control={
-                    <ActionButton label="Reset paper history" icon="reset" name="safety.reset_training" variant="danger" disabled={d.runner_alive || d.resetting || d.observer}
-                      help={d.observer ? 'This console only observes: reset from the console that hosts the workers.' : d.runner_alive ? 'Stop the trading engine first.' : d.resetting ? 'A reset is running.' : undefined}
+                    <ActionButton label="Reset paper history" icon="reset" name="safety.reset_training" variant="danger" disabled={d.runner_alive || d.resetting || d.observer || restricted}
+                      help={restricted ? REMOTE_RESTRICTED_HELP : d.observer ? 'This console only observes: reset from the console that hosts the workers.' : d.runner_alive ? 'Stop the trading engine first.' : d.resetting ? 'A reset is running.' : undefined}
                       onDone={(r) => setDone(r.message ?? null)}
                       confirm={{
                         title: 'Reset paper history?', confirmLabel: 'Reset', danger: true,

@@ -4,6 +4,7 @@ A chain trades its own pin, else the newest snapshot that may go to work on it; 
 beat that chain's selector on its holdout; the fly (one network for both chains) follows each chain's selector."""
 import json
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -110,8 +111,8 @@ def test_each_chains_selector_book_loads_its_own(monkeypatch, tmp_path):
     monkeypatch.setattr(ss, "deployed", lambda conn, chain: {"id": None, "path": paths[chain]})
     loaded = []
     edge = {"n": 40, "mean": 0.1, "random_mean": 0.0, "deployable": True}
-    m = SimpleNamespace(metrics={"chains": {"sol": edge, "rh": edge}}, threshold=0.05, horizon_min=240, cols=[])
-    monkeypatch.setattr(model_io, "load_selector", lambda p: loaded.append(p) or m)
+    models = {c: SimpleNamespace(metrics={"chain": c, "chains": {"sol": edge, "rh": edge}}, threshold=0.05, horizon_min=240, cols=[]) for c in ("sol", "rh")}
+    monkeypatch.setattr(model_io, "load_selector", lambda p: loaded.append(p) or models[Path(p).stem])
     try:
         ss.SelectorBook("sol"); ss.SelectorBook("rh")
         assert loaded == [paths["sol"], paths["rh"]]

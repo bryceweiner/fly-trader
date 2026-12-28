@@ -76,12 +76,41 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
     try { await navigator.clipboard.writeText(text); fb.toast(`Copied ${shown.length} rows`, 'success', 2500) } catch { fb.toast('The browser refused the clipboard', 'error') }
   }
   const print = () => {
-    const w = window.open('', '_blank'); if (!w) return
-    const esc = (v: unknown) => String(v ?? '').replace(/[&<>]/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[m]!)
-    w.document.write(`<title>${esc(filename)}</title><style>body{font:12px system-ui;margin:16px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 6px;text-align:left}th{background:#eee}</style>`
-      + `<h3>${esc(filename)}</h3><table><thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join('')}</tr></thead><tbody>`
-      + exportRows().map((r) => `<tr>${r.map((v) => `<td>${esc(typeof v === 'object' && v !== null ? JSON.stringify(v) : v)}</td>`).join('')}</tr>`).join('') + '</tbody></table>')
-    w.document.close(); w.focus(); w.print()
+    // Open blank window and sever opener before populating via DOM APIs (windowFeatures 'noopener' forces null return).
+    const w = window.open('', '_blank')
+    if (!w) return
+    w.opener = null
+    const doc = w.document
+    const title = doc.createElement('title')
+    title.textContent = filename
+    const style = doc.createElement('style')
+    style.textContent = 'body{font:12px system-ui;margin:16px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 6px;text-align:left}th{background:#eee}'
+    doc.head.replaceChildren(title, style)
+    const heading = doc.createElement('h3')
+    heading.textContent = filename
+    const table = doc.createElement('table')
+    const thead = doc.createElement('thead')
+    const hrow = doc.createElement('tr')
+    for (const c of cols) {
+      const th = doc.createElement('th')
+      th.textContent = c.label
+      hrow.append(th)
+    }
+    thead.append(hrow)
+    const tbody = doc.createElement('tbody')
+    for (const r of exportRows()) {
+      const tr = doc.createElement('tr')
+      for (const v of r) {
+        const td = doc.createElement('td')
+        td.textContent = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
+        tr.append(td)
+      }
+      tbody.append(tr)
+    }
+    table.append(thead, tbody)
+    doc.body.replaceChildren(heading, table)
+    w.focus()
+    w.print()
   }
   return (
     <div className="dt">

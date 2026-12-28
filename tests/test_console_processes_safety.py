@@ -51,6 +51,8 @@ def test_worker_cards_are_grouped_as_the_menu_and_without_dormant_kalshi(console
 
 
 def test_start_and_stop_go_through_the_supervisor_and_refuse_what_the_buttons_disable(console, monkeypatch):
+    from fly_trader.ui.api import processes as proc_api
+    monkeypatch.setattr(proc_api, "positions_near_exit", lambda workers=None: {"safe": True, "all_safe": True, "unsafe_live": [], "paper_within_window": [], "in_flight": [], "unknown_state": False})
     sup = console.sup
     r = console.act("processes.start", {"name": "replay"})
     assert r.status_code == 200 and sup.calls == [("start", "replay", "console")]
@@ -81,6 +83,8 @@ def test_start_and_stop_go_through_the_supervisor_and_refuse_what_the_buttons_di
 
 def test_stop_external_refuses_without_one_and_calls_procs_stop(console, monkeypatch):
     from fly_trader.ops import procs
+    from fly_trader.ui.api import processes as proc_api
+    monkeypatch.setattr(proc_api, "positions_near_exit", lambda workers=None: {"safe": True, "all_safe": True, "unsafe_live": [], "paper_within_window": [], "in_flight": [], "unknown_state": False})
     stopped = []
     monkeypatch.setattr(procs, "stop", lambda name, grace_s=30.0: stopped.append(name) or True)
     r = console.act("processes.stop_external", {"name": "runner"})
@@ -147,6 +151,48 @@ def test_event_log_filters_by_level_and_falls_back_to_errors(console):
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM events WHERE id > %s AND source = 'test_console_ps'", (ev0,))
+
+
+def test_restart_console_stops_external_workers_enables_autostart_and_guards_resets(console, monkeypatch):
+    from fly_trader.ops import procs
+    from fly_trader.ui.api import processes as proc_api, safety
+    with transaction() as conn:
+        prev_row = conn.execute("SELECT value FROM ui_settings WHERE key = 'autostart'").fetchone()
+        prev_val = prev_row["value"] if prev_row else None
+    stopped, spawned = [], []
+    monkeypatch.setattr(console.sup, "external", lambda: {"signal_stream": {"pid": 101}, "perp_runner": {"pid": 102}})
+    monkeypatch.setattr(procs, "stop", lambda name: stopped.append(name) or True)
+    monkeypatch.setattr(proc_api, "positions_near_exit", lambda workers=None: {"safe": True, "all_safe": True, "unsafe_live": [], "paper_within_window": [], "in_flight": [], "unknown_state": False})
+    monkeypatch.setattr(proc_api, "_spawn_restart", lambda port: spawned.append(port))
+    monkeypatch.setattr(runtime, "PORT", 8509)
+    try:
+        # Refused while a Safety reset is in progress
+        with safety.no_reset():
+            r_busy = console.act("processes.restart_console")
+            assert r_busy.status_code == 409 and "reset" in r_busy.json()["error"]
+            assert stopped == [] and spawned == []
+
+        r = console.act("processes.restart_console")
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["port"] == 8509 and d["stopped_external"] == ["perp_runner", "signal_stream"]
+        assert stopped == ["perp_runner", "signal_stream"] and spawned == [8509]
+        with transaction() as conn:
+            row = conn.execute("SELECT value FROM ui_settings WHERE key = 'autostart'").fetchone()
+            amap = row["value"] if isinstance(row["value"], dict) else json.loads(row["value"])
+            assert amap["signal_stream"] is True and amap["perp_runner"] is True
+
+        # Duplicate click while restart is already in flight is refused
+        r2 = console.act("processes.restart_console")
+        assert r2.status_code == 409 and "already in progress" in r2.json()["error"]
+        assert spawned == [8509]
+    finally:
+        with transaction() as conn:
+            if prev_val is None:
+                conn.execute("DELETE FROM ui_settings WHERE key = 'autostart'")
+            else:
+                conn.execute("INSERT INTO ui_settings (key, value) VALUES ('autostart', %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                             (prev_val if isinstance(prev_val, str) else json.dumps(prev_val),))
 
 
 def test_worker_counts_and_the_last_24_hours_of_events(console):
@@ -441,6 +487,11 @@ LIM = {"balance": 2 * LAM, "fee": 5_000, "keep": 0, "n_open": 0, "max": 2 * LAM 
 
 def _withdraw_setup(monkeypatch, blockers=None, sent=None, result=None):
     from fly_trader.ops import wallets
+    from fly_trader.ui.api import safety
+    with safety._WD:
+        safety._WD_USED.clear()
+    with transaction() as conn:
+        conn.execute("DELETE FROM ui_settings WHERE key = %s", (safety._WD_USED_KEY,))
     monkeypatch.setattr(config, "FUNDING_ADDRESSES", [DEST])
     if blockers is not None:
         monkeypatch.setattr(wallets, "withdraw_blockers", lambda chain: list(blockers))

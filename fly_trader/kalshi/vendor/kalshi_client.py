@@ -10,9 +10,10 @@ from datetime import datetime, timedelta
 
 from .config import (
     KALSHI_API_KEY_ID, KALSHI_PRIVATE_KEY_PATH, KALSHI_API_BASE_URL,
-    KALSHI_FEE_FACTOR,
+    KALSHI_FEE_FACTOR, KALSHI_ENABLED, KALSHI_DEPRECATED, KALSHI_SUBACCOUNT,
 )
 from .gate_register import can_use
+from ...netguard import refuse_broadcast
 
 logger = logging.getLogger(__name__)
 
@@ -145,10 +146,14 @@ def _load_private_key():
         return f.read()
 
 
+def _require_writes_enabled(what: str) -> None:
+    if KALSHI_DEPRECATED or not KALSHI_ENABLED:
+        raise RuntimeError(f"Kalshi is disabled/deprecated; refusing {what}")
+    refuse_broadcast(KALSHI_API_BASE_URL, f"Kalshi vendor {what}")
+
+
 def _build_client():
-    global _client_instance
-    if _client_instance is not None:
-        return _client_instance
+    """Build a fresh SDK client per sync call (never share a mutable client across event loops)."""
     if not _kalshi_available():
         return None
     try:
@@ -166,21 +171,22 @@ def _build_client():
             config.ssl_ca_cert = certifi.where()
         except ImportError:
             logger.debug("certifi not available, using default CA bundle")
-        _client_instance = KalshiClient(configuration=config)
-        return _client_instance
+        return KalshiClient(configuration=config)
     except Exception as e:
         logger.warning(f"Failed to initialize Kalshi client: {e}")
         return None
 
 
-async def _close_client():
+async def _close_client(client=None):
     global _client_instance
-    if _client_instance is not None:
+    target = client if client is not None else _client_instance
+    if target is not None:
         try:
-            await _client_instance.close()
+            await target.close()
         except Exception as e:
             logger.debug("kalshi client close failed: %s", e)
-        _client_instance = None
+        if target is _client_instance:
+            _client_instance = None
 
 
 def _market_implied_probability(market):
@@ -261,7 +267,7 @@ def _kalshi_sync(async_fn, default=None, error_msg="Kalshi operation failed",
             getattr(logger, log_level)(f"{error_msg}: {e}")
             return default
         finally:
-            await _close_client()
+            await _close_client(client)
 
     result = _run_sync(_run())
     return result if result is not None else default
@@ -657,14 +663,15 @@ def _v2_order_result(data, side="yes"):
     No fill's cost per contract is its complement. ``yes_price`` stays the YES
     price: it is what the exchange reports and what the fee is computed on.
     """
-    fill_count = int(float(data.get("fill_count") or 0))
+    fill_count = float(data.get("fill_count_fp") if "fill_count_fp" in data else (data.get("fill_count") or 0))
+    rem_count = float(data.get("remaining_count_fp") if "remaining_count_fp" in data else (data.get("remaining_count") or 0))
     avg_price_dollars = float(data.get("average_fill_price") or 0)
     avg_fee_dollars = float(data.get("average_fee_paid") or 0)
     paid_dollars = avg_price_dollars if side == "yes" else 1.0 - avg_price_dollars
     return {
         "order_id": data.get("order_id", ""),
         "fill_count": fill_count,
-        "remaining_count": int(float(data.get("remaining_count") or 0)),
+        "remaining_count": rem_count,
         "taker_fill_cost": round(fill_count * paid_dollars * 100) if fill_count else 0,
         "maker_fill_cost": 0,
         # What the exchange ACTUALLY charged, per contract, rather than what the
@@ -700,13 +707,13 @@ class OrderFill:
     """
 
     order_id: str
-    quantity: int
+    quantity: float
     cost_cents: int
     fee_cents: int
     #: Average price actually paid per contract.
     vwap_cents: float
     #: How much of the request went unfilled, for the log.
-    requested: int
+    requested: float
 
     @property
     def is_filled(self):
@@ -728,8 +735,8 @@ def order_fill(result, requested):
     """
     if not result or not result.get("order_id"):
         return None
-    quantity = int(result.get("fill_count") or 0)
-    if quantity < 1:
+    quantity = float(result.get("fill_count") or 0)
+    if quantity <= 0:
         return None
     cost = int(result.get("taker_fill_cost") or 0) + int(
         result.get("maker_fill_cost") or 0)
@@ -737,7 +744,7 @@ def order_fill(result, requested):
                      cost_cents=cost,
                      fee_cents=int(result.get("fee_cents") or 0),
                      vwap_cents=cost / quantity if quantity else 0.0,
-                     requested=int(requested))
+                     requested=float(requested))
 
 
 #: Kalshi split its matching engine into shards ("Exchange Sharding" in the API
@@ -787,7 +794,7 @@ async def _market_exchange_index(client, ticker):
     return int(index)
 
 
-async def _create_order_safe(client, ticker, side, price_cents, count):
+async def _create_order_safe(client, ticker, side, price_cents, count, subaccount=None):
     """Submit an immediate-or-cancel buy order via Kalshi's V2 order endpoint.
 
     ``price_cents`` is what one contract of ``side`` costs; it is converted to
@@ -799,11 +806,13 @@ async def _create_order_safe(client, ticker, side, price_cents, count):
     expects fixed-point dollar/count strings.  Uses call_api directly to skip
     the SDK's pydantic models, which still encode the deprecated V1 schema.
     """
+    _require_writes_enabled(f"create_order {ticker}")
     v2_side = _V2_SIDE_FOR_BUY.get(side)
     if v2_side is None:
         raise ValueError(
             f"Kalshi V2 orders buy 'yes' or 'no'; got side={side!r}"
         )
+    sub = KALSHI_SUBACCOUNT if subaccount is None else int(subaccount)
     body = {
         "ticker": ticker,
         "side": v2_side,
@@ -812,6 +821,7 @@ async def _create_order_safe(client, ticker, side, price_cents, count):
         "time_in_force": "immediate_or_cancel",
         "self_trade_prevention_type": "taker_at_cross",
         "exchange_index": await _market_exchange_index(client, ticker),
+        "subaccount": sub,
     }
     raw = await client.call_api(
         "POST", KALSHI_API_BASE_URL + "/portfolio/events/orders", body=body,
@@ -831,13 +841,14 @@ def order_collateral_cents(ticker, price_cents, count):
         price_cents, count, ticker)
 
 
-async def _shard_balances(client):
+async def _shard_balances(client, subaccount=None):
     """``{exchange_index: cents}`` from the balance breakdown.
 
     A pre-sharding response carries only ``balance``; it is read as shard 0 so
     the arithmetic below still holds.
     """
-    raw = await client.call_api("GET", KALSHI_API_BASE_URL + "/portfolio/balance")
+    sub = KALSHI_SUBACCOUNT if subaccount is None else int(subaccount)
+    raw = await client.call_api("GET", KALSHI_API_BASE_URL + f"/portfolio/balance?subaccount={sub}")
     data = _read_json_body(await raw.read())
     if raw.status >= 400:
         raise _api_error(raw.status, data)
@@ -846,7 +857,7 @@ async def _shard_balances(client):
     return balances or {DEFAULT_EXCHANGE_INDEX: int(data.get("balance") or 0)}
 
 
-async def _transfer_between_shards(client, source, destination, cents):
+async def _transfer_between_shards(client, source, destination, cents, subaccount=None):
     """Move ``cents`` of event-contract collateral from one shard to another.
 
     Kalshi prices the body in centicents. Cross-shard transfers run in up to
@@ -854,10 +865,13 @@ async def _transfer_between_shards(client, source, destination, cents):
     money in the primary account, never lost, which is why the caller re-reads
     balances rather than trusting its own arithmetic afterwards.
     """
+    _require_writes_enabled(f"intra_exchange_instance_transfer {source}->{destination}")
+    sub = KALSHI_SUBACCOUNT if subaccount is None else int(subaccount)
     body = {"source": "event_contract", "destination": "event_contract",
             "amount": int(cents) * 100,
             "source_exchange_shard": int(source),
-            "destination_exchange_shard": int(destination)}
+            "destination_exchange_shard": int(destination),
+            "subaccount": sub}
     raw = await client.call_api(
         "POST", KALSHI_API_BASE_URL + "/portfolio/intra_exchange_instance_transfer",
         body=body)
@@ -895,17 +909,13 @@ def shard_transfers(demand, balances):
     return plan
 
 
-def fund_shards_for_orders(orders):
-    """Move collateral so every shard holds what its real orders are about to spend.
-
-    ``orders`` is an iterable of ``(ticker, cents)`` -- the real order plan, not
-    the paper book. Each market's shard is read from the exchange, demand is
-    summed per shard, and the shortfalls are transferred from the shard with
-    the largest surplus (deposits land on shard 0). Returns the transfers made.
-    Nothing moves when every shard already covers its demand.
-    """
+def fund_shards_for_orders(orders, subaccount=None):
+    """Move collateral so every shard holds what its real orders are about to spend."""
     orders = [(ticker, int(cents)) for ticker, cents in orders if cents > 0]
-    if not orders or not _kalshi_available():
+    if not orders:
+        return []
+    _require_writes_enabled("fund_shards_for_orders")
+    if not _kalshi_available():
         return []
 
     async def _fund(client):
@@ -913,11 +923,12 @@ def fund_shards_for_orders(orders):
         for ticker, cents in orders:
             shard = await _market_exchange_index(client, ticker)
             demand[shard] = demand.get(shard, 0) + cents
-        balances = await _shard_balances(client)
+        balances = await _shard_balances(client, subaccount=subaccount)
         moved = []
         for source, destination, cents in shard_transfers(demand, balances):
             transfer_id = await _transfer_between_shards(client, source,
-                                                         destination, cents)
+                                                         destination, cents,
+                                                         subaccount=subaccount)
             logger.info("Kalshi collateral: $%.2f shard %d -> shard %d for "
                         "$%.2f of real orders there (transfer %s)",
                         cents / 100, source, destination,
@@ -935,19 +946,15 @@ def fund_shards_for_orders(orders):
                         error_msg="Kalshi collateral transfer failed") or []
 
 
-def place_order_sync(ticker, side, price_cents, count):
-    """Place an IOC order buying ``count`` of ``side`` at ``price_cents`` each. Returns result dict or None.
-
-    Funds the market's shard for this one order first. Callers with a whole
-    slate to place fund it in one pass with :func:`fund_shards_for_orders`;
-    this covers the single-order paths (moneyline, combos) and costs a
-    balance read when the shard is already funded.
-    """
+def place_order_sync(ticker, side, price_cents, count, subaccount=None):
+    """Place an IOC order buying ``count`` of ``side`` at ``price_cents`` each. Returns result dict or None."""
+    _require_writes_enabled(f"place_order_sync {ticker}")
     fund_shards_for_orders([(ticker, order_collateral_cents(ticker, price_cents,
-                                                            count))])
+                                                            count))],
+                           subaccount=subaccount)
 
     async def _place(client):
-        result = await _create_order_safe(client, ticker, side, price_cents, count)
+        result = await _create_order_safe(client, ticker, side, price_cents, count, subaccount=subaccount)
         if not result:
             logger.error(f"Kalshi returned empty response for {ticker}")
             return None
@@ -956,20 +963,24 @@ def place_order_sync(ticker, side, price_cents, count):
     return _kalshi_sync(_place, error_msg=f"Kalshi order failed for {ticker}")
 
 
-def get_portfolio_positions_sync():
+def get_portfolio_positions_sync(subaccount=None):
     """Return list of open positions from Kalshi."""
+    sub = KALSHI_SUBACCOUNT if subaccount is None else int(subaccount)
+
     async def _fetch(client):
-        raw = await client.get_positions_without_preload_content(limit=200)
+        raw = await client.get_positions_without_preload_content(limit=200, subaccount=sub)
         data = json.loads(await raw.read())
         return data.get("market_positions") or data.get("positions") or []
 
     return _kalshi_sync(_fetch, default=[], error_msg="Failed to fetch Kalshi positions")
 
 
-def get_open_orders_sync():
+def get_open_orders_sync(subaccount=None):
     """Return list of resting orders from Kalshi."""
+    sub = KALSHI_SUBACCOUNT if subaccount is None else int(subaccount)
+
     async def _fetch(client):
-        raw = await client.get_orders_without_preload_content(status="resting", limit=200)
+        raw = await client.get_orders_without_preload_content(status="resting", limit=200, subaccount=sub)
         data = json.loads(await raw.read())
         return data.get("orders") or []
 
@@ -1056,6 +1067,7 @@ async def _create_combo_market(client, collection_ticker, legs):
     ``exchange_index`` is cached for the order that follows -- collections and
     their markets live on shard 1, not on any leg's shard.
     """
+    _require_writes_enabled(f"create_combo_market {collection_ticker}")
     selected = [
         {"market_ticker": lg["market_ticker"], "event_ticker": lg["event_ticker"],
          "side": lg.get("side", "yes")}
@@ -1079,17 +1091,19 @@ def create_combo_market_sync(collection_ticker, legs):
     """Create (idempotent per Kalshi's "hit once before trading") the combo market
     for a set of legs and return its market_ticker, or None. Each leg needs
     market_ticker + event_ticker."""
+    _require_writes_enabled(f"create_combo_market_sync {collection_ticker}")
     return _kalshi_sync(lambda c: _create_combo_market(c, collection_ticker, legs),
                         error_msg="Failed to create Kalshi combo market")
 
 
-def place_combo_order_sync(collection_ticker, legs, yes_price_cents, count):
+def place_combo_order_sync(collection_ticker, legs, yes_price_cents, count, subaccount=None):
     """Create the combo market for `legs`, then place an IOC buy on it. Returns
     the order result dict (with the combo market_ticker attached) or None."""
+    _require_writes_enabled(f"place_combo_order_sync {collection_ticker}")
     combo_ticker = create_combo_market_sync(collection_ticker, legs)
     if not combo_ticker:
         return None
-    result = place_order_sync(combo_ticker, "yes", yes_price_cents, count)
+    result = place_order_sync(combo_ticker, "yes", yes_price_cents, count, subaccount=subaccount)
     if result:
         result["combo_ticker"] = combo_ticker
     return result

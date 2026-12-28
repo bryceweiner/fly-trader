@@ -13,6 +13,11 @@ releases install without a human step (ops/release.py). So every model the engin
 from __future__ import annotations
 
 import hashlib
+import hmac
+import io
+import os
+import stat
+import tempfile
 from pathlib import Path
 
 TRUSTED_SELECTOR_TYPES = [
@@ -29,69 +34,195 @@ class UnsafeModel(RuntimeError):
     pass
 
 
-def torch_load(path: str | Path):
+def _fsync_dir(directory: Path) -> None:
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dfd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def _fsync_file(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_containment(p: Path, allow_root: Path | None) -> Path:
+    if p.is_symlink():
+        raise UnsafeModel(f"{p.name}: refusing to load symlink")
+    if allow_root is None:
+        return p.resolve(strict=True)
+    root = Path(allow_root).resolve(strict=False)
+    try:
+        resolved = p.resolve(strict=True)
+    except FileNotFoundError:
+        raise
+    if not resolved.is_relative_to(root):
+        raise UnsafeModel(f"{p}: escapes allowed root {root}")
+    # Reject any symlink component strictly below allow_root (handles OS aliases like /tmp -> /private/tmp above root).
+    parent_res = p.parent.resolve(strict=True)
+    if parent_res.is_relative_to(root):
+        rel = parent_res.relative_to(root)
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise UnsafeModel(f"{cur}: symlink inside allowed root {root} is forbidden")
+    return resolved
+
+
+def _read_verified_bytes(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None) -> tuple[Path, bytes]:
+    p = Path(path)
+    target = _verify_containment(p, allow_root)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as e:
+        raise UnsafeModel(f"{p.name}: cannot safely open model file: {e}") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafeModel(f"{p.name}: model path is not a regular file")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 1 << 20)
+            if not buf:
+                break
+            chunks.append(buf)
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if expected_sha256 is not None:
+        exp = expected_sha256.strip().lower() if isinstance(expected_sha256, str) else ""
+        if len(exp) != 64 or any(ch not in "0123456789abcdef" for ch in exp):
+            raise UnsafeModel(f"{p.name}: invalid expected_sha256")
+        actual = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual, exp):
+            raise UnsafeModel(f"{p.name}: sha256 mismatch (expected {exp[:12]}..., got {actual[:12]}...)")
+    return target, data
+
+
+def torch_load(path: str | Path, *, map_location: str = "cpu", expected_sha256: str | None = None, allow_root: Path | None = None):
     import torch
-    return torch.load(path, map_location="cpu", weights_only=True)
+    _, data = _read_verified_bytes(path, expected_sha256=expected_sha256, allow_root=allow_root)
+    return torch.load(io.BytesIO(data), map_location=map_location, weights_only=True)
 
 
 def torch_save(obj, path: str | Path) -> None:
     import torch
-    torch.save(obj, path)
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=p.suffix or ".pt")
+    os.close(fd)
+    tmp = Path(tmp_name)
     try:
-        torch_load(path)
-    except Exception as e:
-        Path(path).unlink(missing_ok=True)
-        raise UnsafeModel(f"{Path(path).name} would not load with weights_only=True (a non-tensor, non-primitive value?): {e}") from e
+        torch.save(obj, tmp)
+        try:
+            torch_load(tmp, map_location="cpu")
+        except Exception as e:
+            raise UnsafeModel(f"{p.name} would not load with weights_only=True (a non-tensor, non-primitive value?): {e}") from e
+        _fsync_file(tmp)
+        os.replace(tmp, p)
+        _fsync_dir(p.parent)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def save_selector(m, path: str | Path) -> None:
     import skops.io as sio
-    sio.dump(m, path)
-    untrusted = set(sio.get_untrusted_types(file=path)) - set(TRUSTED_SELECTOR_TYPES)
-    if untrusted:
-        Path(path).unlink(missing_ok=True)
-        raise UnsafeModel(f"selector holds types outside TRUSTED_SELECTOR_TYPES: {sorted(untrusted)}")
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=p.suffix or ".skops")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        sio.dump(m, tmp)
+        untrusted = set(sio.get_untrusted_types(file=tmp)) - set(TRUSTED_SELECTOR_TYPES)
+        if untrusted:
+            raise UnsafeModel(f"selector holds types outside TRUSTED_SELECTOR_TYPES: {sorted(untrusted)}")
+        _fsync_file(tmp)
+        os.replace(tmp, p)
+        _fsync_dir(p.parent)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
-def load_selector(path: str | Path):
+def load_selector(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None):
     import skops.io as sio
     p = Path(path)
     if p.suffix != ".skops":
         raise UnsafeModel(f"{p.name}: only .skops selectors load (a pickle can run code); run `fly-trader models convert`")
-    return sio.load(p, trusted=TRUSTED_SELECTOR_TYPES)
+    _, data = _read_verified_bytes(p, expected_sha256=expected_sha256, allow_root=allow_root)
+    untrusted = set(sio.get_untrusted_types(data=data)) - set(TRUSTED_SELECTOR_TYPES)
+    if untrusted:
+        raise UnsafeModel(f"{p.name}: selector holds untrusted types {sorted(untrusted)}")
+    return sio.load(io.BytesIO(data), trusted=TRUSTED_SELECTOR_TYPES)
 
 
-def check_file(path: str | Path) -> None:
+def check_file(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None) -> None:
     """Raise UnsafeModel unless ``path`` is a model file that loads without running code (ops/release.apply_release)."""
     p = Path(path)
     if p.suffix not in SAFE_SUFFIXES:
         raise UnsafeModel(f"{p.name}: {p.suffix} files are not accepted in a release (pickle formats can run code)")
     if p.suffix == ".pt":
         try:
-            torch_load(p)
+            torch_load(p, map_location="cpu", expected_sha256=expected_sha256, allow_root=allow_root)
+        except UnsafeModel:
+            raise
         except Exception as e:
             raise UnsafeModel(f"{p.name} does not load with weights_only=True: {e}") from e
     elif p.suffix == ".skops":
         import skops.io as sio
-        untrusted = set(sio.get_untrusted_types(file=p)) - set(TRUSTED_SELECTOR_TYPES)
+        _, data = _read_verified_bytes(p, expected_sha256=expected_sha256, allow_root=allow_root)
+        untrusted = set(sio.get_untrusted_types(data=data)) - set(TRUSTED_SELECTOR_TYPES)
         if untrusted:
             raise UnsafeModel(f"{p.name} holds untrusted types {sorted(untrusted)}")
+    elif expected_sha256 is not None or allow_root is not None:
+        _read_verified_bytes(p, expected_sha256=expected_sha256, allow_root=allow_root)
 
 
-def convert_legacy() -> list[dict]:
+def convert_legacy(expected_sha256: str | dict | None = None, *, allow_root: Path | None = None) -> list[dict]:
     """Rewrite this machine's own ``.joblib`` selector snapshots as ``.skops`` (path and sha256 updated in place, ids
-    kept so pins still hold). Only for files this machine trained: it unpickles them once to convert."""
+    kept so pins still hold). Hard-gated: requires explicit ``expected_sha256`` (single hex digest or mapping of
+    snapshot id / path -> hex digest) and containment within ``allow_root`` (defaults to ``config.BRAIN_DIR``)."""
     import joblib
+    from .. import config
     from ..db.connection import transaction
+    if expected_sha256 is None:
+        raise UnsafeModel("convert_legacy requires explicit expected_sha256 before unpickling any legacy .joblib file")
+    root = Path(allow_root) if allow_root is not None else config.BRAIN_DIR
     done = []
     with transaction() as conn:
         rows = conn.execute("SELECT id, path FROM brain_snapshots WHERE kind = 'selector' AND path LIKE '%%.joblib'").fetchall()
+        if isinstance(expected_sha256, str) and len([r for r in rows if Path(r["path"]).exists()]) > 1:
+            raise UnsafeModel("convert_legacy requires a dict mapping snapshot id/path -> sha256 when multiple legacy files exist")
         for r in rows:
             src = Path(r["path"])
             if not src.exists():
                 continue
+            if isinstance(expected_sha256, dict):
+                want = expected_sha256.get(int(r["id"])) or expected_sha256.get(str(r["id"])) or expected_sha256.get(str(src))
+            else:
+                want = expected_sha256
+            if not want:
+                raise UnsafeModel(f"convert_legacy missing expected_sha256 for snapshot #{r['id']} ({src})")
+            _, raw = _read_verified_bytes(src, expected_sha256=want, allow_root=root)
             dst = src.with_suffix(".skops")
-            save_selector(joblib.load(src), dst)
+            save_selector(joblib.load(io.BytesIO(raw)), dst)
             sha = hashlib.sha256(dst.read_bytes()).hexdigest()
             conn.execute("UPDATE brain_snapshots SET path = %s, sha256 = %s WHERE id = %s", (str(dst), sha, r["id"]))
             done.append({"id": int(r["id"]), "path": str(dst), "sha256": sha})

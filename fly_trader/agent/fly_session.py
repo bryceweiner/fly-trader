@@ -37,6 +37,9 @@ tags are marked resolved: on restart, pending tags at or before its watermark co
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -60,7 +63,7 @@ from ..db.connection import transaction
 from ..execution import ledger
 from ..execution.broker_paper import PaperBroker
 from ..ops.reset import activity_dir, fly_state_dir
-from ..train import fly_calibrate, fly_governance as gov, fly_selector, selector, strategies
+from ..train import fly_calibrate, fly_governance as gov, fly_selector, model_io, selector, strategies
 from ..train.decisions import X_COLS
 from . import handover, live_first, paper_trading, rising_clean
 
@@ -93,6 +96,27 @@ def prune_scored(conn, now: float) -> None:
 COMMAND_KEY = "fly_command"
 COMMAND_MAX_AGE_S = 600.0          # an operator command older than this (queued while the engine was down) is dropped
 _MPS_LOCK = threading.Lock()       # Apple Silicon MPS is not thread-safe across concurrent chain live phases
+
+
+def _torch_load_verified(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None):
+    """Load checkpoint via ``model_io.torch_load`` enforcing ``expected_sha256`` and ``allow_root`` containment."""
+    p = Path(path).resolve()
+    fn = model_io.torch_load
+    params = inspect.signature(fn).parameters
+    if "expected_sha256" in params and "allow_root" in params:
+        kw = {"expected_sha256": expected_sha256, "allow_root": allow_root}
+        if "map_location" in params:
+            kw["map_location"] = "cpu"
+        return fn(p, **kw)
+    if allow_root is not None:
+        root = Path(allow_root).resolve()
+        if not p.is_relative_to(root):
+            raise model_io.UnsafeModel(f"refusing to load checkpoint outside {root}: {p}")
+    if expected_sha256:
+        actual = hashlib.sha256(p.read_bytes()).hexdigest()
+        if actual.lower() != str(expected_sha256).lower():
+            raise model_io.UnsafeModel(f"checkpoint sha256 mismatch for {p.name}: expected {expected_sha256[:12]}, got {actual[:12]}")
+    return fn(p)
 
 
 def send_command(cmd: str, chain: str = "sol") -> None:
@@ -252,6 +276,7 @@ class FlyBook:
         self.pending = plastic.PendingTags(net.n_kc, net.k_active)
         self.pending_fill = plastic.PendingTags(net.n_kc, net.k_active); self.fill_base: dict[tuple, float] = {}    # rows waiting for their live fill: their outcome
         self._tag_holds: dict[tuple, float] = {}                 # per-tag active hold horizon (tracks live selector hold overrides when gated)
+        self._tag_ypred: dict[tuple, float] = {}                 # per-tag end-to-end propagated y_pred (when D is active)
         self._warmup_u0: list = []; self._warmup_k: list = []    # fallback row buffer if a legacy checkpoint lacks bootstrap plastic_init
         self.fill_choice = False
         self.bars: dict[str, deque] = {}; self.watch: dict[str, int] = {}
@@ -335,7 +360,18 @@ class FlyBook:
         from .selector_session import deployed
         with transaction() as conn:
             r = deployed(conn, self.chain)
-        if not r or self.gate_sid == int(r["id"]):
+        if not r:
+            if self.teacher_live is not None or self.gate_sid is not None:
+                old = self.gate_sid
+                with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+                    self.teacher_live = None
+                    self.teacher_groups = set()
+                    self.gate_sid = None
+                record_event("warning", "fly", f"cleared fly gate on {self.market.name}: no deployed selector", {"from": old, "chain": self.chain})
+                log.warning("fly #%s: no deployed selector for %s; cleared gate (was #%s)", self.boot_id, self.chain, old)
+                return True
+            return False
+        if self.gate_sid == int(r["id"]):
             return False
         b = getattr(self, "brain", None)
         if b is not None and b.gate_sid == int(r["id"]) and b.teacher_live is not None:      # the same selector as the Solana book's: its loaded copy
@@ -350,8 +386,9 @@ class FlyBook:
         if not live or not live.get("strategies") or any(c not in X_COLS for v in live["strategies"].values() for c in v["cols"]):
             log.warning("fly #%s: selector #%s has no usable strategy stack; the gate stays on #%s", self.boot_id, r["id"], self.gate_sid)
             return False
-        old = self.gate_sid
-        self.teacher_live = live; self.teacher_groups = set((getattr(m, "metrics", None) or {}).get("groups") or []); self.gate_sid = int(r["id"])
+        with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+            old = self.gate_sid
+            self.teacher_live = live; self.teacher_groups = set((getattr(m, "metrics", None) or {}).get("groups") or []); self.gate_sid = int(r["id"])
         unknown = sorted(set(live["strategies"]) - set(self.names))
         if unknown:
             log.warning("fly #%s: selector #%s trades %s, which this fly has no network for: those picks are not traded", self.boot_id, self.gate_sid, unknown)
@@ -433,7 +470,7 @@ class FlyBook:
         if not self.state_path.exists():
             return None
         try:
-            return torch.load(self.state_path, map_location="cpu", weights_only=True)
+            return _torch_load_verified(self.state_path, allow_root=config.BRAIN_DIR)
         except Exception:
             log.exception("fly state unreadable; starting from the bootstrap")
             return None
@@ -571,6 +608,7 @@ class FlyBook:
         plan = live = None
         is_live_owner = bool(getattr(self, "LIVE", True))
         if ctx.trade and ctx.fresh:
+            self.has_seat = handover.state(conn, self.chain) is not None
             if self.race_started_at is None:
                 self.race_started_at = ctx.m1_epoch
             self.beat_no += 1
@@ -598,7 +636,9 @@ class FlyBook:
                                                               scores=td_seat["score"], threshold=td_seat["threshold"], table=None,
                                                               horizon_s=self.holds[self.names[0]], flat=config.FLY_SIZING == "flat",
                                                               rows=paper_trading.Rows.of(td_seat),
-                                                              live_bypass_rotator=bool(self.market.has("strategy_rotator")))
+                                                              live_bypass_rotator=bool(self.market.has("strategy_rotator")),
+                                                              reuse_beat_id=plan["beat_id"], live_only_plan=True,
+                                                              decision_book=self.market.live_book)
                         live_entries, live_rebuy = live_plan["entries"], live_plan["rebuy"]
                 failed = self._double(ctx, live_entries) if self.rising_live and plan and live_entries else None
                 live = self._go_live(ctx, plan["beat_id"], live_entries, live_rebuy)
@@ -758,8 +798,10 @@ class FlyBook:
                 tags = tags.subset(~later)
         if tags is not None and len(tags):
             th = getattr(self, "_tag_holds", {})
+            yp_map = getattr(self, "_tag_ypred", {})
             labels = np.array([np.nan if (lb := resolve_label(list(self.bars.get(m, ())), t, th.pop((t, m, name), self.holds[name]))) is None else lb
                                for t, m, name in tags.keys], dtype=np.float64)
+            yp_all = np.array([yp_map.pop(key, np.nan) for key in tags.keys], dtype=np.float64)
             r = np.array([b[1] if config.FLY_OUTCOME_FROM_BOOK and (b := book.get(key, (None, None)))[0] == "closed" and b[1] is not None else lb
                           for key, lb in zip(tags.keys, labels)], dtype=np.float64)
             ok = np.isfinite(r)
@@ -770,10 +812,22 @@ class FlyBook:
                 else:
                     self.watch.pop(m, None); self.bars.pop(m, None)
             stats.update(n=int(ok.sum()), unknown=int((~ok).sum()))
-            if ok.any() and (st := self._teach(tags.subset(ok), r[ok], now, "outcome")) is not None:
-                stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
-                h = self.hour_stats; h["n"] += stats["n"]; h["sum_delta"] += st["mean_delta"][0] * stats["n"]; h["sum_abs"] += st["mean_abs_delta"][0] * stats["n"]
-                h["step"] += st["step"][0]; h["capped"] += int(st["capped"][0])
+            yp_ok = None
+            if ok.any():
+                sub_tags = tags.subset(ok)
+                yp_sub = yp_all[ok]
+                if np.isfinite(yp_sub).any():
+                    if not np.isfinite(yp_sub).all():
+                        with torch.no_grad():
+                            y_out_fb, _ = self.bank.pathway_scores(sub_tags.y_dn, sub_tags.u0, sub_tags.k, s=sub_tags.s)
+                        fb_np = y_out_fb[0].float().cpu().numpy()
+                        yp_sub = np.where(np.isfinite(yp_sub), yp_sub, fb_np)
+                    yp_ok = torch.tensor(yp_sub, dtype=torch.float32, device=self.bank.dev)
+                st = self._teach(sub_tags, r[ok], now, "outcome", y_pred=yp_ok)
+                if st is not None:
+                    stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
+                    h = self.hour_stats; h["n"] += stats["n"]; h["sum_delta"] += st["mean_delta"][0] * stats["n"]; h["sum_abs"] += st["mean_abs_delta"][0] * stats["n"]
+                    h["step"] += st["step"][0]; h["capped"] += int(st["capped"][0])
             self.hour_stats["unknown"] += stats["unknown"]
             lv = [live.get(key, (None, None)) for key in tags.keys]
             now_fill = np.array([fill_on and ok[i] and lv[i][0] == "closed" and lv[i][1] is not None for i in range(len(tags))], dtype=bool)
@@ -808,7 +862,7 @@ class FlyBook:
         stats["keys"] = keys; stats["fill_keys"] = fill_keys
         return stats
 
-    def _teach(self, tags, r: np.ndarray, now: float, pathway: str) -> dict | None:
+    def _teach(self, tags, r: np.ndarray, now: float, pathway: str, y_pred: torch.Tensor | None = None) -> dict | None:
         """One update of ``pathway`` by the tags of strategies that may learn (None when none may: the memory only decays).
         A strategy frozen by this chain's rollback limit or by the operator's pause on the lead book keeps decaying but
         learns nothing."""
@@ -821,6 +875,10 @@ class FlyBook:
             return None
         if not keep.all():
             tags, r = tags.subset(keep), np.asarray(r)[keep]
+            if y_pred is not None:
+                y_pred = y_pred[torch.as_tensor(np.flatnonzero(keep), device=y_pred.device)]
+        if y_pred is not None:
+            return self.bank.update(tags, torch.tensor(r, dtype=torch.float32), now, pathway=pathway, y_pred=y_pred)
         return self.bank.update(tags, torch.tensor(r, dtype=torch.float32), now, pathway=pathway)
 
     def _teach_fill(self, tags, res: np.ndarray, now: float, stats: dict) -> None:
@@ -948,6 +1006,7 @@ class FlyBook:
             td = self._teacher_decision(ctx) if gated and self.teacher_live is not None else None
             tv = self._teacher_scores(ctx.X, t)
         th_map = getattr(self, "_tag_holds", None)
+        yp_map = getattr(self, "_tag_ypred", None)
         for j, name in enumerate(self.names):
             cand = trig[:, j]
             if td is not None:
@@ -991,6 +1050,10 @@ class FlyBook:
                 if th_map is not None and h_val != self.holds[name]:
                     for ky in keys_sub:
                         th_map[ky] = float(h_val)
+                if has_plastic_D and yp_map is not None:
+                    for idx_s, ky in zip(sub, keys_sub):
+                        if np.isfinite(v[idx_s]):
+                            yp_map[ky] = float(v[idx_s])
                 self.pending.push(keys_sub, np.full(len(sub), t), t + float(h_val) + LABEL_LAG_S, y[sli], u0[li[sli]], k[li[sli]], w[:, sli], s=j)
             for i in loc:
                 m = ctx.mints[i]; self.watch[m] = self.watch.get(m, 0) + 1
@@ -1211,10 +1274,11 @@ class FlyBook:
         prefix = "snap" if self.chain == "sol" else f"snap_{self.chain}"
         path = d / f"{prefix}_{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M')}.pt"
         torch.save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing, "chain": self.chain}, path)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
         note = {"bootstrap_id": self.boot_id, "chain": self.chain, "data": fly_selector.fly_version(self.chain), "score": config.FLY_SCORE, "good": good, "checks": checks,
                 "drift": max((c["drift"] for c in checks.values()), default=0.0), "ic24": {k: c.get("ic") for k, c in checks.items()}}
-        return int(conn.execute("INSERT INTO brain_snapshots (run_id, path, kind, note) VALUES (%s,%s,'fly_plastic',%s) RETURNING id",
-                                (self.run_id, str(path), json.dumps(note, default=str))).fetchone()["id"])
+        return int(conn.execute("INSERT INTO brain_snapshots (run_id, path, sha256, kind, note) VALUES (%s,%s,%s,'fly_plastic',%s) RETURNING id",
+                                (self.run_id, str(path), sha, json.dumps(note, default=str))).fetchone()["id"])
 
     def _commands(self, conn, now: float) -> None:
         """Operator commands from the console (``send_command``): pause / resume learning, roll back now. Each independent
@@ -1222,17 +1286,20 @@ class FlyBook:
         if self.brain is not None:
             return
         cmd_key = getattr(self, "command_key", COMMAND_KEY)
-        r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (cmd_key,)).fetchone()
+        r = conn.execute("DELETE FROM ui_settings WHERE key = %s RETURNING value", (cmd_key,)).fetchone()
         if not r or not r["value"]:
             return
         v = r["value"] if isinstance(r["value"], dict) else json.loads(r["value"])
-        conn.execute("DELETE FROM ui_settings WHERE key = %s", (cmd_key,))
         cmd = v.get("cmd")
         try:
-            age = datetime.now(timezone.utc).timestamp() - datetime.fromisoformat(v["at"]).timestamp()
+            at_dt = datetime.fromisoformat(str(v["at"]).replace("Z", "+00:00"))
+            if at_dt.tzinfo is None:
+                at_dt = at_dt.replace(tzinfo=timezone.utc)
+            age = datetime.now(timezone.utc).timestamp() - at_dt.timestamp()
         except (KeyError, TypeError, ValueError):
-            age = 0.0
-        if age > COMMAND_MAX_AGE_S:          # queued while the engine was down: an operator's click must not land days later
+            record_event("warning", "fly", f"ignored operator command {cmd!r} with missing or invalid timestamp")
+            return
+        if not math.isfinite(age) or age > COMMAND_MAX_AGE_S or age < -COMMAND_MAX_AGE_S:
             record_event("warning", "fly", f"ignored a stale operator command {cmd!r} ({age / 60:.0f} min old)")
             return
         if cmd == "pause":
@@ -1247,7 +1314,7 @@ class FlyBook:
         """Restore one strategy's channel (its KC→MBON columns) from the newest good snapshot at least a day old, or the bootstrap."""
         name = name or self.names[0]; j = self.names.index(name); cols = self.bank.learn[j]
         target = None
-        for r in conn.execute("SELECT id, path, note, ts FROM brain_snapshots WHERE kind = 'fly_plastic' AND ts <= %s ORDER BY id DESC",
+        for r in conn.execute("SELECT id, path, sha256, note, ts FROM brain_snapshots WHERE kind = 'fly_plastic' AND ts <= %s ORDER BY id DESC",
                               (datetime.fromtimestamp(now - ROLLBACK_MIN_AGE_S, timezone.utc),)).fetchall():
             n = json.loads(r["note"] or "{}")
             ok = n.get("good") or not ((n.get("checks") or {}).get(name) or {}).get("triggers")
@@ -1255,7 +1322,7 @@ class FlyBook:
                 target = r; break
         if target is not None:
             snap = plastic.PlasticBank(self.fly.net, [(0.0, math.inf)], fly_selector.SCALE, learn=self.bank.learn.cpu().numpy(), read=self.bank.read.cpu().numpy())
-            st = torch.load(target["path"], map_location="cpu", weights_only=True)["bank"]
+            st = _torch_load_verified(target["path"], expected_sha256=target.get("sha256"), allow_root=config.BRAIN_DIR)["bank"]
             snap.D = torch.zeros_like(snap.D); snap.D[:, snap.mask.bool()] = st["D"].to(snap.dev).float()
             self.bank.D[0][:, cols] = snap.D[0][:, cols]
         else:

@@ -320,13 +320,15 @@ function RisingPanel() {
 
 /** The money's book: its whole wealth history, and the open positions (a live one can be sold now, after a confirmation). */
 function BookPanel() {
-  const { chain, market } = useApp()
+  const { chain, market, meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const b = useTopic<Book>('overview.book', { chain })
   const sellCol = (d: Book): Col<Position> => ({
     key: 'sell', label: '', value: () => '',
     render: (r) => (
-      <ActionButton label="Sell now" icon="payments" name="overview.sell_now" body={{ chain, position_id: r.id }} variant="outline-danger" disabled={d.observer || d.can_sell === false}
-        help={d.observer ? 'This console only observes: sell from the console that hosts the workers.'
+      <ActionButton label="Sell now" icon="payments" name="overview.sell_now" body={{ chain, position_id: r.id }} variant="outline-danger" disabled={d.observer || d.can_sell === false || restricted}
+        help={restricted ? 'Disabled in HTTPS remote mode.'
+          : d.observer ? 'This console only observes: sell from the console that hosts the workers.'
           : d.can_sell === false ? (d.sell_disabled_why ?? 'Selling is unavailable right now.') : undefined}
         confirm={{
           title: `Sell ${r.token} now?`, confirmLabel: 'Sell now', danger: true,

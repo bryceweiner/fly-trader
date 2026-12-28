@@ -74,6 +74,22 @@ def at_take_profit(p: dict, price: float | None) -> bool:
     return bool(x) and price is not None and entry > 0 and price >= float(x) * entry
 
 
+def at_stop_loss(p: dict, price: float | None) -> bool:
+    """Whether ``price`` (a minute's close) breached open position ``p``'s stop-loss fraction ``stop_loss_frac`` in (0, 1)."""
+    sl = p.get("stop_loss_frac")
+    if sl is None or price is None:
+        return False
+    try:
+        sl_f = float(sl)
+        entry = float(p.get("entry_price") or 0.0)
+        px = float(price)
+    except (TypeError, ValueError):
+        return False
+    if not (np.isfinite(sl_f) and np.isfinite(entry) and np.isfinite(px)):
+        return False
+    return 0.0 < sl_f < 1.0 and entry > 0.0 and px > 0.0 and px <= entry * (1.0 - sl_f)
+
+
 def cooling(conn, book: str, market, m1, horizon_s: float) -> tuple[set, set]:
     """(tokens ``book`` sold at their take-profit line whose position's hold has not ended by ``m1``, tokens it sold in a crash
     exit within ``CRASH_REBUY_COOLDOWN_MIN`` of ``m1``): neither is bought again yet. A take-profit's token waits until it
@@ -136,6 +152,7 @@ class Rows:
     size_margins: object = None
     correctness: object = None
     marks: list | None = None
+    stop_losses: object = None
 
     @classmethod
     def of(cls, d: dict | None, *, live_allow=None, marks=None) -> Rows:
@@ -143,7 +160,7 @@ class Rows:
         if d is None:
             return cls(live_allow=live_allow, marks=marks)
         return cls(holds=d["hold_s"], strategies=d["strategy"], tables=d["tables"], allow=d.get("allow"), reasons=d.get("reason"), live_allow=live_allow,
-                   size_margins=d.get("size_margin"), correctness=d.get("pclean"), marks=marks)
+                   size_margins=d.get("size_margin"), correctness=d.get("pclean"), marks=marks, stop_losses=d.get("stop_loss_frac"))
 
 
 @dataclass(frozen=True)
@@ -172,13 +189,20 @@ def _exit_crash(ctx, p, held, horizon_s):
     return ("crash", c[1]) if c else None
 
 
+def _exit_stop_loss(ctx, p, held, horizon_s):
+    """Its minute closed at or below its stop-loss line (``at_stop_loss``): on a minute's own close, never on a stale one."""
+    px = ctx.prices.get(p["mint"])
+    return ("stop_loss", px) if getattr(ctx, "lag_s", 0.0) <= config.ENTRY_MAX_LAG_S and at_stop_loss(p, px) else None
+
+
 def _exit_take_profit(ctx, p, held, horizon_s):
     """Its minute closed at its take-profit line (``at_take_profit``): on a minute's own close, never on a minutes-old one."""
     px = ctx.prices.get(p["mint"])
     return ("take_profit", px) if getattr(ctx, "lag_s", 0.0) <= config.ENTRY_MAX_LAG_S and at_take_profit(p, px) else None
 
 
-EXIT_RULES = (Rule("hold", _exit_hold), Rule("crash", _exit_crash, "crash_exit"), Rule("take_profit", _exit_take_profit, "take_profit"))
+EXIT_RULES = (Rule("hold", _exit_hold), Rule("crash", _exit_crash, "crash_exit"),
+              Rule("stop_loss", _exit_stop_loss), Rule("take_profit", _exit_take_profit, "take_profit"))
 
 
 def plan_exits(ctx, broker, opens: list, horizon_s: float) -> list:
@@ -293,22 +317,28 @@ class _Minute:
     the minute's block, and what the plan collects. Two reads wait until a pick needs them, so the minute's queries stay
     one each: the cooldowns at its first pick (``cool``), the positions already added to at its first add."""
 
-    def __init__(self, ctx, *, book, run_id, beat_no, broker, kind, n_rows, table, horizon_s, block, flat, rows, live_bypass_rotator=False):
+    def __init__(self, ctx, *, book, run_id, beat_no, broker, kind, n_rows, table, horizon_s, block, flat, rows,
+                 live_bypass_rotator=False, reuse_beat_id=None, live_only_plan=False, decision_book=None):
         from ..markets import for_book
         conn = self.conn = ctx.conn; m1 = self.m1 = ctx.m1; self.ctx = ctx
         self.book, self.run_id, self.broker, self.kind, self.table, self.horizon_s, self.block, self.flat, self.rows = \
             book, run_id, broker, kind, table, horizon_s, block, flat, rows
         self.live_bypass_rotator = bool(live_bypass_rotator)
+        self.live_only_plan = bool(live_only_plan)
+        self.decision_book = decision_book or book
         self.rotator = regime.rotator_for(ctx, book)
-        self.beat = conn.execute("INSERT INTO beats (run_id, ts, beat_no, n_slots_active, notes) VALUES (%s,%s,%s,%s,%s) RETURNING id",
-                                 (run_id, m1, beat_no, n_rows, json.dumps({"minute": m1.isoformat(), "mints_traded": len(ctx.agg), "book": book}))).fetchone()["id"]
-        opens = ledger.open_positions(conn, book)
-        self.exits = plan_exits(ctx, broker, opens, horizon_s)
+        if reuse_beat_id is not None:
+            self.beat = reuse_beat_id
+        else:
+            self.beat = conn.execute("INSERT INTO beats (run_id, ts, beat_no, n_slots_active, notes) VALUES (%s,%s,%s,%s,%s) RETURNING id",
+                                     (run_id, m1, beat_no, n_rows, json.dumps({"minute": m1.isoformat(), "mints_traded": len(ctx.agg), "book": book}))).fetchone()["id"]
+        opens = [] if self.live_only_plan else ledger.open_positions(conn, book)
+        self.exits = [] if self.live_only_plan else plan_exits(ctx, broker, opens, horizon_s)
         leaving = {int(p["id"]) for p, *_ in self.exits}
         self.opens = [p for p in opens if int(p["id"]) not in leaving]; self.open_mints = {p["mint"] for p in self.opens}
         self.open_by_mint = {p["mint"]: p for p in self.opens}
         self.paid = {p["mint"]: float(p["cost_sol"]) for p in self.opens}; self.rebuy = {}      # a token it keeps: what it paid, this minute's verdict on buying it again
-        self.cash = ledger.paper_cash(conn, book) + sum(q for _, _, _, q, _ in self.exits)
+        self.cash = (for_book(book).capital() if self.live_only_plan else ledger.paper_cash(conn, book) + sum(q for _, _, _, q, _ in self.exits))
         self.bankroll = self.cash + sum(float(p["cost_sol"]) for p in self.opens)         # wealth at cost: the sizing base (agent/sizing.py)
         self.market = for_book(book)                                                         # the book's market: its circuit, money settings and sizes
         self.circuit = conn.execute("SELECT kill_switch, entries_paused FROM circuit_state WHERE id = %s", (self.market.circuit_id,)).fetchone()
@@ -419,10 +449,12 @@ class _Minute:
         pick only the caller's ``allow`` stops, sized, that ``live_allow`` lets the wallet buy goes to the live mirror alone.
         When ``live_bypass_rotator`` is set (so live uses its own rotator gate), a pick paused or sized below minimum solely
         by this paper book's rotator still emits a ``live_only`` entry at ``rotator_mult=1.0``."""
+        if self.live_only_plan:
+            return
         m, i = pk.mint, pk.info
         self.conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, rail, reason, detail) VALUES (%s,%s,%s,%s,%s,'blocked',%s,%s,false,%s,%s,%s)",
                           (self.beat, self.run_id, self.m1, m, i["pool"], pk.score, pk.size, rail, pk.why if rail in ("sizing", "rotator_paused") else f"{self.kind} pick not taken",
-                           json.dumps({"book": self.book, "score": pk.score, "threshold": pk.line, "sizing": pk.why, **pk.cx, "strategy": pk.strategy})))
+                           json.dumps({"book": self.decision_book, "score": pk.score, "threshold": pk.line, "sizing": pk.why, **pk.cx, "strategy": pk.strategy})))
         if m in self.paid:                   # it keeps the token: would this minute buy it again, and paper's fill now for what it paid
             self.verdict(pk, quote=not (self.blocked or pk.denied))
         la = self.rows.live_allow
@@ -451,10 +483,13 @@ class _Minute:
             hk = float(self.rows.holds[pk.k]) if self.rows.holds is not None and self.rows.holds[pk.k] is not None else float("nan")
             hold_k = hk if np.isfinite(hk) and hk > 0 else float(self.horizon_s)
             tp_k = take_profit_x(self.ctx, self.market, m, i["price"])
+            sl_raw = self.rows.stop_losses[pk.k] if self.rows.stop_losses is not None else None
+            sl_k = float(sl_raw) if sl_raw is not None and np.isfinite(float(sl_raw)) and 0.0 < float(sl_raw) < 1.0 else None
             self.rebuy[m] = {"score": pk.score, "threshold": pk.line, **pk.cx,
                              "table": pk.table, "ref_price": self.paid[m] / (q.token_delta / 10 ** int(i["decimals"])),
                              "info": i, "strategy": pk.strategy, "hold_s": hold_k,
                              "take_profit_x": tp_k, "tp_base_x": take_profit_base(self.ctx, self.market, m, i["price"]),
+                             "stop_loss_frac": sl_k,
                              "paper_entry_id": p.get("entry_decision_id"), "paper_book": self.book}
         else:
             self.rebuy[m] = {"score": pk.score, "threshold": pk.line, **pk.cx,
@@ -465,7 +500,7 @@ class _Minute:
         """The pick's entry decision, quoted at its size: this book's buy, or with ``live_rail`` (the caller's denial or
         rotator pause that binds this book, ``Rows.live_allow`` / ``live_bypass_rotator``) the wallet's alone (``live_only``),
         never booked here."""
-        m, i, ctx, live = pk.mint, pk.info, self.ctx, live_rail is not None
+        m, i, ctx, live = pk.mint, pk.info, self.ctx, (live_rail is not None or self.live_only_plan)
         use_size = pk.size if size is None else size
         use_why = pk.why if why is None else why
         cx = dict(pk.cx)
@@ -474,16 +509,20 @@ class _Minute:
                 cx["rotator_mult"] = rotator_mult
             else:
                 cx.pop("rotator_mult", None)
-        pre = f"live only ({live_rail} binds {self.book}): " if live else ""
+        pre = (f"live only ({live_rail} binds {self.book}): " if live_rail is not None
+               else "live seat fallback: " if self.live_only_plan else "")
         hold_k = float(self.rows.holds[pk.k]) if self.rows.holds is not None else None
         tp_k = take_profit_x(ctx, self.market, m, i["price"])
+        sl_raw = self.rows.stop_losses[pk.k] if self.rows.stop_losses is not None else None
+        sl_k = float(sl_raw) if sl_raw is not None and np.isfinite(float(sl_raw)) and 0.0 < float(sl_raw) < 1.0 else None
         did = self.conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,%s,%s,%s) RETURNING id",
                                 (self.beat, self.run_id, self.m1, m, i["pool"], f"{self.kind}_enter", pk.score, use_size,
                                  f"{pre}{pk.strategy + ': ' if pk.strategy else ''}score {pk.score:.3f} ≥ {pk.line:.3f}; {use_why}",
                                  None if live else [self.book],
-                                 json.dumps({"book": self.book, **({"live_only": True} if live else {}), "score": pk.score, "threshold": pk.line, "size_sol": use_size,
+                                 json.dumps({"book": self.decision_book, **({"live_only": True} if live else {}), "score": pk.score, "threshold": pk.line, "size_sol": use_size,
                                              "sizing": use_why, "resq": i["resq"], "age_h": i["age_h"], "price": i["price"], "strategy": pk.strategy, "hold_s": hold_k,
-                                             "take_profit_x": tp_k, "tp_base_x": take_profit_base(ctx, self.market, m, i["price"]), **cx}))).fetchone()["id"]
+                                             "take_profit_x": tp_k, "tp_base_x": take_profit_base(ctx, self.market, m, i["price"]),
+                                             "stop_loss_frac": sl_k, **cx}))).fetchone()["id"]
         args = self._args(pk, use_size)
         q = self.broker.quote_buy(**args)
         if not q.ok:
@@ -492,11 +531,11 @@ class _Minute:
         ref = use_size / (q.token_delta / 10 ** int(i["decimals"]))
         if live:
             self.entries.append({"mint": m, "decision_id": did, "score": pk.score, "size_sol": use_size, "info": i, "threshold": pk.line, "table": pk.table, "hold_s": hold_k,
-                                 "take_profit_x": tp_k, "strategy": pk.strategy, "live_only": True, **cx, "ref_price": ref})
+                                 "take_profit_x": tp_k, "stop_loss_frac": sl_k, "strategy": pk.strategy, "live_only": True, **cx, "ref_price": ref})
             return
         self.n_enter += 1; self.open_mints.add(m); self.cash -= use_size; self.buys.append((did, m, i, args, hold_k, pk.strategy, False))
         self.entries.append({"mint": m, "decision_id": did, "score": pk.score, "size_sol": use_size, "info": i, "threshold": pk.line, "table": pk.table, "hold_s": hold_k,
-                             "strategy": pk.strategy, "take_profit_x": tp_k, **cx, "ref_price": ref})
+                             "strategy": pk.strategy, "take_profit_x": tp_k, "stop_loss_frac": sl_k, **cx, "ref_price": ref})
 
     def plan(self) -> dict:
         return {"book": self.book, "run_id": self.run_id, "kind": self.kind, "broker": self.broker, "beat_id": self.beat, "exits": self.exits, "buys": self.buys,
@@ -506,7 +545,8 @@ class _Minute:
 
 def plan_minute(ctx, *, book: str, run_id: str, beat_no: int, broker, kind: str, mints: list, infos: list, scores, threshold,
                 table: list | None, horizon_s: float, block: str | None = None, flat: bool = False, rows: Rows | None = None,
-                live_bypass_rotator: bool = False) -> dict:
+                live_bypass_rotator: bool = False, reuse_beat_id: int | None = None, live_only_plan: bool = False,
+                decision_book: str | None = None) -> dict:
     """The minute's beat, exits and entries, decided and quoted but not booked: every entry and blocked pick is already a
     ``decisions`` row (the live mirror buys under the entry's id); ``book_minute`` books the rest.
 
@@ -519,7 +559,8 @@ def plan_minute(ctx, *, book: str, run_id: str, beat_no: int, broker, kind: str,
     (``_Minute.verdict``). A live mirror tries a failed entry again only on such a buy, at that price (agent/fly_live.py,
     rh/live.py)."""
     mn = _Minute(ctx, book=book, run_id=run_id, beat_no=beat_no, broker=broker, kind=kind, n_rows=len(mints), table=table, horizon_s=horizon_s,
-                 block=block, flat=flat, rows=rows or Rows(), live_bypass_rotator=live_bypass_rotator)
+                 block=block, flat=flat, rows=rows or Rows(), live_bypass_rotator=live_bypass_rotator,
+                 reuse_beat_id=reuse_beat_id, live_only_plan=live_only_plan, decision_book=decision_book)
     thr_v = np.broadcast_to(np.asarray(threshold, dtype=np.float64), (len(mints),)) if len(mints) else np.array([])
     for k, (m, i, sc) in enumerate(zip(mints, infos, scores)):
         pk = mn.pick(k, m, i, sc, float(thr_v[k]))
@@ -544,6 +585,7 @@ def book_minute(ctx, plan: dict) -> dict:
     n_exit = 0
     for p, held, kw, _, why in plan["exits"]:
         reason = (f"took profit: {kw['price'] / float(p['entry_price']) - 1:+.0%} over its entry (its ×{float(p['take_profit_x']):g} line)" if why == "take_profit"
+                  else f"stop loss: {kw['price'] / float(p['entry_price']) - 1:+.0%} from its entry (its -{float(p['stop_loss_frac']):.0%} stop)" if why == "stop_loss"
                   else f"crash: sold at {kw['price'] / float(p['entry_price']) - 1:+.0%} from its entry, 25% under its 5-minute high" if why == "crash"
                   else f"held {held/60:.0f} min")
         did = conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, size_sol, forced, reason, detail) VALUES (%s,%s,%s,%s,%s,%s,%s,false,%s,%s) RETURNING id",
@@ -559,7 +601,8 @@ def book_minute(ctx, plan: dict) -> dict:
     opens = ledger.open_positions(conn, book); gross_v = 0.0; exit_cost = 0.0; exposure = 0.0
     for p in opens:
         px = float(p.get("last_mark_price") or p["entry_price"])
-        gross = int(p["qty"]) / 10 ** int(p.get("decimals") or 6) * px
+        d = p.get("decimals")
+        gross = int(p["qty"]) / 10 ** (6 if d is None else int(d)) * px
         rq = ctx.resqs.get(p["mint"]) or ctx.last_resq(p["mint"])
         gross_v += gross; exposure += float(p["cost_sol"])
         qc = ctx.quote_class(p["mint"]) if hasattr(ctx, "quote_class") else None

@@ -42,8 +42,10 @@ def _save(**kv) -> dict:
     return v
 
 
-def request_run(fly: bool = False, reason: str | None = None) -> None:
+def request_run(fly: bool = False, reason: str | None = None, segment: str | None = None) -> None:
     kv = {"run_requested": True, "retry_after": None}
+    if segment:
+        kv["segment"] = segment
     if fly:
         kv.update(fly_requested=True, fly_reason=reason or "requested")
     _save(**kv)

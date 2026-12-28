@@ -8,6 +8,7 @@ export type Market = { chain: 'sol' | 'rh' | 'ely'; name: string; unit: string; 
 export type Meta = {
   pid: number
   hosts_workers: boolean
+  remote_restricted?: boolean
   kalshi: boolean
   rh: boolean
   ely?: boolean

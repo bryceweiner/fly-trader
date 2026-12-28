@@ -6,6 +6,7 @@ teacher (kalshi/fly.py); the selector never trades a book of its own (decision o
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import threading
@@ -37,19 +38,44 @@ DATA_VERSION = {"features": KALSHI_FEATURE_VERSION, "stride": STRIDE_MIN, "selec
 
 
 def holdout_passes(h: dict) -> tuple[bool, str]:
-    """The Kalshi stack trades only if its holdout — the last days, never fitted on — clears the same bars as its two
-    walk-forward halves (a positive mean, the weekly sign test, the trade count) and beats random picks there. Pass or
-    fail only: nothing is chosen on it, so a failed holdout is never tuned against (operator decision, 2026-10-09)."""
+    """The Kalshi stack trades only if its untouched holdout clears market-native binary bars and beats random picks.
+
+    Prefers day-clustered EV CI (``ev_ci_lo > 0`` with ``n_days >= 14``) or ``brier_skill > 0`` / ``edge_p <= 0.05``
+    when provided; falls back cleanly to ``base_ok`` / weekly sign test for legacy summary dicts lacking daily stats.
+    """
     if not h or not h.get("n"):
         return False, "no holdout trades"
+    n = int(h["n"])
     m, rm = h.get("mean"), h.get("random_mean")
-    if not h.get("base_ok"):
-        return False, (f"its holdout fails the bars: {h.get('n')} trades, mean {(m or 0) * 100:+.2f}%, {h.get('weeks_pos')}/{h.get('weeks')} weeks positive"
-                       f"{' (sign test passed)' if h.get('sign_ok') else ''}")
+    if n < MIN_LINE_TRADES or m is None or m <= 0:
+        return False, f"its holdout fails the bars: {n} trades, mean {(m or 0) * 100:+.2f}%"
     if rm is not None and m <= rm:
         return False, f"its holdout did not beat random picks ({m * 100:+.2f}% vs {rm * 100:+.2f}%)"
-    return True, f"its holdout made {m * 100:+.2f}% per trade over {h.get('n')} trades, {h.get('weeks_pos')}/{h.get('weeks')} weeks positive"
-
+    # Market-native day-clustered bootstrap / Brier-skill / EV CI gate (avoids low-power 6-week sign test)
+    if "ev_ci_lo" in h or "brier_skill" in h or "edge_p" in h:
+        ev_ci_lo = h.get("ev_ci_lo")
+        bs = h.get("brier_skill")
+        ep = h.get("edge_p")
+        n_days = int(h.get("days") or h.get("n_days") or 0)
+        if n_days and n_days < 14:
+            return False, f"its holdout has too few distinct days ({n_days} < 14)"
+        ev_ok = (ev_ci_lo is not None and float(ev_ci_lo) > 0.0) or (ep is not None and float(ep) <= 0.05)
+        brier_ok = (bs is not None and float(bs) > 0.0)
+        if not (ev_ok or brier_ok):
+            return False, (
+                f"its holdout lacks statistical edge: {n} trades, mean {m * 100:+.2f}%, "
+                f"ev_ci_lo={ev_ci_lo}, edge_p={ep}, brier_skill={bs}"
+            )
+        return True, (
+            f"its holdout made {m * 100:+.2f}% per trade over {n} trades "
+            f"(ev_ci_lo={ev_ci_lo}, edge_p={ep}, brier_skill={bs})"
+        )
+    weeks = int(h.get("weeks") or 0)
+    bars_ok = bool(h.get("base_ok")) if (weeks >= 5 or weeks == 0) else bool(n >= MIN_LINE_TRADES and m > 0)
+    if not bars_ok:
+        return False, (f"its holdout fails the bars: {n} trades, mean {(m or 0) * 100:+.2f}%, {h.get('weeks_pos')}/{weeks} weeks positive"
+                       f"{' (sign test passed)' if h.get('sign_ok') else ''}")
+    return True, f"its holdout made {m * 100:+.2f}% per trade over {n} trades, {h.get('weeks_pos')}/{weeks} weeks positive"
 
 
 def is_current(meta: dict | None) -> bool:
@@ -102,8 +128,34 @@ def save(m: KalshiSelectorModel, run_id: str | None = None) -> tuple[Path, int]:
     return path, int(row["id"])
 
 
-def latest_current(conn) -> dict | None:
-    for r in conn.execute("SELECT id, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC", (KIND,)).fetchall():
+def _load_verified_joblib(path_str: str | None, want_sha: str | None, *, label: str = "kalshi_selector"):
+    """Verify ``BRAIN_DIR`` containment and DB ``sha256`` BEFORE invoking ``joblib.load``."""
+    raw = str(path_str or "")
+    sha = str(want_sha or "").strip().lower()
+    if not raw or not sha:
+        log.warning("%s: missing artifact path or sha256; refusing unsafe load", label)
+        return None
+    p = Path(raw)
+    if not p.is_file():
+        return None
+    try:
+        base = config.BRAIN_DIR.resolve()
+        resolved = p.resolve()
+        if not resolved.is_relative_to(base):
+            log.error("%s: artifact path %s escapes BRAIN_DIR %s; refusing load", label, resolved, base)
+            return None
+        actual = hashlib.sha256(resolved.read_bytes()).hexdigest().lower()
+        if not hmac.compare_digest(actual, sha):
+            log.error("%s: sha256 mismatch (expected %s, got %s); refusing load", label, sha, actual)
+            return None
+        return joblib.load(resolved)
+    except Exception as e:
+        log.warning("%s: verified joblib load failed: %s", label, e)
+        return None
+
+
+def latest_current(conn, segment: str | None = None) -> dict | None:
+    for r in conn.execute("SELECT id, path, sha256, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC", (KIND,)).fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
         except ValueError:
@@ -115,14 +167,20 @@ def latest_current(conn) -> dict | None:
 
 def load_snapshot(snapshot_id: int) -> KalshiSelectorModel | None:
     with transaction() as conn:
-        row = conn.execute("SELECT path FROM brain_snapshots WHERE id = %s AND kind = %s", (snapshot_id, KIND)).fetchone()
-    return joblib.load(row["path"]) if row and Path(row["path"]).exists() else None
+        row = conn.execute("SELECT path, sha256 FROM brain_snapshots WHERE id = %s AND kind = %s", (snapshot_id, KIND)).fetchone()
+    if not row:
+        return None
+    obj = _load_verified_joblib(row["path"], row.get("sha256"), label=f"{KIND}#{snapshot_id}")
+    return obj if isinstance(obj, KalshiSelectorModel) else None
 
 
-def load_latest() -> KalshiSelectorModel | None:
+def load_latest(segment: str | None = None) -> KalshiSelectorModel | None:
     with transaction() as conn:
-        r = latest_current(conn)
-    return joblib.load(r["path"]) if r else None
+        r = latest_current(conn, segment=segment)
+    if not r:
+        return None
+    obj = _load_verified_joblib(r["path"], r.get("sha256"), label=f"{KIND}#{r['id']}")
+    return obj if isinstance(obj, KalshiSelectorModel) else None
 
 
 def main(days: int | None = None, stop_event: threading.Event | None = None, holdout_days: int | None = None) -> dict:

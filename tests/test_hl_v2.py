@@ -451,7 +451,8 @@ def test_alpha_train_and_validate_end_to_end():
 
 # ---------------------------------------------------------------- Regression tests: rails, WS grace, recorder 429
 def test_rails_pause_reconcile_drift_and_console_actions(console, monkeypatch):
-    from fly_trader.hl.monitor import persist_drift_event
+    import json
+    from fly_trader.hl.monitor import persist_drift_event, maybe_auto_resume_ws_pause
 
     monkeypatch.setattr(config, "HL_ENABLED", True)
     with transaction() as conn:
@@ -499,12 +500,56 @@ def test_rails_pause_reconcile_drift_and_console_actions(console, monkeypatch):
         with transaction() as conn:
             assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
 
-        # TieredKillSwitch de-duplicates repeated ws_gap events within one outage episode and re-arms after recovery
+        # TieredKillSwitch de-duplicates repeated ws_gap events within one outage episode, auto-clears transient ws_hold on recovery, and re-arms
         ks = TieredKillSwitch()
         assert len(ks.evaluate(ws_degraded=True)) == 1
+        assert ks.tier == 2 and ks.ws_hold is True
         assert len(ks.evaluate(ws_degraded=True)) == 0
         assert len(ks.evaluate(ws_degraded=False)) == 0
+        assert ks.tier == 0 and ks.ws_hold is False
         assert len(ks.evaluate(ws_degraded=True)) == 1
+        assert ks.tier == 2
+        # Permanent financial breach stays latched even after WS recovers
+        assert len(ks.evaluate(daily_loss_pct=-0.05, ws_degraded=False)) == 1
+        assert ks.tier == 3 and ks.ws_hold is False
+        # maybe_auto_resume_ws_pause resumes pure ws_gap pause, refuses operator pause or subsequent non-ws_gap breach
+        with transaction() as conn:
+            conn.execute("UPDATE circuit_state SET entries_paused = false, kill_switch = false, tripped = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
+            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "WebSocket feed degraded or sequence gap")
+            assert maybe_auto_resume_ws_pause(conn) is True
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is False
+            # Operator pause must NOT be auto-resumed
+            rails.pause_entries(conn, "manual operator pause", circuit_id=rails.HYPERLIQUID_CIRCUIT)
+            assert maybe_auto_resume_ws_pause(conn) is False
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
+            # ws_gap pause followed by real e_value drift must NOT be auto-resumed
+            conn.execute("UPDATE circuit_state SET entries_paused = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
+            conn.execute("INSERT INTO circuit_events (kind, detail) VALUES ('resumed', %s)", (json.dumps({"circuit": rails.HYPERLIQUID_CIRCUIT}),))
+            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "WebSocket feed degraded or sequence gap")
+            persist_drift_event(conn, SHADOW_BOOK, "e_value", 2, 25.0, 20.0, "anytime-valid e-value breach")
+            assert maybe_auto_resume_ws_pause(conn) is False
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
+        # restore() clears stale ws_gap-only kill_tier=2 but keeps real e_value kill_tier=2 latched
+        from fly_trader.hl.engine import HyperliquidV2Engine
+        b_ws = f"shadow_ws_{uuid.uuid4().hex[:6]}"
+        b_ev = f"shadow_ev_{uuid.uuid4().hex[:6]}"
+        try:
+            with transaction() as conn:
+                t_now = datetime.now(timezone.utc)
+                conn.execute("INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,1000,1000,2)", (b_ws, t_now))
+                conn.execute("INSERT INTO hl_drift_events (book, detector, tier, metric, threshold, message, ts) VALUES (%s,'ws_gap',2,1,0,'ws',%s)", (b_ws, t_now))
+                conn.execute("INSERT INTO hl_equity (book, ts, equity_usd, cash_usd, kill_tier) VALUES (%s,%s,1000,1000,2)", (b_ev, t_now))
+                conn.execute("INSERT INTO hl_drift_events (book, detector, tier, metric, threshold, message, ts) VALUES (%s,'ws_gap',2,1,0,'ws',%s)", (b_ev, t_now))
+                conn.execute("INSERT INTO hl_drift_events (book, detector, tier, metric, threshold, message, ts) VALUES (%s,'e_value',2,25,20,'ev',%s)", (b_ev, t_now))
+                e_ws = HyperliquidV2Engine(book=b_ws, capital_usd=1000.0)
+                e_ev = HyperliquidV2Engine(book=b_ev, capital_usd=1000.0)
+                e_ws.restore(conn)
+                e_ev.restore(conn)
+                assert e_ws.kill.tier == 0
+                assert e_ev.kill.tier == 2
+        finally:
+            with transaction() as conn:
+                conn.execute("DELETE FROM hl_equity WHERE book IN (%s, %s)", (b_ws, b_ev))
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM hl_drift_events WHERE id > %s", (max_dr,))
@@ -536,6 +581,23 @@ def test_engine_ws_startup_grace_and_reset_restore():
     assert eng._ws_degraded_sustained(False, "stale", 200.0) is False
     assert eng._ws_degraded_sustained(False, "stale", 200.0 + WS_DEGRADE_ESCALATE_S - 1.0) is False
     assert eng._ws_degraded_sustained(False, "stale", 200.0 + WS_DEGRADE_ESCALATE_S + 1.0) is True
+    # Recovery stability hysteresis prevents flapping on brief reconnects
+    from fly_trader.hl.engine import WS_RECOVER_STABLE_S
+    assert eng._ws_recovered_stable(False, 400.0) is False
+    assert eng._ws_recovered_stable(True, 405.0) is False
+    assert eng._ws_recovered_stable(True, 405.0 + WS_RECOVER_STABLE_S - 1.0) is False
+    assert eng._ws_recovered_stable(False, 405.0 + WS_RECOVER_STABLE_S - 0.5) is False
+    # Calling _ws_degraded_sustained(True) before _ws_recovered_stable(True) MUST preserve _ws_recover_since
+    assert eng._ws_degraded_sustained(True, "ok", 450.0) is False
+    assert eng._ws_recovered_stable(True, 450.0) is False
+    assert eng._ws_degraded_sustained(True, "ok", 450.0 + WS_RECOVER_STABLE_S) is False
+    assert eng._ws_recovered_stable(True, 450.0 + WS_RECOVER_STABLE_S) is True
+    # HL app-level pong & subscriptionResponse are ignored cleanly without degrading book state
+    from fly_trader.hl.ws_feed import HLWebSocketFeed
+    f_pong = HLWebSocketFeed(["BTC"])
+    f_pong._handle_hl_msg({"channel": "pong"}, 1000.0)
+    f_pong._handle_hl_msg({"channel": "subscriptionResponse", "data": {}}, 1001.0)
+    assert f_pong.states["BTC"].degraded is False
 
     # restore() skips stale pre-reset kill_tier in hl_equity when circuit 5 was reset afterwards
     book = f"shadow_test_{uuid.uuid4().hex[:6]}"

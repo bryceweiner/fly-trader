@@ -7,16 +7,37 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import math
 import threading
+from datetime import datetime, timezone
+
+from fastapi.responses import JSONResponse
 
 from ... import config
 from ...agent import rails
-from ...db.connection import transaction
+from ...db.connection import connect, transaction
 from ...db.queries import q, q1
 from ...hl import FLY_SHADOW_BOOK, HL_BOOKS, HL_VERSION, INTRADAY_SHADOW_BOOK, LIVE_BOOK, SHADOW_BOOK
+from ...logging_setup import scrub
+from .. import runtime
 from ..hub import ActionError, action, topic
-from ..state import hl_enabled, setting
+from ..state import hl_enabled, runs_elsewhere, setting
+
+log = logging.getLogger(__name__)
+_HL_BACKFILL_LOCK = threading.Lock()
+_HL_TRAIN_LOCK = threading.Lock()
+
+
+def _pos_int(params: dict, key: str, default: int, lo: int, hi: int) -> int:
+    raw = params.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ActionError(f"{key} must be a positive integer", 400)
+    if raw < lo or raw > hi:
+        raise ActionError(f"{key} must be between {lo} and {hi}", 400)
+    return raw
 
 DORMANT = {"dormant": True}
 NOT_ENABLED = "Hyperliquid v2.1 is disabled on this install: set HL_ENABLED=1 in .env and restart the console."
@@ -258,9 +279,46 @@ def act_reset_kill(params: dict) -> dict:
 @action("hl.reconcile")
 def act_reconcile(params: dict) -> dict:
     _require_hl()
-    from ...hl.reconciler import reconcile_live_account
     from ...hl.venue import sync_venue_state
     st = sync_venue_state(fetch_l2=False)
+    if not config.HL_LIVE_ENABLED:
+        acct = st.account
+        if not acct.wallet:
+            return {
+                "ok": True,
+                "read_only": True,
+                "skipped": True,
+                "equity_gap_usd": 0.0,
+                "orphan_orders": 0,
+                "message": "Hyperliquid shadow mode (HL_LIVE_ENABLED=0): read-only check skipped (HL_WALLET_ADDRESS unset).",
+            }
+        open_pos = q("SELECT asset, side, qty FROM hl_positions WHERE book = %s AND status = 'open'", (LIVE_BOOK,))
+        ledger_qty: dict[str, float] = {}
+        for r in open_pos:
+            a = r["asset"].upper()
+            ledger_qty[a] = ledger_qty.get(a, 0.0) + int(r["side"]) * float(r["qty"])
+        eq_row = q1("SELECT equity_usd FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 1", (LIVE_BOOK,))
+        ledger_eq = float(eq_row["equity_usd"]) if eq_row else acct.equity_usd
+        exch_qty = {a.upper(): float(p["szi"]) for a, p in acct.positions.items() if abs(float(p["szi"])) > 1e-12}
+        pos_drift = {
+            a: {"ledger": ledger_qty.get(a, 0.0), "exchange": exch_qty.get(a, 0.0)}
+            for a in sorted(set(ledger_qty) | set(exch_qty))
+            if abs(ledger_qty.get(a, 0.0) - exch_qty.get(a, 0.0)) > 1e-9
+        }
+        eq_gap = round(float(acct.equity_usd - ledger_eq), 4)
+        ok = (not pos_drift) and (len(acct.open_orders) == 0) and (abs(eq_gap) <= 2.0)
+        return {
+            "ok": ok,
+            "read_only": True,
+            "skipped": False,
+            "equity_gap_usd": eq_gap,
+            "exchange_equity_usd": round(acct.equity_usd, 4),
+            "ledger_equity_usd": round(ledger_eq, 4),
+            "pos_drift": pos_drift,
+            "orphan_orders": len(acct.open_orders),
+            "message": f"Shadow read-only reconcile {'OK' if ok else 'DRIFT'}: gap=${eq_gap:+.2f}, open_orders={len(acct.open_orders)} (no writes in shadow mode)",
+        }
+    from ...hl.reconciler import reconcile_live_account
     res = reconcile_live_account(st, book=LIVE_BOOK)
     return {"message": f"Reconcile {'OK' if res['ok'] else 'DRIFT'}: gap=${res.get('equity_gap_usd', 0):+.2f}, orphans={res.get('orphan_orders', 0)}", **res}
 
@@ -271,32 +329,86 @@ def act_flatten(params: dict) -> dict:
     book = _active_book(params)
     with transaction() as conn:
         rails.pause_entries(conn, "operator Tier-3 flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
-    from ...hl.engine import HyperliquidV2Engine
+    from ...hl.engine import HL_ENGINE_LOCK_KEY, HyperliquidV2Engine
     from ...hl.venue import sync_venue_state
-    track = "fly" if book == FLY_SHADOW_BOOK else ("intraday" if book == INTRADAY_SHADOW_BOOK else "swing")
-    eng = HyperliquidV2Engine(book=book, track=track)
-    eng.state = sync_venue_state(fetch_l2=False)
-    with transaction() as conn:
-        eng.restore(conn)
-    mids = {a: s.mid_px for a, s in eng.state.assets.items() if math.isfinite(s.mid_px) and s.mid_px > 0}
-    n = eng.flatten_all(mids, reason="operator_flatten")
-    return {"message": f"Cancelled resting orders and flattened {n} open position(s) on {eng.book}."}
+    def _queue_flatten(reason: str):
+        payload = {
+            "book": book,
+            "reason": reason,
+            "requested_at": datetime.now(timezone.utc).isoformat(),
+            "paused": True,
+        }
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO ui_settings (key, value) VALUES ('hl_flatten_request', %s::jsonb) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (json.dumps(payload),),
+            )
+        return JSONResponse(
+            {
+                "ok": False,
+                "queued": True,
+                "book": book,
+                "error": f"Hyperliquid engine is active; entries are paused and hl_flatten_request was queued for {book}. Stop hl_engine before running direct flatten.",
+            },
+            status_code=409,
+        )
+
+    if runtime.sup().alive("hl_engine") or runs_elsewhere("hl_engine"):
+        return _queue_flatten("operator_flatten")
+
+    lock_conn = connect(autocommit=True)
+    acquired = False
+    try:
+        acquired = bool(lock_conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (HL_ENGINE_LOCK_KEY,)).fetchone()["ok"])
+        if not acquired:
+            return _queue_flatten("operator_flatten")
+        track = "fly" if book == FLY_SHADOW_BOOK else ("intraday" if book == INTRADAY_SHADOW_BOOK else "swing")
+        eng = HyperliquidV2Engine(book=book, track=track)
+        eng.state = sync_venue_state(fetch_l2=False)
+        with transaction() as conn:
+            eng.restore(conn)
+        mids = {a: s.mid_px for a, s in eng.state.assets.items() if math.isfinite(s.mid_px) and s.mid_px > 0}
+        n = eng.flatten_all(mids, reason="operator_flatten")
+        with transaction() as conn:
+            conn.execute("DELETE FROM ui_settings WHERE key = 'hl_flatten_request'")
+        return {"message": f"Cancelled resting orders and flattened {n} open position(s) on {eng.book}."}
+    finally:
+        if acquired:
+            try:
+                lock_conn.execute("SELECT pg_advisory_unlock(%s)", (HL_ENGINE_LOCK_KEY,))
+            except Exception:
+                pass
+        lock_conn.close()
 
 
 @action("hl.backfill")
 def act_backfill(params: dict) -> dict:
     _require_hl()
     mode = str(params.get("mode") or "both").lower()
-    days = max(7, min(365, int(params.get("days") or 180)))
+    if mode not in ("max4h", "1m", "both"):
+        raise ActionError("mode must be one of max4h, 1m, both", 400)
+    days = _pos_int(params, "days", 180, 7, 365)
+    if not _HL_BACKFILL_LOCK.acquire(blocking=False):
+        raise ActionError("Hyperliquid backfill is already running.")
 
     def _run():
-        from ...hl.recorder import backfill_max_4h, backfill_universe
-        if mode in ("max4h", "both"):
-            backfill_max_4h()
-        if mode in ("1m", "both"):
-            backfill_universe(days=days, incremental=True)
+        try:
+            from ...hl.recorder import backfill_max_4h, backfill_universe
+            if mode in ("max4h", "both"):
+                backfill_max_4h()
+            if mode in ("1m", "both"):
+                backfill_universe(days=days, incremental=True)
+        except Exception as e:
+            log.exception("hl_backfill failed: %s", scrub(str(e)))
+        finally:
+            _HL_BACKFILL_LOCK.release()
 
-    threading.Thread(target=_run, daemon=True, name="hl_backfill").start()
+    try:
+        threading.Thread(target=_run, daemon=True, name="hl_backfill").start()
+    except Exception:
+        _HL_BACKFILL_LOCK.release()
+        raise
     return {"message": f"Started Hyperliquid backfill ({mode}) in background."}
 
 
@@ -304,19 +416,32 @@ def act_backfill(params: dict) -> dict:
 def act_train(params: dict) -> dict:
     _require_hl()
     mode = str(params.get("mode") or "both").lower()
-    holdout_days = max(30, min(365, int(params.get("holdout_days") or 180)))
-    intraday_holdout = max(7, min(90, int(params.get("intraday_holdout_days") or 30)))
+    if mode not in ("swing", "intraday", "rules", "fly", "all", "both"):
+        raise ActionError("mode must be one of swing, intraday, rules, fly, all, both", 400)
+    holdout_days = _pos_int(params, "holdout_days", 180, 1, 365)
+    intraday_holdout = _pos_int(params, "intraday_holdout_days", 30, 1, 90)
+    if not _HL_TRAIN_LOCK.acquire(blocking=False):
+        raise ActionError("Hyperliquid validation is already running.")
 
     def _run():
-        from ...hl.ensemble import train_and_validate_ensemble
-        from ...hl.fly_replay import run_hl_fly_replay
-        from ...hl.rules_engine import train_and_validate_rules
-        if mode in ("swing", "both"):
-            train_and_validate_ensemble(holdout_days=holdout_days)
-        if mode in ("intraday", "rules", "both"):
-            train_and_validate_rules(days_15m=180, holdout_days_15m=intraday_holdout, holdout_days_htf=holdout_days)
-        if mode in ("fly", "all"):
-            run_hl_fly_replay(timeframe="1D", holdout_days=holdout_days)
+        try:
+            from ...hl.ensemble import train_and_validate_ensemble
+            from ...hl.fly_replay import run_hl_fly_replay
+            from ...hl.rules_engine import train_and_validate_rules
+            if mode in ("swing", "all", "both"):
+                train_and_validate_ensemble(holdout_days=holdout_days)
+            if mode in ("intraday", "rules", "all", "both"):
+                train_and_validate_rules(days_15m=180, holdout_days_15m=intraday_holdout, holdout_days_htf=holdout_days)
+            if mode in ("fly", "all"):
+                run_hl_fly_replay(timeframe="1D", holdout_days=holdout_days)
+        except Exception as e:
+            log.exception("hl_train failed: %s", scrub(str(e)))
+        finally:
+            _HL_TRAIN_LOCK.release()
 
-    threading.Thread(target=_run, daemon=True, name="hl_train").start()
+    try:
+        threading.Thread(target=_run, daemon=True, name="hl_train").start()
+    except Exception:
+        _HL_TRAIN_LOCK.release()
+        raise
     return {"message": f"Started Hyperliquid validation ({mode}) in background."}

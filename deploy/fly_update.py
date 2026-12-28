@@ -12,6 +12,7 @@ uploads. Standard library only.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import shutil
@@ -21,21 +22,62 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-PATH_RE = re.compile(r"^(?!.*\.\.)(?!/)[A-Za-z0-9_.\-/]+$")
+PATH_RE = re.compile(r"^(?!.*\.\.)(?!/)[A-Za-z0-9_.\-/]+\Z")
 INFRA = ("Dockerfile", "docker-compose.yml", "docker-compose.cuda.yml", "docker-compose.rocm.yml", ".dockerignore", "docker/", "deploy/")
 # what models/ and seed/ may hold: nothing a loader could execute (fly_trader/train/model_io.SAFE_SUFFIXES)
 MODEL_SUFFIXES = {".pt", ".skops", ".npz", ".json", ".bin", ".parquet", ".txt", ".sha256", ""}
 SEED_SUFFIXES = {".json", ".sql"}
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_SIG_BYTES = 64 * 1024
+MAX_API_BYTES = 1024 * 1024
 
 
-def http(url: str, dest: Path | None = None, timeout: int = 120) -> bytes:
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def http(url: str, dest: Path | None = None, timeout: int = 120, max_bytes: int | None = MAX_API_BYTES) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "fly-updater/1"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         if dest is None:
-            return r.read()
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 20)
+            if max_bytes is None:
+                return r.read()
+            data = r.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise SystemExit(f"response from {url} exceeds {max_bytes} bytes")
+            return data
+        total = 0
+        try:
+            with open(dest, "wb") as f:
+                while True:
+                    chunk_sz = (1 << 20) if max_bytes is None else min(1 << 20, max_bytes - total + 1)
+                    chunk = r.read(chunk_sz)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        raise SystemExit(f"download from {url} exceeds {max_bytes} bytes")
+                    f.write(chunk)
+        except BaseException:
+            if dest.exists():
+                dest.unlink()
+            raise
     return b""
+
+
+def _http_bounded(url: str, dest: Path | None = None, timeout: int = 120, max_bytes: int | None = MAX_API_BYTES) -> bytes:
+    """Call ``http`` passing ``max_bytes`` when supported, and enforce the byte cap even if a test replaced ``http``."""
+    sig = inspect.signature(http)
+    params = sig.parameters
+    if "max_bytes" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return http(url, dest=dest, timeout=timeout, max_bytes=max_bytes)
+    data = http(url, dest, timeout)
+    if dest is None and max_bytes is not None and len(data) > max_bytes:
+        raise SystemExit(f"response from {url} exceeds {max_bytes} bytes")
+    if dest is not None and max_bytes is not None and dest.exists() and dest.stat().st_size > max_bytes:
+        dest.unlink()
+        raise SystemExit(f"download from {url} exceeds {max_bytes} bytes")
+    return data
 
 
 def sha256_file(p: Path) -> str:
@@ -72,17 +114,25 @@ def verify_signature(c: dict, manifest: bytes, sig: bytes) -> str:
 
 
 def check_manifest(m: dict) -> None:
-    if m.get("schema") != 1 or not isinstance(m.get("seq"), int) or not isinstance(m.get("files"), list):
+    if (not isinstance(m, dict) or not _is_int(m.get("schema")) or m["schema"] != 1
+            or not _is_int(m.get("seq")) or m["seq"] <= 0 or not isinstance(m.get("files"), list)):
         raise SystemExit("malformed release manifest")
+    prev = m.get("prev_sha256")
+    if prev is not None and (not isinstance(prev, str) or not re.fullmatch(r"[0-9a-f]{64}", prev)):
+        raise SystemExit("malformed release manifest: bad prev_sha256")
     for f in m["files"]:
+        if not isinstance(f, dict):
+            raise SystemExit("malformed release manifest entry")
         p = f.get("path", "")
-        if not PATH_RE.match(p) or p.startswith(".git") or "//" in p:
+        if (not isinstance(p, str) or not PATH_RE.match(p) or "//" in p or p.endswith("/")
+                or any(seg in (".", "..") or seg.startswith(".git") for seg in p.split("/"))):
             raise SystemExit(f"refusing path {p!r}")
         if f.get("class") != classify(p):
             raise SystemExit(f"{p}: class {f.get('class')} does not match {classify(p)}")
         if f["class"] == "model" and Path(p).suffix not in MODEL_SUFFIXES or f["class"] == "seed" and Path(p).suffix not in SEED_SUFFIXES:
             raise SystemExit(f"{p}: file type not allowed in {f['class']}/ (a model or seed must not be able to run code)")
-        if not re.fullmatch(r"[0-9a-f]{64}", f.get("sha256", "")) or not isinstance(f.get("size"), int):
+        if (not isinstance(f.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", f["sha256"])
+                or not _is_int(f.get("size")) or f["size"] < 0):
             raise SystemExit(f"{p}: bad hash or size")
 
 
@@ -101,13 +151,20 @@ def verify_dir(d: Path, m: dict) -> None:
             raise SystemExit(f"{f['path']}: missing or hash/size mismatch")
 
 
-def fetch(c: dict, sha: str) -> tuple[dict, Path, bytes, str]:
+def fetch(c: dict, sha: str, installed_seq: int = 0, installed_manifest_sha256: str | None = None) -> tuple[dict, Path, bytes, str]:
     base = f"https://huggingface.co/{c['repo']}/resolve/{sha}/"
-    raw = http(base + "release.json"); sig = http(base + "release.json.sig")
+    raw = _http_bounded(base + "release.json", max_bytes=MAX_MANIFEST_BYTES)
+    sig = _http_bounded(base + "release.json.sig", max_bytes=MAX_SIG_BYTES)
     who = verify_signature(c, raw, sig)
     m = json.loads(raw)
     check_manifest(m)
-    dest = Path(c["root"]) / "releases" / str(m["seq"])
+    msha = hashlib.sha256(raw).hexdigest()
+    # Refuse rollbacks or same-seq replacements BEFORE touching or removing any staged directory.
+    if installed_seq and m["seq"] <= installed_seq:
+        exact_match = (m["seq"] == installed_seq and installed_manifest_sha256 is not None and msha == installed_manifest_sha256)
+        if not exact_match:
+            raise SystemExit(f"release seq {m['seq']} is not newer than installed {installed_seq} (rollback refused)")
+    dest = Path(c["root"]) / "releases" / f"{m['seq']}-{msha[:12]}"
     if dest.exists():
         try:                                     # already downloaded (a held or retried release): re-verify, reuse
             if (dest / "release.json").read_bytes() == raw:
@@ -115,16 +172,17 @@ def fetch(c: dict, sha: str) -> tuple[dict, Path, bytes, str]:
                 return m, dest, raw, who
         except (SystemExit, OSError):
             pass
-        shutil.rmtree(dest)
     part = dest.with_name(dest.name + ".part")
     if part.exists():
         shutil.rmtree(part)
     part.mkdir(parents=True)
     for f in m["files"]:
         out = part / f["path"]; out.parent.mkdir(parents=True, exist_ok=True)
-        http(base + f["path"], out, timeout=1800)
+        _http_bounded(base + f["path"], out, timeout=1800, max_bytes=f["size"])
     (part / "release.json").write_bytes(raw); (part / "release.json.sig").write_bytes(sig)
     verify_dir(part, m)
+    if dest.exists():
+        shutil.rmtree(dest)
     part.rename(dest)
     return m, dest, raw, who
 

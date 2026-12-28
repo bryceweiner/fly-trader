@@ -44,6 +44,7 @@ def _stage(stage, *a, **k):                       # the console's training card 
 
 
 progress.update = _stage
+from fly_trader import markets  # noqa: E402
 from fly_trader.agent.selector_session import deployed  # noqa: E402
 from fly_trader.db.connection import transaction  # noqa: E402
 from fly_trader.train import decisions, selector, strategies  # noqa: E402
@@ -68,28 +69,44 @@ def jsonable(x):
     return x if isinstance(x, (str, int, float, bool, type(None))) else repr(x)[:200]
 
 
-def load_ds() -> decisions.DecisionSet:
+def load_ds() -> tuple[decisions.DecisionSet, str]:
     R = np.load(OUT / "ds_rest.npz")
     od = R["day_ord"]; u = np.unique(od)
     day = np.array([date.fromordinal(int(o)) for o in u], dtype=object)[np.searchsorted(u, od)]
+    ch_arr = np.asarray(R["chain_u"], dtype=object)[R["chain_c"]] if "chain_u" in R.files else None
     ds = decisions.DecisionSet(X=np.load(OUT / "ds_X.npy", mmap_mode="r"), y=R["y"], fwd=R["fwd"], fwd_pess=R["fwd_pess"], day=day, ts=R["ts"],
                                mint=np.asarray(R["mint_u"], dtype=object)[R["mint_c"]], cols=[str(c) for c in R["cols"]],   # plain str: the walk-forward cache key
                                horizon_s=float(R["horizon_s"]), fwd_h={int(h): R[f"fwd_h_{int(h)}"] for h in R["holds"]},
-                               chain=np.asarray(R["chain_u"], dtype=object)[R["chain_c"]] if "chain_u" in R.files else None)
+                               chain=ch_arr,
+                               fee_rate=R["fee_rate"] if "fee_rate" in R.files else None,
+                               farm_flag=R["farm_flag"] if "farm_flag" in R.files else None)
     ds._day_ord = od
-    return ds
+    if "build_chain" in R.files:
+        ds_chain = str(R["build_chain"].item())
+    elif ch_arr is not None:
+        uniq_c = sorted(set(ch_arr.tolist()))
+        if len(uniq_c) != 1:
+            raise ValueError(f"study decision set is pooled across {uniq_c}; rebuild with build_ds.py --chain <c>")
+        ds_chain = uniq_c[0]
+    else:
+        ds_chain = "sol"
+    return ds, ds_chain
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--chain", default=None, choices=sorted(markets.MARKETS))
     ap.add_argument("--holds", default="240"); ap.add_argument("--compare", type=int, default=None)
     a = ap.parse_args()
     fit_holds = tuple(int(h) for h in a.holds.split(","))
-    t0 = time.time(); ds = load_ds(); od = ds._day_ord
-    log.info("loaded %d rows, %d days (%s..%s)", len(ds.y), len(ds.days), ds.days[0], ds.days[-1])
-    sp = strategies.memecoin_spec()
+    t0 = time.time(); ds, ds_chain = load_ds(); od = ds._day_ord
+    chain_arg = a.chain or ds_chain
+    if chain_arg != ds_chain:
+        raise ValueError(f"--chain {chain_arg} does not match decision set chain {ds_chain}")
+    log.info("[%s] loaded %d rows, %d days (%s..%s)", chain_arg, len(ds.y), len(ds.days), ds.days[0], ds.days[-1])
+    sp = strategies.memecoin_spec(chain=chain_arg)
     sp = dataclasses.replace(sp, strategies={**sp.strategies, "capitulation": {**sp.strategies["capitulation"], "holds": fit_holds}})
-    uni = sp.in_universe(ds.X, ds.cols)
+    uni = selector.in_universe(ds.X, ds.cols, chain=chain_arg, fee_rate=getattr(ds, "fee_rate", None), farm_flag=getattr(ds, "farm_flag", None))
     cols = list(sp.legacy_cols) + [x for g in sp.groups for x in sp.groups[g]]
     holdout_days = list(ds.days[-strategies.HOLDOUT_DAYS:])                 # the days exactly as fit_stack splits them
     fit_days = [d for d in ds.days if d not in set(holdout_days)]
@@ -97,7 +114,7 @@ def main() -> None:
     half = tdays[len(tdays) // 2]; day0 = tdays[0]
     tested = np.isin(od, [d.toordinal() for d in tdays]); sel = tested & (od < half.toordinal()); ev = tested & (od >= half.toordinal())
     HO = np.isin(od, [d.toordinal() for d in holdout_days])
-    summary = {"rows": len(ds.y), "days": [str(ds.days[0]), str(ds.days[-1])], "holdout_days": [str(d) for d in holdout_days],
+    summary = {"chain": chain_arg, "rows": len(ds.y), "days": [str(ds.days[0]), str(ds.days[-1])], "holdout_days": [str(d) for d in holdout_days],
                "selection_days": [str(tdays[0]), str(tdays[tdays.index(half) - 1])], "evaluation_days": [str(half), str(tdays[-1])], "fits": []}
     f = strategies.fit_strategy(ds, "capitulation", cols, uni, sel, day0, None, spec=sp)
     if f is None or not f.selection:
@@ -133,15 +150,15 @@ def main() -> None:
     sid = a.compare
     if sid is None:
         with transaction() as conn:
-            sid = (deployed(conn, "sol") or {}).get("id")                 # the selector Solana trades (each chain its own)
+            sid = (deployed(conn, chain_arg) or {}).get("id")
     m = selector.load_snapshot(int(sid))
-    res = {"snapshot": int(sid), "trained_through": m.trained_through}
+    res = {"chain": chain_arg, "snapshot": int(sid), "trained_through": m.trained_through}
     rows_all, holds_all = [], []
     for d in holdout_days:
         if str(d) <= m.trained_through:
             continue
         rows = np.flatnonzero(od == d.toordinal())
-        out = m.decide(np.asarray(ds.X[rows]), ds.cols, float(ds.ts[rows[0]]))
+        out = m.decide(np.asarray(ds.X[rows]), ds.cols, float(ds.ts[rows[0]]), chain=chain_arg)
         sc = np.asarray(out["score"], float); thr = np.broadcast_to(np.asarray(out["threshold"], float), sc.shape)
         p = np.asarray(out["allow"], bool) & np.isfinite(sc) & (sc >= thr)
         hold = np.asarray(out["hold_s"], float) if np.ndim(out["hold_s"]) else np.full(len(rows), float(out["hold_s"]))
@@ -149,11 +166,10 @@ def main() -> None:
     if rows_all:
         rows = np.concatenate(rows_all); hold_full = np.zeros(len(ds.y)); hold_full[rows] = np.concatenate(holds_all)
         t = taken_idx(ds.ts, ds.mint, hold_full, np.sort(rows))
-        ret = np.array([ds.fwd_h[int(round(hold_full[r] / 60))][r] for r in t], dtype=float)
-        for c in ("sol", "rh"):
-            r = ret[(chain[t] == c) & np.isfinite(ret)]
-            res[c] = {"n": int(len(r)), "mean": float(r.mean()) if len(r) else None, "win": float((r > 0).mean()) if len(r) else None,
-                      "pf": float(r[r > 0].sum() / -r[r < 0].sum()) if (r < 0).any() else None, "total": float(r.sum())}
+        ret = strategies.clip_returns(np.array([ds.fwd_h[int(round(hold_full[r] / 60))][r] for r in t], dtype=float))
+        r = ret[(chain[t] == chain_arg) & np.isfinite(ret)]
+        res[chain_arg] = {"n": int(len(r)), "mean": float(r.mean()) if len(r) else None, "win": float((r > 0).mean()) if len(r) else None,
+                          "pf": float(r[r > 0].sum() / -r[r < 0].sum()) if (r < 0).any() else None, "total": float(r.sum())}
         np.savez_compressed(OUT / "book_compare.npz", ts=ds.ts[t], ret=ret, chain=chain[t].astype(str), mint=ds.mint[t].astype(str))
     json.dump(res, open(OUT / "holdout_compare.json", "w"), indent=1)
     log.info("selector #%s on the holdout after %s: %s", sid, m.trained_through, res)

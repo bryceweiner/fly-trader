@@ -640,10 +640,11 @@ def load_live_4h_panel(
         hist = hist[(hist["ts"] + bar_td) <= cutoff_ts].copy()
         if "source" not in hist.columns:
             hist["source"] = "binance_fapi_4h"
+    last_completed_4h = cutoff_ts.floor("4h")
     rows = conn.execute(
         "SELECT asset, ts, open, high, low, close, vol_usd, buy_vol_usd, sell_vol_usd, funding_1h, premium_bps "
-        "FROM hl_bars WHERE ts >= now() - make_interval(days => %s) ORDER BY ts ASC",
-        (int(lookback_days),),
+        "FROM hl_bars WHERE ts >= %s AND ts < %s ORDER BY ts ASC",
+        ((cutoff_ts - pd.Timedelta(days=int(lookback_days))).to_pydatetime(), last_completed_4h.to_pydatetime()),
     ).fetchall()
     parts = []
     if not hist.empty:

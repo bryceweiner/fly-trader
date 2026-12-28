@@ -27,7 +27,8 @@ def open_positions(conn, book: str) -> list[dict]:
         """SELECT p.*, COALESCE(t.decimals, CASE WHEN p.chain = 'rh' THEN 18 END) AS decimals, t.graduated_at,
                   COALESCE(wp.program_label, CASE WHEN p.chain = 'rh' THEN 'Pons v4' END) AS program_label,
                   COALESCE(p.hold_s, (d.detail->>'hold_s')::float) AS hold_s, COALESCE(p.strategy, d.detail->>'strategy') AS strategy,
-                  d.ts AS decision_ts, (d.detail->>'take_profit_x')::float AS take_profit_x
+                  d.ts AS decision_ts, (d.detail->>'take_profit_x')::float AS take_profit_x,
+                  (d.detail->>'stop_loss_frac')::float AS stop_loss_frac
            FROM positions p LEFT JOIN tokens t ON t.mint = p.mint
            LEFT JOIN watch_pools wp ON wp.pool = p.pool
            LEFT JOIN decisions d ON d.id = p.entry_decision_id

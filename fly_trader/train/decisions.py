@@ -226,12 +226,15 @@ def _roots(feature_dir, chain: str | None = None) -> list[tuple]:
 
 
 def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None = None, label_thr: float = 0.03, feature_dir=None, holds=None,
-          last_day=None, check_version: bool = True, tb_holds=None, chain: str | None = None) -> DecisionSet:
+          last_day=None, check_version: bool = True, tb_holds=None, chain: str | None = None, allow_pooled: bool = False) -> DecisionSet:
     """``holds``: extra holds (minutes) whose labels are computed in the same pass (``DecisionSet.fwd_h``). ``tb_holds``:
     holds (minutes) whose path-aware Triple-Barrier (+50%/-30%) training labels are computed (``DecisionSet.tb_h``).
     ``last_day`` (a date or 'YYYY-MM-DD'): the corpus ends there, as if no later day had been built. ``check_version``:
     False lets offline backtests read older-version corpus parts without mutating them. ``chain``: restrict build to a
-    single chain ('sol', 'rh', ...); all production training must pass ``chain`` explicitly."""
+    single chain ('sol', 'rh', 'ely'); all production training must pass ``chain`` explicitly (``allow_pooled=True`` is
+    required to build across multiple chains)."""
+    if chain is None and feature_dir is None and not allow_pooled:
+        raise ValueError("decisions.build() requires explicit chain=... (or allow_pooled=True for multi-chain research builds)")
     need = ["mint", "ts", "open", "close", "resq", "age_h", "traders_15m", "traders_1h", "n_trades_1m"] + FEATURES + FLOW_COLS + SKILL_COLS + AMM_COLS + SM_COLS + MARKET_COLS
     optional = set(FLOW_COLS + SKILL_COLS + AMM_COLS + SM_COLS + MARKET_COLS)      # parts that predate newer flow/AMM/SM columns read as 0
     roots = _roots(feature_dir) if chain is None else _roots(feature_dir, chain=chain); per_root = []
@@ -265,11 +268,12 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
             names = set(pq.read_schema(f).names)
             file_entries.append((f, cid, names))
 
-    p1_cols = ["mint", "ts", "open", "close", "resq", "logvol_15m", "exit_cost_0p1"]
-    mint_to_id: dict[str, int] = {}
+    p1_cols = ["mint", "ts", "open", "close", "resq", "logvol_15m", "exit_cost_0p1", "fee_rate"]
+    mint_to_id: dict[tuple[int, str], int] = {}
     uniq_list: list[str] = []
+    uniq_cid_list: list[int] = []
     file_offsets: list[int] = [0]
-    p1_chunks: dict[str, list[np.ndarray]] = {c: [] for c in ("mint_id", "ts_ns", "open", "close", "resq", "logvol_15m", "exit_cost_0p1", "chain_id")}
+    p1_chunks: dict[str, list[np.ndarray]] = {c: [] for c in ("mint_id", "ts_ns", "open", "close", "resq", "logvol_15m", "exit_cost_0p1", "fee_rate", "chain_id")}
     for f, cid, names in file_entries:
         tbl = pq.read_table(f, columns=[c for c in p1_cols if c in names])
         nf = tbl.num_rows
@@ -283,18 +287,22 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         local_map = np.empty(len(local_uniques), dtype=np.int32)
         for li, mv in enumerate(local_uniques):
             ms = mv if isinstance(mv, str) else ("" if mv is None else str(mv))
-            mid = mint_to_id.get(ms)
+            key = (cid, ms)
+            mid = mint_to_id.get(key)
             if mid is None:
                 mid = len(uniq_list)
-                mint_to_id[ms] = mid
+                mint_to_id[key] = mid
                 uniq_list.append(ms)
+                uniq_cid_list.append(cid)
             local_map[li] = mid
         if (local_codes < 0).any():
-            null_id = mint_to_id.get("")
+            null_key = (cid, "")
+            null_id = mint_to_id.get(null_key)
             if null_id is None:
                 null_id = len(uniq_list)
-                mint_to_id[""] = null_id
+                mint_to_id[null_key] = null_id
                 uniq_list.append("")
+                uniq_cid_list.append(cid)
             mids = np.where(local_codes < 0, null_id, local_map[np.maximum(local_codes, 0)]).astype(np.int32, copy=False)
         else:
             mids = local_map[local_codes]
@@ -309,6 +317,13 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
             p1_chunks["exit_cost_0p1"].append(tbl.column("exit_cost_0p1").to_numpy(zero_copy_only=False).astype(np.float64, copy=False))
         else:
             p1_chunks["exit_cost_0p1"].append(np.zeros(nf, dtype=np.float64))
+        if "fee_rate" in names:
+            raw_fr = tbl.column("fee_rate").to_numpy(zero_copy_only=False)
+            fr_arr = (pd.to_numeric(pd.Series(raw_fr), errors="coerce").to_numpy(dtype=np.float32)
+                      if raw_fr.dtype == object else raw_fr.astype(np.float32, copy=False))
+            p1_chunks["fee_rate"].append(fr_arr)
+        else:
+            p1_chunks["fee_rate"].append(np.full(nf, np.nan, dtype=np.float32))
         p1_chunks["chain_id"].append(np.full(nf, cid, dtype=np.int8))
         del tbl
     del mint_to_id
@@ -316,15 +331,18 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
     n_all = file_offsets[-1]
     if n_all == 0:
         raise RuntimeError(f"no mature feature rows for chain={chain!r}; run build-mature")
-    # Remap mint IDs into lexicographical order so sorting matches df.sort_values(["mint", "ts"])
-    alpha_order = sorted(range(len(uniq_list)), key=uniq_list.__getitem__)
+    # Remap mint IDs into lexicographical (chain_id, mint) order so single-chain sort matches df.sort_values(["mint", "ts"])
+    # and distinct chains never collide even if they share a mint string.
+    alpha_order = sorted(range(len(uniq_list)), key=lambda i: (uniq_cid_list[i], uniq_list[i]))
     old_to_new = np.empty(len(uniq_list), dtype=np.int32)
     for new_i, old_i in enumerate(alpha_order):
         old_to_new[old_i] = new_i
     uniq_mints = np.empty(len(uniq_list), dtype=object)
+    uniq_cids = np.empty(len(uniq_list), dtype=np.int8)
     for new_i, old_i in enumerate(alpha_order):
         uniq_mints[new_i] = uniq_list[old_i]
-    del uniq_list, alpha_order
+        uniq_cids[new_i] = uniq_cid_list[old_i]
+    del uniq_list, uniq_cid_list, alpha_order
 
     def _pop_cat(k: str) -> np.ndarray:
         parts = p1_chunks.pop(k)
@@ -346,6 +364,7 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
     resq_all = _pop_cat("resq")[order]
     logvol15 = _pop_cat("logvol_15m")[order]
     ec01_all = _pop_cat("exit_cost_0p1")[order]
+    fee_raw_all = _pop_cat("fee_rate")[order]
     chain_id = _pop_cat("chain_id")[order]
     del p1_chunks, order
 
@@ -365,24 +384,32 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         broken[s:e] = np.maximum.accumulate(off[s:e])
     del off
 
-    # Load meta ONLY on unique mints (~200k rows, <20 MB)
+    # Load meta ONLY on unique mints (~200k rows, <20 MB), keyed by (chain_id, mint)
     meta = load_features()
+    if len(meta):
+        meta = meta.copy(); meta["_cid"] = np.int8(0)
+    else:
+        meta = meta.copy(); meta["_cid"] = pd.Series(dtype=np.int8)
     has_rh = bool((chain_id == 1).any())
     has_ely = bool((chain_id == 2).any())
     if has_rh:
         from ..rh.meta import load_features as rh_features
         rmeta = rh_features()
         with_q = rmeta.merge(_rh_quote_classes(), on="mint", how="left") if len(rmeta) else rmeta
+        if len(with_q):
+            with_q = with_q.copy(); with_q["_cid"] = np.int8(1)
         meta = pd.concat([meta, with_q], ignore_index=True)
     if has_ely:
         from .. import ely
         emeta = ely.load_meta_features()
         with_q = emeta.merge(_ely_quote_classes(), on="mint", how="left") if len(emeta) else emeta
+        if len(with_q):
+            with_q = with_q.copy(); with_q["_cid"] = np.int8(2)
         meta = pd.concat([meta, with_q], ignore_index=True)
     if len(meta):
-        meta = meta.drop_duplicates("mint", keep="last")
-    meta_aligned = pd.DataFrame({"mint": uniq_mints}).merge(meta, on="mint", how="left")
-    del meta
+        meta = meta.drop_duplicates(["_cid", "mint"], keep="last")
+    meta_aligned = pd.DataFrame({"_cid": uniq_cids, "mint": uniq_mints}).merge(meta, on=["_cid", "mint"], how="left")
+    del meta, uniq_cids
 
     H = horizon_min * 60.0
     ts = ts_ns.astype(np.float64) * 1e-9
@@ -441,6 +468,8 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
         if entry_all is not None:
             entry_all[s:e] = entry
         fwdp[s:e] = exit_px / entry * keep - 1
+        if e - s > 2:
+            fwdp[s:e][spike[j - s]] = np.nan
         for hm in hold_list:                         # the same label for another hold: exit at the last close at or before t + hold
             jh = np.searchsorted(t, t + hm * 60.0, side="right") - 1 + s
             if hm in tb_end:
@@ -506,6 +535,7 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
     chain_id_elig = chain_id[elig]; del chain_id
     resq_elig = resq_all[elig]; del resq_all
     ec01_elig = ec01_all[elig] if has_ely else None; del ec01_all
+    fee_raw_elig = fee_raw_all[elig] if has_ely else None; del fee_raw_all
     n_elig = len(fwd_elig_f32)
 
     # Pass 2: preallocate final float32 X and stream each parquet file straight into its destination slots
@@ -513,7 +543,7 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
     X = np.empty((n_elig, len(X_COLS)), dtype=np.float32)
     col_to_j = {c: j for j, c in enumerate(X_COLS)}
     # Fill meta and derived columns directly from compact unique-mint table (zero 100M-row copies)
-    meta_col_set = set(meta_aligned.columns) - {"mint"}
+    meta_col_set = set(meta_aligned.columns) - {"mint", "_cid"}
     for mc in meta_col_set:
         if mc in col_to_j:
             raw_u = meta_aligned[mc].to_numpy()
@@ -594,11 +624,14 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
     if has_ely:
         ely_m = chain_id_elig == 2
         X[ely_m] = normalize_chain_units(X[ely_m], X_COLS, chain="ely")
-        # Recover exact causal one-way pool/hook fee from exit_cost_0p1 minus 0.1*k impact & gas (for ELY_MAX_FEE_RATE gate)
+        # Prefer raw fee_rate column from evm/corpus parquets when finite; otherwise recover causally from exit_cost_0p1
+        # and fail closed to 1.0 whenever ec01 >= 1.0, non-finite, or reserve is non-positive.
         ref_e = 0.1 * config.ELY_HYPE_PER_SOL
-        ec01_e = np.clip(ec01_elig, 0.0, 1.0)
-        imp01_e = np.where(np.isfinite(resq_elig) & (resq_elig > 0), ref_e / (ref_e + resq_elig), 1.0)
-        fee_rate_arr = np.clip(ec01_e - imp01_e - config.ELY_TX_FEE_HYPE / ref_e, 0.0, 1.0).astype(np.float32)
+        raw_ok = np.isfinite(fee_raw_elig) & (fee_raw_elig >= 0.0)
+        bad_ec = (~np.isfinite(ec01_elig)) | (ec01_elig >= 1.0) | (~np.isfinite(resq_elig)) | (resq_elig <= 0.0)
+        imp01_e = np.where(np.isfinite(resq_elig) & (resq_elig > 0.0), ref_e / (ref_e + resq_elig), 1.0)
+        est_e = np.where(bad_ec, 1.0, np.clip(ec01_elig - imp01_e - config.ELY_TX_FEE_HYPE / ref_e, 0.0, 1.0))
+        fee_rate_arr = np.where(raw_ok, np.clip(fee_raw_elig.astype(np.float64), 0.0, 1.0), est_e).astype(np.float32)
     mints_elig = uniq_mints[mint_id_elig]
     del mint_id_elig, uniq_mints
     farm_flag_arr = None
@@ -639,13 +672,23 @@ def taken_idx(ts: np.ndarray, mint: np.ndarray, horizon_s: float, idx: np.ndarra
     t = np.asarray(ts[idx], dtype=np.float64); m = mint[idx]
     hv = np.asarray(horizon_s, dtype=np.float64)       # a scalar, or one hold per row of ``ts`` (each position exits after its own)
     hs = np.full(len(idx), float(hv)) if hv.ndim == 0 else hv[idx]
+    if not np.isfinite(t).all() or not np.isfinite(hs).all():
+        raise ValueError("picked rows have non-finite timestamps or holds; a position must be held for a positive finite time")
     if not (hs > 0).all():         # a zero hold lets a token re-enter at the same minute: the frontier below would never advance
         raise ValueError(f"{int((hs <= 0).sum())} of {len(hs)} picked rows have a hold of zero or less; a position must be held for a positive time")
     first = np.r_[True, m[1:] != m[:-1]]; gid = np.cumsum(first) - 1; starts = np.flatnonzero(first)
     ends = np.r_[starts[1:], len(idx)]
-    span = float(t.max() - t.min()) + float(hs.max()) + 1.0
-    key = gid * span + (t - t.min())                  # sorted: (token, time) in one exact float64 key
-    nxt = np.searchsorted(key, key + hs, side="left")
+    # Exact per-group searchsorted avoids float64 (gid * span + t) mantissa loss at large mint counts.
+    nxt = ends[gid].copy()
+    sizes = ends - starts
+    for g in np.flatnonzero(sizes == 2):
+        g0 = int(starts[g])
+        if t[g0 + 1] >= t[g0] + hs[g0]:
+            nxt[g0] = g0 + 1
+    for g in np.flatnonzero(sizes > 2):
+        g0, g1 = int(starts[g]), int(ends[g])
+        tg = t[g0:g1]
+        nxt[g0:g1] = g0 + np.searchsorted(tg, tg + hs[g0:g1], side="left")
     has_next = nxt < ends[gid]
     out = []; frontier = starts
     while len(frontier):

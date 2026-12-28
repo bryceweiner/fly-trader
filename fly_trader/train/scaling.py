@@ -9,6 +9,8 @@ is monotone per feature, so tree splits are unchanged; it is fit on the training
 """
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 FIT_SAMPLE = 2_000_000
@@ -16,15 +18,31 @@ FIT_SAMPLE = 2_000_000
 
 class RobustScaler:
     def __init__(self, center: np.ndarray, scale: np.ndarray):
-        self.center = np.asarray(center, dtype=np.float32)
-        self.scale = np.asarray(scale, dtype=np.float32)
+        c = np.asarray(center, dtype=np.float32)
+        s = np.asarray(scale, dtype=np.float32)
+        if c.shape != s.shape:
+            raise ValueError(f"RobustScaler center/scale shape mismatch: {c.shape} vs {s.shape}")
+        if not np.isfinite(c).all():
+            raise ValueError("RobustScaler center contains non-finite values")
+        if not (np.isfinite(s) & (s > 1e-12)).all():
+            raise ValueError("RobustScaler scale must be finite and > 1e-12")
+        self.center = c
+        self.scale = s
 
     @classmethod
     def fit(cls, X: np.ndarray, sample: int = FIT_SAMPLE, seed: int = 0) -> "RobustScaler":
         idx = np.arange(len(X)) if len(X) <= sample else np.random.default_rng(seed).choice(len(X), sample, replace=False)
         Xs = np.asarray(X[idx], dtype=np.float64)
-        med = np.median(Xs, axis=0); q75, q25 = np.percentile(Xs, [75, 25], axis=0); iqr = (q75 - q25) / 1.349; sd = Xs.std(axis=0)
-        return cls(med, np.where(iqr > 1e-12, iqr, np.where(sd > 1e-12, sd, 1.0)))
+        Xs = np.where(np.isfinite(Xs), Xs, np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            med = np.nanmedian(Xs, axis=0)
+            q75, q25 = np.nanpercentile(Xs, [75, 25], axis=0)
+            iqr = (q75 - q25) / 1.349
+            sd = np.nanstd(Xs, axis=0)
+        med = np.where(np.isfinite(med), med, 0.0)
+        scale = np.where(np.isfinite(iqr) & (iqr > 1e-12), iqr, np.where(np.isfinite(sd) & (sd > 1e-12), sd, 1.0))
+        return cls(med, scale)
 
     def transform(self, X: np.ndarray) -> np.ndarray:
         """A scaled copy of ``X``, never touching it. One allocation: the arithmetic then runs in place, so a walk-forward
@@ -35,7 +53,9 @@ class RobustScaler:
     def transform_into(self, Z: np.ndarray) -> np.ndarray:
         """Scale ``Z`` in place and return it. Only for an array the caller owns — a block copy from fancy indexing, never
         a view of the corpus, which this would corrupt."""
-        Z -= self.center; Z /= self.scale
+        Z -= self.center
+        with np.errstate(over="ignore", invalid="ignore"):
+            Z /= self.scale
         np.nan_to_num(Z, copy=False, nan=0.0, posinf=1e30, neginf=-1e30)
         np.arcsinh(Z, out=Z)
         return Z

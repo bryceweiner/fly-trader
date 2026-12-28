@@ -8,6 +8,7 @@ live-vs-mirror gap measures the difference.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -33,7 +34,7 @@ class PaperFill:
 class PaperBroker:
     def __init__(self, book: str):
         from ..markets import MARKETS
-        paper = {b for m in MARKETS.values() for b in m.paper_books}
+        paper = {b for m in MARKETS.values() for b in (*m.paper_books, *m.extra_books)}
         assert book in paper or book.startswith("replay_"), book   # the race books of every market; replay_* for tests
         self.book = book
 
@@ -42,18 +43,29 @@ class PaperBroker:
                   program_label: str | None, pool_fee: float | None = None, quote_class: str | None = None) -> PaperFill:
         """What ``buy`` would fill, written nowhere (``position_id`` None): the book plans its entries with it before live
         money goes out, then books them (live money first, CLAUDE.md)."""
-        if not price or price <= 0:
+        if size_sol is None or not math.isfinite(float(size_sol)) or float(size_sol) <= 0:
+            return PaperFill(False, None, None, 0.0, 0.0, 0, 0.0, "invalid size")
+        if price is None or not math.isfinite(float(price)) or float(price) <= 0:
             return PaperFill(False, None, None, 0.0, 0.0, 0, 0.0, "no price")
-        if res_quote_sol is None or res_quote_sol <= 0:
-            return PaperFill(False, None, None, price, 0.0, 0, 0.0, "no liquidity estimate")
+        if res_quote_sol is None or not math.isfinite(float(res_quote_sol)) or float(res_quote_sol) <= 0:
+            return PaperFill(False, None, None, float(price), 0.0, 0, 0.0, "no liquidity estimate")
+        if mcap_sol is not None and not math.isfinite(float(mcap_sol)):
+            return PaperFill(False, None, None, float(price), 0.0, 0, 0.0, "invalid mcap")
+        if decimals is None or int(decimals) < 0:
+            return PaperFill(False, None, None, float(price), 0.0, 0, 0.0, "invalid decimals")
+        size_sol = float(size_sol); price = float(price); res_quote_sol = float(res_quote_sol); dec = int(decimals)
         fee_frac = fee_fraction(size_sol, mcap_sol, pool_fee, program_label, quote_class=quote_class)
         impact = impact_fraction(size_sol, res_quote_sol, program_label)
+        if not (math.isfinite(fee_frac) and math.isfinite(impact)):
+            return PaperFill(False, None, None, price, 0.0, 0, 0.0, "non-finite cost")
         if impact > config.EXECUTABILITY_MAX_IMPACT:
             # a router would not fill this either; refuse like the live executability check
             return PaperFill(False, None, None, price, 0.0, 0, 0.0, f"impact {impact:.2f} > {config.EXECUTABILITY_MAX_IMPACT}")
         eff_price = price * (1.0 + impact)  # buying pushes the price up against us
         tokens = size_sol * (1.0 - fee_frac) / eff_price
-        qty_raw = int(tokens * (10 ** decimals))
+        if not (math.isfinite(eff_price) and math.isfinite(tokens)) or tokens <= 0:
+            return PaperFill(False, None, None, price, 0.0, 0, 0.0, "non-finite fill")
+        qty_raw = int(tokens * (10 ** dec))
         if qty_raw <= 0:
             return PaperFill(False, None, None, price, 0.0, 0, 0.0, "zero quantity")
         return PaperFill(True, None, None, eff_price, -size_sol, qty_raw, size_sol * fee_frac)
@@ -84,7 +96,9 @@ class PaperBroker:
                    pool_fee: float | None = None, quote_class: str | None = None) -> float:
         """What a full ``sell`` of ``position`` would bring, written nowhere: the book plans with it before live money goes out."""
         price = price or float(position.get("last_mark_price") or position.get("entry_price") or 0.0)
-        gross = int(position["qty"]) / (10 ** int(position.get("decimals") or 6)) * price
+        d = position.get("decimals")
+        dec = 6 if d is None else int(d)
+        gross = int(position["qty"]) / (10 ** dec) * price
         return gross * (1.0 - exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class))
 
     def sell(self, conn, *, position: dict, decision_id: int | None, price: float | None, res_quote_sol: float | None,
@@ -94,7 +108,8 @@ class PaperBroker:
         price = price or float(position.get("last_mark_price") or position.get("entry_price") or 0.0)
         fraction = float(min(1.0, max(0.0, fraction)))
         qty_raw = int(int(position["qty"]) * fraction) if fraction < 0.999 else int(position["qty"])
-        decimals = int(position.get("decimals") or 6)
+        d = position.get("decimals")
+        decimals = 6 if d is None else int(d)
         gross = qty_raw / (10 ** decimals) * price
         c = exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class)
         proceeds = gross * (1.0 - c)

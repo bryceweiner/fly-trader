@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from .. import config
 
 HOSTS_WORKERS = True
+PORT = 8501
 
 
 class ObserverMode(RuntimeError):

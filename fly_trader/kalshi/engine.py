@@ -145,12 +145,13 @@ class KalshiMinuteEngine:
             meta = self.metas.get(tk); st = self.states.get(tk)
             if meta is None or st is None or meta.close_ts is None:
                 continue
-            to_close = meta.close_ts - (m1_epoch - 60.0)
+            to_close = meta.close_ts - m1_epoch
             if not (min_s <= to_close <= max_s):
                 continue
+            hold_s = meta.close_ts - (m1_epoch - 60.0)
             ev = self.events.get(meta.event_ticker) if meta.event_ticker else None
             for side in ("yes", "no"):
-                xs.append(st.features(m1_epoch, meta, side, ev)); keys.append((tk, side)); holds.append(to_close); n_rows += 1
+                xs.append(st.features(m1_epoch, meta, side, ev)); keys.append((tk, side)); holds.append(hold_s); n_rows += 1
         if not xs:
             return np.zeros((0, len(K_COLS)), np.float32), [], np.zeros(0), 0
         X = np.nan_to_num(np.asarray(xs, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0); holds = np.asarray(holds, dtype=np.float64)
@@ -181,11 +182,30 @@ class KalshiMinuteEngine:
         log.info("kalshi warm-up: %d market-minutes over the last %d minutes (%d markets, %d with metadata)", n, minutes, len(self.states), len(self.metas))
         return n
 
-    def _sweep(self, now_s: float, held: set[str]) -> None:
+    def _evict_from_events(self, tickers) -> None:
+        for t in tickers:
+            meta = self.metas.get(t)
+            if meta is not None and meta.event_ticker and meta.event_ticker in self.events:
+                ev = self.events[meta.event_ticker]
+                ev.evict(t)
+                if not ev.quotes and not ev.strikes:
+                    self.events.pop(meta.event_ticker, None)
+            else:
+                for ek in list(self.events):
+                    ev = self.events[ek]
+                    ev.evict(t)
+                    if not ev.quotes and not ev.strikes:
+                        self.events.pop(ek, None)
+
+    def _sweep(self, now_s: float, held: set[str], settled: set[str] | None = None) -> None:
+        if settled:
+            self._evict_from_events(settled)
         if now_s - self.last_sweep < 3600:
             return
         self.last_sweep = now_s
         idle = [t for t, s in self.states.items() if t not in held and (not s.ts or s.ts[-1] < now_s - IDLE_EVICT_S)]
+        if idle:
+            self._evict_from_events(idle)
         for t in idle:
             self.states.pop(t, None); self.metas.pop(t, None); self.meta_at.pop(t, None); self.quotes.pop(t, None)
         if idle:
@@ -226,7 +246,14 @@ class KalshiMinuteEngine:
                     out.pop(b.name, None)
                     log.exception("%s: minute %s failed", b.name, ctx.m1.isoformat())
                     record_event("error", b.name, f"minute failed: {ctx.m1.isoformat()}")
-            self._sweep(ctx.m1_epoch, held)
+            self._sweep(ctx.m1_epoch, held, settled=set(ctx.results))
+        for b in list(self.books):
+            if hasattr(b, "commit_state"):
+                try:
+                    b.commit_state()
+                except Exception:
+                    log.exception("%s: post-commit state persist failed", b.name)
+                    record_event("error", b.name, "post-commit state persist failed")
         for b in [b for b in self.books if b.done]:
             b.finish(); self.books.remove(b)
         return out

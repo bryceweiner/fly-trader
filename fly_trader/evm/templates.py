@@ -63,10 +63,17 @@ def skeleton(b: bytes) -> bytes:
 
 
 def template_id(code_hex: str | None) -> str | None:
-    """The template of runtime code ``code_hex`` (0x-prefixed), None for no code."""
+    """The template of runtime code ``code_hex`` (0x-prefixed), None for no code or invalid hex."""
     if not isinstance(code_hex, str) or len(code_hex) <= 2:
         return None
-    return hashlib.sha256(skeleton(strip_meta(bytes.fromhex(code_hex[2:] if code_hex.startswith("0x") else code_hex)))).hexdigest()
+    raw_hex = code_hex[2:] if code_hex.startswith("0x") else code_hex
+    try:
+        raw = bytes.fromhex(raw_hex)
+    except ValueError:
+        return None
+    if not raw:
+        return None
+    return hashlib.sha256(skeleton(strip_meta(raw))).hexdigest()
 
 
 def known(template: str | None) -> bool:

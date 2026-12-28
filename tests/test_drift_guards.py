@@ -409,7 +409,7 @@ def test_minute_engine_and_pipeline_survive_transient_db_timeout(monkeypatch):
     monkeypatch.setattr(minute_engine, "run_ready", flaky_run_ready)
     monkeypatch.setattr(minute_engine.live_first, "LiveClock", lambda *_a, **_kw: _Clock())
     monkeypatch.setattr(minute_engine.live_first, "idle_mirrors", lambda: None)
-    monkeypatch.setattr(minute_engine.live_first, "wait_published", lambda _s: None)
+    monkeypatch.setattr(minute_engine.live_first, "wait_published", lambda _s, _seq=None: None)
     monkeypatch.setattr(minute_engine.live_first, "mid_minute", lambda _now: False)
     orig_wait = threading.Event.wait
     monkeypatch.setattr(stop, "wait", lambda _s=None: orig_wait(stop, 0.0))
@@ -473,4 +473,43 @@ def test_training_cgroup_guard_and_systemd_external_isolation(monkeypatch):
         assert procs._is_ours(1234, "train") is True
 
 
+def test_train_worker_acquires_lock_and_reconciles_stale_row(db_conn, monkeypatch):
+    """After an OOM SIGKILL leaves a stale processes(name='train') row, train-worker must acquire TRAIN_LOCK_KEY
+    first, reconcile the dead row before INSERT (avoiding processes_live_uniq crash loops), pass lock_conn into
+    pipeline.main, and close lock_conn on exit."""
+    from fly_trader import __main__ as main_mod
+    from fly_trader.ops import procs
+    from fly_trader.train import pipeline
+
+    events = []
+
+    class _FakeLock:
+        def close(self):
+            events.append("lock_closed")
+
+    fake_lock = _FakeLock()
+    monkeypatch.setattr(pipeline, "acquire_train_lock", lambda: (events.append("lock"), fake_lock)[1])
+    monkeypatch.setattr(pipeline, "main", lambda stop_event=None, lock_conn=None: events.append(("main", lock_conn is fake_lock)))
+    monkeypatch.setattr(procs, "_is_ours", lambda pid, name, **_kw: False)
+
+    # Seed a stale dead train-worker row simulating an OOM SIGKILL
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM processes WHERE name = 'train'")
+        stale_id = cur.execute(
+            "INSERT INTO processes (name, pid, cmd, log_path, started_by) "
+            "VALUES ('train', 999999, ARRAY['fly-trader', 'train-worker'], 'logs/train.log', 'systemd') RETURNING id"
+        ).fetchone()["id"]
+    db_conn.commit()
+    try:
+        rc = main_mod._cmd_train_worker(SimpleNamespace())
+        assert rc == 0
+        assert events == ["lock", ("main", True), "lock_closed"]
+        rows = db_conn.execute("SELECT id, stopped_at, exit_code FROM processes WHERE name = 'train' ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert rows[0]["id"] == stale_id and rows[0]["stopped_at"] is not None
+        assert rows[1]["stopped_at"] is not None and rows[1]["exit_code"] == 0
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM processes WHERE name = 'train'")
+        db_conn.commit()
 

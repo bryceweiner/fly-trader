@@ -20,9 +20,15 @@ class Live {
   private timer: ReturnType<typeof setTimeout> | null = null
   private ping: ReturnType<typeof setInterval> | null = null
   state: ConnState = 'connecting'
+  lastError: string | null = null
   private stateListeners = new Set<(s: ConnState) => void>()
+  private errorListeners = new Set<(err: string | null) => void>()
 
   start(): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
     if (this.ws) return
     const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`
     const ws = new WebSocket(url)
@@ -31,7 +37,9 @@ class Live {
     ws.onopen = () => {
       this.retry = 0
       this.setState('open')
+      this.setError(null)
       for (const s of this.subs.values()) this.send({ op: 'sub', id: s.id, topic: s.topic, params: s.params })
+      if (this.ping) clearInterval(this.ping)
       this.ping = setInterval(() => this.send({ op: 'ping' }), 25000)
     }
     ws.onmessage = (ev) => {
@@ -41,15 +49,22 @@ class Live {
       } catch {
         return
       }
+      if (m.op === 'error') {
+        this.setError(m.error || 'Server reported a live stream error.')
+      }
       if (!m.id) return
       const s = this.byId.get(m.id)
       if (!s) return
+      if (m.op === 'data' && this.lastError) this.setError(null)
       const msg: TopicMsg = m.op === 'data' ? { data: m.data } : { data: s.last?.data, error: m.error }
       s.last = msg
       for (const l of s.listeners) l(msg)
     }
     ws.onclose = () => {
-      if (this.ping) clearInterval(this.ping)
+      if (this.ping) {
+        clearInterval(this.ping)
+        this.ping = null
+      }
       this.ws = null
       this.setState('closed')
       const wait = Math.min(5000, 400 * 2 ** this.retry++)
@@ -70,9 +85,19 @@ class Live {
     for (const l of this.stateListeners) l(s)
   }
 
+  private setError(err: string | null): void {
+    this.lastError = err
+    for (const l of this.errorListeners) l(err)
+  }
+
   onState(l: (s: ConnState) => void): () => void {
     this.stateListeners.add(l)
     return () => this.stateListeners.delete(l)
+  }
+
+  onError(l: (err: string | null) => void): () => void {
+    this.errorListeners.add(l)
+    return () => this.errorListeners.delete(l)
   }
 
   subscribe(topic: string, params: Record<string, unknown>, listener: Listener): () => void {

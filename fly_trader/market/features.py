@@ -58,6 +58,14 @@ class TokenMeta:
     ec_size: float = 0.1               # exit_cost_0p1's size in the market's unit: 0.1 SOL, or 0.1 SOL's worth of ETH on RH (0.1·K)
 
 
+def _fin(v, default: float = 0.0) -> float:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return default
+    return x if math.isfinite(x) else default
+
+
 @dataclass
 class TokenState:
     mint: str
@@ -66,7 +74,7 @@ class TokenState:
     cum_vol: list[float] = field(default_factory=lambda: [0.0])
     cum_buy: list[float] = field(default_factory=lambda: [0.0])
     cum_sq: list[float] = field(default_factory=lambda: [0.0])
-    signers: list[int] = field(default_factory=list)
+    signers: list[int | None] = field(default_factory=list)
     hawkes: float = 0.0
     last_ts: float | None = None
     last_price: float | None = None
@@ -80,11 +88,16 @@ class TokenState:
     # -- ingestion --
     def append(self, ts: float, price: float, sol_vol: float, is_buy: bool, signer: str | None,
                res_quote_sol: float | None) -> None:
+        if ts is None or not math.isfinite(ts):
+            return
+        if self.last_ts is not None and ts < self.last_ts:
+            return
         if price is None or price <= 0 or not math.isfinite(price):
             return
+        vol = max(0.0, _fin(sol_vol, 0.0))
         lp = math.log(price)
         if self.last_ts is not None:
-            dt = max(0.0, ts - self.last_ts)
+            dt = ts - self.last_ts
             self.hawkes = self.hawkes * math.exp(-HAWKES_BETA * dt) + 1.0
             dlp = lp - self.logp[-1]
             self.cum_sq.append(self.cum_sq[-1] + dlp * dlp)
@@ -100,15 +113,16 @@ class TokenState:
             self.blk_max.append(lp)
         elif lp > self.blk_max[-1]:
             self.blk_max[-1] = lp
-        self.cum_vol.append(self.cum_vol[-1] + sol_vol)
-        self.cum_buy.append(self.cum_buy[-1] + (sol_vol if is_buy else 0.0))
-        h = hash(signer) if signer else 0
+        self.cum_vol.append(self.cum_vol[-1] + vol)
+        self.cum_buy.append(self.cum_buy[-1] + (vol if is_buy else 0.0))
+        h = hash(signer) if signer else None
         self.signers.append(h)
-        for k in self.sig_cnt:
-            self.sig_cnt[k][h] += 1
+        if h is not None:
+            for k in self.sig_cnt:
+                self.sig_cnt[k][h] += 1
         self.last_ts = ts
         self.last_price = price
-        if res_quote_sol is not None and res_quote_sol > 0:
+        if res_quote_sol is not None and math.isfinite(res_quote_sol) and res_quote_sol > 0:
             self.last_res_quote_sol = res_quote_sol
         self.n_since_compact += 1
         if self.n_since_compact > 20000 and len(self.ts) > 2 * self._count_since(ts - WINDOWS["3h"]):
@@ -126,7 +140,10 @@ class TokenState:
         for k in self.sig_ptr:                     # entries dropped before the window pointer reached them still count: retire them
             cnt = self.sig_cnt[k]
             for j in range(self.sig_ptr[k], i):
-                h = self.signers[j]; cnt[h] -= 1
+                h = self.signers[j]
+                if h is None:
+                    continue
+                cnt[h] -= 1
                 if cnt[h] <= 0:
                     del cnt[h]
         self.ts = self.ts[i:]
@@ -147,9 +164,10 @@ class TokenState:
         cnt = self.sig_cnt[key]
         while ptr < len(self.ts) and self.ts[ptr] < t0:
             h = self.signers[ptr]
-            cnt[h] -= 1
-            if cnt[h] <= 0:
-                del cnt[h]
+            if h is not None:
+                cnt[h] -= 1
+                if cnt[h] <= 0:
+                    del cnt[h]
             ptr += 1
         self.sig_ptr[key] = ptr
 
@@ -257,18 +275,18 @@ class TokenState:
         # Jupiter token stats
         st = meta.stats
         if st:
-            f[FIDX["organic_score"]] = (st.get("organic_score") or 0.0) / 100.0
-            f[FIDX["log_holders"]] = math.log1p(st.get("holder_count") or 0)
-            f[FIDX["log_liq_usd"]] = math.log1p(st.get("liquidity_usd") or 0.0)
-            f[FIDX["top_holders_pct"]] = float(st.get("top_holders_pct") or 0.0)
-            f[FIDX["dev_balance_pct"]] = float(st.get("dev_balance_pct") or 0.0)
+            f[FIDX["organic_score"]] = _fin(st.get("organic_score"), 0.0) / 100.0
+            f[FIDX["log_holders"]] = math.log1p(max(0.0, _fin(st.get("holder_count"), 0.0)))
+            f[FIDX["log_liq_usd"]] = math.log1p(max(0.0, _fin(st.get("liquidity_usd"), 0.0)))
+            f[FIDX["top_holders_pct"]] = _fin(st.get("top_holders_pct"), 0.0)
+            f[FIDX["dev_balance_pct"]] = _fin(st.get("dev_balance_pct"), 0.0)
             f[FIDX["is_sus"]] = 1.0 if st.get("is_sus") else 0.0
             f[FIDX["is_verified"]] = 1.0 if st.get("is_verified") else 0.0
             s1 = (st.get("stats") or {}).get("stats1h") or {}
             s24 = (st.get("stats") or {}).get("stats24h") or {}
-            f[FIDX["net_buyers_1h"]] = float(s1.get("numNetBuyers") or 0.0)
-            f[FIDX["holder_change_1h"]] = float(s1.get("holderChange") or 0.0)
-            f[FIDX["price_change_24h"]] = float(s24.get("priceChange") or 0.0)
+            f[FIDX["net_buyers_1h"]] = _fin(s1.get("numNetBuyers"), 0.0)
+            f[FIDX["holder_change_1h"]] = _fin(s1.get("holderChange"), 0.0)
+            f[FIDX["price_change_24h"]] = _fin(s24.get("priceChange"), 0.0)
             mask |= STATS_BIT
         f[FIDX["token2022"]] = 1.0 if meta.token2022 else 0.0
         return f, mask

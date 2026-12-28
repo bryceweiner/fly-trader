@@ -147,6 +147,9 @@ export default function Hyperliquid() {
 }
 
 function DeckTab({ book }: { book: string }) {
+  const { meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
+  const rHelp = restricted ? 'Disabled in HTTPS remote mode.' : undefined
   const s = useTopic<OverviewData | Dormant>('hl.overview', { book })
   if (isDormant(s.data)) return <DisabledNotice />
   return (
@@ -192,18 +195,18 @@ function DeckTab({ book }: { book: string }) {
               sub={`Mode: ${d.live_enabled ? 'LIVE enabled' : 'Shadow-live only (HL_LIVE_ENABLED=0)'} · agent key: ${d.agent_key_set ? 'set' : 'unset'} · scheduleCancel: ${st.schedule_cancel ? 'active' : 'local watchdog fallback'}`}
               actions={
                 <div className="d-flex flex-wrap gap-2">
-                  <ActionButton label="Sync universe" icon="refresh" name="hl.refresh" variant="light"
+                  <ActionButton label="Sync universe" icon="refresh" name="hl.refresh" variant="light" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Sync Hyperliquid universe?', body: 'Queries live metaAndAssetCtxs, userFees, and top-N L2 books from /info and saves a universe snapshot (read-only).' }} />
-                  <ActionButton label="Reconcile" icon="bx-check-shield" name="hl.reconcile" variant="light"
+                  <ActionButton label="Reconcile" icon="bx-check-shield" name="hl.reconcile" variant="light" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Reconcile Hyperliquid account?', body: 'Compares clearinghouseState and openOrders against hl_positions and hl_order_intents (pauses circuit 5 on drift).' }} />
                   {d.circuit.paused
-                    ? <ActionButton label="Resume entries" icon="play" name="hl.resume" variant="primary"
+                    ? <ActionButton label="Resume entries" icon="play" name="hl.resume" variant="primary" disabled={restricted} help={rHelp}
                         confirm={{ title: 'Resume Hyperliquid v2 entries?', body: 'Clears the pause flag on circuit 5 so eligible models may enter again.' }} />
-                    : <ActionButton label="Pause entries" icon="pause" name="hl.pause" variant="light"
+                    : <ActionButton label="Pause entries" icon="pause" name="hl.pause" variant="light" disabled={restricted} help={rHelp}
                         confirm={{ title: 'Pause Hyperliquid v2 entries?', body: 'Blocks new risk-increasing entries on circuit 5 while keeping reduceOnly exits active.' }} />}
-                  <ActionButton label="Reset kill" icon="refresh" name="hl.reset_kill" variant="light"
+                  <ActionButton label="Reset kill" icon="refresh" name="hl.reset_kill" variant="light" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Reset Hyperliquid circuit 5?', body: 'Clears the kill switch and failure counter on circuit 5.' }} />
-                  <ActionButton label="Tier-3 flatten" icon="bx-stop-circle" name="hl.flatten" body={{ book }} variant="danger"
+                  <ActionButton label="Tier-3 flatten" icon="bx-stop-circle" name="hl.flatten" body={{ book }} variant="danger" disabled={restricted} help={rHelp}
                     confirm={{ title: `Flatten ${book}?`, body: 'Pauses circuit 5, cancels resting orders, and submits reduceOnly Ioc closes for every open position on this book.', danger: true }} />
                 </div>
               }>
@@ -391,6 +394,9 @@ function ModelSummaryCard({ title, rec }: { title: string; rec: ModelRec | null 
 }
 
 function ValidationTab() {
+  const { meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
+  const rHelp = restricted ? 'Disabled in HTTPS remote mode.' : undefined
   const s = useTopic<ValidationData | Dormant>('hl.validation')
   if (isDormant(s.data)) return <DisabledNotice />
   return (
@@ -420,11 +426,11 @@ function ValidationTab() {
               sub="Backfill 4h max-depth + 1m incremental OHLCV, then run purged CPCV / PBO / DSR / SPA / RW / stationary bootstrap / 2× friction for all tracks"
               actions={
                 <div className="d-flex flex-wrap gap-2">
-                  <ActionButton label="Backfill both" icon="download" name="hl.backfill" body={{ mode: 'both', days: 180 }} variant="light"
+                  <ActionButton label="Backfill both" icon="download" name="hl.backfill" body={{ mode: 'both', days: 180 }} variant="light" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Backfill HL 4h + 1m history?', body: 'Incrementally refreshes both data/hl_history_max/v1 (4h) and data/hl_history/v1 (1m) archives.' }} />
-                  <ActionButton label="Train HL Fly" icon="bx-brain" name="hl.train" body={{ mode: 'fly', holdout_days: 180 }} variant="light"
+                  <ActionButton label="Train HL Fly" icon="bx-brain" name="hl.train" body={{ mode: 'fly', holdout_days: 180 }} variant="light" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Run segregated HL Fly replay?', body: 'Bootstraps the non-visual FlyWire brain with GRN_SWEET (GO) / GRN_BITTER (NO-GO) pathways, runs DAN_PAM/DAN_PPL1 plastic replay, calibrates execution thresholds, and checks the 180d blind holdout.' }} />
-                  <ActionButton label="Train both" icon="play" name="hl.train" body={{ mode: 'both', holdout_days: 180, intraday_holdout_days: 30 }} variant="primary"
+                  <ActionButton label="Train both" icon="play" name="hl.train" body={{ mode: 'both', holdout_days: 180, intraday_holdout_days: 30 }} variant="primary" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Run Swing 4h + Deterministic Rules validation?', body: 'Runs purged rolling walk-forward, CPCV, PBO, DSR, SPA, RW, and 2× friction replay for Swing 4h (adaptive vs STATIC_33) and TradingView + Britpip7 TMS Go/No-Go playbooks (15m / 4h / 1D).' }} />
                 </div>
               }>

@@ -2,7 +2,8 @@
 // (fly_trader/ui/api/processes.py). Dashtreme layout: a KPI row of colour widgets, one colour widget card per worker
 // (its colour is its state), the event log as a DataTable beside the last 24 hours by level.
 import { useState, type ReactNode } from 'react'
-import { action } from '../lib/api'
+import { useApp } from '../context'
+import { action, readTopic } from '../lib/api'
 import { useNow, useStored, useTopic } from '../lib/hooks'
 import { ago, dt, hm, int } from '../lib/format'
 import { Callout, Caption, Card, Empty, Icon, KVList, Loaded, Pills, SectionTitle, Sparkline, Toggle, Widget, WidgetGrid, type WidgetColor } from '../components/ui'
@@ -23,6 +24,133 @@ type Workers = { pid: number; observer: boolean; host_pid: number | null; extern
 type EventStats = { levels: Record<string, number>; hours: string[]; warning: number[]; error: number[] }
 type LogLine = { time: string; level: string; what: string }
 type Ev = { ts: string; level: string; source: string; message: string }
+type SafetyPos = { chain?: string; book?: string; id?: number | string; reason?: string; minutes_to_exit?: number | null }
+type SafetyInFlight = { kind?: string; table?: string; count?: number }
+type RestartSafety = {
+  safe: boolean
+  unknown_state?: boolean
+  error?: string | null
+  window_min?: number
+  unsafe_live?: SafetyPos[]
+  paper_within_window?: SafetyPos[]
+  in_flight?: SafetyInFlight[]
+}
+
+const REMOTE_RESTRICTED_HELP = 'Disabled in HTTPS remote mode; only starting/stopping processes and withdrawing to the dedicated immutable wallet are allowed.'
+
+function RestartSafeButton({
+  label, icon, actionName, body, worker, variant = 'light', disabled, help, restricted = false, title, confirmLabel, danger = true, description,
+}: {
+  label: string; icon: string; actionName: string; body?: Record<string, unknown>; worker?: string
+  variant?: string; disabled?: boolean; help?: string; restricted?: boolean; title: string; confirmLabel: string; danger?: boolean; description: ReactNode
+}) {
+  const fb = useFeedback()
+  const [checking, setChecking] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [safety, setSafety] = useState<RestartSafety | null>(null)
+  const [ack, setAck] = useState(false)
+
+  const open = async () => {
+    setChecking(true)
+    setAck(false)
+    try {
+      const params: Record<string, unknown> = worker ? { worker } : {}
+      const res = await readTopic<RestartSafety>('processes.restart_safety', params)
+      if (!res || typeof res.safe !== 'boolean') {
+        setSafety({ safe: false, unknown_state: true, error: 'Malformed restart safety response.' })
+      } else {
+        setSafety(res)
+      }
+    } catch (e) {
+      setSafety({ safe: false, unknown_state: true, error: (e as Error).message || 'Could not check open positions.' })
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  const submit = async () => {
+    if (!safety) return
+    const needsAck = !safety.safe || Boolean(safety.unknown_state)
+    if (needsAck && (restricted || !ack)) return
+    setBusy(true)
+    try {
+      const r = await action(actionName, { ...(body ?? {}), ...(needsAck ? { force_unsafe: true } : {}) })
+      fb.toast(r.message || 'Done', 'success')
+      setSafety(null)
+    } catch (e) {
+      fb.toast((e as Error).message, 'error', 10000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const needsAck = !!safety && (!safety.safe || Boolean(safety.unknown_state))
+  const unsafeBlocked = needsAck && restricted
+  const unsafeLive = safety?.unsafe_live ?? []
+  const paperSoon = safety?.paper_within_window ?? []
+  const inFlight = safety?.in_flight ?? []
+
+  return (
+    <>
+      <button type="button" className={`btn btn-sm btn-${variant}`} title={help} disabled={disabled || checking || busy} onClick={() => void open()}>
+        {checking || busy ? <span className="spinner-border spinner-border-sm" /> : <Icon name={icon} />}{label}
+      </button>
+      {safety && (
+        <Modal title={title} icon={needsAck || danger ? 'warning' : 'info'} onClose={() => (!busy ? setSafety(null) : undefined)}
+          foot={(
+            <>
+              <button type="button" className="btn btn-outline-light" disabled={busy} onClick={() => setSafety(null)}>Cancel</button>
+              <button type="button" className={`btn ${needsAck || danger ? 'btn-danger' : 'btn-primary'}`}
+                disabled={busy || unsafeBlocked || (needsAck && !ack)} onClick={() => void submit()}>
+                {busy ? <span className="spinner-border spinner-border-sm me-1" /> : null}{confirmLabel}
+              </button>
+            </>
+          )}>
+          {description}
+          {needsAck && (
+            <div className="mt-3">
+              <Callout kind="error" icon="warning">
+                <strong>Restart safety warning (60 min window):</strong>{' '}
+                {safety.unknown_state
+                  ? `Could not verify open positions (${safety.error || 'unknown state'}). Treat as unsafe until verified.`
+                  : 'Open live positions or in-flight orders were found within 60 minutes of exit.'}
+              </Callout>
+              {(unsafeLive.length > 0 || inFlight.length > 0 || paperSoon.length > 0) && (
+                <ul className="small mt-2 mb-2" style={{ fontFamily: 'var(--fly-mono)' }}>
+                  {unsafeLive.map((p, i) => (
+                    <li key={`l${i}`}>
+                      LIVE [{p.chain ?? '?'}] {p.book ?? '?'} id={String(p.id ?? '?')} exit_in={p.minutes_to_exit == null ? 'UNKNOWN' : `${p.minutes_to_exit.toFixed(1)} min`}{p.reason ? ` (${p.reason})` : ''}
+                    </li>
+                  ))}
+                  {inFlight.map((x, i) => (
+                    <li key={`f${i}`}>
+                      IN-FLIGHT {x.kind ?? '?'} ({x.table ?? '?'}): {String(x.count ?? '?')}
+                    </li>
+                  ))}
+                  {paperSoon.map((p, i) => (
+                    <li key={`p${i}`}>
+                      PAPER [{p.chain ?? '?'}] {p.book ?? '?'} id={String(p.id ?? '?')} exit_in={p.minutes_to_exit == null ? 'UNKNOWN' : `${p.minutes_to_exit.toFixed(1)} min`}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {restricted ? (
+                <div className="small text-danger mt-2">
+                  Overriding unsafe stop/restart checks is disabled in HTTPS remote mode. Wait until positions exit or confirm from loopback.
+                </div>
+              ) : (
+                <label className="form-check d-flex align-items-start gap-2 mt-2 mb-0" style={{ cursor: 'pointer' }}>
+                  <input type="checkbox" className="form-check-input mt-1" checked={ack} disabled={busy} onChange={(e) => setAck(e.target.checked)} />
+                  <span>I understand the risk to open positions/in-flight orders and want to proceed (sends <code>force_unsafe=true</code>).</span>
+                </label>
+              )}
+            </div>
+          )}
+        </Modal>
+      )}
+    </>
+  )
+}
 
 const STATE: Record<WorkerState, { color: WidgetColor; label: string; icon: string }> = {
   running: { color: 'success', label: 'Running', icon: 'bx-play-circle' },
@@ -36,11 +164,38 @@ const LEVEL_PILL: Record<string, string> = { info: 'gray', warning: 'orange', er
 const LEVEL_DOT: Record<string, string> = { info: '#8c7fa8', warning: '#ffb020', error: '#ff4d6d' }
 
 export default function Processes() {
+  const { meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const s = useTopic<Workers>('processes.workers')
   const stats = useTopic<EventStats>('processes.event_stats')
+  const d = s.data
+  const extNames = d?.external.map((e) => e.name) ?? []
   return (
     <>
-      <PageHead title="Processes" icon="bx-server" chain={false} />
+      <PageHead title="Processes" icon="bx-server" chain={false}>
+        {!restricted && (
+          <RestartSafeButton label="Restart console" icon="refresh" actionName="processes.restart_console" variant="light"
+            disabled={!d || d.observer}
+            help={d?.observer ? 'This console only observes (fly-trader ui --observe): restart from the hosting console.' : 'Gracefully restart fly-trader ui and bring any external processes inside the console.'}
+            title="Restart the fly-trader console?"
+            confirmLabel={extNames.length ? `Stop ${extNames.length} external & restart` : 'Restart console'}
+            danger
+            description={(
+              <>
+                <p>
+                  Sends <code>SIGTERM</code> to gracefully stop all supervised worker threads (waiting for any in-flight orders to finish),
+                  then launches a fresh console on the same port. The page will briefly show <em>reconnecting</em> and recover automatically.
+                </p>
+                {extNames.length > 0 && (
+                  <Callout kind="warning" icon="warning">
+                    <strong>{extNames.length} external process{extNames.length === 1 ? '' : 'es'} detected:</strong>{' '}
+                    <code>{extNames.join(', ')}</code>. These will be stopped cleanly and enabled for autostart so they restart inside the console as threads.
+                  </Callout>
+                )}
+              </>
+            )} />
+        )}
+      </PageHead>
       <Loaded state={s} height={260}>
         {(d) => (
           <>
@@ -50,14 +205,14 @@ export default function Processes() {
                 ? `This console only observes (fly-trader ui --observe): the workers are threads inside the console that hosts them (pid ${d.host_pid ?? 'unknown'}); start and stop them there.`
                 : `All workers are threads inside this console process (pid ${d.pid}); stopping one waits for it to finish its current step.`}
             </Caption>
-            {d.external.length > 0 && <ExternalBanner ext={d.external} observer={d.observer} />}
+            {d.external.length > 0 && <ExternalBanner ext={d.external} observer={d.observer} restricted={restricted} />}
             {d.groups.map((g) => {
               const up = g.workers.filter((w) => w.state === 'running' || w.state === 'external').length
               return (
                 <section key={g.key} className="mt-4">
                   <SectionTitle>{g.title} · {up} of {g.workers.length} running</SectionTitle>
                   <div className="row g-4">
-                    {g.workers.map((w) => <div key={w.name} className="col-12 col-md-6 col-xxl-4"><WorkerCard w={w} observer={d.observer} /></div>)}
+                    {g.workers.map((w) => <div key={w.name} className="col-12 col-md-6 col-xxl-4"><WorkerCard w={w} observer={d.observer} restricted={restricted} /></div>)}
                   </div>
                 </section>
               )
@@ -95,24 +250,38 @@ function Kpis({ d, stats }: { d: Workers; stats?: EventStats }) {
   )
 }
 
-function ExternalBanner({ ext, observer }: { ext: External[]; observer: boolean }) {
+function ExternalBanner({ ext, observer, restricted }: { ext: External[]; observer: boolean; restricted: boolean }) {
   const now = useNow(5000)
   return (
     <Callout kind="error" icon="warning">
-      <div className="mb-2">Worker processes are running outside the console (started from the command line). Stop them to keep everything in one place.</div>
+      <div className="d-flex align-items-center justify-content-between gap-3 flex-wrap mb-2">
+        <span>Worker processes are running outside the console (started from the command line). Stop them — or restart the console — to keep everything in one place.</span>
+        {!restricted && (
+          <RestartSafeButton label="Restart console & bring inside" icon="refresh" actionName="processes.restart_console" variant="light" disabled={observer}
+            title="Stop external workers & restart console?"
+            confirmLabel="Stop external & restart"
+            danger
+            description={(
+              <p className="mb-0">
+                Stops <code>{ext.map((e) => e.name).join(', ')}</code>, turns their autostart on, and gracefully restarts the console so all workers run inside it as threads.
+              </p>
+            )} />
+        )}
+      </div>
       {ext.map((a) => (
         <div key={a.name} className="d-flex align-items-center gap-3 flex-wrap py-1">
           <span>External <strong>{a.name}</strong> · pid {a.pid} · started {ago(a.started_at, now)}</span>
-          <StopExternal name={a.name} title={a.title} pid={a.pid} observer={observer} />
+          <StopExternal name={a.name} title={a.title} pid={a.pid} observer={observer} restricted={restricted} />
         </div>
       ))}
     </Callout>
   )
 }
 
-function StopExternal({ name, title, pid, observer }: { name: string; title: string; pid: number | null; observer: boolean }) {
+function StopExternal({ name, title, pid, observer, restricted }: { name: string; title: string; pid: number | null; observer: boolean; restricted: boolean }) {
   return (
-    <ActionButton label="Stop external" icon="stop" name="processes.stop_external" body={{ name }} disabled={observer} variant="light"
+    <ActionButton label="Stop external" icon="stop" name="processes.stop_external" body={{ name }} disabled={observer || restricted} variant="light"
+      help={restricted ? REMOTE_RESTRICTED_HELP : undefined}
       confirm={{
         title: `Stop the external ${name} process?`, danger: true, confirmLabel: 'Stop external',
         body: <p className="mb-0">Sends SIGTERM to pid {pid ?? '?'}, waits up to 30 s for it to finish, then kills it (SIGKILL). The console can then run {title} as one of its threads.</p>,
@@ -129,7 +298,7 @@ function WPill({ children, title }: { children: ReactNode; title?: string }) {
   )
 }
 
-function WorkerCard({ w, observer }: { w: Worker; observer: boolean }) {
+function WorkerCard({ w, observer, restricted }: { w: Worker; observer: boolean; restricted: boolean }) {
   const now = useNow(5000)
   const fb = useFeedback()
   const [activity, setActivity] = useState(false)
@@ -138,6 +307,7 @@ function WorkerCard({ w, observer }: { w: Worker; observer: boolean }) {
   const since = w.alive && w.started_at ? `running since ${ago(w.started_at, now)}` : w.stopped_at ? `stopped ${ago(w.stopped_at, now)}` : 'not started'
   const sub = w.state === 'external' ? `pid ${w.ext_pid ?? '?'} · started ${ago(w.ext_started_at, now)}` : since
   const setAutostart = async (on: boolean) => {
+    if (restricted) return
     const ok = await fb.confirm({
       title: on ? `Autostart ${w.title}?` : `Stop autostarting ${w.title}?`,
       body: <p className="mb-0">{on ? `${w.title} will start whenever the console starts.` : `${w.title} will no longer start with the console; this does not stop it now.`}</p>,
@@ -189,22 +359,35 @@ function WorkerCard({ w, observer }: { w: Worker; observer: boolean }) {
               ),
             }} />
           {w.state === 'external'
-            ? <StopExternal name={w.name} title={w.title} pid={w.ext_pid} observer={observer} />
-            : (
-              <ActionButton label="Stop" icon="stop" name="processes.stop" body={{ name: w.name }} disabled={!w.alive || w.stopping || observer} variant="light"
-                confirm={{
-                  title: `Stop ${w.title}?`, confirmLabel: 'Stop', danger: w.role === 'trade',
-                  body: (
+            ? <StopExternal name={w.name} title={w.title} pid={w.ext_pid} observer={observer} restricted={restricted} />
+            : (w.role === 'trade'
+              ? (
+                <RestartSafeButton label="Stop" icon="stop" actionName="processes.stop" body={{ name: w.name }} worker={w.name}
+                  disabled={!w.alive || w.stopping || observer} restricted={restricted} variant="light"
+                  title={`Stop ${w.title}?`} confirmLabel="Stop" danger
+                  description={(
                     <>
                       <p className={w.stop_note ? '' : 'mb-0'}>Asks the {w.title} thread to stop; it finishes its current step first, which can take a while.</p>
                       {w.stop_note && <p className="mb-0">{w.stop_note}</p>}
                     </>
-                  ),
-                }} />
-            )}
+                  )} />
+              )
+              : (
+                <ActionButton label="Stop" icon="stop" name="processes.stop" body={{ name: w.name }} disabled={!w.alive || w.stopping || observer} variant="light"
+                  confirm={{
+                    title: `Stop ${w.title}?`, confirmLabel: 'Stop', danger: false,
+                    body: (
+                      <>
+                        <p className={w.stop_note ? '' : 'mb-0'}>Asks the {w.title} thread to stop; it finishes its current step first, which can take a while.</p>
+                        {w.stop_note && <p className="mb-0">{w.stop_note}</p>}
+                      </>
+                    ),
+                  }} />
+              ))}
           <button type="button" className="btn btn-sm btn-light" onClick={() => setActivity(true)}><Icon name="bx-list-ul" />Activity</button>
           <span className="ms-auto">
-            <Toggle label="Autostart" checked={w.autostart} onChange={setAutostart} disabled={busy || observer} help="Start this worker whenever the console starts." />
+            <Toggle label="Autostart" checked={w.autostart} onChange={setAutostart} disabled={busy || observer || restricted}
+              help={restricted ? REMOTE_RESTRICTED_HELP : 'Start this worker whenever the console starts.'} />
           </span>
         </div>
       </div>

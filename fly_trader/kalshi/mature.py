@@ -76,26 +76,25 @@ def ticker_strike(ticker: str | None) -> float | None:
     return float(m.group(1)) if m else None
 
 
-def time_anchor(close_time, expected_expiration_time, early_close_condition) -> float | None:
+def time_anchor(close_time, expected_expiration_time, early_close_condition, can_close_early: bool = False) -> float | None:
     """The close a trader could know at decision time (epoch s), or None when it cannot be told.
 
     A market with an early-close condition ("after a winner is declared", "if the price criterion is met", "if the event
-    occurs") may close before its listed close when its event happens; the close recorded after settlement is then the
-    moment of the event — information from the future, and for a threshold market the outcome itself. Its anchor is the
-    scheduled ``expected_expiration_time``, set at listing. A market without one closes on its listed schedule, which is
-    known. Markets whose details were never fetched (no expected expiration recorded) give None: no rows, rather than a
-    leaky anchor. Until 2026-10-08 every feature, window and trigger used the realized close; the selector learned to buy
-    favorites in a match's last 17 minutes, which live it can never know (snapshot 188)."""
+    occurs") or ``can_close_early=True`` may close before its listed close when its event happens; the close recorded
+    after settlement is then the moment of the event — information from the future, and for a threshold market the
+    outcome itself. Its anchor is the scheduled ``expected_expiration_time``, set at listing. A market without one
+    closes on its listed schedule, which is known. Markets whose details were never fetched (no expected expiration
+    recorded) give None: no rows, rather than a leaky anchor."""
     if expected_expiration_time is None:
         return None
-    if early_close_condition:
+    if early_close_condition or bool(can_close_early):
         return expected_expiration_time.timestamp()
     return close_time.timestamp() if close_time is not None else None
 
 
 def load_meta(conn, tickers: list[str]) -> dict[str, MarketMeta]:
     rows = conn.execute("""SELECT m.ticker, m.event_ticker, m.open_time, m.close_time, m.expected_expiration_time, m.early_close_condition,
-                                  m.floor_strike, m.cap_strike, e.series_ticker, e.category AS ecat,
+                                  m.can_close_early, m.floor_strike, m.cap_strike, e.series_ticker, e.category AS ecat,
                                   e.mutually_exclusive, s.category AS scat, s.frequency, s.fee_type, s.fee_multiplier
                            FROM kalshi_markets m LEFT JOIN kalshi_events e USING (event_ticker) LEFT JOIN kalshi_series s ON s.ticker = e.series_ticker
                            WHERE m.ticker = ANY(%s)""", (tickers,)).fetchall()
@@ -108,7 +107,7 @@ def load_meta(conn, tickers: list[str]) -> dict[str, MarketMeta]:
         out[r["ticker"]] = MarketMeta(ticker=r["ticker"], event_ticker=r["event_ticker"], series_ticker=r["series_ticker"] or D.series_ticker_of(r["ticker"]),
                                       category=D.category_key(r["scat"] or r["ecat"]), is_recurring=1.0 if any(k in freq for k in RECURRING) else 0.0,
                                       open_ts=r["open_time"].timestamp() if r["open_time"] else None,
-                                      close_ts=time_anchor(r["close_time"], r["expected_expiration_time"], r["early_close_condition"]),
+                                      close_ts=time_anchor(r["close_time"], r["expected_expiration_time"], r["early_close_condition"], can_close_early=bool(r.get("can_close_early"))),
                                       end_ts=r["close_time"].timestamp() if r["close_time"] else None,
                                       mutually_exclusive=1.0 if r["mutually_exclusive"] else 0.0,
                                       fee_multiplier=float(r["fee_multiplier"]) if r["fee_multiplier"] is not None else 1.0,

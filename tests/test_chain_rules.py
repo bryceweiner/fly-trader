@@ -79,8 +79,8 @@ def test_a_flipped_cell_reaches_its_call_sites(monkeypatch):
     info = {"broken": False, "resq": 100.0, "logvol_15m": 100.0, "source": "pons", "seen_h": 10.0, "creator_held": 0.5}
     rh, sol = me.MinuteEngine(market=markets.RH), me.MinuteEngine()
     assert not rh.eligible(info) and rh.exits is None and sol.quiet is None and sol.exits is not None
-    model = SimpleNamespace(metrics={})
-    assert selector_session.chain_deployable(model, "rh") == (True, "ok") and not selector_session.chain_deployable(model, "sol")[0]
+    assert selector_session.chain_deployable(SimpleNamespace(metrics={"chain": "rh"}), "rh") == (True, "ok")
+    assert not selector_session.chain_deployable(SimpleNamespace(metrics={"chain": "sol"}), "sol")[0]
     assert fly_session.chain_passed({"passed": True}, "rh")[0] and not fly_session.chain_passed({"passed": True}, "sol")[0]
 
 
@@ -89,7 +89,7 @@ def test_a_paper_minutes_rules_are_listed_in_precedence_order_each_with_its_chai
     wins); a chain-scoped one names its RULES row. A rule checks alone: the take-profit sells on a fresh close only."""
     from datetime import datetime, timezone
     from fly_trader.agent import paper_trading as pt
-    assert [(r.name, r.scope) for r in pt.EXIT_RULES] == [("hold", None), ("crash", "crash_exit"), ("take_profit", "take_profit")]
+    assert [(r.name, r.scope) for r in pt.EXIT_RULES] == [("hold", None), ("crash", "crash_exit"), ("stop_loss", None), ("take_profit", "take_profit")]
     assert [(r.name, r.scope) for r in pt.ENTRY_BLOCKS] == [("block", None), ("stale_minute", None), ("kill_switch", None), ("paused", None), ("book_halted", None),
                                                            ("held", None), ("took_profit", "take_profit"), ("crashed", "crash_rebuy_cooldown"), ("denied", None),
                                                            ("rotator_paused", "strategy_rotator"), ("sizing", None)]

@@ -189,7 +189,7 @@ export function fetchFrame(fly: FlyName, stamp: string): Promise<Frame | null> {
   if (!p) {
     p = (async () => {
       try {
-        const r = await fetch(`/api/brain/activity/${fly}/${stamp}`)
+        const r = await fetch(`/api/brain/activity/${encodeURIComponent(fly)}/${encodeURIComponent(stamp)}`)
         if (!r.ok) return null
         const f: Frame = { fly, stamp, minute: r.headers.get('X-Minute'), rows: +(r.headers.get('X-Rows') || 0), candidates: +(r.headers.get('X-Candidates') || 0),
           connectome: r.headers.get('X-Connectome') || '', activity: new Int8Array(await r.arrayBuffer()) }
@@ -228,7 +228,7 @@ const histories = new Map<string, NeuronPoint[]>()      // fly/index/newest minu
 export async function neuronHistory(fly: FlyName, index: number, newest: string, signal?: AbortSignal): Promise<NeuronPoint[]> {
   const k = `${fly}/${index}/${newest}`, hit = histories.get(k)
   if (hit) return hit
-  const r = await fetch(`/api/brain/neuron/${fly}/${index}`, { signal })
+  const r = await fetch(`/api/brain/neuron/${encodeURIComponent(fly)}/${encodeURIComponent(String(index))}`, { signal })
   if (!r.ok) throw new Error(`neuron ${r.status}`)
   const series = ((await r.json()) as { series: NeuronPoint[] }).series
   histories.set(k, series)

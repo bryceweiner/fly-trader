@@ -163,20 +163,24 @@ function StackRow({ s }: { s: TopicState<Stack | DormantData> }) {
 }
 
 function RetrainingCard({ s }: { s: TopicState<Retraining | DormantData> }) {
+  const { meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const now = useNow(5000)
   const d = live(s)
   return (
     <Card title="Kalshi training pipeline" icon="autorenew" sub={d ? `every ${d.interval_days} days until the visual fly trades, then on request` : undefined}
       actions={d && (
         <>
-          <ActionButton label="Retrain now" icon="play" name="kalshi_model.retrain" variant="primary" disabled={d.running}
+          <ActionButton label="Retrain now" icon="play" name="kalshi_model.retrain" variant="primary" disabled={d.running || restricted}
+            help={restricted ? 'Disabled in HTTPS remote mode.' : undefined}
             confirm={{
               title: 'Retrain the Kalshi stack now?', confirmLabel: 'Retrain now',
               body: <>The Kalshi training pipeline runs at once: the strategy stack refits walk-forward by settlement day on the whole corpus, and a visual fly is
                 bootstrapped when none exists for the current definitions.{d.alive ? '' : ' The Kalshi trainer is not running, so it is started.'}</>,
             }} />
           {d.running && (
-            <ActionButton label="Stop" icon="stop" name="kalshi_model.train_stop" variant="danger"
+            <ActionButton label="Stop" icon="stop" name="kalshi_model.train_stop" variant="danger" disabled={restricted}
+              help={restricted ? 'Disabled in HTTPS remote mode.' : undefined}
               confirm={{
                 title: 'Stop Kalshi training?', confirmLabel: 'Stop', danger: true,
                 body: 'The Kalshi trainer is asked to stop: the run in progress ends unfinished (stage "stopped") and the trainer thread exits. Retrain now or the Processes page starts it again.',
@@ -231,29 +235,30 @@ const ROLLBACK_COLS: Col<Rollback>[] = [
   { key: 'to_snapshot', label: 'to_snapshot', num: true },
 ]
 
-function FlyActions({ d }: { d: VisualFly }) {
+function FlyActions({ d, restricted }: { d: VisualFly; restricted: boolean }) {
+  const rHelp = restricted ? 'Disabled in HTTPS remote mode.' : undefined
   return (
     <>
       <ActionButton label={d.frozen ? 'Resume learning' : 'Pause learning'} icon={d.frozen ? 'play' : 'pause'} name="kalshi_model.fly_command" variant="light"
-        body={{ cmd: d.frozen ? 'resume' : 'pause' }} disabled={!d.running || !d.runner}
+        body={{ cmd: d.frozen ? 'resume' : 'pause' }} disabled={!d.running || !d.runner || restricted} help={rHelp}
         confirm={d.frozen
           ? { title: "Resume the visual fly's learning?", confirmLabel: 'Resume learning',
             body: 'The visual fly learns from every settlement again (its rollback counters start over). Sent as a command it applies at its next minute.' }
           : { title: "Pause the visual fly's learning?", confirmLabel: 'Pause learning',
             body: 'The visual fly keeps trading but stops learning from settlements until you resume it. Sent as a command it applies at its next minute.' }} />
-      <ActionButton label="Roll back" icon="undo" name="kalshi_model.fly_command" body={{ cmd: 'rollback' }} disabled={!d.running || !d.runner} variant="light"
-        help="Restore the newest good hourly snapshot at least a day old (or the bootstrap)."
+      <ActionButton label="Roll back" icon="undo" name="kalshi_model.fly_command" body={{ cmd: 'rollback' }} disabled={!d.running || !d.runner || restricted} variant="light"
+        help={rHelp ?? 'Restore the newest good hourly snapshot at least a day old (or the bootstrap).'}
         confirm={{
           title: 'Roll the visual fly back?', confirmLabel: 'Roll back', danger: true,
           body: 'The visual fly restores the newest good hourly snapshot at least a day old (or its bootstrap), dropping what it learned since. Sent as a command it applies at its next minute.',
         }} />
-      <ActionButton label="Re-bootstrap" icon="refresh" name="kalshi_model.fly_rebootstrap" help="The Kalshi stack refits and teaches a new visual fly." variant="light"
+      <ActionButton label="Re-bootstrap" icon="refresh" name="kalshi_model.fly_rebootstrap" disabled={restricted} help={rHelp ?? 'The Kalshi stack refits and teaches a new visual fly.'} variant="light"
         confirm={{
           title: 'Re-bootstrap the visual fly?', confirmLabel: 'Re-bootstrap',
           body: 'The Kalshi stack refits and teaches a new visual fly: the Kalshi training pipeline runs with a fly bootstrap requested, and the Kalshi trainer is started if it is not running.',
         }} />
-      <ActionButton label="Reset fly" icon="reset" name="kalshi_model.fly_reset" variant="danger" disabled={d.runner}
-        help={d.runner ? 'Stop the Kalshi engine first.' : undefined}
+      <ActionButton label="Reset fly" icon="reset" name="kalshi_model.fly_reset" variant="danger" disabled={d.runner || restricted}
+        help={rHelp ?? (d.runner ? 'Stop the Kalshi engine first.' : undefined)}
         confirm={{
           title: 'Reset the visual fly?', confirmLabel: 'Reset', danger: true,
           body: (
@@ -270,13 +275,15 @@ function FlyActions({ d }: { d: VisualFly }) {
 }
 
 function VisualFlyRow({ s }: { s: TopicState<VisualFly | DormantData> }) {
+  const { meta } = useApp()
+  const restricted = Boolean(meta?.remote_restricted)
   const now = useNow(15000)
   const d = live(s)
   return (
     <div className="row g-4">
       <div className="col-12 col-xl-8">
         <Card title="The visual fly" icon="visibility" sub="the optic lobes taught once by the Kalshi stack, then learning from every settlement"
-          actions={d && <FlyActions d={d} />}>
+          actions={d && <FlyActions d={d} restricted={restricted} />}>
           <Loaded state={s} height={200}>
             {(f) => isDormant(f) ? null : (
               <>

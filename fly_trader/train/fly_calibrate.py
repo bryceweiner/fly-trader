@@ -29,7 +29,7 @@ from ..agent import sizing
 from .decisions import taken_idx
 from .. import config
 from .selector import LINE_CANDIDATES, MIN_EV, MIN_LINE_TRADES
-from .strategies import PF_MIN, RANDOM_REMOVAL_CAP, SIGN_ALPHA, WIN_MIN
+from .strategies import PF_MIN, SIGN_ALPHA, WIN_MIN, clip_returns
 
 WINDOW_DAYS = 7
 QUANTILES = (0.95, 0.98, 0.99, 0.995, 0.998, 0.999)
@@ -55,7 +55,7 @@ def candidates(scores: np.ndarray) -> list[float]:
 
 
 def _stats(r: np.ndarray, ts: np.ndarray | None = None) -> dict:
-    r = np.clip(np.asarray(r, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP)
+    r = clip_returns(r)
     g, l = float(r[r > 0].sum()), float(-r[r <= 0].sum())
     sign_ok = False
     if ts is not None and len(r):
@@ -142,7 +142,7 @@ def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.nda
     if allow_unfilled:
         tr = tr[np.isfinite(rets[tr])]
     r_raw = rets[tr]
-    r = np.clip(r_raw, -1.0, RANDOM_REMOVAL_CAP)
-    table_s = sizing.build_table(scores[tr] - line, r_raw) or list(prev_sizing or [])
+    r = clip_returns(r_raw)
+    table_s = sizing.build_table(scores[tr] - line, r) or list(prev_sizing or [])
     return Calibration(line=float(line), sizing=table_s, trades=int(len(r)), mean=float(r.mean()) if len(r) else None, total=float(r.sum()),
                        changed=prev_line is None or float(line) != float(prev_line), lines=table)

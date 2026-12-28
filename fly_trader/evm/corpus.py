@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import logging
+import math
 import time
 from datetime import date, datetime, timedelta, timezone
 
@@ -15,7 +16,7 @@ from . import minutes, wallet_skill
 from .spec import EvmChainSpec
 
 log = logging.getLogger(__name__)
-EVM_AGG_VERSION = 3
+EVM_AGG_VERSION = 4
 AGG_COLS = ["mint", "ts", "open", "high", "low", "close", "buy_sol", "sell_sol", "n_buys", "n_sells", "n_traders", "resq_sol", "fee_rate",
             "n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol",
             "buy_sq_sol", "sell_sq_sol", "whale_buy_sol", "whale_sell_sol", "skill_buy", "skill_sell"]
@@ -45,10 +46,30 @@ def aggregate(spec: EvmChainSpec, d: date) -> int:
 
 def _meta_extra(spec: EvmChainSpec) -> tuple[dict, dict, dict]:
     k = spec.k()
+    m_tbl, mn_tbl, s_tbl = spec.t("meta"), spec.t("minutes"), spec.t("swaps")
     with transaction() as conn:
-        g = conn.execute(f"SELECT mint, graduated_at, supply FROM {spec.t('meta')}").fetchall()
+        g = conn.execute(
+            f"SELECT m.mint, m.graduated_at, m.supply, COALESCE(sw.fee_frac, mf.fee_rate) AS launch_fee_rate "
+            f"FROM {m_tbl} m "
+            f"LEFT JOIN LATERAL ("
+            f"  SELECT s.fee_frac FROM {s_tbl} s "
+            f"  WHERE s.token = m.mint AND NOT s.is_anti_snipe AND s.fee_frac IS NOT NULL "
+            f"    AND m.graduated_at IS NOT NULL AND s.ts <= m.graduated_at "
+            f"  ORDER BY s.ts DESC, s.block DESC, s.log_index DESC LIMIT 1"
+            f") sw ON true "
+            f"LEFT JOIN LATERAL ("
+            f"  SELECT mn.fee_rate FROM {mn_tbl} mn "
+            f"  WHERE mn.mint = m.mint AND mn.fee_rate IS NOT NULL "
+            f"    AND m.graduated_at IS NOT NULL AND mn.ts <= m.graduated_at "
+            f"  ORDER BY mn.ts DESC LIMIT 1"
+            f") mf ON true"
+        ).fetchall()
     grads = {r["mint"]: r["graduated_at"] for r in g}
-    extra = {m: {"ec_size": 0.1 * k, "pool_fee": spec.hook_fee()} for m in grads}
+    extra = {}
+    for r in g:
+        raw_fr = r["launch_fee_rate"]
+        fr = float(raw_fr) if (raw_fr is not None and math.isfinite(float(raw_fr)) and float(raw_fr) > 0) else None
+        extra[r["mint"]] = {"ec_size": 0.1 * k, "pool_fee": fr if fr is not None else spec.hook_fee()}
     return grads, {r["mint"]: float(r["supply"]) if r["supply"] else 1e9 for r in g}, extra
 
 

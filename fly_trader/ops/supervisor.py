@@ -171,14 +171,15 @@ class Supervisor:
         record_event("info", "console", f"stop requested for {name}" + (" (still finishing)" if still else " (stopped)"))
         return not still
 
-    def stop_all(self) -> None:
+    def stop_all(self, grace_s: float = 120.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(grace_s))
         for n in WORKERS:
             if self.alive(n):
                 self.stops[n].set()
         for n in WORKERS:
             t = self.threads.get(n)
             if t and t.is_alive():
-                t.join(120)
+                t.join(max(0.0, deadline - time.monotonic()))
 
     def autostart(self) -> list[str]:
         self.autostarted = True          # process-level: the console runs autostart once, not once per browser tab

@@ -235,7 +235,7 @@ def results(params: dict) -> dict:
     wfd = q("SELECT detail FROM events WHERE source = 'selector' AND message LIKE 'walk-forward%%' AND COALESCE(detail->>'chain', 'sol') = %s ORDER BY id", (mk.chain,))
     if not wfd:
         return {"hidden": False, "rows": []}
-    snap = latest_snapshot("selector") if mk.chain == "sol" else latest_snapshot("selector", chain=mk.chain)
+    snap = latest_snapshot("selector", chain=mk.chain)
     if not snap:
         return {"hidden": True, "rows": []}
     rows = [{"day": d.get("day"), "half": d.get("half"), "ic": d.get("ic"), "n": d.get("n"),

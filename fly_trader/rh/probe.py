@@ -19,12 +19,18 @@ CONTRACTS = ("PONS_FACTORY", "PONS_ROUTER", "PONS_HOOK", "PONS_LOCKER", "PONS_GR
 POOL_REGISTERED = "PoolRegistered(bytes32,address,address,address)"
 
 
+MAX_LOG_RETRIES = 5
+
+
 def recent_graduations(rpc: RhRpc, blocks: int = 400_000, step: int = 50_000) -> list[dict]:
-    head = rpc.block_number(); t = abi.event_topic(POOL_REGISTERED); out = []; b = head - blocks
+    head = rpc.block_number(); t = abi.event_topic(POOL_REGISTERED); out = []; b = head - blocks; retries = 0
     while b < head:
         try:
-            logs = rpc.get_logs(config.PONS_HOOK, b, min(head, b + step), [t]); b += step + 1
-        except Exception:
+            logs = rpc.get_logs(config.PONS_HOOK, b, min(head, b + step), [t]); b += step + 1; retries = 0
+        except Exception as e:
+            retries += 1
+            if retries >= MAX_LOG_RETRIES:
+                raise RuntimeError(f"recent_graduations failed at block {b} after {retries} retries: {e}") from None
             time.sleep(2.0); continue
         for lg in logs:
             meme, quote, creator = abi.decode(["address", "address", "address"], bytes.fromhex(lg["data"][2:]))

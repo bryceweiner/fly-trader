@@ -37,17 +37,19 @@ import json
 import logging
 import queue
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 
 from .. import config
 from ..agent import rails
 from ..db.apilog import record_event
 from ..db.connection import transaction
+from ..evm.exec import pre_sim_swap, read_balances_at
 from ..execution import ledger
 from ..markets import RH_CIRCUIT
 from ..chain.evm import EvmRpcError
 from . import accounting as A, kyber as K, router
+from .wallet import KNOWN_TX_PHRASES, FeeTooHigh, NoReceipt, SendFailed
 
 log = logging.getLogger(__name__)
 ZERO = "0x" + "00" * 20
@@ -64,10 +66,6 @@ class SwapReverted(RuntimeError):
 
 class PriceRan(RuntimeError):
     """A buy's quote is more than ``MAX_ENTRY_CHASE`` above its decision's paper fill: refused before anything is signed."""
-
-
-class NoReceipt(RuntimeError):
-    """Sent, no receipt within the wait: left to ``recover`` (the intent stays open, its token pending)."""
 
 
 @dataclass
@@ -250,8 +248,8 @@ class RhExecutor:
                 log.warning("rh %s %s failed: %s", req.kind, req.token, e)
                 with transaction() as conn:
                     mined = conn.execute("SELECT count(*) AS n FROM rh_txs WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'", (iid,)).fetchone()["n"]
-                    unsettled = conn.execute("SELECT count(*) AS n FROM rh_txs WHERE intent_id = %s AND kind = 'swap' AND status IN ('signed', 'sent')", (iid,)).fetchone()["n"]
-                if unsettled:     # a swap went out and its receipt is unknown (an RPC timeout): never failed nor retried, recovery settles it
+                    unsettled = conn.execute("SELECT count(*) AS n FROM rh_txs WHERE intent_id = %s AND kind IN ('approve', 'swap') AND status IN ('signed', 'sent')", (iid,)).fetchone()["n"]
+                if unsettled:     # an approve or swap went out and its receipt is unknown (an RPC timeout): never failed nor retried, recovery settles it
                     return RhResult(req, False, f"no receipt: {str(e)[:250]}", detail={"intent": iid})
                 if mined:                                                   # part of the route ran: book what the balances show
                     res = self._finish(req, iid, "partial")
@@ -286,6 +284,7 @@ class RhExecutor:
                          (route, state, iid))
 
     def _run_plan(self, plan, iid: int, position_id: int | None) -> dict:
+        pre_sim_swap(self.wallet, plan)
         for token, spender, amt in plan.approvals:
             self.wallet.approve_exact(token, spender, amt, intent_id=iid, position_id=position_id)
         for c in plan.pre_calls:
@@ -294,10 +293,11 @@ class RhExecutor:
                 raise NoReceipt(r["hash"])
             if not r["ok"]:
                 raise SwapReverted(f"{c.kind} before the swap reverted")
-        try:
-            self.wallet.simulate(plan.swap.to, plan.swap.data, plan.swap.value)
-        except EvmRpcError as e:
-            raise SwapReverted(f"simulation: {str(e)[:200]}") from None
+        if plan.approvals or plan.pre_calls:
+            try:
+                self.wallet.simulate(plan.swap.to, plan.swap.data, plan.swap.value)
+            except EvmRpcError as e:
+                raise SwapReverted(f"simulation: {str(e)[:200]}") from None
         r = self.wallet.send_and_wait(to=plan.swap.to, data=plan.swap.data, value=plan.swap.value, kind="swap", intent_id=iid, position_id=position_id,
                                       router=plan.route, quote=plan.quote, build=plan.build)
         if r.get("ok") is None:
@@ -411,10 +411,16 @@ class RhExecutor:
     # ---- measure and book
     def _finish(self, req: RhRequest, iid: int, route: str | None) -> RhResult:
         pre = self._pre(iid); tok = req.token.lower(); base = None if _native(req.quote_asset) or req.kind == "liquidate" else req.quote_asset.lower()
-        post_native = self.wallet.balance(); post_tok = self.wallet.balance_of(tok)
-        post_base = self.wallet.balance_of(base) if base else 0
-        now = datetime.now(timezone.utc)
         with transaction() as conn:
+            blk_r = conn.execute("SELECT max(block) AS b FROM rh_txs WHERE intent_id = %s AND status IN ('mined_ok', 'reverted') AND block IS NOT NULL",
+                                 (iid,)).fetchone()
+            rc_block = hex(int(blk_r["b"])) if blk_r and blk_r["b"] is not None else None
+        toks_read = [tok] + ([base] if base else [])
+        post_native, post_bals = read_balances_at(self.wallet, toks_read, rc_block)
+        post_tok = post_bals[tok]
+        post_base = post_bals[base] if base else 0
+        with transaction() as conn:
+            now = A._db_now(conn)
             gas = A.intent_gas_wei(conn, iid)
             eth_delta = post_native - pre["native"] + gas                   # ETH the swaps moved (gas put back)
             tok_delta = post_tok - pre.get(tok, 0)
@@ -427,13 +433,17 @@ class RhExecutor:
                 left_eth = base_left / 10 ** A._decimals(conn, base) * (mark or 0.0)
             realized = None; pid = req.position_id
             if req.kind == "buy":
-                spent = -eth_delta
+                raw_spent = -eth_delta
+                if raw_spent < 0:
+                    log.warning("rh intent %d: negative eth spent (%d wei); clamping to 0", iid, raw_spent)
+                spent = max(0, raw_spent)
                 A.add_leg(conn, intent_id=iid, tx_id=tx_id, position_id=None, leg_no=1, asset_in=A.NATIVE, asset_out=tok, amount_in=spent, amount_out=max(tok_delta, 0),
                           eth_in=spent / A.WEI, eth_out=None)
                 if base_left > 0:                                          # an entry leg's leftover base: a stray lot, not position cost
                     A.open_lot(conn, asset=base, qty_raw=base_left, basis_eth=left_eth, source="stray", intent_id=iid)
+                net_spent = max(0, int(spent - left_eth * A.WEI))
                 pid, realized = A.book_buy(conn, intent_id=iid, token=tok, pool=(req.pool or {}).get("pool_id"), quote_asset=(req.quote_asset or ZERO).lower(),
-                                           eth_spent_wei=int(spent - left_eth * A.WEI), tokens_raw=max(tok_delta, 0), decision_id=req.decision_id, ts=now,
+                                           eth_spent_wei=net_spent, tokens_raw=max(tok_delta, 0), decision_id=req.decision_id, ts=now,
                                            hold_s=req.hold_s, strategy=req.strategy, decimals=req.decimals, add=req.add)
             else:
                 sold = -tok_delta
@@ -478,6 +488,7 @@ class RhExecutor:
     # ---- crash recovery
     def recover(self) -> dict:
         """Settle every transaction without an applied receipt, then finish every open intent from its snapshot."""
+        valid_fields = {f.name for f in fields(RhRequest)}
         out = {"txs": 0, "intents": 0}
         with self.wallet.lock:
             with transaction() as conn:
@@ -489,9 +500,14 @@ class RhExecutor:
                 intents = [dict(r) for r in conn.execute("SELECT * FROM rh_intents WHERE book = %s AND state NOT IN ('done', 'failed', 'aborted') ORDER BY id",
                                                          (A.BOOK,)).fetchall()]
             for it in intents:
-                req = RhRequest(**(it["plan"] or {}).get("req", {"kind": it["kind"], "token": it["token"]}))
+                saved = (it["plan"] or {}).get("req") or {"kind": it["kind"], "token": it["token"]}
+                req = RhRequest(**{k: v for k, v in saved.items() if k in valid_fields})
                 with transaction() as conn:
                     mined = conn.execute("SELECT count(*) AS n FROM rh_txs WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'", (it["id"],)).fetchone()["n"]
+                    unsettled = conn.execute("SELECT count(*) AS n FROM rh_txs WHERE intent_id = %s AND kind IN ('approve', 'swap') AND status IN ('signed', 'sent')", (it["id"],)).fetchone()["n"]
+                if unsettled:
+                    log.warning("rh recover: intent %s still has %d unsettled tx(s); keeping open", it["id"], unsettled)
+                    continue
                 if mined:
                     res = self._finish(req, int(it["id"]), it.get("route"))
                 else:
@@ -513,39 +529,58 @@ class RhExecutor:
 
 def settle_tx(w, tx: dict) -> None:
     """Settle one of ``w``'s transactions that has no applied receipt (``recover``; rh/withdraw.settle_pending): its
-    receipt recorded once mined; 'replaced' when something else took its nonce; under ``REBROADCAST_S`` old, the same
-    bytes rebroadcast; otherwise cancelled at its nonce (the original recorded if it wins the race). Under the wallet's lock."""
+    receipt recorded once mined; 'replaced' only once cancel receipt is confirmed (or tx_count > nonce) and a subsequent
+    receipt lookup for the original hash is None; FeeTooHigh/SendFailed alerts and leaves it 'sent'. Under the wallet's lock."""
     rpc = w.rpc
     rc = rpc.receipt(tx["hash"])
     if rc is not None and rc.get("blockNumber"):
         with transaction() as conn:
             w.record_receipt(conn, int(tx["id"]), rc)
         return
-    if rpc.tx_count(w.address, "latest") > int(tx["nonce"]):          # something else took the nonce (a replacement or a cancel)
+    if rpc.tx_count(w.address, "latest") > int(tx["nonce"]):          # something else took the nonce (verify original still absent)
+        rc_chk = rpc.receipt(tx["hash"])
         with transaction() as conn:
-            conn.execute("UPDATE rh_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s", (tx["id"],))
+            if rc_chk is not None and rc_chk.get("blockNumber"):
+                w.record_receipt(conn, int(tx["id"]), rc_chk)
+            else:
+                conn.execute("UPDATE rh_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s", (tx["id"],))
         return
     age = (datetime.now(timezone.utc) - tx["created_at"]).total_seconds()
     if age < REBROADCAST_S:
         try:
             rpc.send_raw(tx["raw"])
         except EvmRpcError as e:
-            if "known" not in (e.message or "").lower():
+            msg = (e.message or "").lower()
+            if not any(p in msg for p in KNOWN_TX_PHRASES):
                 log.warning("rebroadcast of %s failed: %s", tx["hash"], e)
         rc = w.wait(tx["hash"], timeout_s=60.0)
         if rc is not None:
             with transaction() as conn:
                 w.record_receipt(conn, int(tx["id"]), rc)
             return
-    c = w.cancel(int(tx["nonce"]), int(tx["max_fee_wei"] or 0))
+    try:
+        c = w.cancel(int(tx["nonce"]), int(tx["max_fee_wei"] or 0))
+    except (FeeTooHigh, SendFailed) as e:
+        log.error("rh settle_tx: could not cancel %s (nonce %s): %s; staying sent", tx["hash"], tx["nonce"], e)
+        record_event("error", "rh_live", f"could not cancel stuck RH tx {tx['hash']}: {type(e).__name__}",
+                     {"tx_id": tx["id"], "nonce": tx["nonce"], "error": str(e)[:200]})
+        return
     with transaction() as conn:
         conn.execute("UPDATE rh_txs SET intent_id = %s, position_id = %s WHERE id = %s", (tx["intent_id"], tx["position_id"], c["id"]))
     rc_c = w.wait(c["hash"], timeout_s=120.0)
     rc = rpc.receipt(tx["hash"])
     with transaction() as conn:
+        if rc_c is not None and rc_c.get("blockNumber"):
+            w.record_receipt(conn, int(c["id"]), rc_c)
         if rc is not None and rc.get("blockNumber"):                   # the original won the race after all
             w.record_receipt(conn, int(tx["id"]), rc)
-        else:
+        elif rc_c is not None and rc_c.get("blockNumber"):
             conn.execute("UPDATE rh_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s", (tx["id"],))
-        if rc_c is not None:
-            w.record_receipt(conn, int(c["id"]), rc_c)
+        elif rpc.tx_count(w.address, "latest") > int(tx["nonce"]):
+            rc2 = rpc.receipt(tx["hash"])
+            if rc2 is not None and rc2.get("blockNumber"):
+                w.record_receipt(conn, int(tx["id"]), rc2)
+            else:
+                conn.execute("UPDATE rh_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s", (tx["id"],))
+        else:
+            log.warning("rh settle_tx: %s cancel unconfirmed and nonce not consumed; staying sent", tx["hash"])

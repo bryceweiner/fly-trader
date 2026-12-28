@@ -199,8 +199,8 @@ def stage(worktree: Path, dest: Path, fly_update, wallet_skill_dir: Path | None 
     out = []
     for rel in sorted(set(files)):
         src = extra_sources.get(rel, worktree / rel)
-        if not src.is_file() or src.is_symlink() or rel.startswith(".git") or Path(rel).name.startswith(".git"):
-            continue                                    # .git*, .github/* & co.: fly_update refuses p.startswith(".git"), and HF honours .gitignore
+        if not src.is_file() or src.is_symlink() or any(seg.startswith(".git") for seg in rel.split("/")):
+            continue                                    # .git*, .github/* & co.: fly_update refuses any .git* segment, and HF honours .gitignore
         if not fly_update.PATH_RE.match(rel):
             raise SystemExit(f"path not allowed in a release: {rel}")
         dst = dest / rel

@@ -27,10 +27,12 @@ Every write is committed immediately so a crash mid-poll leaves an auditable row
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from psycopg.types.json import Jsonb
@@ -38,7 +40,6 @@ from .. import config
 from ..chain.balances import tx_deltas, tx_hop_deposits, tx_mint_deposit, Snapshot, compute_delta, snapshot_balances
 from ..chain.cluster_guard import assert_signing_allowed
 from ..chain.jupiter_swap import JupiterError, JupiterSwap
-from ..db.connection import transaction
 from ..chain.rpc import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, HttpSolanaRpc
 from ..chain.signing import n_lookup_programs, static_program_ids
 from ..signer import client as signer_client
@@ -60,6 +61,8 @@ _SWAPS_LOCK = threading.Lock()
 
 CONFIRM_POLL_S = 0.4          # one slot
 BLOCKHASH_VALIDITY_BLOCKS = 150  # fallback horizon when /order carries no lastValidBlockHeight
+PROCESSED_MAX_BLOCKS = 64     # bound processed-only polling past lastValidBlockHeight
+PROCESSED_MAX_WAIT_S = 180.0  # monotonic ceiling while waiting on a processed signature
 CLOSE_ATA_BATCH = 10
 BASE_FEE_LAMPORTS = 5_000       # one signature, no priority fee: what the signer's close transaction pays
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
@@ -88,6 +91,18 @@ class FillResult:
     deposit_lamports: int = 0         # SOL the swap put into the mint's token account (its rent, a first buy) or took back out (< 0)
     hops: dict = field(default_factory=dict)   # {mint: lamports} it put into the token accounts a multi-hop route opened for its intermediate tokens
     fee_lamports: int | None = None   # estimated tx/priority fee inside ``lamports_delta`` (informational; ledger must not subtract again)
+    pending_fill: dict | None = None  # deferred fill row payload when caller passed conn=None for atomic booking
+
+
+def _pause_entries_separate(kind: str, detail: dict, reason: str) -> None:
+    """Pause Solana live entries on a separate short-lived DB transaction so rollbacks never drop the pause."""
+    try:
+        from ..agent import rails
+        with transaction() as c2:
+            rails.pause_entries(c2, reason, circuit_id=rails.SOLANA_CIRCUIT)
+            c2.execute("INSERT INTO circuit_events (kind, detail) VALUES (%s, %s)", (kind, Jsonb(detail)))
+    except Exception:
+        log.exception("could not pause entries after %s", kind)
 
 
 def _int_or_none(v) -> int | None:
@@ -98,15 +113,17 @@ def _int_or_none(v) -> int | None:
 
 
 def await_confirmation(rpc, signature: str | None, last_valid_block_height: int | None, until=None) -> tuple[str, dict | None]:
-    """Poll until the signature is confirmed/finalized, fails on chain, or the chain's block height
-    passes ``last_valid_block_height`` with no status for the signature (it can then never land; a
-    signature already seen as processed keeps being polled until it confirms or its status disappears).
-    Sleeps 1 s between polls; there is deliberately no other timeout, except ``until``: checked ten times a poll, its
-    True ends the wait with 'pending' (the transaction may still land until its blockhash expires)."""
+    """Poll until the signature is confirmed/finalized, fails on chain, expires past ``last_valid_block_height``
+    with no status, or hits the bounded ``processed`` ceiling (``block_height > lvbh + 64`` or ``180 s`` monotonic,
+    returning ``'unknown'`` so callers pause entries and reconcile).
+    Sleeps ``CONFIRM_POLL_S`` (0.4 s) between polls; ``until`` is checked ten times a poll and its True ends the wait
+    with ``'pending'`` (the transaction may still land until its blockhash expires)."""
     if not signature:
         return "unsent", None
     if last_valid_block_height is None:
         last_valid_block_height = rpc.get_block_height() + BLOCKHASH_VALIDITY_BLOCKS
+    lvbh = int(last_valid_block_height)
+    started = time.monotonic()
     while True:
         st = (rpc.get_signature_statuses([signature]) or [None])[0]
         if st:
@@ -114,7 +131,9 @@ def await_confirmation(rpc, signature: str | None, last_valid_block_height: int 
                 return "failed_on_chain", st
             if st.get("confirmationStatus") in ("confirmed", "finalized"):
                 return "confirmed", st
-        if not st and rpc.get_block_height() > last_valid_block_height:
+            if time.monotonic() - started >= PROCESSED_MAX_WAIT_S or rpc.get_block_height() > lvbh + PROCESSED_MAX_BLOCKS:
+                return "unknown", st
+        elif rpc.get_block_height() > lvbh:
             return "expired", st
         if until is None:
             time.sleep(CONFIRM_POLL_S)
@@ -170,7 +189,7 @@ class LiveBroker:
         return self._labels
 
     # ---- public ----
-    def swap(self, conn, *, decision_id: int | None, book: str, side: str, mint: str, amount_in: int,
+    def swap(self, conn=None, *, decision_id: int | None, book: str, side: str, mint: str, amount_in: int,
              slippage_bps: int, max_slippage_bps: int, step_bps: int, ref_price: float | None = None, decimals: int | None = None) -> FillResult:
         """Buy (lamports in -> ``mint``) or sell (raw token units in -> SOL) with balance verification. ``ref_price`` (a
         buy: SOL per whole token, ``decimals`` the token's): the most its quote may exceed by ``MAX_ENTRY_CHASE``."""
@@ -212,13 +231,15 @@ class LiveBroker:
                  slippage_bps, attempt, ref_price=None, decimals=None, seen=(0, 0)) -> tuple[FillResult, bool]:
         """``seen``: (swaps in flight, swaps started) when this one began (``swap``)."""
         taker = self.pubkey
-        pre_f = _IO.submit(snapshot_balances, self.rpc, taker)          # the balances before, read beside the order and the signing
         request = {"inputMint": input_mint, "outputMint": output_mint, "amount": str(amount_in), "taker": taker,
                    "slippageBps": slippage_bps, "excludeRouters": EXCLUDE_ROUTERS}
         base = dict(decision_id=decision_id, book=book, attempt=attempt, side=side, input_mint=input_mint,
                     output_mint=output_mint, amount_in=amount_in, slippage_bps=slippage_bps, request=request)
+        pre_f = None
 
         def fail(status, error, code=None, order_response=None, order_id=None):
+            if pre_f is not None:
+                pre_f.cancel()
             if order_id is None:
                 order_id = self._insert_order(conn, **base, order_response=order_response, status=status,
                                               error_code=code, error=error)
@@ -227,7 +248,7 @@ class LiveBroker:
             log.error("%s %s attempt %d: %s: %s", side, mint, attempt, status, error)
             return FillResult(False, order_id, None, None, status, code, error, 0, 0, None, attempt), False
 
-        # 1. order
+        # 1. order (validate before kicking off pre-trade balance snapshot so early failures leak zero RPC calls)
         try:
             order = self.jup.order(input_mint, output_mint, amount_in, taker=taker, slippage_bps=slippage_bps, exclude_routers=EXCLUDE_ROUTERS)
         except JupiterError as e:
@@ -237,14 +258,44 @@ class LiveBroker:
         if err_code is not None or not tx_b64:
             msg = order.get("errorMessage") or order.get("error") or "no transaction in /order response"
             return fail("order_error", scrub(str(msg)), err_code, order)
-        fee_payer = order.get("signatureFeePayer")
-        if fee_payer and fee_payer != taker:
-            return fail("order_error", f"signatureFeePayer {fee_payer} != taker", None, order)
-        if ref_price and decimals is not None:          # the quote against its decision's paper fill: nothing signed yet
-            out = _int_or_none(order.get("outAmount")) or 0
-            px = (amount_in / config.LAMPORTS_PER_SOL) / (out / 10 ** int(decimals)) if out > 0 else float("inf")
-            if px > ref_price * (1.0 + config.MAX_ENTRY_CHASE):
-                return fail("price_ran", f"price ran: quoted {px:.6g} SOL per token, {px / ref_price - 1:+.1%} over the decision's {ref_price:.6g} "
+        if order.get("gasless") is True:
+            return fail("order_error", "gasless order refused: taker must pay fee", None, order)
+        if "signatureFeePayer" in order and str(order.get("signatureFeePayer") or "") != taker:
+            return fail("order_error", f"signatureFeePayer {order.get('signatureFeePayer')!r} != taker", None, order)
+        if order.get("taker") is not None and str(order.get("taker")) != taker:
+            return fail("order_error", f"taker {order.get('taker')!r} != bot pubkey", None, order)
+        if not (0 <= int(slippage_bps) < 10_000):
+            return fail("order_error", f"invalid slippage_bps: {slippage_bps!r}", None, order)
+        raw_min_out = order.get("otherAmountThreshold")
+        min_out = _int_or_none(raw_min_out)
+        if min_out is None or min_out <= 0:
+            return fail("order_error", f"missing or invalid otherAmountThreshold: {raw_min_out!r}", None, order)
+        out_amt = _int_or_none(order.get("outAmount"))
+        if out_amt is not None:
+            if out_amt <= 0:
+                return fail("order_error", f"invalid outAmount: {order.get('outAmount')!r}", None, order)
+            expected_min_out = max(1, (out_amt * (10_000 - int(slippage_bps))) // 10_000)
+            if min_out < expected_min_out:
+                return fail("order_error", f"otherAmountThreshold {min_out} < expected {expected_min_out} "
+                                           f"(outAmount={out_amt}, slippage_bps={slippage_bps})", None, order)
+        if ref_price is not None:          # the quote and worst-case min_out against the decision's paper fill
+            try:
+                ref_px = float(ref_price)
+            except (TypeError, ValueError):
+                return fail("order_error", f"invalid ref_price: {ref_price!r}", None, order)
+            if not math.isfinite(ref_px) or ref_px <= 0:
+                return fail("order_error", f"invalid ref_price: {ref_price!r}", None, order)
+            if decimals is None:
+                return fail("order_error", "ref_price provided without token decimals", None, order)
+            out = out_amt or 0
+            scale = 10 ** int(decimals)
+            px = (amount_in / config.LAMPORTS_PER_SOL) / (out / scale) if out > 0 else float("inf")
+            if px > ref_px * (1.0 + config.MAX_ENTRY_CHASE):
+                return fail("price_ran", f"price ran: quoted {px:.6g} SOL per token, {px / ref_px - 1:+.1%} over the decision's {ref_px:.6g} "
+                                         f"(at most +{config.MAX_ENTRY_CHASE:.0%})", None, order)
+            worst_px = (amount_in / config.LAMPORTS_PER_SOL) / (min_out / scale)
+            if worst_px > ref_px * (1.0 + config.MAX_ENTRY_CHASE):
+                return fail("price_ran", f"price ran (min_out): worst fill {worst_px:.6g} SOL per token, {worst_px / ref_px - 1:+.1%} over the decision's {ref_px:.6g} "
                                          f"(at most +{config.MAX_ENTRY_CHASE:.0%})", None, order)
         lvbh = _int_or_none(order.get("lastValidBlockHeight"))
         program_ids = static_program_ids(tx_b64)
@@ -258,10 +309,13 @@ class LiveBroker:
             conn, **base, order_response=order, request_id=order.get("requestId"), router=order.get("router"),
             fee_bps=_int_or_none(order.get("feeBps")), program_ids=program_ids, lvbh=lvbh, status="ordered")
 
+        # Start pre-trade balance snapshot beside signing (after /order validation succeeds)
+        pre_f = _IO.submit(snapshot_balances, self.rpc, taker)
+
         # 2. sign: the signer checks the transaction (programs, roles, a simulation of our balances) and signs our slot
         try:
             signed = self.signer.call("sign_swap", tx=tx_b64, in_mint=input_mint, out_mint=output_mint, in_amount=amount_in,
-                                      min_out=max(1, int(_int_or_none(order.get("otherAmountThreshold")) or 1)))
+                                      min_out=min_out)
         except PolicyError as e:
             r = fail("sign_refused", f"{e.code}: {scrub(str(e))}", None, order_id=order_id)
             if e.code == "policy":
@@ -310,6 +364,8 @@ class LiveBroker:
                     if k < 3:
                         time.sleep(2.0 * (k + 1))
                     continue
+            if chain_status == "unknown":
+                break
             post_f = _IO.submit(snapshot_balances, self.rpc, taker) if post is None else None
             tx_f = _IO.submit(self._landed, signature) if (chain_status == "confirmed" and tx is None) else None
             if post_f is not None:
@@ -337,17 +393,15 @@ class LiveBroker:
         with _SWAPS_LOCK:
             moved = seen[0] > 0 or _SWAPS["started"] - seen[1] > 1
         use_tx_only = (post is None and chain_status == "confirmed" and exact is not None)
-        if (post is None and not use_tx_only) or (chain_status == "confirmed" and exact is None and moved):
-            why = "could not confirm or verify after retries" if post is None else "its transaction could not be read and other swaps moved the wallet meanwhile"
-            fill_id = self._insert_fill(conn, order_id, book, signature, None, mint, side, 0, 0, None, None, order.get("platformFee"), "unknown", pre, post or pre)
+        if chain_status == "unknown" or (post is None and not use_tx_only) or (chain_status == "confirmed" and exact is None and moved):
+            why = ("confirmation stayed processed past ceiling" if chain_status == "unknown"
+                   else "could not confirm or verify after retries" if post is None
+                   else "its transaction could not be read and other swaps moved the wallet meanwhile")
+            self._insert_fill_autocommit(order_id, book, signature, None, mint, side, 0, 0, None, None, order.get("platformFee"), "unknown", pre, post or pre)
             record_event("error", "broker_live", f"fill unknown: {why}; entries paused until reconciled (verify-fills)",
                          {"order_id": order_id, "signature": signature, "side": side, "mint": mint, "error": scrub(str(last_exc))[:200]})
-            try:                                            # a landed but unrecorded swap must not be bought again or leave a stale position
-                with transaction() as c2:
-                    c2.execute("UPDATE circuit_state SET entries_paused = true, updated_at = now() WHERE id = 1")
-                    c2.execute("INSERT INTO circuit_events (kind, detail) VALUES ('unknown_fill_pause', %s)", (Jsonb({"order_id": order_id, "signature": signature, "mint": mint, "side": side}),))
-            except Exception:
-                log.exception("could not pause entries after an unknown fill")
+            _pause_entries_separate("unknown_fill_pause", {"order_id": order_id, "signature": signature, "mint": mint, "side": side, "why": why},
+                                    f"unknown fill for {mint} ({side}): {why}")
             raise RuntimeError(f"confirm/verify failed for {signature}: {why}") from last_exc
         if use_tx_only:
             lam, tok = exact
@@ -374,7 +428,7 @@ class LiveBroker:
         if tx_dep is not None:
             dep = int(tx_dep)
         elif post is not None:
-            dep = int(post.deposits.get(mint, 0)) - int(pre.deposits.get(mint, 0))
+            dep = int(post.deposits.get(mint) or 0) - int(pre.deposits.get(mint) or 0)
         else:
             dep = 0
         # nor is the rent of the token accounts a multi-hop route opens for its intermediate tokens (~0.0015 SOL each): they
@@ -383,7 +437,7 @@ class LiveBroker:
         if exact is not None and chain_status == "confirmed":
             hops = tx_hop_deposits(tx, str(taker), mint) or {}
         elif not moved and post is not None:
-            hops = {m: int(post.deposits.get(m, 0)) - int(pre.deposits.get(m, 0)) for m in set(pre.deposits) | set(post.deposits) if m != mint}
+            hops = {m: int(post.deposits.get(m) or 0) - int(pre.deposits.get(m) or 0) for m in set(pre.deposits) | set(post.deposits) if m != mint}
             hops = {m: v for m, v in hops.items() if v}
         else:
             hops = {}
@@ -400,11 +454,17 @@ class LiveBroker:
             sol = abs(lam) if side == "buy" else max(lam, 0)
             price = (sol / config.LAMPORTS_PER_SOL) / (abs(tok) / 10 ** decimals) if decimals is not None else None
             fee = self._fee_lamports(side, lam, amount_in, ex, order)
-            fill_id = self._insert_fill(conn, order_id, book, signature, slot, mint, side, tok, lam, price, fee,
-                                        order.get("platformFee"), verified_by, pre, post_snap)
-            log.info("fill %s: %s %s token_delta=%d lamports_delta=%d price_sol=%s (%s)",
-                     fill_id, side, mint, tok, lam, price, verified_by)
-            return FillResult(True, order_id, fill_id, signature, chain_status, code, error, tok, lam, price, attempt, dep, hops, fee), False
+            fill_payload = dict(order_id=order_id, book=book, signature=signature, slot=slot, mint=mint, side=side,
+                                token_delta=tok, sol_delta_lamports=lam, price_sol=price, fee_lamports=fee,
+                                platform_fee=order.get("platformFee"), verified_by=verified_by, pre=pre, post=post_snap)
+            if conn is not None:
+                fill_id = self.book_fill(conn, fill_payload)
+                log.info("fill %s: %s %s token_delta=%d lamports_delta=%d price_sol=%s (%s)",
+                         fill_id, side, mint, tok, lam, price, verified_by)
+                return FillResult(True, order_id, fill_id, signature, chain_status, code, error, tok, lam, price, attempt, dep, hops, fee), False
+            log.info("fill pending atomic commit: order=%s %s %s token_delta=%d lamports_delta=%d price_sol=%s (%s)",
+                     order_id, side, mint, tok, lam, price, verified_by)
+            return FillResult(True, order_id, None, signature, chain_status, code, error, tok, lam, price, attempt, dep, hops, fee, pending_fill=fill_payload), False
         if jup_status == "Success" or chain_status == "confirmed":
             tx_info = tx
             try:
@@ -418,8 +478,12 @@ class LiveBroker:
                           "lamports_delta": lam, "token_delta": tok, "chain_status": chain_status,
                           "jupiter_status": jup_status, "tx_found": tx_info is not None,
                           "tx_err": meta.get("err"), "tx_fee": meta.get("fee"), "tx_slot": (tx_info or {}).get("slot")})
-            fill_id = self._insert_fill(conn, order_id, book, signature, slot, mint, side, tok, lam, None, None,
-                                        order.get("platformFee"), "unverified", pre, post_snap)
+            fill_id = self._insert_fill_autocommit(order_id, book, signature, slot, mint, side, tok, lam, None, None,
+                                                   order.get("platformFee"), "unverified", pre, post_snap)
+            if side == "buy":
+                _pause_entries_separate("unverified_buy_pause",
+                                        {"order_id": order_id, "signature": signature, "mint": mint, "side": side, "fill_id": fill_id},
+                                        f"confirmed buy ended unverified for {mint} (order {order_id})")
             return FillResult(False, order_id, fill_id, signature, chain_status, code, error, tok, lam, None, attempt), False
         retryable = (code in RETRY_CODES) or bool(error and _SLIPPAGE_RE.search(str(error)))
         log.error("%s %s attempt %d not filled: chain=%s jupiter=%s code=%s error=%s lamports_delta=%d token_delta=%d",
@@ -457,11 +521,16 @@ class LiveBroker:
         if d is not None:
             return int(d)
         try:
-            row = conn.execute("SELECT decimals FROM tokens WHERE mint = %s", (mint,)).fetchone()
+            if conn is not None:
+                with conn.transaction():
+                    row = conn.execute("SELECT decimals FROM tokens WHERE mint = %s", (mint,)).fetchone()
+            else:
+                with connect(autocommit=True) as rc:
+                    row = rc.execute("SELECT decimals FROM tokens WHERE mint = %s", (mint,)).fetchone()
             if row and row["decimals"] is not None:
                 return int(row["decimals"])
         except Exception:
-            conn.rollback()
+            log.debug("tokens decimals lookup failed for %s", mint, exc_info=True)
         try:
             return self.rpc.get_mint_decimals(mint)
         except Exception:
@@ -486,16 +555,17 @@ class LiveBroker:
     def _insert_order(self, conn, *, decision_id, book, attempt, side, input_mint, output_mint, amount_in,
                       slippage_bps, request, order_response=None, request_id=None, router=None, fee_bps=None,
                       program_ids=None, lvbh=None, status, error_code=None, error=None) -> int:
-        row = conn.execute(
-            "INSERT INTO orders (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, "
-            "request, order_response, request_id, router, fee_bps, program_ids, last_valid_block_height, status, "
-            "error_code, error) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-            (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, Jsonb(request),
-             Jsonb(order_response) if order_response is not None else None, request_id, router, fee_bps,
-             list(program_ids) if program_ids is not None else None, lvbh, status, error_code, error),
-        ).fetchone()
-        conn.commit()
-        return int(row["id"])
+        # Always use a separate short-lived autocommit connection so caller transactions are never committed early.
+        with connect(autocommit=True) as oc:
+            row = oc.execute(
+                "INSERT INTO orders (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, "
+                "request, order_response, request_id, router, fee_bps, program_ids, last_valid_block_height, status, "
+                "error_code, error) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, Jsonb(request),
+                 Jsonb(order_response) if order_response is not None else None, request_id, router, fee_bps,
+                 list(program_ids) if program_ids is not None else None, lvbh, status, error_code, error),
+            ).fetchone()
+            return int(row["id"])
 
     def _update_order(self, conn, order_id: int, **fields) -> None:
         json_cols = {"execute_request", "execute_response", "order_response"}
@@ -503,8 +573,24 @@ class LiveBroker:
         for k, v in fields.items():
             cols.append(f"{k} = %s")
             vals.append(Jsonb(v) if k in json_cols and v is not None else v)
-        conn.execute(f"UPDATE orders SET {', '.join(cols)} WHERE id = %s", (*vals, order_id))
-        conn.commit()
+        with connect(autocommit=True) as oc:
+            oc.execute(f"UPDATE orders SET {', '.join(cols)} WHERE id = %s", (*vals, order_id))
+
+    def book_fill(self, conn, payload: dict) -> int:
+        """Insert a verified fill row into the caller's transaction WITHOUT committing (atomic with positions/ledger)."""
+        return self._insert_fill(
+            conn,
+            payload["order_id"], payload["book"], payload["signature"], payload["slot"],
+            payload["mint"], payload["side"], payload["token_delta"], payload["sol_delta_lamports"],
+            payload["price_sol"], payload["fee_lamports"], payload["platform_fee"], payload["verified_by"],
+            payload["pre"], payload["post"],
+        )
+
+    def _insert_fill_autocommit(self, order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports,
+                                price_sol, fee_lamports, platform_fee, verified_by, pre: Snapshot, post: Snapshot) -> int:
+        with connect(autocommit=True) as fc:
+            return self._insert_fill(fc, order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports,
+                                     price_sol, fee_lamports, platform_fee, verified_by, pre, post)
 
     def _insert_fill(self, conn, order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports,
                      price_sol, fee_lamports, platform_fee, verified_by, pre: Snapshot, post: Snapshot) -> int:
@@ -516,7 +602,6 @@ class LiveBroker:
              Jsonb(platform_fee) if platform_fee is not None else None, verified_by,
              Jsonb(pre.to_json()), Jsonb(post.to_json())),
         ).fetchone()
-        conn.commit()
         return int(row["id"])
 
 
@@ -544,21 +629,43 @@ def swap_smoke(sol: float) -> None:
     print(f"net lamports delta: {net} ({net / config.LAMPORTS_PER_SOL:.9f} SOL)")
 
 
+def _persist_ata_close(sig: str, close: dict, url: str | None = None, *, settling: bool = True) -> None:
+    with transaction(url) as conn:
+        conn.execute(
+            "INSERT INTO ata_closes (signature, owner, last_valid_block_height, accounts, status, settling, settling_at) "
+            "VALUES (%s, %s, %s, %s, 'pending', %s, CASE WHEN %s THEN now() ELSE NULL END) "
+            "ON CONFLICT (signature) DO UPDATE SET updated_at = now()",
+            (sig, close["owner"], int(close["last_valid_block_height"]), Jsonb(close["accounts"]), settling, settling),
+        )
+
+
+def _pending_close_accounts(url: str | None = None) -> set[str]:
+    with _UNSETTLED_LOCK:
+        sent = {a["address"] for c in _UNSETTLED.values() for a in c["accounts"]}
+    try:
+        with transaction(url) as conn:
+            rows = conn.execute("SELECT accounts FROM ata_closes WHERE status = 'pending'").fetchall()
+        for r in rows:
+            for a in (r["accounts"] or []):
+                if isinstance(a, dict) and a.get("address"):
+                    sent.add(a["address"])
+    except Exception:
+        log.warning("failed reading pending ata_closes rows", exc_info=True)
+    return sent
+
+
 def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int = CLOSE_ATA_BATCH, skip_mints: set | None = None,
-                     until=None) -> dict:
+                     until=None, book_lock=None) -> dict:
     """Close every zero-balance token account owned by the bot (rent back to the wallet) and book what each returned
-    (``_book_close``). The signer builds and signs the CloseAccount transactions (it re-checks that each account is ours
-    and empty); each is recorded as wallet_events(kind='ata_closed'). A transaction holds the close lock from its
-    signing to its outcome; a swap meanwhile takes its fill from its own transaction. ``until``: checked while a close is awaited and
-    before each batch; its True starts no other and leaves the one in flight unsettled (``settle_closes`` books it; until
-    then swaps take their deltas from their own transactions)."""
+    (``_book_close``). Persists pending close signatures in ``ata_closes`` immediately after send so restarts reconcile
+    them and concurrent callers never double-credit rent. Re-checks ``until`` before signing and before sending."""
     assert_signing_allowed()
     signer = signer or signer_client.get()
     owner_s = signer.call("pubkeys")["trading"]
     rpc = rpc or HttpSolanaRpc()
-    settle_closes(rpc, url=url)
+    settle_closes(rpc, url=url, book_lock=book_lock)
     skip = set(skip_mints or ())
-    sent = {a["address"] for c in list(_UNSETTLED.values()) for a in c["accounts"]}      # a close of theirs may still land
+    sent = _pending_close_accounts(url=url)
     empties = [a for a in rpc.get_token_accounts_by_owner(owner_s)
                if int(a["amount"]) == 0 and a["mint"] not in skip and not a.get("is_native") and a["address"] not in sent]
     result = {"pubkey": owner_s, "candidates": len(empties), "closed": 0, "signatures": [], "failed": [], "pending": [], "credited": 0.0}
@@ -569,7 +676,9 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
             break
         chunk = empties[i:i + batch]
         accounts = [a["address"] for a in chunk]
-        with _INFLIGHT:                                 # no swap snapshots the wallet while the rent comes back
+        with _INFLIGHT:
+            if until is not None and until():
+                break
             try:
                 built = signer.call("close_atas", accounts=accounts)
             except (PolicyError, SignerUnavailable) as e:
@@ -578,6 +687,8 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
                 continue
             if not built:
                 continue
+            if until is not None and until():
+                break
             try:
                 sig = rpc.send_transaction(built[0]["tx"])
             except Exception as e:
@@ -585,16 +696,20 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
                 result["failed"].append({"accounts": accounts, "error": err})
                 record_event("error", "close_empty_atas", "close transaction rejected", {"accounts": accounts, "error": err})
                 continue
-            close = {"owner": owner_s, "last_valid_block_height": built[0]["last_valid_block_height"],
+            close = {"owner": owner_s, "last_valid_block_height": int(built[0]["last_valid_block_height"]),
                      "accounts": [{"address": a["address"], "mint": a["mint"], "lamports": int(a.get("lamports") or 0)} for a in chunk]}
+            _persist_ata_close(sig, close, url=url)
+            with _UNSETTLED_LOCK:
+                _UNSETTLED[sig] = close
             status, st = await_confirmation(rpc, sig, close["last_valid_block_height"], until=until)
-            if status == "pending":
-                with _UNSETTLED_LOCK:
-                    _UNSETTLED[sig] = close
+            if status in ("pending", "unknown"):
+                _release_close_claim(sig, url=url)
                 result["pending"].append(sig)
-                log.info("close_empty_atas: %s not landed yet; settled later", sig)
+                log.info("close_empty_atas: %s status=%s; persisted in ata_closes for later settlement", sig, status)
                 break
-        n, credited = _book_close(rpc, sig, close, status, st, url=url)
+        n, credited = _book_close(rpc, sig, close, status, st, url=url, book_lock=book_lock, from_db=True)
+        with _UNSETTLED_LOCK:
+            _UNSETTLED.pop(sig, None)
         result["closed"] += n; result["credited"] += credited
         if status == "confirmed":
             result["signatures"].append(sig)
@@ -604,26 +719,90 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
     return result
 
 
-def unsettled_closes() -> bool:
-    return bool(_UNSETTLED)
+def unsettled_closes(url: str | None = None) -> bool:
+    with _UNSETTLED_LOCK:
+        if _UNSETTLED:
+            return True
+    try:
+        with transaction(url) as conn:
+            return conn.execute("SELECT 1 FROM ata_closes WHERE status = 'pending' LIMIT 1").fetchone() is not None
+    except Exception:
+        log.warning("failed checking unsettled ata_closes; assuming unsettled", exc_info=True)
+        return True
 
 
-def settle_closes(rpc, conn=None, url: str | None = None) -> int:
-    """Book every unsettled close that has since landed and forget those that expired; returns how many are left."""
-    for sig, close in list(_UNSETTLED.items()):
-        st = (rpc.get_signature_statuses([sig]) or [None])[0]
-        if st and st.get("err") is not None:
-            status = "failed_on_chain"
-        elif st and st.get("confirmationStatus") in ("confirmed", "finalized"):
-            status = "confirmed"
-        elif not st and rpc.get_block_height() > int(close["last_valid_block_height"]):
-            status = "expired"
-        else:
-            continue
-        _book_close(rpc, sig, close, status, st, conn=conn, url=url)
+def _claim_pending_closes(url: str | None = None) -> list[tuple[str, dict, bool]]:
+    """Atomically claim pending ``ata_closes`` rows via ``FOR UPDATE SKIP LOCKED`` plus any memory-only entries."""
+    claimed: list[tuple[str, dict, bool]] = []
+    seen: set[str] = set()
+    try:
+        with transaction(url) as conn:
+            rows = conn.execute(
+                """UPDATE ata_closes SET settling = true, settling_at = now(), updated_at = now()
+                   WHERE signature IN (
+                       SELECT signature FROM ata_closes
+                       WHERE status = 'pending' AND (NOT settling OR settling_at < now() - interval '5 minutes')
+                       FOR UPDATE SKIP LOCKED
+                   )
+                   RETURNING signature, owner, last_valid_block_height, accounts""",
+            ).fetchall()
+        for r in rows:
+            sig = r["signature"]
+            seen.add(sig)
+            claimed.append((sig, {
+                "owner": r["owner"],
+                "last_valid_block_height": int(r["last_valid_block_height"]),
+                "accounts": list(r["accounts"] or []),
+            }, True))
+    except Exception:
+        log.warning("failed claiming pending ata_closes rows", exc_info=True)
+    with _UNSETTLED_LOCK:
+        for sig, close in list(_UNSETTLED.items()):
+            if sig not in seen:
+                claimed.append((sig, close, False))
+    return claimed
+
+
+def _release_close_claim(sig: str, url: str | None = None) -> None:
+    try:
+        with transaction(url) as conn:
+            conn.execute("UPDATE ata_closes SET settling = false, settling_at = NULL, updated_at = now() "
+                         "WHERE signature = %s AND status = 'pending'", (sig,))
+    except Exception:
+        log.warning("failed releasing ata_closes claim for %s", sig[:12], exc_info=True)
+
+
+def settle_closes(rpc, conn=None, url: str | None = None, book_lock=None) -> int:
+    """Book every unsettled close that has since landed and forget those that expired; returns how many are left.
+    Claims DB rows atomically via ``FOR UPDATE SKIP LOCKED`` so concurrent callers can never double-credit rent."""
+    for sig, close, from_db in _claim_pending_closes(url=url):
+        try:
+            st = (rpc.get_signature_statuses([sig]) or [None])[0]
+            if st and st.get("err") is not None:
+                status = "failed_on_chain"
+            elif st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+                status = "confirmed"
+            elif not st and rpc.get_block_height() > int(close["last_valid_block_height"]):
+                status = "expired"
+            else:
+                if from_db:
+                    _release_close_claim(sig, url=url)
+                continue
+        except Exception:
+            if from_db:
+                _release_close_claim(sig, url=url)
+            raise
+        _book_close(rpc, sig, close, status, st, conn=conn, url=url, book_lock=book_lock, from_db=from_db)
         with _UNSETTLED_LOCK:
             _UNSETTLED.pop(sig, None)
-    return len(_UNSETTLED)
+    with _UNSETTLED_LOCK:
+        mem_left = len(_UNSETTLED)
+    try:
+        with transaction(url) as c:
+            db_left = int(c.execute("SELECT count(*) AS n FROM ata_closes WHERE status = 'pending'").fetchone()["n"])
+    except Exception:
+        db_left = 0
+    return max(mem_left, db_left)
 
 
 def _refunds(tx: dict | None, close: dict, status: str) -> tuple[dict[str, int], int]:
@@ -642,7 +821,8 @@ def _refunds(tx: dict | None, close: dict, status: str) -> tuple[dict[str, int],
     return {k: v - fee // n - (fee % n if i == 0 else 0) for i, (k, v) in enumerate(gone.items())} if n else {}, fee
 
 
-def _book_close(rpc, sig: str, close: dict, status: str, st: dict | None, conn=None, url: str | None = None) -> tuple[int, float]:
+def _book_close(rpc, sig: str, close: dict, status: str, st: dict | None, conn=None, url: str | None = None,
+                book_lock=None, from_db: bool = False) -> tuple[int, float]:
     """Record a close transaction's outcome (wallet_events 'ata_closed') and book what landed onto the live book: each
     closed account's rent less its share of the fee (ledger.book_account_close), or only the fee when it failed. Returns
     (accounts closed, SOL booked)."""
@@ -653,10 +833,31 @@ def _book_close(rpc, sig: str, close: dict, status: str, st: dict | None, conn=N
         except Exception as e:
             tx = None; log.warning("getTransaction of close %s failed: %s", sig[:12], type(e).__name__)
         refunds, fee = _refunds(tx, close, status)
-    if conn is None:
-        with transaction(url) as c:
-            return _book(c, sig, close, status, st, refunds, fee)
-    return _book(conn, sig, close, status, st, refunds, fee)
+    ctx = book_lock if book_lock is not None else nullcontext()
+    with ctx:
+        if conn is None:
+            with transaction(url) as c:
+                return _book_guarded(c, sig, close, status, st, refunds, fee, from_db=from_db)
+        return _book_guarded(conn, sig, close, status, st, refunds, fee, from_db=from_db)
+
+
+def _book_guarded(conn, sig: str, close: dict, status: str, st: dict | None, refunds: dict[str, int], fee: int,
+                  *, from_db: bool = False) -> tuple[int, float]:
+    if from_db:
+        row = conn.execute(
+            "SELECT status FROM ata_closes WHERE signature = %s FOR UPDATE",
+            (sig,),
+        ).fetchone()
+        if row is not None and row["status"] != "pending":
+            return 0, 0.0
+    res = _book(conn, sig, close, status, st, refunds, fee)
+    if from_db:
+        conn.execute(
+            "UPDATE ata_closes SET status = %s, settling = false, settling_at = NULL, slot = %s, updated_at = now() "
+            "WHERE signature = %s",
+            (status, int((st or {}).get("slot") or 0), sig),
+        )
+    return res
 
 
 def _book(conn, sig: str, close: dict, status: str, st: dict | None, refunds: dict[str, int], fee: int) -> tuple[int, float]:

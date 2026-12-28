@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -94,6 +95,50 @@ def _slots_of(slots: "Slots | None", NS: int) -> list[tuple[int, int, np.ndarray
 
 def _day_start(t: float) -> float:
     return math.floor(t / DAY_S) * DAY_S
+
+
+def _bank_update(bk: plastic.PlasticBank, tags, r: torch.Tensor, now: float, y_pred: torch.Tensor | None = None) -> dict:
+    """Pass end-to-end ``y_pred`` to ``PlasticBank.update`` (tolerating 3-arg legacy monkeypatch spies in tests)."""
+    sig_params = inspect.signature(bk.update).parameters
+    if "y_pred" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+        return bk.update(tags, r, now, y_pred=y_pred)
+    log.debug("bank.update wrapper lacks y_pred parameter; calling 3-arg signature")
+    return bk.update(tags, r, now)
+
+
+def _eval_tags_e2e(fly, bk: plastic.PlasticBank, X_all: np.ndarray, tags: plastic.Tags, teacher_mode: bool) -> torch.Tensor:
+    """Compute end-to-end predictions [C, B] for due ``tags`` with each active plastic config's ``D`` propagated
+    through ``FlyNet._propagate(x, D=D)`` and read out with ``D=None`` (never double-counted)."""
+    B = len(tags)
+    y_dn_tag = tags.y_dn.to(bk.dev).float()
+    u0_tag = tags.u0.to(bk.dev).float()
+    with torch.no_grad():
+        fr = bk.frozen(y_dn_tag, u0_tag, s=tags.s)
+        y_pred = fr[None].repeat(bk.C, 1)
+        active = [c for c in range(bk.C) if bk.configs[c][0] > 0.0 and bool((bk.D[c] != 0).any())]
+        if not active:
+            return y_pred
+        row_ids = np.array([int(row) for row, _ in tags.keys], dtype=np.int64)
+        X_rows = X_all[row_ids]
+        s_t = torch.as_tensor(tags.s, dtype=torch.long, device=bk.dev)
+        ar = torch.arange(B, device=bk.dev)
+        Y_0 = None
+        if teacher_mode:
+            Y_0, _, _ = fly.parts_all(X_rows)
+        for c in active:
+            Y_c, u_c, _k_c = fly.parts_all(X_rows, D=bk.D[c])
+            y_c_s = Y_c[ar, s_t]
+            y_eff = (y_dn_tag + (y_c_s - Y_0[ar, s_t])) if teacher_mode else y_c_s
+            y_pred[c] = bk.frozen(y_eff, u_c, s=tags.s)
+    return y_pred
+
+
+def _draw_random(ds, test_mask: np.ndarray, n_picks: int, hold_s=None, returns=None) -> np.ndarray:
+    """Call ``random_trades`` matching hold durations and clipped returns (tolerating 3-arg monkeypatch stubs in tests)."""
+    sig_params = inspect.signature(random_trades).parameters
+    if hold_s is not None and ("hold_s" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())):
+        return random_trades(ds, test_mask, n_picks, hold_s=hold_s, returns=returns)
+    return random_trades(ds, test_mask, n_picks)
 
 
 def _labels(ds: DecisionSet, hold_min: int) -> np.ndarray:
@@ -263,8 +308,20 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                 for ch in chains:
                     tags = pendings[ch].pop_due(now, device=banks[ch].dev)
                     if tags is not None:
-                        r = torch.tensor([float(labels[s_][row]) for row, s_ in tags.keys], dtype=torch.float32)
-                        _learn_add(learn, now, banks[ch].update(tags, r, now)); n_updates += len(tags)
+                        r_vals = np.array([float(labels[s_][row]) for row, s_ in tags.keys], dtype=np.float64)
+                        ok_r = np.isfinite(r_vals)
+                        if not ok_r.all():
+                            log.warning("fly replay (%s): dropping %d/%d due tags with non-finite labels", ch, int((~ok_r).sum()), len(tags))
+                            if not ok_r.any():
+                                banks[ch].decay_to(now)
+                                tags = None
+                            else:
+                                tags = tags.subset(ok_r)
+                                r_vals = r_vals[ok_r]
+                        if tags is not None:
+                            r = torch.tensor(r_vals, dtype=torch.float32)
+                            y_pred = _eval_tags_e2e(fly, banks[ch], ds.X, tags, tsc is not None)
+                            _learn_add(learn, now, _bank_update(banks[ch], tags, r, now, y_pred=y_pred)); n_updates += len(tags)
                 if day_done is not None and _day_start(now) > day_done:
                     day_done = _day_start(now)
                     _recalibrate(ds, order, ts_o, scores, lines, sizings, now, lags, holds_min, line_log, size_log=size_log, names=names, allowed=allowed,
@@ -286,10 +343,20 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                 for ch, g_loc in groups:
                     bk = banks[ch]
                     li = torch.as_tensor(lo + g_loc, device=Y.device)
-                    y = (bk.head_for(torch.as_tensor(tsc[s0 + g_loc, s_], dtype=torch.float32, device=bk.dev), u0[li], s=np.full(len(g_loc), s_))
+                    sv = np.full(len(g_loc), s_)
+                    y = (bk.head_for(torch.as_tensor(tsc[s0 + g_loc, s_], dtype=torch.float32, device=bk.dev), u0[li], s=sv)
                          if tsc is not None else Y[li, s_])                   # frozen = the teacher's score exactly; learning adds to it
                     with torch.no_grad():
-                        sc, _ = bk.predict(y, u0[li], k[li], s=np.full(len(g_loc), s_))
+                        fr = bk.frozen(y, u0[li], s=sv)
+                        sc = fr[None].repeat(bk.C, 1)
+                        active_cfg = [c for c in range(bk.C) if bk.configs[c][0] > 0.0 and bool((bk.D[c] != 0).any())]
+                        if active_cfg:
+                            X_loc = ds.X[order[s0 + g_loc]]
+                            for c in active_cfg:
+                                # End-to-end propagation of plastic KC->MBON weights D through FlyNet._propagate; readout uses D=None.
+                                Y_p, u_p, _k_p = fly.parts_all(X_loc, D=bk.D[c])
+                                y_eff = (y + (Y_p[:, s_] - Y[li, s_])) if tsc is not None else Y_p[:, s_]
+                                sc[c] = bk.frozen(y_eff, u_p, s=sv)
                     scores[:, s_, s0 + g_loc] = sc.float().cpu().numpy()
                     if s0 >= live_from:
                         if gate is not None:     # gated: each config learns from the teacher trades it actually took (post-veto)
@@ -459,16 +526,22 @@ def _gated_ok(ds, order, ts_o, scores, line_log, c: int, s_: int, Sf, Lf, mask_p
 
 
 def _book(ds, order, ts_o, scores, line_log, choice: list[int] | dict[str, list[int]], boot_lines: list[float], holds_min, mask_pos, detail: bool = False,
-          slots: Slots | None = None, boot_slot_lines=None, gate: np.ndarray | None = None):
+          slots: Slots | None = None, boot_slot_lines=None, gate: np.ndarray | None = None, size_log: dict | None = None,
+          names: list[str] | None = None, combine: str = "score"):
     """The combined book of the per-strategy choices (flat list, or per-chain dict): per row, among the strategies
-    at/above their line in force, the one with the largest margin; returns (pick, per-row hold s, per-row return), and
-    with ``detail`` also (per-row strategy index or -1, per-row margin over its line)."""
+    at/above their line in force, the one with the largest margin (or band Kelly fraction when ``combine == 'kelly'``
+    and ``size_log`` is provided); returns (pick, per-row hold s, per-row return), and with ``detail`` also (per-row
+    strategy index or -1, per-row margin over its line)."""
+    from ..agent import sizing
     N = len(ds.y); key = np.full(N, -np.inf); pick = np.zeros(N, bool); hold = np.zeros(N); ret = np.full(N, np.nan, np.float32); who = np.full(N, -1)
+    margin_out = np.full(N, -np.inf)
+    row_chain = ds.chains()
     if isinstance(choice, dict):
-        ch_o = ds.chains()[order]
+        ch_o = row_chain[order]
         groups = [(ch_choice, mask_pos & (ch_o == ch)) for ch, ch_choice in choice.items()]
     else:
         groups = [(choice, mask_pos)]
+    use_kelly = (combine == "kelly" and bool(size_log) and bool(names))
     for ch_choice, m_pos in groups:
         if not np.any(m_pos):
             continue
@@ -477,10 +550,20 @@ def _book(ds, order, ts_o, scores, line_log, choice: list[int] | dict[str, list[
             Sf, Lf = _arm(ds, order, ts_o, scores[c, s_], line_log, (c, s_), boot_lines[s_], m_pos, slots, sd)
             lab = _labels(ds, holds_min[s_])
             ok = _gated_ok(ds, order, ts_o, scores, line_log, c, s_, Sf, Lf, m_pos, gate, slots, sd, boot_lines[s_]) & np.isfinite(lab)   # no label: not a trade
-            m = np.where(ok, np.where(np.isfinite(Sf - Lf), Sf - Lf, 0.0), -np.inf); take = ok & (m > key)
-            key = np.where(take, m, key); pick |= ok; who = np.where(take, s_, who)
+            raw_m = np.where(np.isfinite(Sf - Lf), Sf - Lf, 0.0)
+            if use_kelly:
+                kv = np.full(N, -np.inf)
+                for i in np.flatnonzero(ok):
+                    skey = names[s_] if row_chain[i] == "sol" else f"{names[s_]}@{row_chain[i]}"
+                    tab = _table_at(size_log.get(skey, []), float(ds.ts[i]))
+                    kv[i] = float(((sizing.band_for(tab, float(raw_m[i])) or {}).get("kelly")) or 0.0) + 1e-9 * float(raw_m[i])
+                m = kv
+            else:
+                m = np.where(ok, raw_m, -np.inf)
+            take = ok & (m > key)
+            key = np.where(take, m, key); margin_out = np.where(take, raw_m, margin_out); pick |= ok; who = np.where(take, s_, who)
             hold = np.where(take, holds_min[s_] * 60.0, hold); ret = np.where(take, lab, ret)
-    return (pick, hold, ret, who, key) if detail else (pick, hold, ret)
+    return (pick, hold, ret, who, margin_out) if detail else (pick, hold, ret)
 
 
 def _table_at(log_s: list, t: float) -> list:
@@ -493,13 +576,13 @@ def _table_at(log_s: list, t: float) -> list:
 
 
 def _dump_trades(ds, order, ts_o, scores, line_log, size_log, choice, boot_lines, holds_min, names, mask_pos, day_o, sel_days, slots: Slots | None = None,
-                 boot_slot_lines=None, gate: np.ndarray | None = None) -> str | None:
+                 boot_slot_lines=None, gate: np.ndarray | None = None, combine: str = "score") -> str | None:
     """The chosen book's trades over the replay's live days (one position per token, as ``evaluate`` counts them): entry
     time, token, strategy, margin over the line in force, hold, net return (at the label size), the pool's quote reserve,
     the half, and the sizing table in force — what ``agent/sizing.simulate_bankroll`` needs to replay a sizing rule on the
     fly's own out-of-sample trades. Written next to the verdict as ``data/brain/replay/trades_<S>.json``."""
     pick, hold, ret, who, margin = _book(ds, order, ts_o, scores, line_log, choice, boot_lines, holds_min, mask_pos, detail=True, slots=slots,
-                                         boot_slot_lines=boot_slot_lines, gate=gate)
+                                         boot_slot_lines=boot_slot_lines, gate=gate, size_log=size_log, names=names, combine=combine)
     row_chain = ds.chains()
     rows = np.flatnonzero(who >= 0)
     if not len(rows):
@@ -590,9 +673,11 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
                 Sf, Lf = _arm(ds, order, ts_o, scores[c, s_], line_log, (c, s_), boot_lines[s_], m_sel, slots, slot_def(s_))
                 okc = _gated_ok(ds, order, ts_o, scores, line_log, c, s_, Sf, Lf, m_sel, teacher_gate, slots, slot_def(s_), boot_lines[s_])
                 tr = taken_idx(ds.ts, ds.mint, holds_min[s_] * 60.0, np.flatnonzero(okc))
-                r_raw = y[tr]; r_clip = np.clip(np.asarray(r_raw, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP)
-                table.append({"config": c, "alpha": alpha, "half_life_days": hl if math.isfinite(hl) else None, "trades": int(len(r_raw)),
-                              "total": float(np.nansum(r_clip)), "mean": float(np.nanmean(r_clip)) if len(r_raw) else None,
+                r_raw = np.asarray(y[tr], dtype=np.float64)
+                r_fin = r_raw[np.isfinite(r_raw)]
+                r_clip = np.clip(r_fin, -1.0, RANDOM_REMOVAL_CAP)
+                table.append({"config": c, "alpha": alpha, "half_life_days": hl if math.isfinite(hl) else None, "trades": int(len(r_clip)),
+                              "total": float(r_clip.sum()), "mean": float(r_clip.mean()) if len(r_clip) else None,
                               "governance": _gov_for(ch_filter, c, s_)})
             # Include frozen (alpha == 0) in selection: a plastic config only wins if it meets MIN_TRADES and strictly beats
             # frozen on the selection half (otherwise frozen stays, never forcing a degrading alpha > 0).
@@ -611,17 +696,38 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
                          "plastic": is_p, "eligible": bool(ok_all)}
         return ch_list, per, any(v["eligible"] for v in per.values()), any(v["plastic"] for v in per.values())
 
-    def judge(ch, chain: str | None = None):
-        """The evaluation half's book of configuration choice ``ch``: every chain together, or only ``chain``'s rows."""
-        pick, hold, ret = _book(ds, order, ts_o, scores, line_log, ch, boot_lines, holds_min, ev_pos, slots=slots, boot_slot_lines=boot_slot, gate=teacher_gate)
+    fly_combine = getattr(fly, "combine", "score")
+
+    def judge_detail(ch, chain: str | None = None):
+        """The evaluation half's book of configuration choice ``ch``: every chain together, or only ``chain``'s rows,
+        matching each strategy's hold duration in the memecoin random baseline."""
+        pick, hold, ret = _book(ds, order, ts_o, scores, line_log, ch, boot_lines, holds_min, ev_pos, slots=slots,
+                                boot_slot_lines=boot_slot, gate=teacher_gate, size_log=size_log, names=names, combine=fly_combine)
         test = np.zeros(len(ds.y), bool); test[order[ev_pos]] = True
         if chain is not None:
             test &= row_chain == chain
         ret_clip = np.where(np.isfinite(ret), np.clip(ret, -1.0, RANDOM_REMOVAL_CAP), np.nan)
         ev = evaluate(ds, np.where(pick, 1.0, np.nan), test & pick, 0.5, "fly", hold_s=hold, returns=ret_clip)
-        rnd = summarize(np.clip(random_trades(ds, test, max(1, int(ev["pooled"]["n"] or 1))), -1.0, RANDOM_REMOVAL_CAP))
         tr = taken_idx(ds.ts, ds.mint, np.where(hold > 0, hold, 60.0), np.flatnonzero(test & pick & np.isfinite(ret_clip)))
+        rnd_parts = []
+        if len(tr):
+            h_tr = hold[tr]
+            for h_s in sorted(set(float(x) for x in h_tr if x > 0)):
+                n_h = int(np.sum(h_tr == h_s))
+                h_m = int(round(h_s / 60.0))
+                lab_h = np.clip(np.asarray(_labels(ds, h_m), dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP)
+                rr = _draw_random(ds, test, n_h, hold_s=h_s, returns=lab_h)
+                if len(rr):
+                    rnd_parts.append(np.clip(np.asarray(rr, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP))
+        if rnd_parts:
+            rnd = summarize(np.concatenate(rnd_parts))
+        else:
+            rnd = summarize(np.clip(np.asarray(_draw_random(ds, test, max(1, int(ev["pooled"]["n"] or 1))), dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP))
         ev["edge_p"] = edge_p(ret_clip[tr], ds.day[tr])
+        return ev, rnd, ret_clip[tr], ds.day[tr]
+
+    def judge(ch, chain: str | None = None):
+        ev, rnd, _, _ = judge_detail(ch, chain)
         return ev, rnd
 
     # Selection-half choice across the full slice (kept invariant to evaluation-half labels for auditability).
@@ -631,7 +737,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
            "strategies": names, "per_strategy": per_sel, "configs": per_sel[names[0]]["configs"],
            "bootstrap": {k: boot.get(k) for k in ("lines", "calibration", "diagnostics", "gates_ok", "gate_failures")}, "data": fly_selector.verdict_version(v_chain),
            "secs": secs, "finished_at": datetime.now(timezone.utc).isoformat(), "learning": _learning_series(learn or {}), "fill_info": fill_info}
-    ev0, rnd0 = judge([0] * NS)
+    ev0, rnd0, r0_all, d0_all = judge_detail([0] * NS)
     out["frozen"] = {**ev0["pooled"], "random": rnd0}
 
     # Per-chain selection, evaluation, and plastic -> frozen fallback: if a chain's chosen plastic config fails its
@@ -641,23 +747,26 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
     eff_choice_by_chain: dict[str, list[int]] = {}
     for ch in chains:
         choice_ch, per_ch, elig_ch, plast_ch = (choice_sel, per_sel, any_elig_sel, any(v["plastic"] for v in per_sel.values())) if len(chains) == 1 else _select_for(ch)
-        e0, r0 = judge([0] * NS, ch)
+        e0, r0, rf_tr, df_tr = judge_detail([0] * NS, ch)
         p0, w0 = gate(e0["pooled"], r0, e0["edge_p"], frozen=e0["pooled"], is_plastic=False)
         fallback = False
         plastic_attempted = None
+        pf_p = None
         if not elig_ch:
             evc, rndc, pc, wc = e0, r0, False, f"no strategy made {MIN_TRADES} trades on the selection half"
             eff_ch = [0] * NS; eff_per = per_ch; is_plast_eff = False; p_beats_f = False
         elif plast_ch:
-            evc, rndc = judge(choice_ch, ch)
-            pc, wc = gate(evc["pooled"], rndc, evc["edge_p"], frozen=e0["pooled"], is_plastic=True)
-            p_beats_f = bool((evc["pooled"]["mean"] or -1) > (e0["pooled"]["mean"] or -1))
+            evc, rndc, rp_tr, dp_tr = judge_detail(choice_ch, ch)
+            pf_p = paired_edge_p(rp_tr, dp_tr, rf_tr, df_tr)
+            pf_p_gate = 1.0 if (pf_p is None and len(ev_days) >= 2) else pf_p
+            pc, wc = gate(evc["pooled"], rndc, evc["edge_p"], frozen=e0["pooled"], is_plastic=True, plastic_vs_frozen_p=pf_p_gate)
+            p_beats_f = bool((evc["pooled"]["mean"] or -1) > (e0["pooled"]["mean"] or -1) and pf_p is not None and pf_p <= EDGE_P)
             if pc:
                 eff_ch = choice_ch; eff_per = per_ch; is_plast_eff = True
             elif p0:
                 fallback = True
                 plastic_attempted = {"alpha": per_ch[names[0]]["alpha"], "half_life_days": per_ch[names[0]]["half_life_days"],
-                                     "evaluation": evc["pooled"], "edge_p": evc.get("edge_p"), "reason": wc}
+                                     "evaluation": evc["pooled"], "edge_p": evc.get("edge_p"), "paired_p": pf_p, "reason": wc}
                 eff_ch = [0] * NS; is_plast_eff = False
                 eff_per = {k: {**v, "selected_alpha": v["alpha"], "selected_half_life_days": v["half_life_days"],
                                "alpha": 0.0, "half_life_days": None, "plastic": False}
@@ -673,6 +782,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         ch_rec = {"passed": bool(pc), "reason": wc, "evaluation": evc["pooled"], "random": rndc, "edge_p": evc.get("edge_p"),
                   "frozen": e0["pooled"], "frozen_edge_p": e0.get("edge_p"), "frozen_passed": bool(p0),
                   "is_plastic": is_plast_eff, "fallback_to_frozen": fallback, "plastic_beats_frozen": p_beats_f,
+                  "paired_vs_frozen_p": pf_p,
                   "alpha": eff_per[names[0]]["alpha"], "half_life_days": eff_per[names[0]]["half_life_days"],
                   "per_strategy": eff_per}
         if plastic_attempted is not None:
@@ -684,12 +794,15 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         out.update(passed=False, reason=f"no strategy made {MIN_TRADES} trades on the selection half", fallback_to_frozen=False)
     else:
         eff_arg: list[int] | dict[str, list[int]] = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
-        ev_eff, rnd_eff = judge(eff_arg)
+        ev_eff, rnd_eff, reff_tr, deff_tr = judge_detail(eff_arg)
+        eff_pf_p = paired_edge_p(reff_tr, deff_tr, r0_all, d0_all) if any(v.get("is_plastic") for v in out["chains"].values()) else None
         ch0 = chains[0]; cv0 = out["chains"][ch0]
         out.update(chosen=per_sel[names[0]]["chosen"], evaluation=ev_eff["pooled"], random=rnd_eff, per_day=ev_eff["per_day"],
                    alpha=cv0["alpha"], half_life_days=cv0["half_life_days"],
+                   paired_vs_frozen_p=eff_pf_p,
                    plastic_beats_frozen=bool(any(v.get("is_plastic") for v in out["chains"].values())
-                                             and (ev_eff["pooled"]["mean"] or -1) > (ev0["pooled"]["mean"] or -1)),
+                                             and (ev_eff["pooled"]["mean"] or -1) > (ev0["pooled"]["mean"] or -1)
+                                             and eff_pf_p is not None and eff_pf_p <= EDGE_P),
                    fallback_to_frozen=any(v.get("fallback_to_frozen") for v in out["chains"].values()))
         if len(chains) > 1:
             out["passed"] = any(v["passed"] for v in out["chains"].values())
@@ -703,7 +816,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         try:
             eff_arg = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
             out["trades_file"] = _dump_trades(ds, order, ts_o, scores, line_log, size_log, eff_arg, boot_lines, holds_min, names, live_pos, day_o, sel_days,
-                                              slots=slots, boot_slot_lines=boot_slot, gate=teacher_gate)
+                                              slots=slots, boot_slot_lines=boot_slot, gate=teacher_gate, combine=fly_combine)
         except Exception:
             log.exception("could not write the replay's trades (the verdict is unaffected)")
     log.info("fly replay from %s: %s — %s | frozen %s", S, "PASSED" if out.get("passed") else "FAILED", out.get("reason"), out["frozen"])
@@ -752,9 +865,31 @@ def edge_p(r: np.ndarray, days: np.ndarray, reps: int = EDGE_RESAMPLES, seed: in
     return float((means <= 0).mean())
 
 
-def gate(p: dict, rb: dict, p_edge: float | None, frozen: dict | None = None, is_plastic: bool = False) -> tuple[bool, str]:
+def paired_edge_p(r_plastic: np.ndarray, days_plastic: np.ndarray, r_frozen: np.ndarray, days_frozen: np.ndarray,
+                  reps: int = EDGE_RESAMPLES, seed: int = 0) -> float | None:
+    """Paired whole-day bootstrap p-value for H0: mean(plastic) - mean(frozen) <= 0."""
+    rp = np.asarray(r_plastic, dtype=np.float64); dp = np.asarray(days_plastic)
+    rf = np.asarray(r_frozen, dtype=np.float64); df = np.asarray(days_frozen)
+    okp, okf = np.isfinite(rp), np.isfinite(rf)
+    rp, dp = rp[okp], dp[okp]; rf, df = rf[okf], df[okf]
+    keys = sorted(set(dp.tolist()) | set(df.tolist()))
+    if len(keys) < 2 or not len(rp) or not len(rf):
+        return None
+    sp = np.array([rp[dp == k].sum() for k in keys]); cp = np.array([(dp == k).sum() for k in keys], dtype=np.float64)
+    sf = np.array([rf[df == k].sum() for k in keys]); cf = np.array([(df == k).sum() for k in keys], dtype=np.float64)
+    pick = np.random.default_rng(seed).integers(0, len(keys), size=(reps, len(keys)))
+    cp_s = cp[pick].sum(1); cf_s = cf[pick].sum(1)
+    valid = (cp_s > 0) & (cf_s > 0)
+    if not valid.any():
+        return None
+    diffs = sp[pick].sum(1)[valid] / cp_s[valid] - sf[pick].sum(1)[valid] / cf_s[valid]
+    return float((diffs <= 0.0).mean())
+
+
+def gate(p: dict, rb: dict, p_edge: float | None, frozen: dict | None = None, is_plastic: bool = False,
+         plastic_vs_frozen_p: float | None = None) -> tuple[bool, str]:
     """The fly's verdict: at least ``MIN_TRADES``, a positive mean that beats random picks, a day-resampled chance of
-    no edge of at most ``EDGE_P``, and—when plasticity is active (``is_plastic``)—outperforming the frozen fly."""
+    no edge of at most ``EDGE_P``, and—when plasticity is active (``is_plastic``)—significantly outperforming the frozen fly."""
     n = int(p.get("n") or 0)
     if n < MIN_TRADES:
         return False, f"too few backtest trades to judge ({n} < {MIN_TRADES})"
@@ -764,9 +899,13 @@ def gate(p: dict, rb: dict, p_edge: float | None, frozen: dict | None = None, is
         return False, "it did not beat random picks"
     if p_edge is None or p_edge > EDGE_P:
         return False, f"its edge is not distinguishable from none ({'-' if p_edge is None else f'{p_edge:.1%}'} of day resamples at or below zero)"
-    if is_plastic and frozen is not None and frozen.get("mean") is not None and p["mean"] <= frozen["mean"]:
-        return False, (f"plasticity did not beat the frozen fly on the evaluation half "
-                       f"({p['mean'] * 100:+.2f}% vs frozen {frozen['mean'] * 100:+.2f}%)")
+    if is_plastic and frozen is not None and frozen.get("mean") is not None:
+        if p["mean"] <= frozen["mean"]:
+            return False, (f"plasticity did not beat the frozen fly on the evaluation half "
+                           f"({p['mean'] * 100:+.2f}% vs frozen {frozen['mean'] * 100:+.2f}%)")
+        if plastic_vs_frozen_p is not None and plastic_vs_frozen_p > EDGE_P:
+            return False, (f"plasticity margin over frozen fly is not significant "
+                           f"(paired day bootstrap p={plastic_vs_frozen_p:.1%} > {EDGE_P:.1%})")
     return True, (f"its backtest made {p['mean'] * 100:+.2f}% per trade after costs over {n} trades (random {(rb.get('mean') or 0) * 100:+.2f}%; "
                   f"{p_edge:.1%} of day resamples at or below zero)")
 

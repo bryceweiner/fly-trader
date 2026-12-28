@@ -25,6 +25,7 @@ WORKERS: dict[str, list[str]] = {
     "pumpstream": ["pumpstream"],
     "rh_stream": ["rh-backfill"],
     "ely_stream": ["ely-stream"],
+    "hl_engine": ["hl-run"],
 }
 PYTHON = str(config.REPO_ROOT / ".venv" / "bin" / "python")
 
@@ -33,12 +34,27 @@ def _cmd(name: str, extra: list[str] | None = None) -> list[str]:
     return [PYTHON, "-m", "fly_trader", *WORKERS[name], *(extra or [])]
 
 
-def _is_ours(pid: int, name: str) -> bool:
+def _is_ours(pid: int, name: str, expected_cmd: list[str] | None = None,
+             expected_create_time: float | None = None) -> bool:
     try:
         p = psutil.Process(pid)
-        cl = " ".join(p.cmdline())
-        needles = ("train-worker", "train-selector") if name == "train" else (WORKERS[name][0],)
-        return ("fly_trader" in cl or "fly-trader" in cl) and any(n in cl for n in needles) and p.status() != psutil.STATUS_ZOMBIE
+        if p.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if expected_create_time is not None and abs(p.create_time() - float(expected_create_time)) > 2.0:
+            return False
+        argv = list(p.cmdline())
+        if not argv:
+            return False
+        if expected_cmd:
+            return argv == list(expected_cmd)
+        is_mod = len(argv) >= 4 and argv[1] == "-m" and argv[2] == "fly_trader"
+        is_bin_0 = Path(argv[0]).name in ("fly-trader", "fly_trader")
+        is_bin_1 = len(argv) >= 3 and Path(argv[1]).name in ("fly-trader", "fly_trader")
+        if not (is_mod or is_bin_0 or is_bin_1):
+            return False
+        subcmd = argv[3] if is_mod else (argv[2] if is_bin_1 else (argv[1] if len(argv) >= 2 else ""))
+        needles = {"train-worker", "train-selector"} if name == "train" else {WORKERS[name][0]}
+        return subcmd in needles
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return False
 
@@ -46,11 +62,11 @@ def _is_ours(pid: int, name: str) -> bool:
 def reconcile(conn) -> None:
     """Mark dead EXTERNAL worker processes stopped. Thread rows (cmd[0] == 'thread') belong to the console's
     Supervisor and are left alone."""
-    rows = conn.execute("SELECT id, name, pid, cmd FROM processes WHERE stopped_at IS NULL").fetchall()
+    rows = conn.execute("SELECT id, name, pid, cmd, create_time FROM processes WHERE stopped_at IS NULL").fetchall()
     for r in rows:
         if r["cmd"] and r["cmd"][0] == "thread":
             continue
-        if not _is_ours(r["pid"], r["name"]):
+        if not _is_ours(r["pid"], r["name"], expected_cmd=r["cmd"], expected_create_time=r.get("create_time")):
             conn.execute("UPDATE processes SET stopped_at = now(), exit_code = COALESCE(exit_code, -1) WHERE id = %s", (r["id"],))
 
 
@@ -79,11 +95,20 @@ def start(name: str, extra: list[str] | None = None, started_by: str = "console"
         proc = subprocess.Popen(cmd, cwd=str(config.REPO_ROOT), stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True, env=env)
     try:
+        create_time = float(psutil.Process(proc.pid).create_time())
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        create_time = None
+    try:
         with transaction() as conn:
-            conn.execute("INSERT INTO processes (name, pid, cmd, log_path, started_by) VALUES (%s,%s,%s,%s,%s)",
-                         (name, proc.pid, cmd, str(log_path), started_by))
+            conn.execute("INSERT INTO processes (name, pid, cmd, log_path, started_by, create_time) VALUES (%s,%s,%s,%s,%s,%s)",
+                         (name, proc.pid, cmd, str(log_path), started_by, create_time))
     except Exception as e:        # e.g. processes_live_uniq raced by another starter: do not leave an unregistered worker running
         proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
         raise RuntimeError(f"cannot register {name}: {type(e).__name__}: {e}") from e
     record_event("info", "procs", f"started {name}", {"pid": proc.pid, "cmd": cmd})
     return proc.pid
@@ -94,17 +119,22 @@ def stop(name: str, grace_s: float = 30.0) -> bool:
     if a is None:
         return False
     pid = int(a["pid"])
+    ecmd = a.get("cmd")
+    ect = a.get("create_time")
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
     t0 = time.monotonic()
-    while time.monotonic() - t0 < grace_s and _is_ours(pid, name):
+    while time.monotonic() - t0 < grace_s and _is_ours(pid, name, expected_cmd=ecmd, expected_create_time=ect):
         time.sleep(0.5)
     killed = False
-    if _is_ours(pid, name):
-        os.kill(pid, signal.SIGKILL)
-        killed = True
+    if _is_ours(pid, name, expected_cmd=ecmd, expected_create_time=ect):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed = True
+        except ProcessLookupError:
+            pass
     with transaction() as conn:
         conn.execute("UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s", (-9 if killed else 0, a["id"]))
     record_event("info", "procs", f"stopped {name}" + (" (SIGKILL)" if killed else ""), {"pid": pid})

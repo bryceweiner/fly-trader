@@ -119,14 +119,16 @@ def note(spec: EvmChainSpec, logs: list[dict]) -> None:
         s["swaps"] = s["swaps"][-KEEP_SWAPS:]
 
 
-def _ingest_inits(conn, spec: EvmChainSpec, logs: list[dict]) -> int:
+def _ingest_inits(conn, spec: EvmChainSpec, logs: list[dict], rpc=None) -> int:
     if not logs:
         return 0
+    evs = [ev for ev in (v4.decode(g) for g in logs) if ev and ev["event"] == "Initialize"]
+    if not evs:
+        return 0
+    if rpc is not None and any(not e.get("ts") for e in evs):
+        index.fill_timestamps(rpc, evs, min(e["block"] for e in evs), max(e["block"] for e in evs))
     rows = []
-    for g in logs:
-        ev = v4.decode(g)
-        if not ev or ev["event"] != "Initialize":
-            continue
+    for ev in evs:
         ts = datetime.fromtimestamp(ev["ts"], timezone.utc) if ev.get("ts") else None
         rows.append((ev["pool_id"], ev["currency0"], ev["currency1"], ev["fee"], ev["tick_spacing"],
                      ev["hooks"] if ev["hooks"] != ZERO else None, ev["block"], ts, ev["tx_hash"], ev["sqrt_price_x96"], ev["tick"]))
@@ -216,37 +218,45 @@ def _register_candidates(conn, spec: EvmChainSpec) -> int:
 
 
 def _run_checks(spec: EvmChainSpec, deadline: float) -> int:
-    v4_tbl, p_tbl = spec.t("v4_tokens"), spec.t("pools")
+    v4_tbl, p_tbl, k_tbl = spec.t("v4_tokens"), spec.t("pools"), spec.t("v4_keys")
     with transaction() as conn:
         todo = conn.execute(
-            f"SELECT v.token, v.first_pool, v.first_block, v.quote_asset FROM {v4_tbl} v "
-            f"LEFT JOIN {p_tbl} p ON p.token = v.token WHERE v.status = 'pending' AND v.attempts < %s "
+            f"SELECT v.token, v.first_pool, v.first_block, v.quote_asset, "
+            f"(SELECT k.init_tx FROM {k_tbl} k WHERE k.pool_id = v.first_pool) AS init_tx "
+            f"FROM {v4_tbl} v LEFT JOIN {p_tbl} p ON p.token = v.token WHERE v.status = 'pending' AND v.attempts < %s "
             f"ORDER BY COALESCE(p.swaps_seen, 0) DESC LIMIT %s", (MAX_ATTEMPTS, spec.v4_checks_per_slot())).fetchall()
     if not todo:
         return 0
-    rpc = slot_rpc(spec, deadline); checked = 0
+    rpc = slot_rpc(spec, deadline); checked = 0; pm = spec.pool_manager()
     for r in todo:
         tok = r["token"]
         try:
             res = token_check.check(rpc, tok, extra_majors=spec.extra_majors)
+            tx = rpc.tx_by_hash(r["init_tx"]) if r.get("init_tx") else None
+            if r.get("init_tx") and tx is None:
+                raise RuntimeError(f"init_tx {r['init_tx']} not found for {tok}")
+            creator = ((tx or {}).get("from") or "").lower() or None
             ok = bool(res["ok"]); reason = res["reason"]
             if ok and spec.v4_require_template() and not templates.known(res.get("template")):
                 ok = False; reason = templates.DEVIATES
+            if ok and creator and token_check.creator_can_move(rpc, tok, creator, pm):
+                ok = False; reason = "its creator can move holders' tokens without approval"
             with transaction() as conn:
                 if ok:
                     index.ensure_asset(conn, rpc, spec, r["quote_asset"])
                     conn.execute(f"UPDATE {v4_tbl} SET status = 'ok', reason = %s, symbol = %s, name = %s, decimals = %s, supply_raw = %s, "
-                                 "detail = %s, attempts = attempts + 1, checked_at = now() WHERE token = %s",
-                                 (reason, res["symbol"], res["name"], res["decimals"], res["supply_raw"], json.dumps(res, default=str), tok))
+                                 "creator = %s, detail = %s, attempts = attempts + 1, checked_at = now() WHERE token = %s",
+                                 (reason, res["symbol"], res["name"], res["decimals"], res["supply_raw"], creator, json.dumps(res, default=str), tok))
                     cur = conn.execute(f"SELECT block FROM {spec.t('scan')} WHERE name = %s", (spec.cursor_name,)).fetchone()
                     live_from = int(cur["block"]) + 1 if cur else 0
                     meta.write_v4(conn, spec, tok)
                     conn.execute(f"UPDATE {p_tbl} SET indexed = true, live_from = COALESCE(live_from, %s) WHERE token = %s AND NOT is_launchpad",
                                  (live_from, tok))
                 else:
-                    conn.execute(f"UPDATE {v4_tbl} SET status = 'refused', reason = %s, symbol = %s, name = %s, decimals = %s, detail = %s, "
+                    conn.execute(f"UPDATE {v4_tbl} SET status = 'refused', reason = %s, symbol = %s, name = %s, decimals = %s, creator = %s, detail = %s, "
                                  "attempts = attempts + 1, checked_at = now() WHERE token = %s",
-                                 (reason, res["symbol"], res["name"], res["decimals"], json.dumps(res, default=str), tok))
+                                 (reason, res["symbol"], res["name"], res["decimals"], creator, json.dumps(res, default=str), tok))
+                    conn.execute(f"UPDATE {p_tbl} SET indexed = false WHERE token = %s AND NOT is_launchpad", (tok,))
             checked += 1
         except SlotOver:
             break
@@ -265,8 +275,9 @@ def slot(spec: EvmChainSpec, deadline: float) -> dict:
     s = _st(spec)
     inits, swaps = s["inits"], s["swaps"]; s["inits"], s["swaps"] = [], []
     _record_swaps(spec, swaps)
+    rpc = slot_rpc(spec, deadline) if inits else None
     with transaction() as conn:
-        n_inits = _ingest_inits(conn, spec, inits)
+        n_inits = _ingest_inits(conn, spec, inits, rpc=rpc)
         n_reg = _register_candidates(conn, spec)
     n_chk = _run_checks(spec, deadline)
     return {"inits": n_inits, "registered": n_reg, "checked": n_chk}
@@ -283,7 +294,7 @@ def backfill_keys(spec: EvmChainSpec, rpc=None) -> int:
         hi = min(head, lo + KEYS_STEP - 1)
         logs = index._get_logs(rpc, [spec.pool_manager()], lo, hi, [[v4.TOPIC["Initialize"]]])
         with transaction() as conn:
-            total += _ingest_inits(conn, spec, logs)
+            total += _ingest_inits(conn, spec, logs, rpc=rpc)
             scan.set_cursor(conn, spec, cur_name, hi, KEYS_STEP)
         lo = hi + 1
     return total

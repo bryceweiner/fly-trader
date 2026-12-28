@@ -117,6 +117,11 @@ class EventState:
         if strike is not None:
             self.strikes[ticker] = float(strike)
 
+    def evict(self, ticker: str) -> None:
+        """Remove a settled or idle sibling market so stale quotes never bias implied_gap / ladder_resid."""
+        self.quotes.pop(ticker, None)
+        self.strikes.pop(ticker, None)
+
     def features(self, ticker: str) -> dict:
         others = [(b, a) for t, (b, a) in self.quotes.items() if t != ticker]
         bids = [b for b, _ in others if math.isfinite(b)]; asks = [a for _, a in others if math.isfinite(a)]

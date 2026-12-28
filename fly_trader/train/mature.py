@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -230,21 +231,22 @@ def aggregate_table(files: list[str], skill, blocked: list[str] | None = None, i
     con = duckdb.connect()
     cols = [c[0] for c in con.execute("SELECT * FROM read_parquet(?, union_by_name = true) LIMIT 0", [files]).description]
     quote_filter = "AND (quote_mint IS NULL OR quote_mint = 'So11111111111111111111111111111111111111112')" if "quote_mint" in cols else ""
-    pool_sel = "pool_id" if "pool_id" in cols else "NULL AS pool_id"
+    pool_sel = "rp.pool_id" if "pool_id" in cols else "NULL AS pool_id"
     if blocked is None or grads is None:
         with transaction() as conn:
             blocked = blocked_pool_ids(conn) if blocked is None else blocked
             grads = pumpfun_graduates(conn) if grads is None else grads
     con.register("blocked", pa.table({"pool_id": pa.array(blocked, pa.string())}))
     con.register("grads", pa.table({"mint": pa.array(grads, pa.string())}))
-    pool_filter = "AND (pool_id IS NULL OR pool_id NOT IN (SELECT pool_id FROM blocked))" if "pool_id" in cols else ""
+    pool_filter = "AND (rp.pool_id IS NULL OR NOT EXISTS (SELECT 1 FROM blocked bk WHERE bk.pool_id = rp.pool_id))" if "pool_id" in cols else ""
+    quote_filter_rp = "AND (rp.quote_mint IS NULL OR rp.quote_mint = 'So11111111111111111111111111111111111111112')" if "quote_mint" in cols else ""
     # causal filters only (nothing later in the day decides which earlier trades exist); the live stream applies the same:
     # pump.fun's coins only, no directly created pool, reserve band, a leg within 50x of the median of the mint's previous 200 legs,
     # and per (mint, minute) the pool with the most legs
-    con.execute(f"""CREATE TEMP TABLE raw AS SELECT mint, ts, slot, trader, side, sol, price, quote_in_pool, {pool_sel}
-                    FROM read_parquet(?, union_by_name = true)
-                    WHERE pool IN ({", ".join(f"'{x}'" for x in UNIVERSE_POOLS)}) AND price > 0 AND (mint LIKE '%pump' OR mint IN (SELECT mint FROM grads))
-                      AND quote_in_pool BETWEEN 0.001 AND 100000 {quote_filter} {pool_filter}""", [files])
+    con.execute(f"""CREATE TEMP TABLE raw AS SELECT rp.mint, rp.ts, rp.slot, rp.trader, rp.side, rp.sol, rp.price, rp.quote_in_pool, {pool_sel}
+                    FROM read_parquet(?, union_by_name = true) rp
+                    WHERE rp.pool IN ({", ".join(f"'{x}'" for x in UNIVERSE_POOLS)}) AND rp.price > 0 AND (rp.mint LIKE '%pump' OR EXISTS (SELECT 1 FROM grads g WHERE g.mint = rp.mint))
+                      AND rp.quote_in_pool BETWEEN 0.001 AND 100000 {quote_filter_rp} {pool_filter}""", [files])
     con.execute("""CREATE TEMP TABLE banded AS SELECT * EXCLUDE (pref) FROM (
                       SELECT *, median(price) OVER (PARTITION BY mint ORDER BY ts, slot ROWS BETWEEN 200 PRECEDING AND 1 PRECEDING) AS pref FROM raw)
                     WHERE pref IS NULL OR price BETWEEN pref / 50 AND pref * 50""")
@@ -369,7 +371,9 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
         pre = {k: float("nan") for k in PRE_COLS}
         o, h, l, c = x["open"].to_numpy(), x["high"].to_numpy(), x["low"].to_numpy(), x["close"].to_numpy()
         bs, ss, nb, ns, nt, rq = x["buy_sol"].to_numpy(), x["sell_sol"].to_numpy(), x["n_buys"].to_numpy(), x["n_sells"].to_numpy(), x["n_traders"].to_numpy(), x["resq_sol"].to_numpy()
-        hist_ts, hist_n, hist_tr = [], [], []
+        q_wins = {k: (w, deque()) for k, w in (("1m", 60), ("5m", 300), ("15m", 900), ("1h", 3600))}
+        q_tr_15m: deque = deque()
+        q_tr_1h: deque = deque()
         fw = FlowWindow(unit_scale=unit_scale)
         wcols = [x[c].to_numpy() if c in x else np.zeros(len(x)) for c in ("n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol",
                                                                            "buy_sq_sol", "sell_sq_sol", "whale_buy_sol", "whale_sell_sol")]
@@ -378,13 +382,23 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
         fees = x["fee_rate"].to_numpy(dtype=float) if "fee_rate" in x else None
         for i in range(len(ts_s)):
             t_end = float(ts_s[i]) + 60.0; price = float(c[i]); resq = float(rq[i]) if np.isfinite(rq[i]) and rq[i] > 0 else None
-            if fees is not None and np.isfinite(fees[i]) and fees[i] > 0:
+            if fees is not None and np.isfinite(fees[i]) and fees[i] >= 0:
                 tm.pool_fee = float(fees[i])            # causal per-minute hook/pool fee carry-forward (matches live minute_engine)
             if bs[i] > 0:
                 st.append(t_end - 2e-3, price, float(bs[i]), True, None, resq)
             if ss[i] > 0 or bs[i] <= 0:
                 st.append(t_end - 1e-3, price, float(ss[i]), False, None, resq)
-            hist_ts.append(t_end); hist_n.append(float(nb[i] + ns[i])); hist_tr.append(float(nt[i]))
+            n_tot_i = float(nb[i] + ns[i]); n_tr_i = float(nt[i])
+            for _, (w_s, dq) in q_wins.items():
+                dq.append((t_end, n_tot_i))
+                while dq and dq[0][0] <= t_end - w_s:
+                    dq.popleft()
+            q_tr_15m.append((t_end, n_tr_i))
+            while q_tr_15m and q_tr_15m[0][0] <= t_end - 900:
+                q_tr_15m.popleft()
+            q_tr_1h.append((t_end, n_tr_i))
+            while q_tr_1h and q_tr_1h[0][0] <= t_end - 3600:
+                q_tr_1h.popleft()
             fw.append(t_end, bs[i], ss[i], wcols[0][i], wcols[1][i], wcols[2][i], wcols[3][i], wcols[4][i],
                       None if skb[i] is None else list(skb[i]),
                       price=price, resq=resq or 0.0, n_buys=nb[i], n_sells=ns[i],
@@ -393,16 +407,14 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
             if t_end <= day_start:
                 continue
             f, mask = st.features(t_end, tm)
-            ht = np.asarray(hist_ts); hn = np.asarray(hist_n); htr = np.asarray(hist_tr)
-            for k, w in (("1m", 60), ("5m", 300), ("15m", 900), ("1h", 3600)):
-                sel = ht > t_end - w
-                f[FIDX[f"logn_{k}"]] = math.log1p(float(hn[sel].sum()))
+            for k, (_, dq) in q_wins.items():
+                f[FIDX[f"logn_{k}"]] = math.log1p(sum(v for _, v in dq))
             for name in MASKED:
                 f[FIDX[name]] = 0.0; mask &= ~(1 << FIDX[name])
             if g is None:
                 f[FIDX["log_age_h"]] = 0.0; mask &= ~(1 << FIDX["log_age_h"])
             row = _row(mint, float(ts_s[i]), g if g is not None else float(ts_s[i]) - 1e9, float(o[i]), float(h[i]), float(l[i]), price, float(bs[i] + ss[i]), resq, False, f, mask, pre)
-            row["traders_15m"] = float(htr[ht > t_end - 900].sum()); row["traders_1h"] = float(htr[ht > t_end - 3600].sum()); row["n_trades_1m"] = float(nb[i] + ns[i])
+            row["traders_15m"] = sum(v for _, v in q_tr_15m); row["traders_1h"] = sum(v for _, v in q_tr_1h); row["n_trades_1m"] = n_tot_i
             row.update(fw.features(t_end)); row["mkt_vol_1h"] = mkt.get(t_end, 0.0)
             if g is None:
                 row["age_h"] = float("nan"); row["t_rel_min"] = -1; row["phase"] = "amm"
@@ -487,16 +499,17 @@ def _loop_once() -> int:
     n = 0
     from . import wallet_skill
     n += wallet_skill.daily()       # wallet days and the tables in force first: a new table re-aggregates its day below
-    # aggregates from another version are rebuilt; their day's and the next day's features depend on them
+    # aggregates from another version are archived and rebuilt atomically in place so concurrent readers never see a gap
+    stale_days: list[date] = []
     for f in sorted(MATURE_DIR.glob("*.parquet"), reverse=True):
         if agg_stale(f) and _hour_files(date.fromisoformat(f.stem)):
             d = date.fromisoformat(f.stem)
-            _retire(f, f"agg_{d}")
+            _archive(f, f"agg_{d}")
             for dd in (d, d + timedelta(days=1)):
-                _retire(MATURE_FEAT_DIR / dd.isoformat() / "part.parquet", f"feat_{dd}")
-            with transaction() as conn:
-                conn.execute("DELETE FROM mature_days WHERE day = %s", (d,))
-    days = days_ready()
+                _archive(MATURE_FEAT_DIR / dd.isoformat() / "part.parquet", f"feat_{dd}")
+            stale_days.append(d)
+    days_set = set(stale_days) | set(days_ready())
+    days = sorted(days_set, reverse=True)
     if days:
         with transaction() as conn:                 # the custom pools and suffix-less graduates once a round, not once a day
             blocked, pf = blocked_pool_ids(conn), pumpfun_graduates(conn)

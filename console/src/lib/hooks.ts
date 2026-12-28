@@ -23,6 +23,12 @@ export function useConn(): ConnState {
   return s
 }
 
+export function useLiveError(): string | null {
+  const [err, setErr] = useState<string | null>(live.lastError)
+  useEffect(() => live.onError(setErr), [])
+  return err
+}
+
 /** Re-render every ``ms`` (for "12 s ago" texts computed in the browser). */
 export function useNow(ms = 1000): number {
   const [t, setT] = useState(Date.now())

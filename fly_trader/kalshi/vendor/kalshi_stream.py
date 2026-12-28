@@ -38,7 +38,10 @@ is continuity does not belong inside one.
 import asyncio
 import json
 import logging
+import ssl
 import time
+
+import certifi
 
 from .config import KALSHI_API_KEY_ID
 from .prediction_utils import utc_now
@@ -227,8 +230,10 @@ async def _consume(aggregate, *, deadline=None, flush_seconds=FLUSH_SECONDS,
     if headers is None:
         raise RuntimeError("Kalshi websocket needs KALSHI_API_KEY_ID and a "
                            "readable KALSHI_PRIVATE_KEY_PATH")
+    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     async with websockets.connect(WS_HOST + WS_PATH,
                                   additional_headers=headers,
+                                  ssl=ssl_ctx,
                                   open_timeout=15,
                                   max_queue=None) as socket:
         for command in subscribe_commands(channels):

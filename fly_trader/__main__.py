@@ -152,6 +152,29 @@ def _cmd_rh_build_corpus(args):
     print(f"rh corpus: {corpus.run_locked(max_days=args.days)}")
 
 
+def _cmd_rh_train_mr(args):
+    import json as _json
+    from .logging_setup import setup
+    from .rh.mr_train import train
+    setup("rh_train_mr")
+    out = train(
+        holdout_days=args.holdout_days,
+        size_sol_eq=args.size_sol_eq,
+        max_positions=args.max_positions,
+        stop_loss_override=args.stop_loss,
+        allow_sl_5=bool(args.allow_sl_5),
+        save=not bool(args.no_save),
+    )
+    print(_json.dumps({
+        "snapshot_id": out.get("snapshot_id"),
+        "selected": out["selected"],
+        "diagnostics": [{"strategy": d["strategy"], "stop_loss_frac": d["stop_loss_frac"],
+                         "dev_clip_bp": d["dev"]["clip_bp"], "holdout_clip_bp": d["holdout"]["clip_bp"],
+                         "holdout_sl_pct": d["holdout"]["sl_pct"]} for d in out["diagnostics"]],
+        "elapsed_s": out["elapsed_s"],
+    }, indent=1, default=str))
+
+
 def _cmd_rh_v4_backfill(args):
     from .rh import v4_universe
     out = v4_universe.backfill_main(keys=not args.no_keys, history=not args.no_history)
@@ -460,6 +483,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc = sub.add_parser("rh-build-corpus", help="build the due Robinhood Chain corpus days (the stream starts it as a child process)")
     p_rc.add_argument("--days", type=int, default=31, help="days at most per run (each run reads every minute's fee once)")
     p_rc.set_defaults(fn=_cmd_rh_build_corpus)
+    p_mr = sub.add_parser("rh-train-mr", help="walk-forward train the Robinhood Chain 1h mean-reversion track (ETH + multihop quote_class costs)")
+    p_mr.add_argument("--holdout-days", type=int, default=45, help="blind holdout length in days at the end of the RH corpus")
+    p_mr.add_argument("--size-sol-eq", type=float, default=None, help="position size in SOL-equiv (default: config.RH_MR_SIZE_SOL_EQ)")
+    p_mr.add_argument("--max-positions", type=int, default=None, help="max concurrent open positions (0 = uncapped)")
+    p_mr.add_argument("--stop-loss", type=float, default=None, help="pin a single stop_loss_frac in [0, 1) instead of searching (0.0, 0.25, 0.35)")
+    p_mr.add_argument("--allow-sl-5", action="store_true", help="include 0.05 in the selectable stop-loss grid (diagnostic only by default)")
+    p_mr.add_argument("--no-save", action="store_true", help="evaluate without writing artifact or brain_snapshots row")
+    p_mr.set_defaults(fn=_cmd_rh_train_mr)
     p_v4 = sub.add_parser("rh-v4-backfill", help="import every Robinhood Chain v4 pool key, then backfill the live v4 pools' history (run apart from the console, under nice)")
     p_v4.add_argument("--no-keys", action="store_true", help="skip the pool-key import")
     p_v4.add_argument("--no-history", action="store_true", help="skip the live pools' history")
@@ -500,7 +531,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--observe", action="store_true", help="serve the dashboard without hosting workers (a preview next to a running console; controls are refused)")
     u.set_defaults(fn=_cmd_ui)
     rp = sub.add_parser("reset-paper", help="zero the paper race books' stats (they restart from CAPITAL_SOL / RH_CAPITAL_ETH); the fly's learning is kept")
-    rp.add_argument("--chain", default="sol,rh"); rp.add_argument("--reason", default="live funds arrived"); rp.set_defaults(fn=_cmd_reset_paper)
+    rp.add_argument("--chain", default="sol,rh,ely"); rp.add_argument("--reason", default="live funds arrived"); rp.set_defaults(fn=_cmd_reset_paper)
     rt = sub.add_parser("reset-training"); rt.add_argument("--no-archive", action="store_true"); rt.set_defaults(fn=_cmd_reset_training)
     sub.add_parser("verify-fills").set_defaults(fn=_cmd_verify_fills)
     rc = sub.add_parser("rpc-coherency-check", help="read-only check of candidate RPC getBalance/getTokenAccounts/simulateTransaction vs mainnet")
@@ -730,6 +761,7 @@ def _cmd_train_worker(args) -> int:
     import threading
     from .db.connection import transaction
     from .logging_setup import setup
+    from .ops import procs
     from .train import pipeline
 
     setup("train")
@@ -737,17 +769,25 @@ def _cmd_train_worker(args) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda _s, _f: stop_event.set())
 
+    lock_conn = pipeline.acquire_train_lock()
     cmd = [sys.executable, "-m", "fly_trader", "train-worker"]
     row_id = None
     code = 0
     try:
         with transaction() as conn:
+            stale = conn.execute(
+                "SELECT id, pid, cmd, create_time FROM processes WHERE name = 'train' AND stopped_at IS NULL FOR UPDATE"
+            ).fetchall()
+            for r in stale:
+                if procs._is_ours(r["pid"], "train", expected_cmd=r.get("cmd"), expected_create_time=r.get("create_time")):
+                    raise RuntimeError(f"train-worker already running (pid {r['pid']}, row {r['id']})")
+                conn.execute("UPDATE processes SET stopped_at = now(), exit_code = -1 WHERE id = %s", (r["id"],))
             row = conn.execute(
                 "INSERT INTO processes (name, pid, cmd, log_path, started_by) VALUES ('train', %s, %s, 'logs/train.log', 'systemd') RETURNING id",
                 (os.getpid(), cmd),
             ).fetchone()
             row_id = int(row["id"])
-        pipeline.main(stop_event=stop_event)
+        pipeline.main(stop_event=stop_event, lock_conn=lock_conn)
     except Exception:
         code = 1
         raise
@@ -756,8 +796,12 @@ def _cmd_train_worker(args) -> int:
             try:
                 with transaction() as conn:
                     conn.execute("UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s", (code, row_id))
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"train-worker: failed to mark row {row_id} stopped: {e}", file=sys.stderr)
+        try:
+            lock_conn.close()
+        except Exception as e:
+            print(f"train-worker: failed to close lock connection: {e}", file=sys.stderr)
     return code
 
 

@@ -18,6 +18,7 @@ import base64
 import re
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,7 @@ import numpy as np
 from fastapi import FastAPI, Response
 from fastapi.responses import JSONResponse
 
+from ... import config
 from ...brain import activity, pathways as pw
 from ...brain.connectome import CONNECTOME_DIR
 from ...brain.geometry import build_full_geometry, build_geometry
@@ -40,6 +42,15 @@ MODES = {"bootstrap": "since bootstrap", "24h": "last 24 h"}
 N_PAIRS = 21438
 FLY_SNAP_KIND = {"memecoin": "fly_plastic", "kalshi": "kalshi_fly_plastic", "hl": "hl_fly_plastic"}
 STAMP_RE = re.compile(r"^\d{8}T\d{4}$")
+CONNECTOME_HDR_RE = re.compile(r"[^A-Za-z0-9._-]")
+MAX_DAYS_CACHE = 4
+
+
+def _under_brain_dir(p: Path) -> bool:
+    try:
+        return p.resolve().is_relative_to(config.BRAIN_DIR.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def _dirs(fly: str) -> tuple[Path, Path]:
@@ -77,7 +88,11 @@ def minutes(d: str) -> list[str]:
 @ttl_cache(600, maxsize=96)
 def activity_at(stamp: str, d: str) -> dict | None:
     try:
-        return activity.load(activity.path_of(Path(d), stamp))
+        base = Path(d).resolve()
+        p = activity.path_of(base, stamp)
+        if not p.resolve().is_relative_to(base) or not _under_brain_dir(p):
+            return None
+        return activity.load(p)
     except (FileNotFoundError, ValueError, OSError):
         return None
 
@@ -125,13 +140,14 @@ def pathways(mode: str, fly: dict, meta: dict, fly_name: str = "memecoin") -> di
     if not boot_id:
         return empty_pathways(mode)
     r = q1("SELECT path FROM brain_snapshots WHERE id = %s", (int(boot_id),))
-    if not r or not Path(r["path"]).exists():
+    if not r or not Path(r["path"]).exists() or not _under_brain_dir(Path(r["path"])):
         return {**empty_pathways(mode), "note": "the fly's bootstrap file is missing"}
     ref = None
     if mode == "24h":
         rows = q("SELECT ts, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 400", (snap_kind,))
-        ref = pw.reference_snapshot(rows, time.time(), int(boot_id))
-    state = state_dir / "state.pt"; mt = state.stat().st_mtime if state.exists() else 0.0
+        cand = pw.reference_snapshot(rows, time.time(), int(boot_id))
+        ref = cand if cand and _under_brain_dir(Path(cand)) else None
+    state = state_dir / "state.pt"; mt = state.stat().st_mtime if state.exists() and _under_brain_dir(state) else 0.0
     return _pathways(mode, int(boot_id), r["path"], meta["connectome_file"], mt, ref, int(meta["pop_ranges"]["MBON_APP"][0]), str(state_dir))
 
 
@@ -272,7 +288,7 @@ def brain_flies(params: dict) -> dict:
 
 
 # ---------------------------------------------------------------- playback and neuron history
-_DAYS: dict[str, dict[str, tuple[float, int, np.ndarray]]] = {}       # activity dir → stamp → (t, candidates, activity)
+_DAYS: OrderedDict[str, dict[str, tuple[float, int, np.ndarray]]] = OrderedDict()       # activity dir → stamp → (t, candidates, activity)
 _DAYS_LOCK = threading.Lock()
 
 
@@ -280,14 +296,29 @@ def day(d: Path) -> list[tuple[float, int, np.ndarray]]:
     """Every minute on disk for one fly, oldest first, kept in memory from the first pinned neuron on (a day of the memecoin
     fly is ~40 MB): each request loads only the minutes written since and drops the pruned ones, so a pin reads one column
     instead of opening every file. The lock makes concurrent pins share the first load."""
+    base = d.resolve()
+    if not _under_brain_dir(base):
+        return []
+    key = str(base)
     with _DAYS_LOCK:
-        have = _DAYS.setdefault(str(d), {}); mins = minutes(str(d)); keep = set(mins)
+        have = _DAYS.get(key)
+        if have is None:
+            have = {}
+            _DAYS[key] = have
+            while len(_DAYS) > MAX_DAYS_CACHE:
+                _DAYS.popitem(last=False)
+        else:
+            _DAYS.move_to_end(key)
+        mins = minutes(key); keep = set(mins)
         for st in [st for st in have if st not in keep]:
             del have[st]
         for st in mins:
             if st not in have:
                 try:
-                    a = activity.load(activity.path_of(d, st))
+                    p = activity.path_of(base, st)
+                    if not p.resolve().is_relative_to(base) or not _under_brain_dir(p):
+                        continue
+                    a = activity.load(p)
                 except (FileNotFoundError, ValueError, OSError):
                     continue
                 have[st] = (a["t"], a["n_cand"], a["h"])
@@ -308,13 +339,21 @@ def routes(app: FastAPI) -> None:
         a = activity_at(stamp, str(_dirs(fly)[0]))
         if a is None:
             return JSONResponse({"ok": False, "error": "no such minute"}, status_code=404)
+        conn_hdr = CONNECTOME_HDR_RE.sub("", str(a["connectome"] or ""))[:128]
         return Response(a["h"].tobytes(), media_type="application/octet-stream",
                         headers={"Cache-Control": "private, max-age=86400, immutable", "X-Minute": datetime.fromtimestamp(a["t"], timezone.utc).isoformat(),
-                                 "X-Rows": str(a["n_rows"]), "X-Candidates": str(a["n_cand"]), "X-Connectome": a["connectome"] or ""})
+                                 "X-Rows": str(a["n_rows"]), "X-Candidates": str(a["n_cand"]), "X-Connectome": conn_hdr})
 
     @app.get("/api/brain/neuron/{fly}/{index}")
     def get_neuron(fly: str, index: int):
         if fly not in FLY_SNAP_KIND or index < 0:
+            return JSONResponse({"ok": False, "error": "unknown fly or neuron"}, status_code=404)
+        try:
+            meta = geometry() if fly == "memecoin" else geometry_full()
+        except FileNotFoundError:
+            return JSONResponse({"ok": False, "error": "brain geometry unavailable"}, status_code=404)
+        n_neurons = int(meta["n"]) if fly == "memecoin" else int(((meta.get("flies") or {}).get(fly) or {}).get("n") or 0)
+        if index >= n_neurons:
             return JSONResponse({"ok": False, "error": "unknown fly or neuron"}, status_code=404)
         mins = minutes(str(_dirs(fly)[0]))
         return {"fly": fly, "index": index, "series": neuron_history(fly, index, mins[-1] if mins else "")}

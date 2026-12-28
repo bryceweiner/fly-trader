@@ -4,13 +4,18 @@ populations by ``SubConnectome``.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import logging
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from .. import config
+
+log = logging.getLogger(__name__)
 
 CONNECTOME_DIR = config.BRAIN_DIR / "connectome"
 CURRENT_FILE = CONNECTOME_DIR / "current.txt"
@@ -30,22 +35,66 @@ def resolve_device(name: str | None = None) -> torch.device:
 def current_connectome_path() -> Path:
     if not CURRENT_FILE.exists():
         raise FileNotFoundError(f"{CURRENT_FILE} missing: run `fly-trader build-connectome` first")
+    if CURRENT_FILE.is_symlink():
+        raise ValueError(f"{CURRENT_FILE} must not be a symlink")
+    root = CONNECTOME_DIR.resolve(strict=False)
     name = CURRENT_FILE.read_text().strip()
+    if not name or "\x00" in name:
+        raise ValueError(f"{CURRENT_FILE} is empty or invalid")
     path = Path(name) if Path(name).is_absolute() else CONNECTOME_DIR / name
-    if not path.exists():
+    if path.is_symlink():
+        raise ValueError(f"connectome {path} named in current.txt must not be a symlink")
+    resolved = path.resolve(strict=False)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"connectome {path} named in current.txt escapes {CONNECTOME_DIR}")
+    if not resolved.exists():
         raise FileNotFoundError(f"connectome {path} named in current.txt does not exist")
-    return path
+    parent_res = path.parent.resolve(strict=True)
+    if parent_res.is_relative_to(root):
+        cur = root
+        for part in parent_res.relative_to(root).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"symlink {cur} inside {CONNECTOME_DIR} is forbidden")
+    return resolved
 
 
 def _scale_for(connectome_file: str) -> dict | None:
     """The calibrated scale if scale.json exists and refers to this artifact."""
     if not SCALE_FILE.exists():
         return None
+    if SCALE_FILE.is_symlink():
+        raise ValueError(f"{SCALE_FILE} must not be a symlink")
     try:
         d = json.loads(SCALE_FILE.read_text())
-    except Exception:
-        return None
+    except (OSError, json.JSONDecodeError) as e:
+        log.error("corrupt connectome scale file %s: %s", SCALE_FILE, e)
+        raise ValueError(f"corrupt connectome scale file {SCALE_FILE}: {e}") from e
+    if not isinstance(d, dict):
+        raise ValueError(f"corrupt connectome scale file {SCALE_FILE}: expected JSON object")
     return d if d.get("connectome") in (connectome_file, Path(connectome_file).name) else None
+
+
+def _verify_content_sha256(z, expected: str, *, require_full: bool) -> None:
+    if not expected:
+        raise ValueError("connectome artifact missing content_sha256")
+    if "root_ids" not in z.files or "nt_sign_mode" not in z.files:
+        if require_full:
+            raise ValueError("connectome artifact missing root_ids/nt_sign_mode required for content_sha256 verification")
+        return
+    h = hashlib.sha256()
+    for part in (
+        np.ascontiguousarray(z["indices"]).tobytes(),
+        np.ascontiguousarray(z["values_raw"]).tobytes(),
+        np.ascontiguousarray(z["W_KM0"]).tobytes(),
+        np.ascontiguousarray(z["root_ids"]).tobytes(),
+        str(z["pop_ranges"]).encode(),
+        str(z["nt_sign_mode"]).encode(),
+    ):
+        h.update(part)
+    actual = h.hexdigest()
+    if not hmac.compare_digest(actual, expected.strip().lower()):
+        raise ValueError(f"connectome content_sha256 mismatch (expected {expected[:12]}..., got {actual[:12]}...)")
 
 
 MB_POPS = ("KC", "MBON_APP", "MBON_AV", "MBON_OTHER")    # the mushroom-body block the build keeps apart from the sparse graph
@@ -101,9 +150,14 @@ class Connectome:
     the CPU; ``device`` is where models built on it should run."""
 
     def __init__(self, path: str | Path | None = None, device: torch.device | str | None = None):
-        path = Path(path) if path else current_connectome_path()
+        is_default = path is None
+        path = current_connectome_path() if is_default else Path(path)
+        if path.is_symlink():
+            raise ValueError(f"connectome {path} must not be a symlink")
         z = np.load(path, allow_pickle=False)
         self.path = path
+        self.content_sha256 = str(z["content_sha256"])
+        _verify_content_sha256(z, self.content_sha256, require_full=is_default)
         self.N = int(z["N"])
         self.pop_ranges = {k: (int(a), int(b)) for k, (a, b) in json.loads(str(z["pop_ranges"])).items()}
         scale = _scale_for(path.name)
@@ -119,7 +173,6 @@ class Connectome:
         self.flybrain_group = np.asarray(z["flybrain_group"]) if "flybrain_group" in z.files else None
         self.flybrain_group_names = [str(x) for x in z["flybrain_group_names"]] if "flybrain_group_names" in z.files else []
         self.spectral_radius_raw = float(z["spectral_radius_raw"])
-        self.content_sha256 = str(z["content_sha256"])
         self.s = float(scale["s"]) if scale and "s" in scale else float(z["s0"])
         self.s_km = float(scale["s_km"]) if scale and "s_km" in scale else None
         self.device = device if isinstance(device, torch.device) else resolve_device(device)
