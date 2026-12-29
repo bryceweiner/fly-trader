@@ -108,22 +108,27 @@ export function DonutChart({ labels, values, height = 260, center, centerLabel, 
   return <ApexChart options={options} series={values} height={height} />
 }
 
-/** A radial gauge with the figure in the middle (Dashtreme's "Sales target · Reached 68%"). ``value`` is 0..1. */
+/** A radial gauge with the figure in the middle and its caption cleanly below the arc (never clipped by SVG bounds). ``value`` is 0..1. */
 export function RadialGauge({ value, label, display, height = 230, color = '#ff2fb9' }: { value: number | null | undefined; label: string; display?: string; height?: number; color?: string }) {
-  const o = base(height)
+  const chartHeight = Math.max(150, height - 22)
+  const o = base(chartHeight)
   const v = Math.max(0, Math.min(1, Number(value ?? 0))) * 100
-  const nameOffsetY = Math.round(height * 0.34)
   const options: ApexOptions = {
     ...o,
     colors: [color],
     chart: { ...o.chart, type: 'radialBar' },
-    plotOptions: { radialBar: { startAngle: -135, endAngle: 135, offsetY: -10, hollow: { size: '68%' }, track: { background: '#2b2540', strokeWidth: '100%' },
-      dataLabels: { name: { show: true, color: AXIS, fontSize: '11px', fontFamily: MONO, offsetY: nameOffsetY }, value: { show: true, color: '#f3eefc', fontSize: height <= 210 ? '24px' : '28px', fontWeight: 500, fontFamily: MONO, offsetY: 6,
+    plotOptions: { radialBar: { startAngle: -135, endAngle: 135, hollow: { size: '68%' }, track: { background: '#2b2540', strokeWidth: '100%' },
+      dataLabels: { name: { show: false }, value: { show: true, color: '#f3eefc', fontSize: height <= 210 ? '24px' : '28px', fontWeight: 500, fontFamily: MONO, offsetY: 8,
         formatter: () => display ?? `${v.toFixed(0)}%` } } } },
     stroke: { lineCap: 'butt' },
     labels: [label],
   }
-  return <ApexChart options={options} series={[v]} height={height} />
+  return (
+    <div className="radial-gauge">
+      <ApexChart options={options} series={[v]} height={chartHeight} />
+      {label && <div className="radial-label">{label}</div>}
+    </div>
+  )
 }
 
 export function fmtAxis(v: number): string {
