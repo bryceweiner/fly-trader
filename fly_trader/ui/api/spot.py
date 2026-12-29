@@ -14,14 +14,15 @@ import threading
 from datetime import datetime, timezone
 
 from ... import config, markets
+from ...agent import live_first
 from ...db.apilog import record_event
 from ...db.connection import transaction
 from ...db.queries import q, q1
 from ...logging_setup import scrub
-from ...ops import book_stats
+from ...ops import book_stats, wallets
 from .. import runtime
 from ..hub import ActionError, TopicError, action, topic
-from ..state import runs_elsewhere, setting
+from ..state import rh_spot_visible, runs_elsewhere, setting
 from .safety import _hl_spot_mr_status, _observer, _rh_mr_status, hl_spot_wallet_summary, wallet_summary
 
 log = logging.getLogger(__name__)
@@ -110,8 +111,9 @@ def _classify_exit(raw_kind: str | None, *, null_as: str = "mr_target") -> str:
 
 def _rh_book_summary(book: str) -> dict:
     """Canonical per-book RH Spot summary via ``ops/book_stats.money_summary`` (and ``ops/wallets.money`` for live_rh_spot)."""
+    wm = wallets.money(markets.RH, book=book) if book == "live_rh_spot" else None
     with transaction() as conn:
-        ms = book_stats.money_summary(conn, markets.RH, book)
+        ms = book_stats.money_summary(conn, markets.RH, book, wallet_money=wm)
     mark = ms["mark"]
     pf = ms.get("profit_factor")
     return {
@@ -687,12 +689,18 @@ def _hl_training_ready(inv: dict) -> dict:
 def overview(params: dict) -> dict:
     chain = _spot_chain(params)
     if chain == "rh":
-        if not config.RH_SPOT_ENABLED:
+        if not rh_spot_visible():
             return {"enabled": False, "chain": "rh", "message": "Robinhood Chain Spot is disabled (RH_SPOT_ENABLED=0)."}
         mr = _rh_mr_status()
         paper_sum = _rh_book_summary("paper_rh_mr")
         live_sum = _rh_book_summary("live_rh_spot")
-        active_book = "live_rh_spot" if (not mr["training_wheels"] and mr["enabled"] and not config.rh_spot_live_prerequisites_missing()) else "paper_rh_mr"
+        live_open = int(live_sum["n_open"] or 0)
+        live_active = bool(
+            live_open > 0
+            or live_first.has_open_rh_spot()
+            or (config.RH_SPOT_ENABLED and not mr["training_wheels"] and mr["enabled"] and not config.rh_spot_live_prerequisites_missing())
+        )
+        active_book = "live_rh_spot" if live_active else "paper_rh_mr"
         marks = q(
             "SELECT ts, wealth, drawdown FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180",
             (active_book,),
@@ -827,9 +835,10 @@ def trades(params: dict) -> dict:
             **stats,
             "note": note,
         }
-    if not config.RH_SPOT_ENABLED:
+    if not rh_spot_visible():
         return {"enabled": False, "chain": "rh", "rows": [], "message": "Robinhood Chain Spot is disabled (RH_SPOT_ENABLED=0)."}
-    book = str((params or {}).get("book") or "paper_rh_mr").strip()
+    default_book = "live_rh_spot" if live_first.has_open_rh_spot() else "paper_rh_mr"
+    book = str((params or {}).get("book") or default_book).strip()
     if book not in RH_SPOT_BOOKS:
         raise TopicError(f"unsupported RH spot book {book!r}")
     raw_lim = (params or {}).get("limit")
@@ -959,7 +968,7 @@ def model(params: dict) -> dict:
             "history": history,
             "observer": _observer(),
         }
-    if not config.RH_SPOT_ENABLED:
+    if not rh_spot_visible():
         return {"enabled": False, "chain": "rh", "message": "Robinhood Chain Spot is disabled (RH_SPOT_ENABLED=0)."}
     from ...rh import mr_1h
     with transaction() as conn:
@@ -1018,7 +1027,7 @@ def model(params: dict) -> dict:
 def data(params: dict) -> dict:
     chain = _spot_chain(params)
     if chain == "rh":
-        if not config.RH_SPOT_ENABLED:
+        if not rh_spot_visible():
             return {"enabled": False, "chain": "rh", "message": "Robinhood Chain Spot is disabled (RH_SPOT_ENABLED=0)."}
         rng = q1(
             """SELECT count(*) AS n_min,

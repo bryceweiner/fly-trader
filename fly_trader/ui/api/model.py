@@ -298,6 +298,20 @@ def _per_strategy(f: dict) -> list[dict]:
     return out
 
 
+def _rollback_chain(row: dict) -> str:
+    """Resolve which chain a ``fly_rollbacks`` row belongs to (``checks->>'chain'``, else snapshot notes, else 'sol')."""
+    checks = jv(row.get("checks"))
+    if checks.get("chain"):
+        return str(checks["chain"])
+    for key in ("from_note", "to_note"):
+        note = row.get(key)
+        if note:
+            ch = parse_note(note).get("chain")
+            if ch:
+                return str(ch)
+    return "sol"
+
+
 @topic("model.fly", every=15)
 def fly(params: dict) -> dict:
     mk = market_param(params)
@@ -318,8 +332,24 @@ def fly(params: dict) -> dict:
         out["live"] = {"line": f.get("line"), "frozen_line": f.get("frozen_line"), "drift": f.get("drift"), "pending": f.get("pending"), "ic": ch.get("ic"),
                        "shadow_plastic": sh.get("mean_plastic"), "shadow_frozen": sh.get("mean_frozen"), "device": f.get("device"), "drift_max": DRIFT_MAX,
                        "per_strategy": _per_strategy(f) if "ic" not in ch and "shadow" not in ch else []}
-        out["updates"] = list(reversed(q("SELECT hour, n, mean_abs_delta, drift, ic FROM fly_updates ORDER BY hour DESC LIMIT 72")))
-        out["rollbacks"] = q("SELECT ts, reason, from_snapshot, to_snapshot FROM fly_rollbacks ORDER BY id DESC LIMIT 20")
+        out["updates"] = list(reversed(q(
+            "SELECT hour, n, mean_abs_delta, drift, ic FROM fly_updates "
+            "WHERE COALESCE(detail->>'chain', 'sol') = %s ORDER BY hour DESC LIMIT 72",
+            (mk.chain,),
+        )))
+        rb_rows = q(
+            """SELECT r.ts, r.reason, r.checks, r.from_snapshot, r.to_snapshot,
+                      sf.note AS from_note, st.note AS to_note
+               FROM fly_rollbacks r
+               LEFT JOIN brain_snapshots sf ON sf.id = r.from_snapshot
+               LEFT JOIN brain_snapshots st ON st.id = r.to_snapshot
+               ORDER BY r.id DESC LIMIT 200"""
+        )
+        out["rollbacks"] = [
+            {"ts": r["ts"], "reason": r["reason"], "from_snapshot": r["from_snapshot"], "to_snapshot": r["to_snapshot"]}
+            for r in rb_rows
+            if _rollback_chain(r) == mk.chain
+        ][:20]
     else:
         out["detail"] = f"Not trading: {f.get('detail') or 'the trading engine is stopped'}."
     return out
@@ -345,24 +375,27 @@ def fly_command(body: dict) -> dict:
 
 @action("model.fly_rebootstrap")
 def fly_rebootstrap(body: dict) -> dict:
-    """The selector retrains and teaches a new fly. Unlike the Streamlit button, this also starts the Trainer when it is off
+    """The chain's selector retrains and teaches a new fly. Unlike the Streamlit button, this also starts the Trainer when it is off
     (as Retrain now does), so the request is not left waiting for someone to start it."""
-    pipeline.request_run(fly=True, reason="console")
+    mk = market_param(body)
+    pipeline.request_run(fly=True, reason="console", chain=mk.chain)
     started = _start_trainer()
-    return {"message": "Re-bootstrap requested" + (": the Trainer was off and has been started." if started else ".")}
+    return {"message": f"Re-bootstrap requested for {mk.name}" + (": the Trainer was off and has been started." if started else "."),
+            "chain": mk.chain}
 
 
 @action("model.fly_reset")
 def fly_reset(body: dict) -> dict:
-    """Archive and clear the fly's paper book and everything it learned (ops/reset.reset_fly); never under a running engine —
+    """Archive and clear the requested chain's fly paper book and everything it learned (ops/reset.reset_fly); never under a running engine —
     wherever it runs — and never while an engine starts (the same guard as the Safety page's resets)."""
     from ...ops import reset
     from .safety import engine_stopped, no_reset
+    mk = market_param(body)
     engine_stopped("runner", "trading engine")
     with no_reset():
         engine_stopped("runner", "trading engine")
-        r = reset.reset_fly(reason="console button")
-    return {"message": f"Archived to {r['archived_to']}", "archived_to": r["archived_to"], "rows": r.get("rows")}
+        r = reset.reset_fly(reason="console button", chain=mk.chain)
+    return {"message": f"Archived to {r['archived_to']}", "archived_to": r["archived_to"], "rows": r.get("rows"), "chain": mk.chain}
 
 
 # ---------------------------------------------------------------- Saved models, trainer log

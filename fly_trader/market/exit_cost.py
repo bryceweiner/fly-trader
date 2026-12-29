@@ -136,7 +136,8 @@ def fee_fraction(value_sol: float, mcap_sol: float | None, pool_fee: float | Non
     if is_montra(program_label) or (market is not None and getattr(market, "chain", None) == "ely"):
         hf = pf_pos if pf_pos is not None else config.ELY_HOOK_FEE
         if program_label == MONTRA_MULTIHOP_LABEL or (quote_class not in (None, "hype")):
-            return hf + _ely_hop_fee(quote_class) + config.ELY_TX_FEE_MULTIHOP_HYPE / v
+            hop = float(config.ELY_HOP_FEE) if quote_class in (None, "hype") else _ely_hop_fee(quote_class)
+            return hf + hop + config.ELY_TX_FEE_MULTIHOP_HYPE / v
         return hf + config.ELY_TX_FEE_HYPE / v
     if is_pons(program_label) or (market is not None and getattr(market, "chain", None) == "rh"):
         hf = pf_pos if pf_pos is not None else config.RH_HOOK_FEE
@@ -176,13 +177,17 @@ def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=No
     """``exit_cost_0p1`` (priced for a fixed 0.1 SOL-equiv in market/features.py) repriced for the size the book actually
     trades, as a fraction of one side. Supports Solana (``market=None``), Robinhood Chain (``markets.RH``), and Elysium
     (``markets.ELY``, with per-quote-class ``hop_fee``)."""
-    ec = np.clip(np.asarray(ec_0p1, dtype=float), 0.0, 1.0)
+    raw_ec = np.asarray(ec_0p1, dtype=float)
+    saturated = (~np.isfinite(raw_ec)) | (raw_ec >= 1.0)
+    ec = np.clip(np.where(np.isfinite(raw_ec), raw_ec, 1.0), 0.0, 1.0)
     r = np.asarray(res_quote_sol, dtype=float)
     ok = np.isfinite(r) & (r > 0)
     chain = market.chain if market is not None else "sol"
     evm = chain != "sol"
-    want = size_sol if size_sol is not None else (market.label_size() if evm else config.LABEL_SIZE_SOL)
-    sz = np.maximum(np.minimum(want, config.MAX_POOL_SHARE * np.where(ok, r, 0.0)), 1e-9)
+    want = np.asarray(size_sol if size_sol is not None else (market.label_size() if evm else config.LABEL_SIZE_SOL), dtype=float)
+    want_ok = np.isfinite(want) & (want > 0)
+    safe_r = np.where(ok, r, 0.0)
+    sz = np.maximum(np.minimum(np.where(want_ok, want, 1e-9), config.MAX_POOL_SHARE * safe_r), 1e-9)
     if chain == "ely":
         tx, tx_mh, def_hop = config.ELY_TX_FEE_HYPE, config.ELY_TX_FEE_MULTIHOP_HYPE, config.ELY_HOP_FEE
     elif chain == "rh":
@@ -190,14 +195,17 @@ def cost_at_size(ec_0p1, res_quote_sol, size_sol: float | None = None, market=No
     else:
         tx, tx_mh, def_hop = TX_FEE_LAMPORTS / config.LAMPORTS_PER_SOL, 0.0, 0.0
     ref = 0.1 * market.k() if evm else 0.1
-    saturated = (~np.isfinite(ec)) | (ec >= 1.0)
-    fees01 = np.clip(ec - np.where(ok, ref / (ref + r), 1.0), 0.0, 1.0)
+    fees01 = np.clip(ec - np.where(ok, ref / (ref + safe_r), 1.0), 0.0, 1.0)
     fees = np.clip(fees01 - tx / ref + tx / sz, 0.0, 1.0)
+    extra_bad = np.zeros((), dtype=bool)
     if evm:
         mh = np.asarray(multihop, dtype=bool)
         if mh.any():
-            hf = np.asarray(hop_fee, dtype=float) if hop_fee is not None else def_hop
-            extra = hf + (tx_mh - tx) / sz
+            hf = np.asarray(hop_fee, dtype=float) if hop_fee is not None else np.asarray(def_hop, dtype=float)
+            extra_bad = mh & (~np.isfinite(hf) | (hf < 0))
+            safe_hf = np.where(np.isfinite(hf), hf, 1.0)
+            extra = safe_hf + (tx_mh - tx) / sz
             fees = np.clip(fees + np.where(mh, extra, 0.0), 0.0, 1.0)
-    out = np.where(ok & ~saturated, np.clip(fees + np.where(ok, sz / (sz + r), 1.0), 0.0, 1.0), 1.0)
-    return float(out) if np.ndim(ec_0p1) == 0 else out
+    cand = np.clip(fees + np.where(ok, sz / (sz + safe_r), 1.0), 0.0, 1.0)
+    out = np.where(ok & want_ok & ~saturated & ~extra_bad & np.isfinite(cand), cand, 1.0)
+    return float(out) if np.ndim(ec_0p1) == 0 and np.ndim(out) == 0 else out

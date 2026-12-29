@@ -75,6 +75,7 @@ HELIUS_GRACE_S = 0.5         # our feed's stamps are its blocks' seconds (+0.9 s
 HOLD_MAX_S = 3.0             # the longest a minute waits for its cut-off transactions and unknown pools (ingest/helius_feed.py)
 CLAIM_KEEP_S = 900.0
 MAX_PENDING_CREATES = 200_000
+MAX_PENDING_GRADS = 10_000
 MAX_REF_MINTS = 50_000
 MAX_INSIDERS = 50_000
 MAX_QUOTE_SEEN = 50_000
@@ -116,6 +117,18 @@ class Aggregator:
         self.wm_pumpapi = 0.0                                              # PumpAPI's newest trade time: the clock while our feed is down
         self.claims: dict[tuple, str] = {}; self.claim_q: deque = deque()  # (signature, pool/kind) -> the feed whose copy was taken
         self.held: dict[int, float] = {}                                   # minute -> when its flush first waited for our feed
+        self._pending_grads: deque = deque()                               # offloaded graduation persistence queue
+        self._grad_task: asyncio.Task | None = None
+        self._locks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+
+    def _get_lock(self, name: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        entry = self._locks.get(name)
+        if entry is None or entry[0] is not loop:
+            lock = asyncio.Lock()
+            self._locks[name] = (loop, lock)
+            return lock
+        return entry[1]
 
     def key(self, e: dict) -> tuple | None:
         """One transaction's events in one pool (or of one kind): what the two feeds' copies have in common."""
@@ -324,8 +337,22 @@ class Aggregator:
             self.stats["migrates"] += 1
             if not str(mint).endswith("pump"):
                 self.grads.add(mint)                # a pump.fun graduate without the suffix: its PumpSwap legs are universe legs
-            self.write_creates()                    # the creator's own earlier creates must be visible to the history query
-            self._graduation(e)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is None:
+                self.write_creates()                # the creator's own earlier creates must be visible to the history query
+                self._graduation(e)
+            else:
+                custom_grad = "_graduation" in self.__dict__ or type(self)._graduation is not Aggregator._graduation
+                snap = (None, None) if custom_grad else self._prepare_graduation(e)
+                if len(self._pending_grads) >= MAX_PENDING_GRADS:
+                    self._pending_grads.popleft()
+                    log.warning("graduation queue full (%d); dropping oldest graduation", MAX_PENDING_GRADS)
+                self._pending_grads.append((dict(e), snap[0], snap[1], custom_grad))
+                if self._grad_task is None or self._grad_task.done():
+                    self._grad_task = loop.create_task(self._drain_graduations())
 
     def _curve(self, e: dict) -> None:
         """A bonding-curve buy/sell of a token created while the stream ran: per wallet its first buy slot and tokens bought/sold."""
@@ -358,17 +385,31 @@ class Aggregator:
         rows, self.pending_creates = self.pending_creates, []
         if not rows:
             return 0
+        params = [(c["sig"], datetime.fromtimestamp(c["ts"] / 1000, timezone.utc), m, c["creator"], c["dev_sol"], c["dev_tokens"], c["supply"],
+                   c["mayhem"], c["name"], c["symbol"], c["uri"]) for m, c in rows if c.get("sig")]
         try:
-            with transaction() as conn:
-                conn.cursor().executemany("INSERT INTO pump_events (sig, ts, action, pool, mint, signer, dev_sol, dev_tokens, supply, mayhem, name, symbol, uri) "
-                                          "VALUES (%s,%s,'create','pump',%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (sig) DO NOTHING",
-                                          [(c["sig"], datetime.fromtimestamp(c["ts"] / 1000, timezone.utc), m, c["creator"], c["dev_sol"], c["dev_tokens"], c["supply"],
-                                            c["mayhem"], c["name"], c["symbol"], c["uri"]) for m, c in rows if c.get("sig")])
+            _persist_creates(params)
         except Exception:
             self.pending_creates = (rows + self.pending_creates)[-MAX_PENDING_CREATES:]
             log.exception("create rows failed; %d queued for the next attempt", len(self.pending_creates))
             return 0
         return len(rows)
+
+    async def write_creates_async(self) -> int:
+        """Offload pending create inserts to a worker thread without blocking the asyncio loop."""
+        async with self._get_lock("creates"):
+            rows, self.pending_creates = self.pending_creates, []
+            if not rows:
+                return 0
+            params = [(c["sig"], datetime.fromtimestamp(c["ts"] / 1000, timezone.utc), m, c["creator"], c["dev_sol"], c["dev_tokens"], c["supply"],
+                       c["mayhem"], c["name"], c["symbol"], c["uri"]) for m, c in rows if c.get("sig")]
+            try:
+                await asyncio.to_thread(_persist_creates, params)
+            except Exception:
+                self.pending_creates = (rows + self.pending_creates)[-MAX_PENDING_CREATES:]
+                log.exception("create rows failed; %d queued for the next attempt", len(self.pending_creates))
+                return 0
+            return len(rows)
 
     def block(self, pool_ids) -> None:
         self.blocked.update(pool_ids); self.stats["blocked_pools"] = len(self.blocked)
@@ -379,12 +420,24 @@ class Aggregator:
         if not rows:
             return 0
         try:
-            with transaction() as conn:
-                return record_grad_quotes(conn, rows)
+            return _persist_quotes(rows)
         except Exception:
             self.pending_quotes = (rows + self.pending_quotes)[-MAX_PENDING_CREATES:]
             log.exception("graduation quotes failed; %d queued for the next attempt", len(self.pending_quotes))
             return 0
+
+    async def write_quotes_async(self) -> int:
+        """Offload pending graduation quote updates to a worker thread."""
+        async with self._get_lock("quotes"):
+            rows, self.pending_quotes = self.pending_quotes, []
+            if not rows:
+                return 0
+            try:
+                return await asyncio.to_thread(_persist_quotes, rows)
+            except Exception:
+                self.pending_quotes = (rows + self.pending_quotes)[-MAX_PENDING_CREATES:]
+                log.exception("graduation quotes failed; %d queued for the next attempt", len(self.pending_quotes))
+                return 0
 
     def write_pools(self) -> int:
         """Persist custom pools seen on the stream (training excludes the same pools); on failure they stay queued."""
@@ -392,64 +445,75 @@ class Aggregator:
         if not rows:
             return 0
         try:
-            with transaction() as conn:
-                conn.cursor().executemany("INSERT INTO pump_pools (pool_id, mint, created_by, ts, source) VALUES (%s,%s,%s,%s,'stream') ON CONFLICT (pool_id) DO NOTHING", rows)
+            _persist_pools(rows)
         except Exception:
             self.pending_pools = (rows + self.pending_pools)[-MAX_PENDING_CREATES:]
             log.exception("custom pool rows failed; %d queued for the next attempt", len(self.pending_pools))
             return 0
         return len(rows)
 
-    def _graduation(self, e: dict) -> None:
-        mint = e["mint"]; g = datetime.fromtimestamp(e["timestamp"] / 1000, timezone.utc); c = self.creates.get(mint)
-        try:
-            with transaction() as conn:
-                if c is None:                                       # created before this process started: look it up
-                    r = conn.execute("SELECT sig, ts, signer, dev_sol, dev_tokens, supply, mayhem, name, symbol, uri FROM pump_events WHERE mint = %s AND action = 'create' ORDER BY ts LIMIT 1", (mint,)).fetchone()
-                    if r:
-                        c = {"ts": r["ts"].timestamp() * 1000, "creator": r["signer"], "dev_sol": r["dev_sol"], "dev_tokens": r["dev_tokens"], "supply": r["supply"],
-                             "mayhem": r["mayhem"], "name": r["name"], "symbol": r["symbol"], "uri": r["uri"], "sig": r["sig"]}
-                conn.execute("INSERT INTO pump_events (sig, ts, action, pool, mint, pool_id, signer, quote_in_pool) VALUES (%s,%s,'migrate','pump-amm',%s,%s,%s,%s) ON CONFLICT (sig) DO NOTHING",
-                             (e.get("signature"), g, mint, e.get("poolId"), e.get("txSigner"), e.get("quoteInPool")))
-                ct = datetime.fromtimestamp(c["ts"] / 1000, timezone.utc) if c else None
-                h = creator_history(conn, c.get("creator") if c else None, ct, g)
-                conn.execute("""INSERT INTO corpus_meta (mint, graduated_at, create_ts, creator, dev_sol, dev_tokens, dev_share, supply, mayhem, uri, name, symbol, ttg_min, rq0, pool_id,
-                                                         prior_launches, prior_grads, prior_known, prior_rug_share, prior_moon_share, grad_quote)
-                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (mint) DO UPDATE SET
-                                  graduated_at = COALESCE(corpus_meta.graduated_at, EXCLUDED.graduated_at),
-                                  create_ts = COALESCE(corpus_meta.create_ts, EXCLUDED.create_ts), creator = COALESCE(corpus_meta.creator, EXCLUDED.creator),
-                                  dev_sol = COALESCE(corpus_meta.dev_sol, EXCLUDED.dev_sol), dev_tokens = COALESCE(corpus_meta.dev_tokens, EXCLUDED.dev_tokens),
-                                  dev_share = COALESCE(corpus_meta.dev_share, EXCLUDED.dev_share), supply = COALESCE(corpus_meta.supply, EXCLUDED.supply),
-                                  mayhem = COALESCE(corpus_meta.mayhem, EXCLUDED.mayhem), uri = COALESCE(corpus_meta.uri, EXCLUDED.uri),
-                                  name = COALESCE(corpus_meta.name, EXCLUDED.name), symbol = COALESCE(corpus_meta.symbol, EXCLUDED.symbol),
-                                  ttg_min = COALESCE(corpus_meta.ttg_min, EXCLUDED.ttg_min), rq0 = COALESCE(corpus_meta.rq0, EXCLUDED.rq0), pool_id = COALESCE(corpus_meta.pool_id, EXCLUDED.pool_id),
-                                  prior_launches = COALESCE(corpus_meta.prior_launches, EXCLUDED.prior_launches), prior_grads = COALESCE(corpus_meta.prior_grads, EXCLUDED.prior_grads),
-                                  prior_known = COALESCE(corpus_meta.prior_known, EXCLUDED.prior_known), prior_rug_share = COALESCE(corpus_meta.prior_rug_share, EXCLUDED.prior_rug_share),
-                                  prior_moon_share = COALESCE(corpus_meta.prior_moon_share, EXCLUDED.prior_moon_share),
-                                  grad_quote = COALESCE(corpus_meta.grad_quote, EXCLUDED.grad_quote), updated_at = now()""",
-                             (mint, g, ct, c.get("creator") if c else None, c.get("dev_sol") if c else None, c.get("dev_tokens") if c else None,
-                              (float(c["dev_tokens"]) / float(c["supply"])) if c and c.get("dev_tokens") and c.get("supply") else None,
-                              c.get("supply") if c else None, c.get("mayhem") if c else None, c.get("uri") if c else None, c.get("name") if c else None, c.get("symbol") if c else None,
-                              ((e["timestamp"] - c["ts"]) / 60000.0) if c else None, e.get("quoteInPool"), e.get("poolId"),
-                              h["prior_launches"], h["prior_grads"], h["prior_known"], h["prior_rug_share"], h["prior_moon_share"], e.get("quoteMint")))
-                conn.execute("INSERT INTO corpus_tokens (mint, graduated_at, grad_slot, source, status) VALUES (%s,%s,%s,'stream','pending') ON CONFLICT (mint) DO NOTHING",
-                             (mint, g, int(e.get("block") or 0)))
-                st = self.curve.pop(mint, None)
-                if st is not None:                           # the token's whole curve life was seen: the archive's definition (curve_facts)
-                    facts, insiders = curve_facts(st["slot"], st["creator"], st["supply"], st["initial_buy"], st["wallets"])
-                    conn.execute("UPDATE corpus_meta SET " + ", ".join(f"{c} = COALESCE({c}, %s)" for c in CURVE_COLS) + ", curve_known = COALESCE(curve_known, true) WHERE mint = %s",
-                                 (*[facts[c] for c in CURVE_COLS], mint))
-                    conn.cursor().executemany("INSERT INTO token_insiders (mint, wallet, kind) VALUES (%s,%s,%s) ON CONFLICT (mint, wallet) DO NOTHING",
-                                              [(mint, w, k) for w, k in insiders])
-                    self.insiders[mint] = frozenset(w for w, _ in insiders)
-        except Exception:
-            log.exception("graduation upsert failed for %s", mint)
+    async def write_pools_async(self) -> int:
+        """Offload pending custom pool inserts to a worker thread."""
+        async with self._get_lock("pools"):
+            rows, self.pending_pools = self.pending_pools, []
+            if not rows:
+                return 0
+            try:
+                await asyncio.to_thread(_persist_pools, rows)
+            except Exception:
+                self.pending_pools = (rows + self.pending_pools)[-MAX_PENDING_CREATES:]
+                log.exception("custom pool rows failed; %d queued for the next attempt", len(self.pending_pools))
+                return 0
+            return len(rows)
 
-    def flush(self, before_minute: int) -> int:
-        """Write every minute strictly older than ``before_minute`` (seconds). Rows leave memory only after the commit."""
+    def _prepare_graduation(self, e: dict) -> tuple[dict | None, tuple | None]:
+        """Snapshot create and bonding-curve state on the event loop before offloading graduation DB I/O."""
+        mint = e["mint"]
+        c = dict(self.creates[mint]) if mint in self.creates else None
+        st = self.curve.pop(mint, None)
+        curve_res = None
+        if st is not None:                           # the token's whole curve life was seen: the archive's definition (curve_facts)
+            facts, insiders = curve_facts(st["slot"], st["creator"], st["supply"], st["initial_buy"], st["wallets"])
+            curve_res = (facts, insiders)
+            while len(self.insiders) >= MAX_INSIDERS:
+                self.insiders.pop(next(iter(self.insiders)))
+            self.insiders[mint] = frozenset(w for w, _ in insiders)
+        return c, curve_res
+
+    def _graduation(self, e: dict) -> None:
+        c, curve_res = self._prepare_graduation(e)
+        _persist_graduation(e, c, curve_res)
+
+    async def _drain_graduations(self) -> None:
+        """Serialize create flushes and graduation DB upserts off the asyncio event loop."""
+        while self._pending_grads:
+            ev, c, curve_res, custom_grad = self._pending_grads.popleft()
+            try:
+                if "write_creates" in self.__dict__ or type(self).write_creates is not Aggregator.write_creates:
+                    await asyncio.to_thread(self.write_creates)
+                else:
+                    await self.write_creates_async()
+                if custom_grad:
+                    await asyncio.to_thread(self._graduation, ev)
+                else:
+                    await asyncio.to_thread(_persist_graduation, ev, c, curve_res)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("graduation worker failed for %s", ev.get("mint"))
+
+    async def drain_graduations(self) -> None:
+        """Await any in-flight or queued graduation persistence tasks."""
+        while self._grad_task is not None and not self._grad_task.done():
+            await self._grad_task
+        if self._pending_grads:
+            await self._drain_graduations()
+
+    def _prepare_flush(self, before_minute: int) -> tuple[list[int], list[tuple]]:
+        """Snapshot completed minutes into immutable DB rows on the event loop."""
         done = sorted(m for m in self.minutes if m < before_minute)
         if not done:
-            return 0
+            return [], []
         rows = []
         for m in done:
             ts = datetime.fromtimestamp(m, timezone.utc)
@@ -461,20 +525,35 @@ class Aggregator:
                 rows.append((mint, ts, r.pool_id, r.open, r.high, r.low, r.close, r.buy, r.sell, r.nb, r.ns, len(r.traders), r.resq, r.fee_rate,
                              wc["n_buyers"], wc["wash_sol"], wc["wash_buy_sol"], wc["top_sell_sol"], wc["insider_sell_sol"], wc["skill_buy"],
                              wc["buy_sq_sol"], wc["sell_sq_sol"], wc["whale_buy_sol"], wc["whale_sell_sol"], wc["skill_sell"]))
-        if rows:
-            with transaction() as conn:
-                conn.cursor().executemany("INSERT INTO pump_minutes (mint, ts, pool_id, open, high, low, close, buy_sol, sell_sol, n_buys, n_sells, n_traders, resq_sol, fee_rate, "
-                                          "n_buyers, wash_sol, wash_buy_sol, top_sell_sol, insider_sell_sol, skill_buy, "
-                                          "buy_sq_sol, sell_sq_sol, whale_buy_sol, whale_sell_sol, skill_sell) "
-                                          "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                                          "ON CONFLICT (mint, ts) DO NOTHING", rows)
+        return done, rows
+
+    def _commit_flush(self, done: list[int], n_rows: int) -> int:
         for m in done:
             self.minutes.pop(m, None)
-        self.stats["flushed_minutes"] += len(done); self.stats["flushed_rows"] += len(rows)
+        self.stats["flushed_minutes"] += len(done); self.stats["flushed_rows"] += n_rows
         newest = datetime.fromtimestamp(done[-1], timezone.utc)
         if self.flushed_through is None or newest > self.flushed_through:          # a late event for an old minute never rewinds it
             self.flushed_through = newest
-        return len(rows)
+        return n_rows
+
+    def flush(self, before_minute: int) -> int:
+        """Write every minute strictly older than ``before_minute`` (seconds). Rows leave memory only after the commit."""
+        done, rows = self._prepare_flush(before_minute)
+        if not done:
+            return 0
+        if rows:
+            _persist_minutes(rows)
+        return self._commit_flush(done, len(rows))
+
+    async def flush_async(self, before_minute: int) -> int:
+        """Snapshot completed minutes on the event loop, commit in a worker thread, then release memory."""
+        async with self._get_lock("flush"):
+            done, rows = self._prepare_flush(before_minute)
+            if not done:
+                return 0
+            if rows:
+                await asyncio.to_thread(_persist_minutes, rows)
+            return self._commit_flush(done, len(rows))
 
     def flush_bound(self, now: float) -> int:
         """Minutes strictly before this start are complete. The clock is our feed's while it is up (its newest PumpSwap
@@ -499,6 +578,87 @@ class Aggregator:
             for m in [m for m in self.held if m < bound - 600]:
                 del self.held[m]
         return bound
+
+
+def _persist_creates(params: list[tuple]) -> None:
+    if not params:
+        return
+    with transaction() as conn:
+        conn.cursor().executemany(
+            "INSERT INTO pump_events (sig, ts, action, pool, mint, signer, dev_sol, dev_tokens, supply, mayhem, name, symbol, uri) "
+            "VALUES (%s,%s,'create','pump',%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (sig) DO NOTHING",
+            params,
+        )
+
+
+def _persist_quotes(rows: list[tuple]) -> int:
+    with transaction() as conn:
+        return record_grad_quotes(conn, rows)
+
+
+def _persist_pools(rows: list[tuple]) -> None:
+    with transaction() as conn:
+        conn.cursor().executemany(
+            "INSERT INTO pump_pools (pool_id, mint, created_by, ts, source) VALUES (%s,%s,%s,%s,'stream') ON CONFLICT (pool_id) DO NOTHING",
+            rows,
+        )
+
+
+def _persist_minutes(rows: list[tuple]) -> None:
+    with transaction() as conn:
+        conn.cursor().executemany(
+            "INSERT INTO pump_minutes (mint, ts, pool_id, open, high, low, close, buy_sol, sell_sol, n_buys, n_sells, n_traders, resq_sol, fee_rate, "
+            "n_buyers, wash_sol, wash_buy_sol, top_sell_sol, insider_sell_sol, skill_buy, "
+            "buy_sq_sol, sell_sq_sol, whale_buy_sol, whale_sell_sol, skill_sell) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (mint, ts) DO NOTHING",
+            rows,
+        )
+
+
+def _persist_graduation(e: dict, c: dict | None, curve_res: tuple | None) -> None:
+    """Persist graduation rows using pre-snapshotted state (safe to run off the asyncio event loop)."""
+    mint = e["mint"]; g = datetime.fromtimestamp(e["timestamp"] / 1000, timezone.utc)
+    try:
+        with transaction() as conn:
+            if c is None:                                       # created before this process started: look it up
+                r = conn.execute("SELECT sig, ts, signer, dev_sol, dev_tokens, supply, mayhem, name, symbol, uri FROM pump_events WHERE mint = %s AND action = 'create' ORDER BY ts LIMIT 1", (mint,)).fetchone()
+                if r:
+                    c = {"ts": r["ts"].timestamp() * 1000, "creator": r["signer"], "dev_sol": r["dev_sol"], "dev_tokens": r["dev_tokens"], "supply": r["supply"],
+                         "mayhem": r["mayhem"], "name": r["name"], "symbol": r["symbol"], "uri": r["uri"], "sig": r["sig"]}
+            conn.execute("INSERT INTO pump_events (sig, ts, action, pool, mint, pool_id, signer, quote_in_pool) VALUES (%s,%s,'migrate','pump-amm',%s,%s,%s,%s) ON CONFLICT (sig) DO NOTHING",
+                         (e.get("signature"), g, mint, e.get("poolId"), e.get("txSigner"), e.get("quoteInPool")))
+            ct = datetime.fromtimestamp(c["ts"] / 1000, timezone.utc) if c else None
+            h = creator_history(conn, c.get("creator") if c else None, ct, g)
+            conn.execute("""INSERT INTO corpus_meta (mint, graduated_at, create_ts, creator, dev_sol, dev_tokens, dev_share, supply, mayhem, uri, name, symbol, ttg_min, rq0, pool_id,
+                                                     prior_launches, prior_grads, prior_known, prior_rug_share, prior_moon_share, grad_quote)
+                            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (mint) DO UPDATE SET
+                              graduated_at = COALESCE(corpus_meta.graduated_at, EXCLUDED.graduated_at),
+                              create_ts = COALESCE(corpus_meta.create_ts, EXCLUDED.create_ts), creator = COALESCE(corpus_meta.creator, EXCLUDED.creator),
+                              dev_sol = COALESCE(corpus_meta.dev_sol, EXCLUDED.dev_sol), dev_tokens = COALESCE(corpus_meta.dev_tokens, EXCLUDED.dev_tokens),
+                              dev_share = COALESCE(corpus_meta.dev_share, EXCLUDED.dev_share), supply = COALESCE(corpus_meta.supply, EXCLUDED.supply),
+                              mayhem = COALESCE(corpus_meta.mayhem, EXCLUDED.mayhem), uri = COALESCE(corpus_meta.uri, EXCLUDED.uri),
+                              name = COALESCE(corpus_meta.name, EXCLUDED.name), symbol = COALESCE(corpus_meta.symbol, EXCLUDED.symbol),
+                              ttg_min = COALESCE(corpus_meta.ttg_min, EXCLUDED.ttg_min), rq0 = COALESCE(corpus_meta.rq0, EXCLUDED.rq0), pool_id = COALESCE(corpus_meta.pool_id, EXCLUDED.pool_id),
+                              prior_launches = COALESCE(corpus_meta.prior_launches, EXCLUDED.prior_launches), prior_grads = COALESCE(corpus_meta.prior_grads, EXCLUDED.prior_grads),
+                              prior_known = COALESCE(corpus_meta.prior_known, EXCLUDED.prior_known), prior_rug_share = COALESCE(corpus_meta.prior_rug_share, EXCLUDED.prior_rug_share),
+                              prior_moon_share = COALESCE(corpus_meta.prior_moon_share, EXCLUDED.prior_moon_share),
+                              grad_quote = COALESCE(corpus_meta.grad_quote, EXCLUDED.grad_quote), updated_at = now()""",
+                         (mint, g, ct, c.get("creator") if c else None, c.get("dev_sol") if c else None, c.get("dev_tokens") if c else None,
+                          (float(c["dev_tokens"]) / float(c["supply"])) if c and c.get("dev_tokens") and c.get("supply") else None,
+                          c.get("supply") if c else None, c.get("mayhem") if c else None, c.get("uri") if c else None, c.get("name") if c else None, c.get("symbol") if c else None,
+                          ((e["timestamp"] - c["ts"]) / 60000.0) if c else None, e.get("quoteInPool"), e.get("poolId"),
+                          h["prior_launches"], h["prior_grads"], h["prior_known"], h["prior_rug_share"], h["prior_moon_share"], e.get("quoteMint")))
+            conn.execute("INSERT INTO corpus_tokens (mint, graduated_at, grad_slot, source, status) VALUES (%s,%s,%s,'stream','pending') ON CONFLICT (mint) DO NOTHING",
+                         (mint, g, int(e.get("block") or 0)))
+            if curve_res is not None:
+                facts, insiders = curve_res
+                conn.execute("UPDATE corpus_meta SET " + ", ".join(f"{col} = COALESCE({col}, %s)" for col in CURVE_COLS) + ", curve_known = COALESCE(curve_known, true) WHERE mint = %s",
+                             (*[facts[col] for col in CURVE_COLS], mint))
+                conn.cursor().executemany("INSERT INTO token_insiders (mint, wallet, kind) VALUES (%s,%s,%s) ON CONFLICT (mint, wallet) DO NOTHING",
+                                          [(mint, w, k) for w, k in insiders])
+    except Exception:
+        log.exception("graduation upsert failed for %s", mint)
 
 
 def fill_outcomes() -> int:
@@ -539,13 +699,23 @@ def archive_old(keep_days: int) -> int:
     return n
 
 
-def _status(agg: Aggregator, extra: dict) -> None:
+def _write_status_payload(payload: str) -> None:
     try:
         with transaction() as conn:
             conn.execute("INSERT INTO ui_settings (key, value) VALUES ('pumpstream_status', %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                         (json.dumps({**agg.stats, **extra, "updated_at": datetime.now(timezone.utc).isoformat()}, default=str),))
+                         (payload,))
     except Exception:
         log.debug("pumpstream status write failed", exc_info=True)
+
+
+def _status(agg: Aggregator, extra: dict) -> None:
+    payload = json.dumps({**agg.stats, **extra, "updated_at": datetime.now(timezone.utc).isoformat()}, default=str)
+    _write_status_payload(payload)
+
+
+async def _status_async(agg: Aggregator, extra: dict) -> None:
+    payload = json.dumps({**agg.stats, **extra, "updated_at": datetime.now(timezone.utc).isoformat()}, default=str)
+    await asyncio.to_thread(_write_status_payload, payload)
 
 
 def _logged(name: str, fn, *args):
@@ -559,49 +729,84 @@ def _logged(name: str, fn, *args):
         return 0
 
 
+def _fetch_insiders(todo: list[str]) -> dict[str, frozenset] | None:
+    try:
+        with transaction() as conn:
+            rows = conn.execute("SELECT mint, wallet FROM token_insiders WHERE mint = ANY(%s)", (todo,)).fetchall()
+    except Exception:
+        log.exception("insider load failed; retried in 1 min")
+        return None
+    got: dict[str, set] = {}
+    for r in rows:
+        got.setdefault(r["mint"], set()).add(r["wallet"])
+    return {m: frozenset(got.get(m, ())) for m in todo}
+
+
+def _apply_insiders(agg: Aggregator, loaded: dict[str, frozenset] | None) -> None:
+    if not loaded:
+        return
+    for m, wallets in loaded.items():
+        if m in agg.insiders:
+            continue
+        while len(agg.insiders) >= MAX_INSIDERS:
+            agg.insiders.pop(next(iter(agg.insiders)))
+        agg.insiders[m] = wallets
+
+
 def _load_insiders(agg: Aggregator) -> None:
     """Insider wallets (creator, bundle, early buyers: token_insiders) of every mint traded today not loaded yet; a token's
     set is fixed at its graduation, so loaded sets are kept."""
     todo = [m for m in agg.ref if m not in agg.insiders]
     if not todo:
         return
-    try:
-        with transaction() as conn:
-            rows = conn.execute("SELECT mint, wallet FROM token_insiders WHERE mint = ANY(%s)", (todo,)).fetchall()
-    except Exception:
-        log.exception("insider load failed; retried in 1 min")
+    _apply_insiders(agg, _fetch_insiders(todo))
+
+
+async def _load_insiders_async(agg: Aggregator) -> None:
+    todo = [m for m in agg.ref if m not in agg.insiders]
+    if not todo:
         return
-    got: dict[str, set] = {}
-    for r in rows:
-        got.setdefault(r["mint"], set()).add(r["wallet"])
-    for m in todo:
-        while len(agg.insiders) >= MAX_INSIDERS:
-            agg.insiders.pop(next(iter(agg.insiders)))
-        agg.insiders[m] = frozenset(got.get(m, ()))
+    loaded = await asyncio.to_thread(_fetch_insiders, todo)
+    _apply_insiders(agg, loaded)
 
 
-def load_skill(agg: Aggregator, now: float | None = None) -> None:
-    """The wallet-skill table of the current UTC day (the file training joins for that day), once per day."""
+def _read_skill_table(day: str) -> dict | None:
     from ..train.mature import SKILL_DIR
-    day = datetime.fromtimestamp(now or time.time(), timezone.utc).date().isoformat()
-    if agg.skill_day == day and agg.skill is not None:
-        return
     f = SKILL_DIR / f"{day}.parquet"
     if not f.exists():
         have = sorted(SKILL_DIR.glob("????-??-??.parquet")) if SKILL_DIR.exists() else []
         if not have:
-            agg.skill = None; agg.skill_day = day
-            return
+            return None
         f = have[-1]              # a shipped table going stale beats none: without one the selector fails closed and the fly's skill inputs read as zero
         log.warning("no wallet skill table for %s: using the newest on disk, %s (skill inputs %d days stale)", day, f.stem,
                     (datetime.fromisoformat(day) - datetime.fromisoformat(f.stem)).days)
     t = pq.read_table(f, columns=["wallet", "bucket"])
-    agg.skill = dict(zip(t["wallet"].to_pylist(), t["bucket"].to_pylist())); agg.skill_day = day
-    log.info("wallet skill table for %s loaded: %d wallets", day, len(agg.skill))
+    skill = dict(zip(t["wallet"].to_pylist(), t["bucket"].to_pylist()))
+    log.info("wallet skill table for %s loaded: %d wallets", day, len(skill))
+    return skill
 
 
-def _load_flushed_through(agg: Aggregator) -> None:
-    """Restore ``flushed_through`` from Postgres on startup so restarted workers never mix into completed minutes."""
+def load_skill(agg: Aggregator, now: float | None = None) -> None:
+    """The wallet-skill table of the current UTC day (the file training joins for that day), once per day."""
+    day = datetime.fromtimestamp(now or time.time(), timezone.utc).date().isoformat()
+    if agg.skill_day == day and agg.skill is not None:
+        return
+    agg.skill = _read_skill_table(day); agg.skill_day = day
+
+
+async def _load_skill_async(agg: Aggregator, now: float | None = None) -> None:
+    day = datetime.fromtimestamp(now or time.time(), timezone.utc).date().isoformat()
+    if agg.skill_day == day and agg.skill is not None:
+        return
+    try:
+        skill = await asyncio.to_thread(_read_skill_table, day)
+    except Exception:
+        log.exception("wallet skill load failed; retried in 5 min")
+        return
+    agg.skill = skill; agg.skill_day = day
+
+
+def _fetch_flushed_through() -> datetime | None:
     try:
         with transaction() as conn:
             r = conn.execute("SELECT value->>'flushed_through' AS ft FROM ui_settings WHERE key = 'pumpstream_status'").fetchone()
@@ -614,21 +819,48 @@ def _load_flushed_through(agg: Aggregator) -> None:
             if m and m["t"] is not None:
                 mt = m["t"] if m["t"].tzinfo is not None else m["t"].replace(tzinfo=timezone.utc)
                 ft = mt if ft is None or mt > ft else ft
-            if ft is not None and (agg.flushed_through is None or ft > agg.flushed_through):
-                agg.flushed_through = ft
+            return ft
     except Exception:
         log.exception("pumpstream: failed to restore flushed_through from DB")
+        return None
+
+
+def _load_flushed_through(agg: Aggregator) -> None:
+    """Restore ``flushed_through`` from Postgres on startup so restarted workers never mix into completed minutes."""
+    ft = _fetch_flushed_through()
+    if ft is not None and (agg.flushed_through is None or ft > agg.flushed_through):
+        agg.flushed_through = ft
+
+
+async def _load_flushed_through_async(agg: Aggregator) -> None:
+    ft = await asyncio.to_thread(_fetch_flushed_through)
+    if ft is not None and (agg.flushed_through is None or ft > agg.flushed_through):
+        agg.flushed_through = ft
+
+
+def _fetch_blocked() -> tuple[set[str], set[str]] | None:
+    try:
+        with transaction() as conn:
+            return set(blocked_pool_ids(conn)), set(pumpfun_graduates(conn))
+    except Exception:
+        log.exception("custom pool load failed; retried in 5 min")
+        return None
 
 
 def _load_blocked(agg: Aggregator) -> None:
     """Union the custom pools in ``pump_pools`` (stream rows and the archive backfill) into the blocked set, and the pump.fun
     graduates without the ``pump`` suffix (``corpus_meta``: the archive's and the stream's migrations) into ``grads``."""
-    try:
-        with transaction() as conn:
-            agg.block(blocked_pool_ids(conn))
-            agg.grads.update(pumpfun_graduates(conn))
-    except Exception:
-        log.exception("custom pool load failed; retried in 5 min")
+    res = _fetch_blocked()
+    if res is not None:
+        agg.block(res[0])
+        agg.grads.update(res[1])
+
+
+async def _load_blocked_async(agg: Aggregator) -> None:
+    res = await asyncio.to_thread(_fetch_blocked)
+    if res is not None:
+        agg.block(res[0])
+        agg.grads.update(res[1])
 
 
 async def _pumpapi(stop: threading.Event | None, agg: Aggregator, io: dict) -> None:
@@ -662,41 +894,42 @@ async def _housekeeping(stop: threading.Event | None, agg: Aggregator, io: dict)
     engine woken the moment one is written (agent/live_first.minute_published), then the status and the periodic loads."""
     now_m0 = time.monotonic()
     last_pools = now_m0; last_ins = 0.0; last_status = 0.0; last_outcomes = 0.0; last_archive = now_m0 - 3000
-    bg: dict[str, asyncio.Task | None] = {"archive": None, "outcomes": None, "blocked": None}
+    bg: dict[str, asyncio.Task | None] = {"archive": None, "outcomes": None, "blocked": None, "skill": None, "insiders": None}
     while not (stop is not None and stop.is_set()):
         await asyncio.sleep(FLUSH_CHECK_S)
         now = time.time(); now_m = time.monotonic()
         try:
             before = agg.flushed_through
             try:
-                agg.flush(agg.flush_bound(now))
+                await agg.flush_async(agg.flush_bound(now))
             except Exception:
                 log.exception("minute flush failed; rows kept for the next attempt")
             published = agg.flushed_through != before
             if published or last_status == 0.0 or now_m - last_status >= 5.0:     # a minute was written: the engine hears of it now, not at the next 5 s status
-                agg.write_creates(); agg.write_pools(); agg.write_quotes()
+                await agg.write_creates_async()
+                await agg.write_pools_async()
+                await agg.write_quotes_async()
+                now_m2 = time.monotonic()
                 feed_up = bool(agg.feed and agg.feed.up())
-                _status(agg, {"events_per_s": io["rate_n"] / max(now_m - io["rate_t"], 1e-9), "pending_minutes": len(agg.minutes),
-                              "lag_s": (now_m - io["last_msg"]) if io["last_msg"] > 0.0 else None,
-                              "connected": io["connected"] or feed_up, "pumpapi_connected": io["connected"], "last_error": io["last_error"],
-                              "source": agg.feed.source if feed_up else "pumpapi", "feed": agg.feed.status() if agg.feed is not None else None,
-                              "flushed_through": agg.flushed_through.isoformat() if agg.flushed_through else None,
-                              "event_watermark": datetime.fromtimestamp(agg.max_event_s, timezone.utc).isoformat() if agg.max_event_s else None})
-                io["rate_n"] = 0; io["rate_t"] = now_m; last_status = now_m
+                await _status_async(agg, {"events_per_s": io["rate_n"] / max(now_m2 - io["rate_t"], 1e-9), "pending_minutes": len(agg.minutes),
+                                          "lag_s": (now_m2 - io["last_msg"]) if io["last_msg"] > 0.0 else None,
+                                          "connected": io["connected"] or feed_up, "pumpapi_connected": io["connected"], "last_error": io["last_error"],
+                                          "source": agg.feed.source if feed_up else "pumpapi", "feed": agg.feed.status() if agg.feed is not None else None,
+                                          "flushed_through": agg.flushed_through.isoformat() if agg.flushed_through else None,
+                                          "event_watermark": datetime.fromtimestamp(agg.max_event_s, timezone.utc).isoformat() if agg.max_event_s else None})
+                io["rate_n"] = 0; io["rate_t"] = now_m2; last_status = now_m2
                 if published:
                     from ..agent import live_first
                     live_first.minute_published()
             agg.expire_claims(now)
             if now_m - last_pools >= 300:
                 if bg["blocked"] is None or bg["blocked"].done():      # on a thread: the minutes' flush never waits for the read
-                    bg["blocked"] = asyncio.create_task(asyncio.to_thread(_load_blocked, agg))
+                    bg["blocked"] = asyncio.create_task(_load_blocked_async(agg))
+                if bg["skill"] is None or bg["skill"].done():
+                    bg["skill"] = asyncio.create_task(_load_skill_async(agg, now))
                 last_pools = now_m
-                try:
-                    load_skill(agg, now)
-                except Exception:
-                    log.exception("wallet skill load failed; retried in 5 min")
-            if last_ins == 0.0 or now_m - last_ins >= 60:
-                _load_insiders(agg); last_ins = now_m
+            if (last_ins == 0.0 or now_m - last_ins >= 60) and (bg["insiders"] is None or bg["insiders"].done()):
+                bg["insiders"] = asyncio.create_task(_load_insiders_async(agg)); last_ins = now_m
             if (last_outcomes == 0.0 or now_m - last_outcomes >= 60) and (bg["outcomes"] is None or bg["outcomes"].done()):
                 bg["outcomes"] = asyncio.create_task(asyncio.to_thread(_logged, "stream outcomes filled", fill_outcomes)); last_outcomes = now_m
             if now_m - last_archive >= 3600 and (bg["archive"] is None or bg["archive"].done()):
@@ -714,12 +947,9 @@ async def _housekeeping(stop: threading.Event | None, agg: Aggregator, io: dict)
 async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
     """PumpAPI's stream, a primary feed (config.SOL_FEED = relay: our relay near PumpAPI; helius: our own decoder) that
     is the minutes' clock while up, PumpAPI's own stream its backup, and the flush, side by side."""
-    _load_flushed_through(agg)
-    _load_blocked(agg)
-    try:
-        load_skill(agg)
-    except Exception:
-        log.exception("wallet skill load failed; retried in 5 min")
+    await _load_flushed_through_async(agg)
+    await _load_blocked_async(agg)
+    await _load_skill_async(agg)
     io = {"connected": False, "last_msg": 0.0, "rate_n": 0, "rate_t": time.monotonic(), "last_error": None}
     jobs = [_pumpapi(stop, agg, io), _housekeeping(stop, agg, io)]
     def emit(events, source):
@@ -734,11 +964,12 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
         agg.feed = RelayFeed(emit)
         jobs.append(agg.feed.run(stop))
     await asyncio.gather(*jobs)
+    await agg.drain_graduations()
     try:
-        agg.flush(int(time.time() // 60) * 60)          # completed minutes only; never flush a partial current minute
+        await agg.flush_async(int(time.time() // 60) * 60)          # completed minutes only; never flush a partial current minute
     except Exception:
         log.exception("final minute flush failed")
-    agg.write_creates(); agg.write_pools(); agg.write_quotes()
+    await agg.write_creates_async(); await agg.write_pools_async(); await agg.write_quotes_async()
 
 
 def main(stop_event: threading.Event | None = None) -> None:

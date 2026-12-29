@@ -1,11 +1,9 @@
 """Strictly causal feature engineering for Hyperliquid Perpetuals v2.0.
 
 Zero fake OHLCV proxies:
-  - ``compute_multi_level_ofi`` operates strictly on real L2 snapshots (returns ``NaN`` when unavailable).
-  - ``build_dollar_bars``, ``frac_diff`` (ADF-selected ``d*`` per fold), ``refresh_time_align``,
-    ``hayashi_yoshida_corr``, ``roll_spread``, ``kyle_lambda``, ``amihud_illiquidity``, ``bipower_jump_ratio``,
-    ``soft_vpin_quantile``, ``KalmanPairFilter``, ``rolling_pca_residuals``, ``is_macro_window``, and
-    fold-locked ``RobustZScaler`` are all strictly causal with zero future lookback.
+  - ``frac_diff`` (ADF-selected ``d*`` per fold), ``roll_spread``, ``kyle_lambda``, ``amihud_illiquidity``,
+    ``bipower_jump_ratio``, ``soft_vpin_quantile``, ``KalmanPairFilter``, ``rolling_pca_residuals``,
+    ``is_macro_window``, and fold-locked ``RobustZScaler`` are all strictly causal with zero future lookback.
 """
 from __future__ import annotations
 
@@ -14,90 +12,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-
-
-# ---------------------------------------------------------------- Dollar-volume bars
-def build_dollar_bars(df: pd.DataFrame, threshold_usd: float) -> pd.DataFrame:
-    """Aggregate minute/tick bars into equal-dollar-volume bars (calibrated out-of-sample on rolling median)."""
-    if df.empty or not math.isfinite(threshold_usd) or threshold_usd <= 0:
-        return df.copy()
-    rows = []
-    acc_v = 0.0
-    o = h = l = c = float("nan")
-    buy_v = sell_v = 0.0
-    t_open = t_close = None
-    funding = float("nan")
-    prem = float("nan")
-    for r in df.itertuples(index=False):
-        px = float(r.close)
-        if not math.isfinite(px) or px <= 0:
-            continue
-        v = float(getattr(r, "vol_usd", 0.0) or 0.0)
-        if acc_v == 0.0:
-            t_open = r.ts
-            o = float(getattr(r, "open", px))
-            h = float(getattr(r, "high", px))
-            l = float(getattr(r, "low", px))
-            buy_v = sell_v = 0.0
-        else:
-            h = max(h, float(getattr(r, "high", px)))
-            l = min(l, float(getattr(r, "low", px)))
-        c = px
-        t_close = r.ts
-        acc_v += v
-        bv = getattr(r, "buy_vol_usd", float("nan"))
-        sv = getattr(r, "sell_vol_usd", float("nan"))
-        if math.isfinite(float(bv)) and math.isfinite(float(sv)):
-            buy_v += float(bv)
-            sell_v += float(sv)
-        f = getattr(r, "funding_1h", float("nan"))
-        if math.isfinite(float(f)):
-            funding = float(f)
-        p = getattr(r, "premium_bps", float("nan"))
-        if math.isfinite(float(p)):
-            prem = float(p)
-        if acc_v >= threshold_usd:
-            rows.append({
-                "ts_open": t_open, "ts": t_close, "open": o, "high": h, "low": l, "close": c,
-                "vol_usd": acc_v, "buy_vol_usd": buy_v, "sell_vol_usd": sell_v,
-                "funding_1h": funding, "premium_bps": prem,
-            })
-            acc_v = 0.0
-    return pd.DataFrame(rows)
-
-
-# ---------------------------------------------------------------- Tick-normalized multi-level OFI (real L2 only)
-def compute_multi_level_ofi(
-    prev_bids: list[tuple[float, float]],
-    prev_asks: list[tuple[float, float]],
-    bids: list[tuple[float, float]],
-    asks: list[tuple[float, float]],
-    avg_depths: list[float] | None = None,
-    *,
-    levels: int = 5,
-    decay: float = 0.5,
-) -> float:
-    """Cont et al. (2014) multi-level OFI normalized by average per-level depth with exponential decay weights."""
-    if not prev_bids or not prev_asks or not bids or not asks:
-        return float("nan")
-    L = min(levels, len(prev_bids), len(prev_asks), len(bids), len(asks))
-    if L <= 0:
-        return float("nan")
-    total = 0.0
-    w_sum = 0.0
-    for m in range(L):
-        pb0, qb0 = prev_bids[m]
-        pb1, qb1 = bids[m]
-        pa0, qa0 = prev_asks[m]
-        pa1, qa1 = asks[m]
-        bid_flow = (qb1 if pb1 >= pb0 else 0.0) - (qb0 if pb1 <= pb0 else 0.0)
-        ask_flow = (qa1 if pa1 <= pa0 else 0.0) - (qa0 if pa1 >= pa0 else 0.0)
-        ofi_m = bid_flow - ask_flow
-        d_m = avg_depths[m] if (avg_depths and m < len(avg_depths) and avg_depths[m] > 1e-12) else max(0.5 * (qb0 + qa0 + qb1 + qa1) * 0.5, 1e-12)
-        w = decay ** m
-        total += w * (ofi_m / d_m)
-        w_sum += w
-    return total / max(w_sum, 1e-12)
 
 
 # ---------------------------------------------------------------- Fractional differentiation + pure-numpy ADF
@@ -159,48 +73,6 @@ def select_min_d_adf(series: np.ndarray, crit: float = -2.86, grid: tuple[float,
         if adf_tstat(frac_diff(series, d)) < crit:
             return d
     return 1.0
-
-
-# ---------------------------------------------------------------- Epps / refresh-time & Hayashi-Yoshida
-def refresh_time_align(t1: np.ndarray, x1: np.ndarray, t2: np.ndarray, x2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Synchronize two asynchronous price series onto refresh-time grid (avoids Epps effect bias)."""
-    i = j = 0
-    n1, n2 = len(t1), len(t2)
-    out_t, out_1, out_2 = [], [], []
-    last_1 = last_2 = float("nan")
-    seen_1 = seen_2 = False
-    while i < n1 and j < n2:
-        if t1[i] <= t2[j]:
-            last_1 = x1[i]; seen_1 = True; cur_t = t1[i]; i += 1
-        else:
-            last_2 = x2[j]; seen_2 = True; cur_t = t2[j]; j += 1
-        if seen_1 and seen_2:
-            out_t.append(cur_t); out_1.append(last_1); out_2.append(last_2)
-            seen_1 = seen_2 = False
-    return np.asarray(out_t), np.asarray(out_1), np.asarray(out_2)
-
-
-def hayashi_yoshida_corr(t1: np.ndarray, p1: np.ndarray, t2: np.ndarray, p2: np.ndarray) -> float:
-    """Hayashi-Yoshida asynchronous correlation estimator for overlapping return intervals."""
-    if len(t1) < 3 or len(t2) < 3:
-        return float("nan")
-    r1 = np.diff(np.log(np.maximum(p1, 1e-12)))
-    r2 = np.diff(np.log(np.maximum(p2, 1e-12)))
-    v1 = float(np.dot(r1, r1))
-    v2 = float(np.dot(r2, r2))
-    if v1 <= 1e-18 or v2 <= 1e-18:
-        return 0.0
-    cov = 0.0
-    j_start = 0
-    for i in range(len(r1)):
-        a0, a1 = t1[i], t1[i + 1]
-        while j_start < len(r2) and t2[j_start + 1] <= a0:
-            j_start += 1
-        j = j_start
-        while j < len(r2) and t2[j] < a1:
-            cov += r1[i] * r2[j]
-            j += 1
-    return float(np.clip(cov / math.sqrt(v1 * v2), -1.0, 1.0))
 
 
 # ---------------------------------------------------------------- Microstructure estimators

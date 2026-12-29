@@ -72,17 +72,31 @@ def build_wallet_day(d: date, out_dir: Path | None = None) -> int:
         return 0
     trades, aggs, parts = inp
     from ..db.connection import transaction
-    from .corpus_meta import pumpfun_graduates
+    from .corpus_meta import blocked_pool_ids, pumpfun_graduates
     with transaction() as conn:
         grads = pumpfun_graduates(conn)
+        blocked = blocked_pool_ids(conn)
     con = duckdb.connect()
     con.register("grads", pa.table({"mint": pa.array(grads, pa.string())}))
+    con.register("blocked", pa.table({"pool_id": pa.array(blocked, pa.string())}))
     cols = [c[0] for c in con.execute("SELECT * FROM read_parquet(?, union_by_name = true) LIMIT 0", [trades]).description]
-    quote_filter = "AND (quote_mint IS NULL OR quote_mint = 'So11111111111111111111111111111111111111112')" if "quote_mint" in cols else ""
-    # the universe's legs (mature.aggregate_table): pump.fun's coins, SOL-quoted (a leg in another quote is not a SOL amount)
-    con.execute(f"""CREATE TEMP TABLE legs AS SELECT mint, trader, ts, side, sol, price FROM read_parquet(?, union_by_name = true)
-                    WHERE pool IN ({", ".join(f"'{x}'" for x in mature.UNIVERSE_POOLS)}) AND (mint LIKE '%pump' OR mint IN (SELECT mint FROM grads)) AND price > 0 AND sol > 0
-                      AND trader IS NOT NULL {quote_filter}""", [trades])
+    quote_filter = "AND (rp.quote_mint IS NULL OR rp.quote_mint = 'So11111111111111111111111111111111111111112')" if "quote_mint" in cols else ""
+    pool_filter = "AND (rp.pool_id IS NULL OR NOT EXISTS (SELECT 1 FROM blocked bk WHERE bk.pool_id = rp.pool_id))" if "pool_id" in cols else ""
+    resq_filter = "AND rp.quote_in_pool BETWEEN 0.001 AND 100000" if "quote_in_pool" in cols else ""
+    slot_sel = "rp.slot" if "slot" in cols else "0 AS slot"
+    # the universe's legs (mature.aggregate_table): pump.fun's coins, SOL-quoted, no blocked custom pools,
+    # reserve band [0.001, 100000] SOL, and causal 50x price band against the mint's previous 200 legs
+    con.execute(f"""CREATE TEMP TABLE raw_legs AS
+                    SELECT rp.mint, rp.trader, rp.ts, {slot_sel}, rp.side, rp.sol, rp.price
+                    FROM read_parquet(?, union_by_name = true) rp
+                    WHERE rp.pool IN ({", ".join(f"'{x}'" for x in mature.UNIVERSE_POOLS)})
+                      AND (rp.mint LIKE '%pump' OR EXISTS (SELECT 1 FROM grads g WHERE g.mint = rp.mint))
+                      AND rp.price > 0 AND rp.sol > 0 AND rp.trader IS NOT NULL
+                      {quote_filter} {pool_filter} {resq_filter}""", [trades])
+    con.execute("""CREATE TEMP TABLE legs AS SELECT * EXCLUDE (pref) FROM (
+                      SELECT *, median(price) OVER (PARTITION BY mint ORDER BY ts, slot ROWS BETWEEN 200 PRECEDING AND 1 PRECEDING) AS pref
+                      FROM raw_legs)
+                    WHERE pref IS NULL OR price BETWEEN pref / 50 AND pref * 50""")
     con.execute("CREATE TEMP TABLE closes AS SELECT mint, ts AS mts, close FROM read_parquet(?) ORDER BY mint, mts", [aggs])
     con.execute("CREATE TEMP TABLE ec AS SELECT mint, ts AS mts, exit_cost_0p1 AS ec FROM read_parquet(?)", [parts])
     out = []

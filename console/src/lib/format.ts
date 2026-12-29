@@ -37,6 +37,14 @@ export function usd(x: Num, nd = 2, signed = false): string {
   return `${signed && v >= 0 ? '+' : ''}${v < 0 ? '-' : ''}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: nd, maximumFractionDigits: nd })}`
 }
 
+/** Signed PnL impact of a fee amount in USD: positive fee cost → "-$0.12", negative fee (maker rebate) → "+$0.12", zero → "$0.00". */
+export function feeImpactUsd(feeUsd: Num, nd = 2): string {
+  const v = n(feeUsd)
+  if (v === null) return '—'
+  if (v === 0) return usd(0, nd, false)
+  return usd(-v, nd, true)
+}
+
 export function num(x: Num, nd = 2, signed = false): string {
   const v = n(x)
   return v === null ? '—' : fixed(v, nd, signed)

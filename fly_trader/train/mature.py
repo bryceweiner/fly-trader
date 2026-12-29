@@ -120,9 +120,81 @@ def part_agg(path) -> int:
         return 0
 
 
-def part_current(path) -> bool:
+def _agg_sig_token(f: Path) -> str:
+    st = f.stat()
+    return f"{f.stem}:{agg_skill(f)}:{st.st_mtime_ns}:{st.st_size}"
+
+
+def _src_agg_meta(d: date, src_dir: Path, lookback_days: int = 1) -> tuple[str, str, str]:
+    """Return ``(fly_skill_d, fly_skill_prev, fly_agg_sig)`` for ``d`` and its lookback aggregate(s) in ``src_dir``."""
+    tokens: list[str] = []
+    skills: dict[int, str] = {}
+    for k in range(lookback_days, -1, -1):
+        day_k = d - timedelta(days=k)
+        f = src_dir / f"{day_k.isoformat()}.parquet"
+        if f.exists():
+            skills[k] = agg_skill(f)
+            tokens.append(_agg_sig_token(f))
+    return skills.get(0, "none"), skills.get(1, "none"), ";".join(tokens)
+
+
+def part_skill(path) -> str:
+    """The wallet-skill version a feature part was built from ('none': unknown or no skill table)."""
+    return (pq.read_schema(path).metadata or {}).get(b"fly_skill", b"none").decode()
+
+
+def _resolve_agg_dir(p: Path, src_dir: Path | None = None) -> Path | None:
+    if src_dir is not None:
+        return Path(src_dir)
+    try:
+        if p.parent.parent.resolve() == MATURE_FEAT_DIR.resolve():
+            return MATURE_DIR
+    except OSError:
+        if p.parent.parent == MATURE_FEAT_DIR:
+            return MATURE_DIR
+    return None
+
+
+def part_current(path, *, src_dir: Path | None = None) -> bool:
     p = Path(path)
-    return p.exists() and part_version(p) == FEATURE_VERSION and part_agg(p) == AGG_VERSION
+    if not p.exists():
+        return False
+    md = pq.read_schema(p).metadata or {}
+    try:
+        ver = int(md.get(b"fly_version", b"0"))
+        agg = int(md.get(b"fly_agg", b"0"))
+    except ValueError:
+        return False
+    if ver != FEATURE_VERSION or agg != AGG_VERSION:
+        return False
+    agg_dir = _resolve_agg_dir(p, src_dir=src_dir)
+    if agg_dir is None:
+        return True
+    try:
+        d = date.fromisoformat(p.parent.name)
+    except ValueError:
+        return True
+    agg_d = agg_dir / f"{d.isoformat()}.parquet"
+    agg_prev = agg_dir / f"{(d - timedelta(days=1)).isoformat()}.parquet"
+    if not agg_d.exists() and not agg_prev.exists():
+        return True
+    want_skill_d, want_skill_prev, want_sig = _src_agg_meta(d, agg_dir, lookback_days=1)
+    if agg_d.exists() and md.get(b"fly_skill", b"none").decode() != want_skill_d:
+        return False
+    if agg_prev.exists() and md.get(b"fly_skill_prev", b"none").decode() != want_skill_prev:
+        return False
+    if b"fly_agg_sig" in md:
+        if md[b"fly_agg_sig"].decode() != want_sig:
+            return False
+    else:
+        try:
+            p_mt = p.stat().st_mtime_ns
+            for af in (agg_prev, agg_d):
+                if af.exists() and af.stat().st_mtime_ns > p_mt:
+                    return False
+        except OSError:
+            return False
+    return True
 
 
 def build_complete() -> tuple[bool, str]:
@@ -164,16 +236,8 @@ def write_part(table: pa.Table, path, version: int, extra: dict[str, str] | None
     pq.write_table(table, tmp, compression="zstd"); tmp.replace(path)
 
 
-def _retire(path, tag: str) -> None:
-    """Move a stale output aside (data is never deleted)."""
-    path = Path(path)
-    if path.exists():
-        STALE_DIR.mkdir(parents=True, exist_ok=True)
-        path.replace(STALE_DIR / f"{tag}_v{part_version(path)}_{int(time.time())}.parquet")
-
-
 def _archive(path, tag: str) -> None:
-    """Keep a copy of an output about to be replaced (data is never deleted); unlike ``_retire`` the original stays in place,
+    """Keep a copy of an output about to be replaced (data is never deleted); the original stays in place,
     so a concurrent reader (training) never sees the day missing."""
     path = Path(path)
     if path.exists():
@@ -347,9 +411,14 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
     src_dir = src_dir or MATURE_DIR; out_dir = out_dir or MATURE_FEAT_DIR
     t0 = time.time()
     frames = []
+    src_tokens: list[str] = []
+    src_skills: dict[int, str] = {}
     for k in range(lookback_days, -1, -1):
-        f = src_dir / f"{(d - timedelta(days=k)).isoformat()}.parquet"
+        day_k = d - timedelta(days=k)
+        f = src_dir / f"{day_k.isoformat()}.parquet"
         if f.exists():
+            src_skills[k] = agg_skill(f)
+            src_tokens.append(_agg_sig_token(f))
             frames.append(pq.read_table(f).to_pandas())
     if not frames:
         return 0
@@ -422,7 +491,8 @@ def build_day(d: date, lookback_days: int = 1, grads: dict | None = None, suppli
     if not out:
         return 0
     write_part(pa.Table.from_pylist(out, schema=SCHEMA), out_dir / d.isoformat() / "part.parquet", FEATURE_VERSION,
-               {"fly_known": n_known, "fly_agg": AGG_VERSION, **(extra_md or {})})
+               {"fly_known": n_known, "fly_agg": AGG_VERSION, "fly_skill": src_skills.get(0, "none"),
+                "fly_skill_prev": src_skills.get(1, "none"), "fly_agg_sig": ";".join(src_tokens), **(extra_md or {})})
     log.info("mature features %s: %d mints (%d with graduation), %d rows in %.0fs", d, n_mints, n_known, len(out), time.time() - t0)
     return len(out)
 
@@ -501,12 +571,14 @@ def _loop_once() -> int:
     n += wallet_skill.daily()       # wallet days and the tables in force first: a new table re-aggregates its day below
     # aggregates from another version are archived and rebuilt atomically in place so concurrent readers never see a gap
     stale_days: list[date] = []
+    archived_feat: set[date] = set()
     for f in sorted(MATURE_DIR.glob("*.parquet"), reverse=True):
         if agg_stale(f) and _hour_files(date.fromisoformat(f.stem)):
             d = date.fromisoformat(f.stem)
             _archive(f, f"agg_{d}")
             for dd in (d, d + timedelta(days=1)):
                 _archive(MATURE_FEAT_DIR / dd.isoformat() / "part.parquet", f"feat_{dd}")
+                archived_feat.add(dd)
             stale_days.append(d)
     days_set = set(stale_days) | set(days_ready())
     days = sorted(days_set, reverse=True)
@@ -515,16 +587,19 @@ def _loop_once() -> int:
             blocked, pf = blocked_pool_ids(conn), pumpfun_graduates(conn)
         for d in days:
             aggregate_day(d, blocked=blocked, grads=pf); n += 1
+    force_feat_days = {dd for d in days for dd in (d, d + timedelta(days=1))}
     grads = _graduations()          # corpus_meta.rebuild reads the day's events before every round, so its graduations are known
     for f in sorted(MATURE_DIR.glob("*.parquet"), reverse=True):
         d = date.fromisoformat(f.stem)
         part = MATURE_FEAT_DIR / d.isoformat() / "part.parquet"
-        # a current part is rebuilt when graduations assembled since (the backfill runs newest-first) date more of its mints
-        if part_current(part) and not _knows_more(part, grads):
+        # a current part is rebuilt when graduations assembled since (the backfill runs newest-first) date more of its mints,
+        # or when its aggregate (or lookback aggregate d-1) was rebuilt in this round
+        if d not in force_feat_days and part_current(part) and not _knows_more(part, grads):
             continue
         if not (MATURE_DIR / f"{(d - timedelta(days=1)).isoformat()}.parquet").exists():
             continue                    # the previous day is the lookback
-        _archive(part, f"feat_{d}")             # the old part stays readable until the new one replaces it atomically
+        if d not in archived_feat:
+            _archive(part, f"feat_{d}")         # the old part stays readable until the new one replaces it atomically
         if not build_day(d, grads=grads) and part.exists():
             part.unlink()                        # nothing to write: the (archived) old part must not linger
         n += 1

@@ -71,7 +71,7 @@ def _save_json_setting(conn, key: str, payload: dict) -> None:
 
 
 class HLFlySession:
-    """Manages ``HLFlyModel``, ``PlasticBank`` (PAM/PPL1), ``PendingTags`` restart persistence, and operator commands."""
+    """Manages ``HLFlyModel``, ``PlasticBank`` (PAM/PPL1), restart persistence, and operator commands."""
 
     def __init__(self, *, require_deployable: bool = False):
         self.require_deployable = bool(require_deployable)
@@ -80,7 +80,6 @@ class HLFlySession:
         self.boot_id: int | None = None
         self.fly: HLFlyModel | None = None
         self.bank: plastic.PlasticBank | None = None
-        self.pending: plastic.PendingTags | None = None
         self.cfg: tuple[float, float] = (0.0, math.inf)
         self.learning_frozen: bool = False
         self.pam_total: float = 0.0
@@ -125,7 +124,6 @@ class HLFlySession:
         self.boot_id = int(bid)
         self.fly = fly
         self.bank = bank
-        self.pending = plastic.PendingTags(net.n_kc, net.k_active)
         self.learning_frozen = False
         self.pam_total = 0.0
         self.ppl1_total = 0.0
@@ -310,6 +308,7 @@ class HLFlySession:
         r_norm = float(np.clip((r_net / max(sl_frac, 0.004)) / R_LABEL_SCALE, -1.0, 1.0))
         ch_idx = CHANNELS.index(channel) if channel in CHANNELS else 0
         dev = self.bank.dev
+        self.fly.net.eval()
         with torch.no_grad():
             _y_unused, u0, k, _ = self.fly.net.forward_parts_all_h(
                 torch.as_tensor([x_sweet], dtype=torch.float32, device=dev),

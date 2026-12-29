@@ -25,8 +25,8 @@ export function rowFor(path: string, chain: string, spotChain: string = 'rh'): s
   if (path.startsWith('/spot')) return spotChain === 'hl' ? 'spot_hl' : 'spot_rh'
   if (path.startsWith('/rh')) return 'rh'
   if (path.startsWith('/ely')) return 'ely'
-  if (path === '/' || path.startsWith('/trades')) return chain
-  if (path.startsWith('/model') || path.startsWith('/data')) return 'sol'
+  if (path === '/' || path.startsWith('/trades') || path.startsWith('/model')) return chain
+  if (path.startsWith('/data')) return 'sol'
   return 'all'
 }
 

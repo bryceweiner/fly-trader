@@ -57,7 +57,7 @@ class Watch:
         self.chain_of: dict[str, str] = {}                      # mint -> actual chain of the open position(s)
         self.pool_of: dict[str, set[str] | str | None] = {}     # mint -> expected pool address(es) of open position(s)
         self.ticks: dict[str, deque] = {}                       # mint -> (epoch s, price) of the last WINDOW_S
-        self.crashes: dict[str, list] = {}                      # mint -> [epoch s, price, the window's high, paper's fill or None]
+        self.crashes: dict[str, list] = {}                      # mint -> [epoch s, price, the window's high, paper's fill or None, confirmed]
         self._crash_mono: dict[str, float] = {}                 # mint -> monotonic time when crash was recorded
         self._pending_crash: dict[str, deque] = {}              # mint -> (epoch s, price, sig_key, trade_sol) unconfirmed crash candidates
         self.sent: dict[str, float] = {}                        # mint -> monotonic time when live sale was last sent
@@ -166,7 +166,7 @@ class Watch:
                         if confirmed_crash:
                             first = not known
                             if first:
-                                c = self.crashes[mint] = [ts, price, high, None]
+                                c = self.crashes[mint] = [ts, price, high, None, False]
                                 self._crash_mono[mint] = now
                                 self.sent.pop(mint, None)
                             last_sent = self.sent.get(mint)
@@ -319,13 +319,19 @@ class Watch:
     def _sell(self, mint: str, price: float, high: float, first: bool, chain: str = "sol") -> None:
         confirmed, q_price = self._confirm_live_quote(mint, high, chain)
         if not confirmed:
-            if first:
-                with self.lock:
-                    c = self.crashes.get(mint)
-                    if c is not None and c[1] == price and c[2] == high:
-                        self.crashes.pop(mint, None)
-                        self._crash_mono.pop(mint, None)
+            with self.lock:
+                c = self.crashes.get(mint)
+                if c is not None and (len(c) >= 5 and not c[4] or first) and c[1] == price and c[2] == high:
+                    self.crashes.pop(mint, None)
+                    self._crash_mono.pop(mint, None)
             return
+        with self.lock:
+            c = self.crashes.get(mint)
+            if c is not None and c[1] == price and c[2] == high:
+                if len(c) >= 5:
+                    c[4] = True
+                else:
+                    c.append(True)
         eff_price = q_price if q_price is not None else price
         why = f"crash: {(1 - eff_price / high) * 100:.0f}% under its 5-minute high"
         try:
@@ -340,11 +346,13 @@ class Watch:
 
     # -------------------------------------------------------------- the engine's thread
     def crashed(self, mint: str, since) -> tuple[float, float] | None:
-        """(epoch s, paper's price) of ``mint``'s crash at or after ``since`` (a datetime: a position's entry), else None."""
+        """(epoch s, paper's price) of ``mint``'s confirmed crash at or after ``since`` (a datetime: a position's entry), else None."""
         since_ts = since.timestamp()
         with self.lock:
             c = self.crashes.get(mint)
             if c is None or c[0] < since_ts:
+                return None
+            if len(c) >= 5 and not c[4]:
                 return None
             return c[0], c[3] if c[3] is not None else c[1]
 

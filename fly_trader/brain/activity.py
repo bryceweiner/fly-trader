@@ -24,7 +24,8 @@ def quantise(h) -> np.ndarray:
     """int8 per neuron from rates in −1..1 (torch or numpy)."""
     if hasattr(h, "detach"):
         h = h.detach().float().cpu().numpy()
-    return np.clip(np.rint(np.asarray(h, dtype=np.float64) * 127.0), -127, 127).astype(np.int8)
+    arr = np.nan_to_num(np.asarray(h, dtype=np.float64), nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.clip(np.rint(arr * 127.0), -127, 127).astype(np.int8)
 
 
 def stamp(t: float) -> str:

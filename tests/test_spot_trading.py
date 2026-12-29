@@ -444,7 +444,8 @@ def test_home_spot_facet_distinguishes_paper_from_collecting(db_conn, monkeypatc
 
 
 def test_safety_check_includes_live_rh_spot_and_hl_spot_stream():
-    assert "hl_spot_stream" in safety_check.NON_TRADING_WORKERS
+    assert "hl_spot_stream" in safety_check.WORKER_CHAINS
+    assert safety_check.is_trading_worker("hl_spot_stream") is True
     src = Path(safety_check.__file__).read_text(encoding="utf-8")
     assert "live_rh_spot" in src
     assert "rh_spot_intents" in src

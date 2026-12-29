@@ -26,12 +26,13 @@ WORKER_CHAINS: dict[str, set[str]] = {
     "rh_stream": {"rh"},
     "ely_stream": {"ely"},
     "hl_engine": {"hl"},
+    "hl_spot_stream": {"hl_spot"},
     "kalshi_runner": {"kalshi"},
     "vault": {"sol", "rh"},
 }
 
 # Non-trading auxiliary workers whose restart does not interrupt any exit watcher.
-NON_TRADING_WORKERS: frozenset[str] = frozenset({"train", "mature", "signal_stream", "perp_runner", "hl_spot_stream"})
+NON_TRADING_WORKERS: frozenset[str] = frozenset({"train", "mature", "signal_stream", "perp_runner"})
 
 
 def _table_exists(conn, table: str) -> bool:
@@ -66,8 +67,6 @@ def _parse_ts(val) -> datetime | None:
 
 def is_trading_worker(name: str) -> bool:
     """Whether ``name`` manages live/paper exits and must pass restart-safety checks."""
-    if name == "hl_spot_stream":
-        return bool(config.HL_SPOT_MR_ENABLED)
     if name in NON_TRADING_WORKERS:
         return False
     return True
@@ -79,10 +78,6 @@ def scoped_chains(workers: Sequence[str] | None) -> set[str] | None:
         return None
     chains: set[str] = set()
     for w in workers:
-        if w == "hl_spot_stream":
-            if config.HL_SPOT_MR_ENABLED:
-                chains.add("hl_spot")
-            continue
         if w in NON_TRADING_WORKERS:
             continue
         if w in WORKER_CHAINS:
@@ -311,6 +306,12 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
             ("sol", "orders",
              f"SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ({sol_inflight_sql})",
              "sol_live_orders"),
+            ("sol", "wallet_events",
+             "SELECT count(*) AS n FROM wallet_events WHERE kind = 'withdrawal_pending'",
+             "sol_pending_withdrawals"),
+            ("sol", "ata_closes",
+             "SELECT count(*) AS n FROM ata_closes WHERE status IN ('pending', 'submitted')",
+             "sol_pending_ata_closes"),
             ("rh", "rh_intents",
              "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')",
              "rh_open_intents"),
@@ -330,7 +331,7 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
              "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL",
              "ely_pending_txs"),
             ("hl", "hl_order_intents",
-             "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'partial', 'unknown')",
+             "SELECT count(*) AS n FROM hl_order_intents WHERE book LIKE 'live%' AND state IN ('pending', 'sent', 'acked', 'partial', 'unknown')",
              "hl_open_intents"),
         ]
         for ch, tbl, sql, label in inflight_queries:

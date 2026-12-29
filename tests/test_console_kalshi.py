@@ -1,7 +1,7 @@
 """Regression tests confirming Kalshi prediction markets are officially deprecated and retired (2026-12-21):
 
-- Every Kalshi console topic answers ``{"dormant": True, "deprecated": True}`` even when credentials exist.
-- Every Kalshi console action refuses with HTTP 409 and mentions deprecation/retirement.
+- The retired Kalshi console API modules and unrouted React pages are deleted (CLEAN-03).
+- None of the former Kalshi console topics or actions are registered.
 - All Kalshi routes, navigation entries, and worker cards are removed from the dashboard.
 - Supervisor and CLI worker registries exclude every ``kalshi_*`` worker.
 - Deprecated worker ``main()`` entry points and ``subaccount_create`` / ``fund`` refuse to run.
@@ -13,7 +13,7 @@ import pytest
 
 from fly_trader import config
 from fly_trader.ops import procs, supervisor
-from fly_trader.ui import state as ui_state
+from fly_trader.ui import hub, state as ui_state
 
 ROOT = Path(__file__).resolve().parents[1]
 TOPICS = [
@@ -37,28 +37,41 @@ ACTIONS = [
     ("kalshi_model.fly_reset", {}),
 ]
 KALSHI_WORKERS = ("kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
+REMOVED_FILES = (
+    ROOT / "console" / "src" / "pages" / "KalshiOverview.tsx",
+    ROOT / "console" / "src" / "pages" / "KalshiTrades.tsx",
+    ROOT / "console" / "src" / "pages" / "KalshiModel.tsx",
+    ROOT / "console" / "src" / "pages" / "KalshiData.tsx",
+    ROOT / "fly_trader" / "ui" / "api" / "kalshi_overview.py",
+    ROOT / "fly_trader" / "ui" / "api" / "kalshi_trades.py",
+    ROOT / "fly_trader" / "ui" / "api" / "kalshi_model.py",
+    ROOT / "fly_trader" / "ui" / "api" / "kalshi_data.py",
+)
 
 
-def test_retired_kalshi_topics_and_actions_stay_disabled_even_with_credentials(console, monkeypatch):
+def test_retired_kalshi_topics_and_actions_are_removed_even_with_credentials(console, monkeypatch):
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", "test-key-id")
     assert config.KALSHI_DEPRECATED is True
     assert config.KALSHI_ENABLED is False
     assert ui_state.kalshi_enabled() is False
     assert "Kalshi is deprecated and disabled" in config.kalshi_live_prerequisites_missing()
+    for p in REMOVED_FILES:
+        assert not p.exists(), f"dead Kalshi file still exists: {p}"
     for name, params in TOPICS:
+        assert name not in hub.TOPICS
         r = console.topic(name, **params)
-        assert r.status_code == 200, (name, r.text)
-        assert r.json() == {"dormant": True, "deprecated": True}, name
+        assert r.status_code == 400 and "no topic" in r.json()["error"].lower(), (name, r.text)
     for name, body in ACTIONS:
+        assert name not in hub.ACTIONS
         r = console.act(name, body)
-        assert r.status_code == 409 and "deprecated" in r.json()["error"].lower(), (name, r.text)
+        assert r.status_code == 404 and "no action" in r.json()["error"].lower(), (name, r.text)
     assert console.sup.calls == []
 
 
 def test_navigation_and_routes_exclude_kalshi():
     src = (ROOT / "console" / "src" / "components" / "Layout.tsx").read_text()
     groups = re.findall(r"\{ label: '([^']+)', icon: '[^']+',(?: when: [^,]+,)? items: \[(.*?)\] \}", src, re.S)
-    assert [g[0] for g in groups] == ["Memecoins", "System"]
+    assert [g[0] for g in groups] == ["Memecoins", "Spot", "Perps", "System"]
     assert "/kalshi" not in src and "Prediction markets" not in src
     app = (ROOT / "console" / "src" / "App.tsx").read_text()
     for path in ("/kalshi", "/kalshi-trades", "/kalshi-model", "/kalshi-data"):

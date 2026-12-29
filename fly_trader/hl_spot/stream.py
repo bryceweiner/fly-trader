@@ -24,7 +24,8 @@ from .. import config
 from ..db.connection import transaction
 from ..hl.venue import _f, lob_metrics
 from ..logging_setup import setup
-from .backfill import backfill_spot, ws_dir
+from . import mr_1h
+from .backfill import INTERVAL_MS, backfill_spot, ws_dir
 from .venue import sync_spot_universe, ws_url_for_api
 
 log = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ class SpotWsRecorder:
         return sum(len(b) for b in self._bufs.values())
 
     def _rebuild_candle_idx_locked(self, key: tuple[str, str], buf: list[dict]) -> None:
-        if key[1] != "candles_1m":
+        if not key[1].startswith("candles_"):
             return
         idx_map: dict[tuple[str, int], int] = {}
         for i, row in enumerate(buf):
@@ -116,7 +117,7 @@ class SpotWsRecorder:
                 self._bufs.pop(k, None)
                 self._candle_idx.pop(k, None)
                 self._last_flush_key.pop(k, None)
-            elif k[1] == "candles_1m" and k in self._candle_idx:
+            elif k[1].startswith("candles_") and k in self._candle_idx:
                 shifted = {ck: idx - take for ck, idx in self._candle_idx[k].items() if idx - take >= 0}
                 if shifted:
                     self._candle_idx[k] = shifted
@@ -135,7 +136,7 @@ class SpotWsRecorder:
         return dropped_now
 
     def record(self, stream: str, row: dict, ts_ms: int | None = None) -> int:
-        """Buffer one row for ``(UTC day, stream)``; coalesces in-buffer ``candles_1m`` by ``(pair, ts_ms)``."""
+        """Buffer one row for ``(UTC day, stream)``; coalesces in-buffer candle streams by ``(pair, ts_ms)``."""
         t_s = (float(ts_ms) / 1000.0) if (ts_ms is not None and ts_ms > 0) else time.time()
         day = datetime.fromtimestamp(t_s, timezone.utc).strftime("%Y-%m-%d")
         key = (day, stream)
@@ -143,7 +144,7 @@ class SpotWsRecorder:
         with self._lock:
             buf = self._bufs.setdefault(key, [])
             coalesced = False
-            if stream == "candles_1m" and isinstance(row, dict):
+            if stream.startswith("candles_") and isinstance(row, dict):
                 pair = row.get("pair")
                 r_ts = row.get("ts_ms")
                 if pair is not None and r_ts is not None:
@@ -268,9 +269,11 @@ def _parse_candle_item(item: dict, coin_to_pair: dict[str, str], recv_ms: int) -
     pair = coin_to_pair.get(hl_coin)
     if not pair:
         return None
+    interval = str(item.get("i") or "1m").strip() or "1m"
+    iv_ms = INTERVAL_MS.get(interval, 60_000)
     try:
         t_open = int(item["t"])
-        t_close = int(item.get("T") or (t_open + 60_000 - 1))
+        t_close = int(item.get("T") or (t_open + iv_ms - 1))
         n_trades = int(item.get("n") or 0)
     except (KeyError, TypeError, ValueError):
         return None
@@ -283,15 +286,16 @@ def _parse_candle_item(item: dict, coin_to_pair: dict[str, str], recv_ms: int) -
         return None
     if o <= 0 or h <= 0 or lo <= 0 or cl <= 0 or v < 0 or h < lo:
         return None
+    stream_name = f"candles_{interval}" if interval in INTERVAL_MS else "candles_1m"
     return (
-        "candles_1m",
+        stream_name,
         {
             "ts_ms": t_open,
             "close_ts_ms": t_close,
             "recv_ms": recv_ms,
             "pair": pair,
             "hl_coin": hl_coin,
-            "interval": str(item.get("i") or "1m"),
+            "interval": interval,
             "open": o,
             "high": h,
             "low": lo,
@@ -411,11 +415,49 @@ def parse_ws_message(msg: dict, coin_to_pair: dict[str, str]) -> tuple[str, dict
     return items[0] if items else None
 
 
-def _backfill_gap_ok(bf_res: object, *, require_ubtc: bool = True) -> bool:
+_OFFICIAL_MR_TIMEFRAMES = ("1h", "4h", "1d")
+
+
+def _peek_active_model_timeframe() -> str:
+    """Inspect latest ``hl_spot_mr_1h`` snapshot timeframe from DB so startup catch-up covers ``4h``/``1d``."""
+    try:
+        with transaction() as conn:
+            snap, _ = mr_1h.latest_for_paper(conn)
+        if snap and isinstance(snap.get("note"), dict):
+            tf = str(snap["note"].get("timeframe") or "").strip()
+            if tf in _OFFICIAL_MR_TIMEFRAMES:
+                return tf
+    except Exception as e:
+        log.debug("hl_spot_stream peek active model timeframe skipped: %s", e)
+    return "1h"
+
+
+def _official_candle_interval(mr_session) -> str | None:
+    """Return the active MR session's official Hyperliquid WS candle interval (``1h``/``4h``/``1d``), or None."""
+    if mr_session is None:
+        return None
+    tf = str(getattr(mr_session, "timeframe", "1h") or "1h").strip()
+    return tf if tf in _OFFICIAL_MR_TIMEFRAMES else "1h"
+
+
+def _catchup_intervals(timeframe: str | None) -> tuple[str, ...]:
+    """Return ordered incremental backfill intervals covering the active model timeframe plus ``1h`` and ``1m``."""
+    tf = str(timeframe or "1h").strip()
+    if tf in ("4h", "1d"):
+        return (tf, "1h", "1m")
+    return ("1h", "1m")
+
+
+def _backfill_gap_ok(
+    bf_res: object,
+    *,
+    require_ubtc: bool = True,
+    primary_interval: str = "1h",
+) -> bool:
     """Return ``True`` only when a reconnect incremental backfill sufficiently covers the gap.
 
-    For ``status == "partial"``, requires at least one ``1h`` pair to succeed and (while
-    ``require_ubtc`` is set) no ``1h`` error on ``UBTC/USDC``.
+    For ``status == "partial"``, requires at least one ``primary_interval`` pair to succeed and (while
+    ``require_ubtc`` is set) no ``primary_interval`` error on ``UBTC/USDC``.
     """
     if not isinstance(bf_res, dict):
         return False
@@ -424,15 +466,16 @@ def _backfill_gap_ok(bf_res: object, *, require_ubtc: bool = True) -> bool:
         return True
     if bf_status != "partial":
         return False
+    piv = str(primary_interval or "1h").strip() or "1h"
     detail = bf_res.get("detail") if isinstance(bf_res.get("detail"), dict) else {}
     by_iv = detail.get("by_interval") if isinstance(detail.get("by_interval"), dict) else {}
-    h1_stats = by_iv.get("1h") if isinstance(by_iv.get("1h"), dict) else {}
-    if int(h1_stats.get("pairs_ok") or 0) <= 0:
+    iv_stats = by_iv.get(piv) if isinstance(by_iv.get(piv), dict) else {}
+    if int(iv_stats.get("pairs_ok") or 0) <= 0:
         return False
     if require_ubtc:
         errs = detail.get("errors") if isinstance(detail.get("errors"), list) else []
         for err in errs:
-            if isinstance(err, dict) and err.get("interval") == "1h" and err.get("pair") == UBTC_PAIR:
+            if isinstance(err, dict) and err.get("interval") == piv and err.get("pair") == UBTC_PAIR:
                 return False
     return True
 
@@ -549,12 +592,17 @@ async def _run_loop(stop_event: threading.Event) -> None:
         _write_status(status)
         return
 
-    # Lightweight incremental catchup on startup for eligible pairs (1h and 1m).
+    # Lightweight incremental catchup on startup for eligible pairs (active model TF, 1h, and 1m).
+    startup_tf = await asyncio.to_thread(_peek_active_model_timeframe)
+    startup_ivs = _catchup_intervals(startup_tf)
     try:
-        log.info("hl_spot_stream running startup incremental backfill for %d eligible pairs", len(coin_to_pair))
+        log.info(
+            "hl_spot_stream running startup incremental backfill for %d eligible pairs (intervals=%s)",
+            len(coin_to_pair), startup_ivs,
+        )
         await asyncio.to_thread(
             backfill_spot,
-            intervals=("1h", "1m"),
+            intervals=startup_ivs,
             pairs=sorted(coin_to_pair.values()),
             stop_event=stop_event,
             api_url=config.HL_API_URL,
@@ -572,6 +620,24 @@ async def _run_loop(stop_event: threading.Event) -> None:
             coin_to_pair.setdefault(hl_coin, pair)
         status["n_pairs"] = len(coin_to_pair)
         status["pairs"] = sorted(coin_to_pair.values())
+        mr_tf = _official_candle_interval(mr_session)
+        if mr_tf and mr_tf not in startup_ivs and not stop_event.is_set():
+            try:
+                log.info("hl_spot_stream running startup backfill for active MR timeframe %s", mr_tf)
+                await asyncio.to_thread(
+                    backfill_spot,
+                    intervals=(mr_tf,),
+                    pairs=sorted(coin_to_pair.values()),
+                    stop_event=stop_event,
+                    api_url=config.HL_API_URL,
+                    sleep_s=0.15,
+                    persist_run=False,
+                    incremental=True,
+                )
+                if not stop_event.is_set():
+                    await asyncio.to_thread(mr_session.rehydrate_after_gap)
+            except Exception as e:
+                log.warning("hl_spot_stream active-timeframe %s startup backfill failed: %s", mr_tf, e)
     except Exception as e:
         log.warning("hl_spot_stream HlSpotMrSession init failed (recorder continues, will retry): %s", e)
         mr_session = None
@@ -599,12 +665,14 @@ async def _run_loop(stop_event: threading.Event) -> None:
         start_mono = time.monotonic()
         gap_backfill_attempts += 1
         require_ubtc = gap_backfill_attempts <= 3
+        gap_tf = _official_candle_interval(mr_session) or await asyncio.to_thread(_peek_active_model_timeframe)
+        gap_ivs = _catchup_intervals(gap_tf)
         bf_ok = False
         bf_err: str | None = None
         try:
             bf_res = await asyncio.to_thread(
                 backfill_spot,
-                intervals=("1h", "1m"),
+                intervals=gap_ivs,
                 pairs=sorted(coin_to_pair.values()),
                 stop_event=stop_event,
                 api_url=config.HL_API_URL,
@@ -613,11 +681,11 @@ async def _run_loop(stop_event: threading.Event) -> None:
                 incremental=True,
             )
             bf_status = (bf_res or {}).get("status") if isinstance(bf_res, dict) else None
-            bf_ok = _backfill_gap_ok(bf_res, require_ubtc=require_ubtc)
+            bf_ok = _backfill_gap_ok(bf_res, require_ubtc=require_ubtc, primary_interval=gap_tf)
             if bf_status == "partial" and bf_ok:
                 log.warning(
-                    "hl_spot_stream reconnect incremental backfill partial (1h covered): %s",
-                    (bf_res or {}).get("error"),
+                    "hl_spot_stream reconnect incremental backfill partial (%s covered): %s",
+                    gap_tf, (bf_res or {}).get("error"),
                 )
             elif not bf_ok:
                 bf_err = f"gap_backfill: status={bf_status!r} ({(bf_res or {}).get('error') if isinstance(bf_res, dict) else None})"
@@ -704,8 +772,11 @@ async def _run_loop(stop_event: threading.Event) -> None:
                     ping_interval=None,  # HL uses JSON {"method": "ping"} keepalives.
                     max_size=4 * 1024 * 1024,
                 ) as ws:
+                    subscribed_tf = _official_candle_interval(mr_session)
                     for hl_coin in sorted(coin_to_pair):
                         await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "candle", "coin": hl_coin, "interval": "1m"}}))
+                        if subscribed_tf:
+                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "candle", "coin": hl_coin, "interval": subscribed_tf}}))
                         await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "trades", "coin": hl_coin}}))
                         await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": hl_coin}}))
                         await asyncio.sleep(DEFAULT_SUBSCRIBE_PACE_S)
@@ -760,11 +831,15 @@ async def _run_loop(stop_event: threading.Event) -> None:
                                 next_mr_init_mono = 0.0
                                 open_map = mr_session.open_coin_map()
                                 missing_open = {c: p for c, p in open_map.items() if c not in coin_to_pair}
-                                if missing_open:
+                                want_tf = _official_candle_interval(mr_session)
+                                if missing_open or want_tf != subscribed_tf:
                                     coin_to_pair.update(missing_open)
                                     status["n_pairs"] = len(coin_to_pair)
                                     status["pairs"] = sorted(coin_to_pair.values())
-                                    log.info("hl_spot_stream mr_session recovered with %d unsubscribed open coin(s); reconnecting", len(missing_open))
+                                    log.info(
+                                        "hl_spot_stream mr_session recovered (missing_open=%d, tf=%s -> %s); reconnecting",
+                                        len(missing_open), subscribed_tf, want_tf,
+                                    )
                                     break
                                 log.info("hl_spot_stream HlSpotMrSession initialized on retry")
                             except Exception as e:
@@ -804,10 +879,10 @@ async def _run_loop(stop_event: threading.Event) -> None:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
                             await asyncio.to_thread(recorder.maybe_flush)
-                            # Quiet-market heartbeat so finalize_due, timeout exits, reloads, and marks never stall.
-                            if mr_session is not None and not needs_rehydrate:
+                            # Quiet-market heartbeat: while needs_rehydrate=True, keep exits/marks live (exits_only=True).
+                            if mr_session is not None:
                                 try:
-                                    await asyncio.to_thread(mr_session.on_ws_rows, [])
+                                    await asyncio.to_thread(mr_session.on_ws_rows, [], exits_only=needs_rehydrate)
                                 except Exception as e:
                                     log.warning("hl_spot_stream mr_session heartbeat failed: %s", e)
                         else:
@@ -834,15 +909,49 @@ async def _run_loop(stop_event: threading.Event) -> None:
                                     status["msgs"] += 1
                                     status["last_msg_ts"] = datetime.now(timezone.utc).isoformat()
                                     await asyncio.to_thread(recorder.record_many, parsed_rows)
-                                    if mr_session is not None and not needs_rehydrate:
-                                        mr_rows = [item for item in parsed_rows if item[0] in ("l2", "candles_1m")]
+                                    if mr_session is not None:
+                                        active_tf = _official_candle_interval(mr_session)
+                                        mr_streams = (
+                                            ("l2", "candles_1m", "candles_closed", f"candles_{active_tf}")
+                                            if active_tf
+                                            else ("l2", "candles_1m", "candles_closed")
+                                        )
+                                        mr_rows = [item for item in parsed_rows if item[0] in mr_streams]
                                         if mr_rows:
                                             try:
-                                                await asyncio.to_thread(mr_session.on_ws_rows, mr_rows)
+                                                await asyncio.to_thread(
+                                                    mr_session.on_ws_rows,
+                                                    mr_rows,
+                                                    exits_only=needs_rehydrate,
+                                                )
                                             except Exception as e:
                                                 log.warning("hl_spot_stream mr_session.on_ws_rows failed: %s", e)
                                 else:
                                     await asyncio.to_thread(recorder.maybe_flush)
+
+                        if mr_session is not None and _official_candle_interval(mr_session) != subscribed_tf:
+                            new_tf = _official_candle_interval(mr_session)
+                            log.info(
+                                "hl_spot_stream active MR timeframe changed (%s -> %s); backfilling & reconnecting to update candle subscriptions",
+                                subscribed_tf, new_tf,
+                            )
+                            if new_tf and new_tf in _OFFICIAL_MR_TIMEFRAMES and not stop_event.is_set():
+                                try:
+                                    await asyncio.to_thread(
+                                        backfill_spot,
+                                        intervals=(new_tf,),
+                                        pairs=sorted(coin_to_pair.values()),
+                                        stop_event=stop_event,
+                                        api_url=config.HL_API_URL,
+                                        sleep_s=0.15,
+                                        persist_run=False,
+                                        incremental=True,
+                                    )
+                                    if not stop_event.is_set():
+                                        await asyncio.to_thread(mr_session.rehydrate_after_gap)
+                                except Exception as e:
+                                    log.warning("hl_spot_stream timeframe-switch %s backfill failed: %s", new_tf, e)
+                            break
 
                         now_mono = time.monotonic()
                         data_stale_s = now_mono - last_data_mono

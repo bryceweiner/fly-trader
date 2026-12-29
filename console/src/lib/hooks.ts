@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { live, topicKey, type ConnState, type TopicMsg } from './live'
 
 export type TopicState<T> = { data: T | undefined; error: string | undefined; loading: boolean }
@@ -39,23 +39,46 @@ export function useNow(ms = 1000): number {
   return t
 }
 
+export function readStored<T>(key: string, initial: T): T {
+  try {
+    const raw = localStorage.getItem(`fly:${key}`)
+    return raw === null ? initial : (JSON.parse(raw) as T)
+  } catch {
+    return initial
+  }
+}
+
+export function writeStored<T>(key: string, value: T): void {
+  try {
+    localStorage.setItem(`fly:${key}`, JSON.stringify(value))
+  } catch {
+    /* private window */
+  }
+}
+
+export type StoredEntry<T> = { key: string; value: T }
+
+/** Pure state transition used by ``useStored``: synchronously re-reads storage whenever ``key`` changes. */
+export function resolveStored<T>(entry: StoredEntry<T>, key: string, initial: T): StoredEntry<T> {
+  return entry.key === key ? entry : { key, value: readStored(key, initial) }
+}
+
 /** A value remembered in this browser (localStorage; falls back to memory when storage is blocked). */
 export function useStored<T>(key: string, initial: T): [T, (v: T) => void] {
-  const [v, setV] = useState<T>(() => {
-    try {
-      const raw = localStorage.getItem(`fly:${key}`)
-      return raw === null ? initial : (JSON.parse(raw) as T)
-    } catch {
-      return initial
-    }
-  })
-  const set = (nv: T) => {
-    setV(nv)
-    try {
-      localStorage.setItem(`fly:${key}`, JSON.stringify(nv))
-    } catch {
-      /* private window */
-    }
+  const [entry, setEntry] = useState<StoredEntry<T>>(() => ({
+    key,
+    value: readStored(key, initial),
+  }))
+
+  const resolved = resolveStored(entry, key, initial)
+  if (resolved !== entry) {
+    setEntry(resolved)
   }
-  return [v, set]
+
+  const set = useCallback((nv: T) => {
+    setEntry({ key, value: nv })
+    writeStored(key, nv)
+  }, [key])
+
+  return [resolved.value, set]
 }

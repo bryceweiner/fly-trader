@@ -44,7 +44,7 @@ from sklearn.linear_model import Ridge
 from .. import config
 from ..db.connection import transaction
 from . import DATA_VERSION, GATE_FINGERPRINT
-from .alpha import MODEL_DIR, compute_signal_panels, cumulative_neff_with_trials, load_verified_hl_artifact
+from .alpha import MODEL_DIR, compute_signal_panels, cumulative_neff_with_trials, load_verified_hl_artifact, save_hl_artifact
 from .features import (
     KalmanPairFilter,
     RobustZScaler,
@@ -718,7 +718,7 @@ def _sleeve_net_bar_rets(W: np.ndarray, rets_np: np.ndarray, fund_np: np.ndarray
     r_c = np.nan_to_num(rets_np, nan=0.0)
     for i in range(1, len(W)):
         w_held = W[i - 2] if i >= 2 else np.zeros(n_a, dtype=np.float64)
-        pnl = float(np.dot(w_held, r_c[i])) - float(np.dot(w_held, fund_np[i])) * hrs_arr[i]
+        pnl = float(np.dot(w_held, r_c[i])) - float(np.dot(w_held, fund_np[i - 1])) * hrs_arr[i]
         pnl -= float(np.sum(np.abs(W[i - 1] - w_held))) * EST_COST_ONE_WAY
         out[i] = pnl
     return out
@@ -1358,7 +1358,11 @@ def train_and_validate_ensemble(
     pr_h = (w_hx * hr).sum(axis=1)
     btc_col = "BTC" if "BTC" in cols else cols[0]
     btc_beta = float(np.cov(pr_h, hr[btc_col])[0, 1] / max(np.var(hr[btc_col]), 1e-12)) if pr_h.std() > 1e-12 else 0.0
-    h_alloc_df = pd.DataFrame(alloc_hist[d_len:], index=c_h.index, columns=["M2_rw", "M4", "M3", "CASH"])
+    if best_alloc_mode == "static_33":
+        h_alloc_arr = np.tile(np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]], dtype=np.float64), (len(c_h), 1))
+    else:
+        h_alloc_arr = alloc_hist[d_len:]
+    h_alloc_df = pd.DataFrame(h_alloc_arr, index=c_h.index, columns=["M2_rw", "M4", "M3", "CASH"])
     per_h = c_h.index.tz_convert(None).to_period("M")
     monthly_blind = {}
     for per in per_h.unique():
@@ -1483,9 +1487,8 @@ def train_and_validate_ensemble(
     path = None
     if save_artifact:
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        path = MODEL_DIR / f"{ENSEMBLE_FAMILY}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.joblib"
-        joblib.dump(model, path)
-        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        path = MODEL_DIR / f"{ENSEMBLE_FAMILY}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.skops"
+        sha = save_hl_artifact(model, path)
         with transaction() as conn:
             row = conn.execute(
                 """INSERT INTO hl_models (family, artifact_path, sha256, data_version, gate_fingerprint, deployable, reason, metrics)

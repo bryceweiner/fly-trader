@@ -23,6 +23,7 @@ import math
 import os
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -40,12 +41,11 @@ from .edge import evaluate_edge
 from .ensemble import HLV3EnsembleModel, compute_rolling_betas, load_latest_ensemble
 from .fly import HLFlyModel, R_LABEL_SCALE
 from .fly_session import HLFlySession
-from .intraday import HLV2IntradayModel
-from .rules_engine import BE_FEE_BUFFER, HLV2RulesModel, load_latest_rules
+from .rules_engine import BE_FEE_BUFFER, HLV2RulesModel, load_latest_rules, resample_panel_ohlcv
 from .monitor import TieredKillSwitch, maybe_auto_resume_ws_pause, persist_drift_event, record_markout_fill, update_due_markouts
 from .reconciler import reconcile_live_account
 from .recorder import DailyParquetRecorder, load_live_4h_panel, load_live_intraday_panel, resample_asset_frame
-from .risk import blended_covariance, check_order_risk, fractional_kelly_weights, portfolio_risk_metrics
+from .risk import blended_covariance, check_order_risk, clip_weight_with_beta, fractional_kelly_weights, portfolio_risk_metrics
 from .router import LocalCancelWatchdog, OrderIntent, OrderRouter
 from .venue import (
     MIN_NOTIONAL_USD,
@@ -229,6 +229,68 @@ def _advisory_lock_key_64(tag: str) -> int:
     digest = hashlib.blake2b(tag.encode("utf-8"), digest_size=8).digest()
     val = int.from_bytes(digest, byteorder="big", signed=True)
     return val
+
+
+def _cex_or_oracle_div_bps(mid: float, st, now_ms: float) -> float:
+    """Return HL mid vs CEX median divergence (bps), falling back to HL oracle when all CEX feeds are absent."""
+    cex_mid, _lag, n_cex = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
+    if n_cex > 0 and math.isfinite(cex_mid) and cex_mid > 0:
+        return (mid - cex_mid) / cex_mid * 1e4
+    oracle_px = getattr(st, "oracle_px", float("nan"))
+    if math.isfinite(oracle_px) and oracle_px > 0:
+        return (mid - oracle_px) / oracle_px * 1e4
+    return 0.0
+
+
+def _reanchor_sl_tp(
+    side: int,
+    fill_px: float,
+    atr7: float,
+    raw_stop_px: float,
+    *,
+    raw_ref_px: float | None = None,
+    sl_frac: float | None = None,
+) -> tuple[float, float, float]:
+    """Re-anchor ATR-7 stop-loss and stepped TP1/TP2 levels strictly to actual ``fill_px``."""
+    a7 = float(atr7) if (math.isfinite(atr7) and atr7 > 0) else (fill_px * 0.01)
+    if sl_frac is not None and math.isfinite(sl_frac) and sl_frac > 0:
+        sl_dist = min(2.0 * a7, max(1.5 * a7, float(sl_frac) * fill_px))
+    elif raw_ref_px is not None and math.isfinite(raw_ref_px) and raw_ref_px > 0 and math.isfinite(raw_stop_px):
+        sl_dist = min(2.0 * a7, max(1.5 * a7, abs(float(raw_ref_px) - float(raw_stop_px))))
+    else:
+        sl_dist = 1.5 * a7
+    if int(side) > 0:
+        return fill_px - sl_dist, fill_px + 1.0 * a7, fill_px + 2.0 * a7
+    return fill_px + sl_dist, fill_px - 1.0 * a7, fill_px - 2.0 * a7
+
+
+def _panel_cov_and_betas(
+    panel: pd.DataFrame,
+    assets: list[str],
+    timeframe: str,
+) -> tuple[list[str], np.ndarray, np.ndarray, float]:
+    """Compute causal blended covariance and BTC rolling betas from ``panel`` matching ``timeframe``."""
+    bars_per_day = 96.0 if timeframe == "15min" else (6.0 if timeframe == "4h" else 1.0)
+    try:
+        if timeframe == "4h":
+            work = panel.copy()
+            work["ts"] = pd.to_datetime(work["ts"], utc=True)
+            work["asset"] = work["asset"].astype(str).str.upper()
+            close = work.pivot_table(index="ts", columns="asset", values="close", aggfunc="last").sort_index()
+        else:
+            close = resample_panel_ohlcv(panel, timeframe)["close"]
+        cols = [a.upper() for a in assets if a.upper() in close.columns]
+        if not cols:
+            cols = list(close.columns)
+        rets = close[cols].pct_change().replace([np.inf, -np.inf], np.nan).dropna(how="all").tail(180)
+        if len(rets) >= 12 and len(cols) >= 1:
+            r_mat = np.nan_to_num(rets.to_numpy(dtype=np.float64), nan=0.0)
+            ref_idx = cols.index("BTC") if "BTC" in cols else 0
+            return cols, blended_covariance(r_mat), compute_rolling_betas(r_mat, ref_idx), bars_per_day
+    except Exception as e:
+        log.debug("hl_engine _panel_cov_and_betas fallback (%s): %s", timeframe, e)
+    cols = [a.upper() for a in assets] or ["BTC"]
+    return cols, np.eye(len(cols), dtype=np.float64) * 1e-4, np.ones(len(cols), dtype=np.float64), bars_per_day
 
 
 def _trip_hl_kill_switch(conn, *, reason: str, wealth: float, peak: float, book: str) -> bool:
@@ -445,6 +507,39 @@ def apply_fill_tx(
     ).fetchone()
     if ins is None:
         return {"applied": False, "duplicate": True, "tid": tid, "reason": "duplicate_tid"}
+
+    # Atomically synchronize hl_order_intents from actual fill ingestion (never premature state='filled' with filled_qty=0)
+    if cloid:
+        intent_upd = conn.execute(
+            "SELECT qty, state FROM hl_order_intents WHERE cloid = %s FOR UPDATE",
+            (cloid,),
+        ).fetchone()
+        if intent_upd is not None:
+            agg = conn.execute(
+                """SELECT COALESCE(sum(qty), 0) AS q,
+                          COALESCE(sum(qty * px), 0) AS ntl,
+                          COALESCE(sum(fee_usd), 0) AS f
+                   FROM hl_fills
+                   WHERE book = %s AND cloid = %s AND source NOT LIKE '%%_reconciled'""",
+                (eff_book, cloid),
+            ).fetchone()
+            tot_q = float(agg["q"] or 0.0)
+            tot_ntl = float(agg["ntl"] or 0.0)
+            tot_f = float(agg["f"] or 0.0)
+            if tot_q > 1e-12:
+                vwap_px = tot_ntl / tot_q
+                req_q = float(intent_upd["qty"] or 0.0)
+                cur_st = str(intent_upd["state"] or "")
+                new_st = cur_st if cur_st in ("cancelled", "rejected", "expired") else (
+                    "filled" if (req_q > 0 and tot_q + 1e-12 >= req_q) else "partial"
+                )
+                conn.execute(
+                    """UPDATE hl_order_intents
+                       SET state = %s, filled_qty = %s, avg_fill_px = %s, fee_usd = %s,
+                           oid = COALESCE(%s, oid), acked_at = COALESCE(acked_at, %s), updated_at = now()
+                       WHERE cloid = %s""",
+                    (new_st, tot_q, vwap_px, tot_f, oid, fill_ts, cloid),
+                )
 
     # Infer reduce_only & strategy from hl_order_intents when not explicitly supplied
     intent_row = None
@@ -690,7 +785,7 @@ class HyperliquidV2Engine:
         self.kill = TieredKillSwitch()
         self.recorder = DailyParquetRecorder()
         self.model_id: int | None = None
-        self.model: HLV2AlphaModel | HLV3EnsembleModel | HLV2IntradayModel | None = None
+        self.model: HLV2AlphaModel | HLV3EnsembleModel | HLV2RulesModel | HLFlyModel | None = None
         self.state: VenueState | None = None
         self.ws: HLWebSocketFeed | None = None
         self.cash = self.cap
@@ -734,7 +829,6 @@ class HyperliquidV2Engine:
         self._last_cvar_99_usd: float = 0.0
         self._last_betas: dict[str, float] = {}
         self._seen_fill_ids: set[str] = set()
-        self._sync_handled_cloids: dict[str, None] = {}
         self._seen_funding_keys: set[str] = set()
         self._last_funding_sync_ms: int = int((time.time() - 86_400.0) * 1000)
         self._last_fill_sync_ms: int = int((time.time() - 86_400.0) * 1000)
@@ -742,6 +836,10 @@ class HyperliquidV2Engine:
         self._pending_markout_resids: list[float] = []
         self._last_recon_ok: bool = True
         self._owns_bars: bool = True
+        self._ws_event_lock = threading.Lock()
+        self._ws_fill_queue: deque[dict] = deque()
+        self._ws_order_update_queue: deque[dict] = deque()
+        self._ws_funding_queue: deque[dict] = deque()
 
     def restore(self, conn) -> None:
         reset_ts = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT)
@@ -862,14 +960,12 @@ class HyperliquidV2Engine:
                 self._last_funding_sync_ms = int(eng_bk["last_funding_sync_ms"])
             if eng_bk.get("last_fill_sync_ms") is not None:
                 self._last_fill_sync_ms = int(eng_bk["last_fill_sync_ms"])
-        if self.live_mode:
-            self.router.reconcile_pending_intents()
 
     def _persist_cursor(self, conn) -> None:
         snap = None
         if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None):
             snap = dict(self.model.last_alloc_snapshot)
-        elif isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None):
+        elif isinstance(self.model, HLV2RulesModel) and getattr(self.model, "last_snapshot", None):
             snap = dict(self.model.last_snapshot)
         elif isinstance(self.model, HLFlyModel) and self.fly_session and self.fly_session.last_snapshot:
             snap = dict(self.fly_session.last_snapshot)
@@ -1070,6 +1166,63 @@ class HyperliquidV2Engine:
                     mark_aoc=mark_aoc,
                     track=self.track,
                 )
+                # If WS beat HTTP (synthetic cloid OR matching tid), patch authoritative SL/TP/detail metadata!
+                if (
+                    (not res.get("applied"))
+                    and res.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid")
+                    and (fill.get("source") == "http_submit" or res.get("reason") == "already_applied_by_ws_or_recovery")
+                    and asset
+                ):
+                    pos_row = conn.execute(
+                        "SELECT * FROM hl_positions WHERE book = %s AND asset = %s AND status = 'open' "
+                        "ORDER BY opened_at DESC, id DESC LIMIT 1 FOR UPDATE",
+                        (self.book, asset),
+                    ).fetchone()
+                    if pos_row is not None:
+                        pos_p = dict(pos_row)
+                        det_p = _parse_pos_detail(pos_p)
+                        changed = False
+                        if detail_extra:
+                            for dk, dv in detail_extra.items():
+                                if dk not in ("trims", "fee_alloc_settled_usd", "fund_alloc_settled_usd", "trim_fees_settled_usd", "fees_total_usd"):
+                                    det_p[dk] = dv
+                                    changed = True
+                        if mark_tp1:
+                            det_p["tp1_hit"] = True
+                            changed = True
+                        if mark_tp2:
+                            det_p["tp2_hit"] = True
+                            changed = True
+                        if mark_aoc:
+                            det_p["aoc_added"] = True
+                            changed = True
+                        new_stop = pos_p.get("stop_px")
+                        if stop_px is not None:
+                            new_stop = float(stop_px)
+                            changed = True
+                        if move_sl_be and new_stop is not None:
+                            be_px = float(pos_p["entry_px"]) * (1.0 + BE_FEE_BUFFER if int(pos_p["side"]) > 0 else 1.0 - BE_FEE_BUFFER)
+                            new_stop = max(float(new_stop), be_px) if int(pos_p["side"]) > 0 else min(float(new_stop), be_px)
+                            changed = True
+                        if move_sl_to is not None and new_stop is not None:
+                            new_stop = max(float(new_stop), float(move_sl_to)) if int(pos_p["side"]) > 0 else min(float(new_stop), float(move_sl_to))
+                            changed = True
+                        new_tp = float(tp_px) if tp_px is not None else pos_p.get("tp_px")
+                        new_due = due_at if due_at is not None else pos_p.get("due_at")
+                        if tp_px is not None or due_at is not None:
+                            changed = True
+                        if changed:
+                            conn.execute(
+                                "UPDATE hl_positions SET stop_px=%s, tp_px=%s, due_at=%s, detail=%s WHERE id=%s",
+                                (new_stop, new_tp, new_due, json.dumps(det_p), pos_p["id"]),
+                            )
+                            pos_p["stop_px"] = new_stop
+                            pos_p["tp_px"] = new_tp
+                            pos_p["due_at"] = new_due
+                            pos_p["detail"] = det_p
+                            res["patched_position"] = pos_p
+            if res.get("patched_position") is not None:
+                self.open_pos[asset] = dict(res["patched_position"])
             if res.get("applied"):
                 fill_ts = _parse_fill_ts(fill.get("fill_ts") if fill.get("fill_ts") is not None else fill.get("time"))
                 self._apply_committed_fill_to_memory(res, close_reason=close_reason or strategy, now=fill_ts)
@@ -1217,10 +1370,64 @@ class HyperliquidV2Engine:
             log.info("hl_engine[%s] drained & applied %d recovered live fill(s) (track=%s)", self.book, len(applied_results), self.track)
         return len(applied_results)
 
+    def seed_live_equity_if_empty(self, now: datetime | None = None) -> bool:
+        """Seed initial live ledger cash/equity & anchor fill/funding watermarks on a brand-new live book.
+
+        Prevents startup catch-up from pulling 24h of pre-launch fills/funding into synthetic ``HL_CAPITAL_USD``.
+        """
+        if not self.live_mode or self.state is None:
+            return False
+        acct = self.state.account
+        if not (math.isfinite(acct.equity_usd) and acct.equity_usd >= 0.0):
+            log.warning("hl_engine[%s] cannot seed live equity: non-finite account equity %r", self.book, acct.equity_usd)
+            return False
+        now_dt = now or datetime.now(timezone.utc)
+        now_ms = int(now_dt.timestamp() * 1000)
+        exch_unrl = sum(
+            float(p.get("unrealized_pnl") or 0.0)
+            for p in acct.positions.values()
+            if math.isfinite(float(p.get("unrealized_pnl") or 0.0))
+        )
+        seed_cash = float(acct.equity_usd) - exch_unrl
+        with self._state_lock:
+            with transaction() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM hl_equity WHERE book = %s LIMIT 1",
+                    (self.book,),
+                ).fetchone()
+                if exists is not None:
+                    return False
+                self.cash = seed_cash
+                self.day_start_eq = float(acct.equity_usd)
+                self.realized = 0.0
+                self.fees = 0.0
+                self.funding = 0.0
+                self._last_fill_sync_ms = now_ms
+                self._last_funding_sync_ms = now_ms
+                conn.execute(
+                    """INSERT INTO hl_equity (
+                        book, ts, equity_usd, cash_usd, unrealized_usd, realized_usd, fee_usd, funding_usd,
+                        gross_leverage, net_beta, cvar_99_usd, n_open, kill_tier, quota_util
+                    ) VALUES (%s,%s,%s,%s,%s,0,0,0,0,0,0,%s,%s,%s)
+                    ON CONFLICT (book, ts) DO NOTHING""",
+                    (
+                        self.book, now_dt.replace(second=0, microsecond=0),
+                        float(acct.equity_usd), seed_cash, exch_unrl,
+                        len(self.open_pos), self.kill.tier, self.quota.utilization(),
+                    ),
+                )
+                self._persist_cursor(conn)
+        log.info(
+            "hl_engine[%s] seeded initial live equity=$%.2f (cash=$%.2f, unrl=$%.2f) and anchored fill/funding sync to %d",
+            self.book, acct.equity_usd, seed_cash, exch_unrl, now_ms,
+        )
+        return True
+
     def _maybe_refresh_schedule_cancel(self, now_mono: float | None = None) -> bool:
         """Refresh Hyperliquid ``scheduleCancel`` dead-man's switch (TTL <= 300s, cadence <= 60s).
 
         Advances ``last_schedule_cancel_ts`` ONLY when the exchange returns confirmed ``ok``.
+        Automatically starts ``LocalCancelWatchdog`` as defense-in-depth fallback whenever refresh fails.
         """
         if not (self.live_mode and self.state and self.state.schedule_cancel_supported):
             return False
@@ -1233,13 +1440,19 @@ class HyperliquidV2Engine:
             self.last_schedule_cancel_ts = t_m
             self._last_sc_hb = t_m
             return True
-        log.warning("hl_engine[%s] scheduleCancel refresh failed (NOT advancing timestamp): %s", self.book, res)
+        log.warning("hl_engine[%s] scheduleCancel refresh failed (NOT advancing timestamp; starting local watchdog fallback): %s", self.book, res)
+        self.watchdog.heartbeat()
+        self.watchdog.start()
         return False
 
     def cancel_all_orders(self, *, reason: str = "") -> int:
         """Cancel all local resting orders AND (in live mode) every open order on Hyperliquid."""
         if self.live_mode:
-            res = self.router.cancel_all_exchange_orders(live_broadcast=True)
+            idx_map = (
+                {a.upper(): int(spec.asset_idx) for a, spec in self.state.assets.items()}
+                if self.state is not None else None
+            )
+            res = self.router.cancel_all_exchange_orders(asset_idx_map=idx_map, live_broadcast=True)
             n = int(res.get("cancelled") or 0)
             if res.get("errors"):
                 log.warning("hl_engine[%s] cancel_all_orders(%s) cancelled=%d errors=%s", self.book, reason, n, res["errors"])
@@ -1258,6 +1471,8 @@ class HyperliquidV2Engine:
         reason: str = "operator_flatten",
     ) -> dict:
         """Execute exchange-level ``cancel_all_orders()`` + ``reduce_only=True`` closes from live ``clearinghouseState``."""
+        if self.live_mode and self.state is None:
+            self.state = sync_venue_state(fetch_l2=False, vault_address=self.router.vault_address)
         cancelled = self.cancel_all_orders(reason=reason)
         now = datetime.now(timezone.utc)
         errors: list[str] = []
@@ -1274,9 +1489,6 @@ class HyperliquidV2Engine:
                     remaining[a] = float(self.open_pos[a]["qty"])
                     errors.append(f"{a}: failed to close shadow position")
             return {"ok": len(remaining) == 0 and not errors, "cancelled": cancelled, "closed": closed, "remaining_positions": remaining, "errors": errors}
-
-        if self.state is None:
-            self.state = sync_venue_state(fetch_l2=False, vault_address=self.router.vault_address)
 
         ch = self.router.query_clearinghouse_state()
         if not isinstance(ch, dict) or "assetPositions" not in ch:
@@ -1335,7 +1547,6 @@ class HyperliquidV2Engine:
                 if res.get("state") not in ("filled", "partial"):
                     continue
                 res_cloid = str(res.get("cloid") or intent.resolve_cloid())
-                self._mark_sync_handled_cloid(res_cloid)
                 f_qty = float(res.get("filled_qty") or 0.0)
                 if f_qty <= 1e-12:
                     continue
@@ -1388,37 +1599,59 @@ class HyperliquidV2Engine:
             return {"ok": False, "cancelled": cancelled, "closed": closed, "remaining_positions": remaining, "errors": errors}
         return {"ok": True, "cancelled": cancelled, "closed": closed, "remaining_positions": {}, "errors": []}
 
-    def _apply_funding_entry(self, key: str, asset: str, usdc_delta: float, ts_ms: int) -> None:
-        if not math.isfinite(usdc_delta):
-            return
+    def _apply_funding_entry(self, key: str, asset: str, usdc_delta: float, ts_ms: int) -> bool:
+        """Apply one Hyperliquid funding settlement with durable Postgres deduplication (``hl_fundings``)."""
+        if not (key and asset and math.isfinite(usdc_delta)):
+            return False
+        a = asset.upper()
+        f_ts = _parse_fill_ts(ts_ms)
         with self._state_lock:
             if key in self._seen_funding_keys:
-                return
+                return False
+            pos = self.open_pos.get(a)
+            new_pos_funding: float | None = None
+            with transaction() as conn:
+                ins = conn.execute(
+                    """INSERT INTO hl_fundings (funding_key, book, asset, usdc_delta, funding_ts)
+                       VALUES (%s, %s, %s, %s, %s)
+                       ON CONFLICT (funding_key) DO NOTHING
+                       RETURNING funding_key""",
+                    (str(key), self.book, a, float(usdc_delta), f_ts),
+                ).fetchone()
+                if ins is None:
+                    self._seen_funding_keys.add(key)
+                    return False
+                if pos is not None:
+                    row = conn.execute(
+                        "UPDATE hl_positions SET funding_usd = funding_usd + %s WHERE id = %s RETURNING funding_usd",
+                        (float(usdc_delta), pos["id"]),
+                    ).fetchone()
+                    if row is not None:
+                        new_pos_funding = float(row["funding_usd"])
+            # Mutate in-memory state strictly AFTER Postgres transaction commits!
             self._seen_funding_keys.add(key)
             if len(self._seen_funding_keys) > 10_000:
                 self._seen_funding_keys = set(list(self._seen_funding_keys)[-5_000:])
-            self.funding += usdc_delta
-            self.cash += usdc_delta
-            if ts_ms > self._last_funding_sync_ms:
+            self.funding += float(usdc_delta)
+            self.cash += float(usdc_delta)
+            if int(ts_ms) > self._last_funding_sync_ms:
                 self._last_funding_sync_ms = int(ts_ms)
-            a = asset.upper()
-            pos = self.open_pos.get(a)
-            if pos is not None:
-                pos["funding_usd"] = float(pos.get("funding_usd") or 0.0) + usdc_delta
-                with transaction() as conn:
-                    conn.execute("UPDATE hl_positions SET funding_usd = %s WHERE id = %s", (pos["funding_usd"], pos["id"]))
+            if pos is not None and new_pos_funding is not None:
+                pos["funding_usd"] = new_pos_funding
+            return True
 
-    def _sync_live_funding(self) -> int:
+    def _sync_live_funding(self, *, start_ms: int | None = None) -> int:
         acct = self.router.effective_account
         if not self.live_mode or not acct:
             return 0
         applied = 0
+        since = max(0, self._last_funding_sync_ms - 60_000) if start_ms is None else max(0, int(start_ms))
         try:
             with httpx.Client(timeout=8.0) as cli:
                 self.quota.record_ip(20)
                 r = cli.post(
                     self.router.api_url,
-                    json={"type": "userFunding", "user": acct, "startTime": max(0, self._last_funding_sync_ms - 60_000)},
+                    json={"type": "userFunding", "user": acct, "startTime": since},
                 )
                 r.raise_for_status()
                 items = r.json() or []
@@ -1432,24 +1665,14 @@ class HyperliquidV2Engine:
                 coin = str(delta.get("coin") or "").upper()
                 usdc = float(delta.get("usdc") or 0.0)
                 key = str(item.get("hash") or f"{t_ms}|{coin}|{usdc:.8f}")
-                if coin and key not in self._seen_funding_keys:
-                    self._apply_funding_entry(key, coin, usdc, t_ms)
+                if coin and self._apply_funding_entry(key, coin, usdc, t_ms):
                     applied += 1
         except Exception as e:
             log.warning("hl_engine[%s] userFunding sync failed: %s", self.book, e)
         return applied
 
-    def _mark_sync_handled_cloid(self, cloid: str | None) -> None:
-        if not cloid:
-            return
-        key = str(cloid).lower()
-        with self._state_lock:
-            self._sync_handled_cloids[key] = None
-            if len(self._sync_handled_cloids) > 10_000:
-                for _ in range(len(self._sync_handled_cloids) - 5_000):
-                    self._sync_handled_cloids.pop(next(iter(self._sync_handled_cloids)))
-
     def _on_user_event(self, channel: str, data: dict) -> None:
+        """Non-blocking WS user-event receiver: queues DB/position mutations for the main engine loop."""
         now = datetime.now(timezone.utc)
         if channel == "orderUpdates":
             items = data.get("items") if isinstance(data.get("items"), list) else ([data] if data else [])
@@ -1461,47 +1684,60 @@ class HyperliquidV2Engine:
                 st = str(upd.get("status") or "").lower()
                 if not cloid:
                     continue
-                if "filled" in st:
+                # Check cancel/reject strictly BEFORE "filled" (e.g. "siblingFilledCanceled" is cancelled, never filled!)
+                if "cancel" in st or "reject" in st:
                     self.router.mark_resting_removed(cloid)
-                    self.router._wal_update(cloid, state="filled", oid=o.get("oid"))
-                elif "cancel" in st or "reject" in st:
+                    with self._ws_event_lock:
+                        self._ws_order_update_queue.append({
+                            "cloid": cloid,
+                            "state": "cancelled" if "cancel" in st else "rejected",
+                            "oid": o.get("oid"),
+                        })
+                elif "filled" in st:
+                    # Do NOT prematurely write state='filled' with filled_qty=0 before fill ingestion!
                     self.router.mark_resting_removed(cloid)
-                    self.router._wal_update(cloid, state="cancelled" if "cancel" in st else "rejected", oid=o.get("oid"))
+                    if o.get("oid") is not None:
+                        with self._ws_event_lock:
+                            self._ws_order_update_queue.append({"cloid": cloid, "oid": o.get("oid")})
                 elif "open" in st:
-                    self.router._wal_update(cloid, state="acked", oid=o.get("oid"))
+                    with self._ws_event_lock:
+                        self._ws_order_update_queue.append({"cloid": cloid, "state": "acked", "oid": o.get("oid")})
         elif channel == "userFills":
             fills = data.get("fills") if isinstance(data.get("fills"), list) else (data.get("items") if isinstance(data.get("items"), list) else [])
+            queued: list[dict] = []
             for fl in fills:
                 if not isinstance(fl, dict):
                     continue
-                cloid = str(fl.get("cloid") or "").lower()
                 coin = str(fl.get("coin") or "").upper()
                 if not coin:
                     continue
+                cloid = str(fl.get("cloid") or "").lower()
                 sz = abs(float(fl.get("sz") or 0.0))
                 px = float(fl.get("px") or 0.0)
                 fee = abs(float(fl.get("fee") or 0.0))
                 side = 1 if str(fl.get("side") or "").upper() == "B" else -1
                 tid = str(fl.get("tid") or f"{cloid or coin}|{fl.get('time')}|{px}|{sz}")
-                rest_info = self.router.get_resting_snapshot().get(cloid) if cloid else None
-                if rest_info is None and cloid:
-                    with transaction() as conn:
-                        row = conn.execute("SELECT reduce_only, strategy FROM hl_order_intents WHERE cloid = %s", (cloid,)).fetchone()
-                    rest_info = dict(row) if row else {}
-                rest_info = rest_info or {}
-                red_only = bool(rest_info.get("reduce_only", str(fl.get("dir") or "").lower().startswith("close")))
-                strat = str(rest_info.get("strategy") or fl.get("dir") or "live_fill")
                 t_ms = int(fl.get("time") or now.timestamp() * 1000)
-                f_dt = datetime.fromtimestamp(t_ms / 1000.0, timezone.utc)
                 cpnl = fl.get("closedPnl")
-                self._apply_fill_event(
-                    fill_id=tid, cloid=cloid, asset=coin, side=side, filled_qty=sz, fill_px=px,
-                    fee_usd=fee, reduce_only=red_only, strategy=strat, now=f_dt, is_final=False,
-                    source="ws_fill", oid=fl.get("oid"),
-                    closed_pnl=float(cpnl) if cpnl is not None else None,
-                )
+                queued.append({
+                    "tid": tid,
+                    "cloid": cloid,
+                    "oid": fl.get("oid"),
+                    "asset": coin,
+                    "side": side,
+                    "qty": sz,
+                    "px": px,
+                    "fee_usd": fee,
+                    "dir": fl.get("dir"),
+                    "fill_ts": datetime.fromtimestamp(t_ms / 1000.0, timezone.utc),
+                    "closed_pnl": float(cpnl) if cpnl is not None else None,
+                })
+            if queued:
+                with self._ws_event_lock:
+                    self._ws_fill_queue.extend(queued)
         elif channel == "userFundings":
             items = data.get("fundings") if isinstance(data.get("fundings"), list) else (data.get("items") if isinstance(data.get("items"), list) else [])
+            queued_f: list[dict] = []
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -1510,7 +1746,125 @@ class HyperliquidV2Engine:
                 usdc = float(item.get("usdc") or 0.0)
                 key = str(item.get("hash") or f"{t_ms}|{coin}|{usdc:.8f}")
                 if coin:
-                    self._apply_funding_entry(key, coin, usdc, t_ms)
+                    queued_f.append({"key": key, "asset": coin, "usdc": usdc, "ts_ms": t_ms})
+            if queued_f:
+                with self._ws_event_lock:
+                    self._ws_funding_queue.extend(queued_f)
+
+    def _drain_ws_queues(self) -> dict[str, int]:
+        """Drain queued WS ``orderUpdates``, ``userFills``, and ``userFundings`` strictly on the main loop thread."""
+        with self._ws_event_lock:
+            order_upds = list(self._ws_order_update_queue)
+            self._ws_order_update_queue.clear()
+            ws_fills = list(self._ws_fill_queue)
+            self._ws_fill_queue.clear()
+            ws_fundings = list(self._ws_funding_queue)
+            self._ws_funding_queue.clear()
+
+        n_upds = 0
+        for upd in order_upds:
+            fields = {k: v for k, v in upd.items() if k != "cloid" and v is not None}
+            if fields:
+                self.router._wal_update(upd["cloid"], **fields)
+                n_upds += 1
+
+        n_fills = 0
+        for fl in ws_fills:
+            cloid = str(fl.get("cloid") or "")
+            coin = str(fl["asset"]).upper()
+            side = int(fl["side"])
+            f_px = float(fl["px"])
+            f_qty = float(fl["qty"])
+            f_fee = float(fl["fee_usd"])
+            f_dt = fl["fill_ts"]
+            rest_info = self.router.get_resting_snapshot().get(cloid) if cloid else None
+            if rest_info is None and cloid:
+                with transaction() as conn:
+                    row = conn.execute("SELECT reduce_only, strategy FROM hl_order_intents WHERE cloid = %s", (cloid,)).fetchone()
+                rest_info = dict(row) if row else {}
+            rest_info = rest_info or {}
+            red_only = bool(rest_info.get("reduce_only", str(fl.get("dir") or "").lower().startswith("close")))
+            strat = str(rest_info.get("strategy") or fl.get("dir") or "live_fill")
+            meta = self._pending_rules_meta.get(cloid) if (cloid and not red_only) else None
+            stop_px = None
+            tp_px = None
+            due_at = None
+            detail_extra = None
+            if meta is not None:
+                stop_px, tp1_px, tp2_px = _reanchor_sl_tp(
+                    side, f_px, float(meta["atr7"]), float(meta["stop_px"]),
+                    raw_ref_px=meta.get("ref_px"), sl_frac=meta.get("sl_frac"),
+                )
+                tp_px = tp2_px
+                due_at = meta["due_at"]
+                strat = str(meta.get("strategy") or strat)
+                detail_extra = {
+                    "rules_managed": True, "playbook": meta["playbook"], "entry_reasons": meta["entry_reasons"],
+                    "tp1_px": tp1_px, "tp2_px": tp2_px, "tp1_hit": False, "tp2_hit": False,
+                    "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px,
+                    "atr7": float(meta["atr7"]), "checklist": meta.get("checklist") or {},
+                }
+                for ek in ("fly_managed", "scored_ts", "channel", "sl_frac", "teacher_prior", "x_sweet", "x_bitter", "x_ctx", "sweet_score", "bitter_score", "net_score", "threshold"):
+                    if ek in meta:
+                        detail_extra[ek] = meta[ek]
+            res = self._ingest_fill(
+                {
+                    "tid": fl["tid"],
+                    "cloid": cloid or None,
+                    "oid": fl.get("oid"),
+                    "asset": coin,
+                    "side": side,
+                    "qty": f_qty,
+                    "px": f_px,
+                    "fee_usd": f_fee,
+                    "closed_pnl": fl.get("closed_pnl"),
+                    "reduce_only": red_only,
+                    "strategy": strat,
+                    "fill_ts": f_dt,
+                    "source": "ws_fill",
+                },
+                stop_px=stop_px,
+                tp_px=tp_px,
+                due_at=due_at,
+                strategy=strat,
+                detail_extra=detail_extra,
+                close_reason=strat or "ws_fill_close",
+                is_final=False,
+            )
+            if res.get("applied"):
+                n_fills += 1
+
+        n_fund = 0
+        for fd in ws_fundings:
+            if self._apply_funding_entry(fd["key"], fd["asset"], fd["usdc"], fd["ts_ms"]):
+                n_fund += 1
+
+        return {"order_updates": n_upds, "fills": n_fills, "fundings": n_fund}
+
+    def _reconcile_live_now(self, now: datetime | None = None) -> dict:
+        """Drain live fills/funding, snapshot 0s-stale mark-to-market ledger equity, and reconcile against Hyperliquid."""
+        self._drain_ws_queues()
+        self._drain_live_fills()
+        self._sync_live_funding()
+        fresh_vs = None
+        try:
+            fresh_vs = sync_venue_state(fetch_l2=False, vault_address=self.router.vault_address)
+        except Exception as e:
+            log.warning("hl_engine[%s] reconcile venue sync failed: %s", self.book, e)
+        if fresh_vs is not None:
+            mark_pxs = {
+                a: float(spec.mark_px)
+                for a, spec in fresh_vs.assets.items()
+                if math.isfinite(spec.mark_px) and spec.mark_px > 0
+            }
+            self._snapshot_equity(now or datetime.now(timezone.utc), mark_pxs)
+            if self.state is not None:
+                self.state.account = fresh_vs.account
+            rec = reconcile_live_account(fresh_vs, book=self.book, fetch_fresh=False)
+        else:
+            rec = reconcile_live_account(self.state, book=self.book, fetch_fresh=True)
+        self._last_recon_ok = bool(rec.get("ok"))
+        return rec
 
     def _on_ws_reconnect(self) -> None:
         if not self.live_mode:
@@ -1518,10 +1872,7 @@ class HyperliquidV2Engine:
         log.info("hl_engine[%s] WS reconnected — running REST catch-up for intents, fills, funding, and account state", self.book)
         try:
             self.router.reconcile_pending_intents()
-            self._drain_live_fills()
-            self._sync_live_funding()
-            rec = reconcile_live_account(self.state, book=self.book, fetch_fresh=True)
-            self._last_recon_ok = bool(rec.get("ok"))
+            self._reconcile_live_now()
         except Exception as e:
             log.warning("hl_engine[%s] reconnect catch-up failed: %s", self.book, e)
             self._last_recon_ok = False
@@ -1569,10 +1920,11 @@ class HyperliquidV2Engine:
         with transaction() as conn:
             persist_universe(conn, self.state)
         if self.live_mode:
+            seeded = self.seed_live_equity_if_empty()
             for a in set(self.open_pos) | set(self.state.eligible_assets or []):
                 self._ensure_asset_leverage(a)
-            self._drain_live_fills()
-            self._sync_live_funding()
+            self._drain_live_fills(start_ms=self._last_fill_sync_ms if seeded else None)
+            self._sync_live_funding(start_ms=self._last_funding_sync_ms if seeded else None)
         if self.ws is None:
             self.ws = HLWebSocketFeed(
                 assets,
@@ -1747,6 +2099,7 @@ class HyperliquidV2Engine:
 
     def _portfolio_step(self, now: datetime, ws_mids: dict[str, float]) -> None:
         assert self.state is not None and self.ws is not None
+        self._drain_ws_queues()
         now_ms = now.timestamp() * 1000.0
         mark_mids = self._resolve_mark_mids(ws_mids)
         ws_ok, ws_why = self.ws.healthy(now_ms)
@@ -1782,11 +2135,12 @@ class HyperliquidV2Engine:
         daily_loss_pct = (cur_eq - self.day_start_eq) / max(self.day_start_eq, 1.0)
         events.extend(self.kill.evaluate(daily_loss_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT, reconcile_ok=self._last_recon_ok, ws_degraded=ws_hold_active))
         auto_resumed = False
+        is_live_book = bool(self.live_mode or self.book == LIVE_BOOK)
         with transaction() as conn:
             for det, tier, met, thr, msg in events:
-                persist_drift_event(conn, self.book, det, tier, met, thr, msg)
-            if ws_stable and not ws_hold_active:
-                auto_resumed = maybe_auto_resume_ws_pause(conn)
+                persist_drift_event(conn, self.book, det, tier, met, thr, msg, pause_circuit=is_live_book)
+            if ws_stable and not ws_hold_active and is_live_book:
+                auto_resumed = maybe_auto_resume_ws_pause(conn, book=self.book)
             self._settle_hourly_funding(conn, now, mark_mids)
             update_due_markouts(conn, self.book, mark_mids, now)
             self._persist_cursor(conn)
@@ -1889,9 +2243,6 @@ class HyperliquidV2Engine:
         if isinstance(self.model, HLFlyModel):
             self._evaluate_fly_step(now, ws_mids, mark_mids, daily_loss_pct)
             return
-        if isinstance(self.model, HLV2IntradayModel):
-            self._evaluate_intraday_step(now, ws_mids, mark_mids, daily_loss_pct)
-            return
         resample_rule = str(self.model.params.get("resample_rule", "15min"))
         bar_minutes = bar_minutes_from_rule(resample_rule)
         pca_window = int(self.model.params.get("pca_window", 96))
@@ -1961,8 +2312,7 @@ class HyperliquidV2Engine:
             st = self.ws.states[a]
             m = st.metrics(sar_notional_usd=max(1000.0, abs(wt) * eq))
             mid = ws_mids[a]
-            cex_mid, _lag, n_cex = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
-            div_bps = ((mid - cex_mid) / cex_mid * 1e4) if (n_cex > 0 and math.isfinite(cex_mid) and cex_mid > 0) else 0.0
+            div_bps = _cex_or_oracle_div_bps(mid, st, now_ms)
             fund_carry = (st.funding_1h if math.isfinite(st.funding_1h) else 0.0) * horizon_hours * 1e4
             sigma_bps = float(math.sqrt(max(cov_h[i, i], 1e-6)) * 1e4)
             q_usd = abs(wt) * eq
@@ -2019,11 +2369,12 @@ class HyperliquidV2Engine:
                 maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
                 live_broadcast=self.live_mode,
             )
-            if res.get("state") == "filled":
-                self._mark_sync_handled_cloid(res["cloid"])
+            if res.get("state") in ("filled", "partial"):
                 f_px = float(res.get("avg_fill_px") or lim_px)
                 f_qty = float(res.get("filled_qty") or qty)
                 f_fee = float(res.get("fee_usd") or 0.0)
+                if f_qty <= 1e-12:
+                    continue
                 stop_dist = max(0.015, 2.5 * sigma_bps * 1e-4)
                 stop_px = f_px * (1.0 - stop_dist if order_side > 0 else 1.0 + stop_dist)
                 tp_px = f_px * (1.0 + stop_dist * 1.6 if order_side > 0 else 1.0 - stop_dist * 1.6)
@@ -2049,9 +2400,8 @@ class HyperliquidV2Engine:
                     decision_mid=mid,
                     modeled_cost_bps=intent.expected_cost_bps,
                 )
-                if ing.get("applied"):
-                    cum_gross += abs(f_qty * f_px) / max(eq, 1.0)
-                    cum_beta += (order_side * f_qty * f_px / max(eq, 1.0)) * b_i
+                if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                    cum_gross, cum_beta, eq = self._portfolio_exposures(mark_mids)
 
     def _rebalance_target_weights(
         self,
@@ -2133,12 +2483,10 @@ class HyperliquidV2Engine:
                     live_broadcast=self.live_mode,
                 )
                 if res.get("state") in ("filled", "partial"):
-                    self._mark_sync_handled_cloid(res["cloid"])
                     ex_px = float(res.get("avg_fill_px") or mid)
                     f_qty = float(res.get("filled_qty") or trim_qty)
                     ex_fee = float(res.get("fee_usd") or 0.0)
                     if f_qty > 0:
-                        pos_side = int(pos["side"])
                         ing = self._ingest_fill(
                             {
                                 "tid": res.get("tid") or f"http:{res['cloid']}",
@@ -2158,13 +2506,10 @@ class HyperliquidV2Engine:
                             decision_mid=mid,
                             modeled_cost_bps=self.state.account.taker_fee * 1e4,
                         )
-                        if ing.get("applied"):
-                            b_a = float(self._last_betas.get(a, 1.0))
-                            dw_real = (f_qty * ex_px) / max(eq, 1.0)
-                            cum_gross = max(0.0, cum_gross - dw_real)
-                            cum_beta -= pos_side * dw_real * b_a
+                        if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                            cum_gross, cum_beta, eq = self._portfolio_exposures(mark_mids)
                             rem_qty = float(ing.get("rem_qty") or 0.0)
-                            if (not ing.get("closed")) and rem_qty > 0 and rem_qty * ex_px < MIN_NOTIONAL_USD:
+                            if ing.get("applied") and (not ing.get("closed")) and rem_qty > 0 and rem_qty * ex_px < MIN_NOTIONAL_USD:
                                 log.warning("hl_engine[%s] trim left < $%.0f dust on %s (%.8g @ %.6g); closing via reduceOnly",
                                             self.book, MIN_NOTIONAL_USD, a, rem_qty, ex_px)
                                 self._close_position(a, ex_px, now, reason=f"{strategy}_trim_dust")
@@ -2179,8 +2524,7 @@ class HyperliquidV2Engine:
             mid = ws_mids[a]
             spec = self.state.assets[a]
             m = st.metrics(sar_notional_usd=max(1000.0, abs(dw) * eq))
-            cex_mid, _lag, n_cex = st.cex_median_mid(now_ms, stale_ms=config.HL_STALE_MS)
-            div_bps = ((mid - cex_mid) / cex_mid * 1e4) if (n_cex > 0 and math.isfinite(cex_mid) and cex_mid > 0) else 0.0
+            div_bps = _cex_or_oracle_div_bps(mid, st, now_ms)
             fund_carry = (st.funding_1h if math.isfinite(st.funding_1h) else 0.0) * horizon_hours * 1e4
             sigma_h = float(sig_h.get(a, 0.05))
             # Real per-asset expected pure-price return (zero hardcoded constant!)
@@ -2249,7 +2593,6 @@ class HyperliquidV2Engine:
                 live_broadcast=self.live_mode,
             )
             if res.get("state") in ("filled", "partial"):
-                self._mark_sync_handled_cloid(res["cloid"])
                 f_px = float(res.get("avg_fill_px") or lim_px)
                 f_qty = float(res.get("filled_qty") or qty)
                 f_fee = float(res.get("fee_usd") or 0.0)
@@ -2278,9 +2621,8 @@ class HyperliquidV2Engine:
                     decision_mid=mid,
                     modeled_cost_bps=intent.expected_cost_bps,
                 )
-                if ing.get("applied"):
-                    cum_gross += (f_qty * f_px) / max(eq, 1.0)
-                    cum_beta += (order_side * f_qty * f_px / max(eq, 1.0)) * b_a
+                if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                    cum_gross, cum_beta, eq = self._portfolio_exposures(mark_mids)
 
     def _evaluate_ensemble_step(self, now: datetime, ws_mids: dict[str, float], mark_mids: dict[str, float], daily_loss_pct: float) -> None:
         """Rebalance ``adapt_full3s_kelly`` strictly on completed 4h bars with persisted cursor & half-Kelly."""
@@ -2325,49 +2667,6 @@ class HyperliquidV2Engine:
         with transaction() as conn:
             self._persist_cursor(conn)
 
-    def _evaluate_intraday_step(self, now: datetime, ws_mids: dict[str, float], mark_mids: dict[str, float], daily_loss_pct: float) -> None:
-        """Rebalance ``ohlc_mtf_15m_kelly`` strictly on completed 15m bars with persisted cursor & half-Kelly."""
-        assert isinstance(self.model, HLV2IntradayModel) and self.state is not None and self.ws is not None
-        key_15m = int(now.timestamp()) // 900
-        if self._last_15m_key == key_15m:
-            return
-        with transaction() as conn:
-            panel_1m = load_live_intraday_panel(conn, self.model.assets, lookback_days=28, as_of=now)
-        if panel_1m.empty:
-            return
-        eq = max(self._equity(mark_mids), 1.0)
-        prev_w = {
-            a: int(pos["side"]) * float(pos["qty"]) * (mark_mids.get(a) or float(pos["entry_px"])) / eq
-            for a, pos in self.open_pos.items()
-        }
-        try:
-            target_w, sig_h, mu_bps, risk_info = self.model.predict_target_weights(
-                panel_1m,
-                as_of=now,
-                prev_w=prev_w,
-                kelly_frac=config.HL_KELLY_FRAC,
-                max_asset_frac=config.HL_MAX_ASSET_FRAC,
-                max_gross_lev=config.HL_MAX_GROSS_LEV,
-                max_abs_beta=config.HL_MAX_ABS_BETA,
-                cvar_99_limit=config.HL_CVAR_99_LIMIT,
-            )
-        except Exception as e:
-            log.warning("hl_engine[%s] intraday step skipped: %s", self.book, e)
-            return
-        self._last_net_beta = float(risk_info["net_beta"])
-        self._last_cvar_99_usd = float(risk_info["cvar_99_frac"]) * eq
-        h_hrs = float(self.model.horizon_bars * self.model.bar_minutes) / 60.0
-        self._rebalance_target_weights(
-            now=now, ws_mids=ws_mids, mark_mids=mark_mids, daily_loss_pct=daily_loss_pct,
-            target_w=target_w, sig_h=sig_h, mu_price_bps=mu_bps,
-            deadband=self.model.deadband, strategy=self.model.family,
-            horizon_hours=h_hrs, max_hold_days=max(0.5, (h_hrs * 2.0) / 24.0), bars_per_day=96.0, stop_floor=0.02,
-        )
-        # Advance 15m cursor ONLY after rebalance succeeds
-        self._last_15m_key = key_15m
-        with transaction() as conn:
-            self._persist_cursor(conn)
-
     def _process_shadow_alo_fills(self, mark_mids: dict[str, float]) -> None:
         fills = self.router.fill_shadow_resting(mark_mids, max_age_s=900.0)
         for stale_k in list(self._pending_rules_meta):
@@ -2384,11 +2683,15 @@ class HyperliquidV2Engine:
             f_qty = float(fl["qty"])
             f_fee = float(fl["fee_usd"])
             now = fl["fill_ts"]
+            stop_px, tp1_px, tp2_px = _reanchor_sl_tp(
+                int(fl["side"]), f_px, float(meta["atr7"]), float(meta["stop_px"]),
+                raw_ref_px=meta.get("ref_px"), sl_frac=meta.get("sl_frac"),
+            )
             detail = {
                 "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
                 "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
                 "playbook": meta["playbook"], "entry_reasons": meta["entry_reasons"],
-                "tp1_px": meta["tp1_px"], "tp2_px": meta["tp2_px"], "tp1_hit": False, "tp2_hit": False,
+                "tp1_px": tp1_px, "tp2_px": tp2_px, "tp1_hit": False, "tp2_hit": False,
                 "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px, "atr7": meta["atr7"], "checklist": meta.get("checklist") or {},
             }
             for ek in ("fly_managed", "scored_ts", "channel", "sl_frac", "teacher_prior", "x_sweet", "x_bitter", "x_ctx", "sweet_score", "bitter_score", "net_score", "threshold"):
@@ -2407,8 +2710,8 @@ class HyperliquidV2Engine:
                     "fill_ts": now,
                     "source": "shadow_alo",
                 },
-                stop_px=meta["stop_px"],
-                tp_px=meta["tp2_px"],
+                stop_px=stop_px,
+                tp_px=tp2_px,
                 due_at=meta["due_at"],
                 strategy=meta["strategy"],
                 detail_extra=detail,
@@ -2443,11 +2746,12 @@ class HyperliquidV2Engine:
             maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee,
             live_broadcast=self.live_mode,
         )
-        if res.get("state") != "filled":
+        if res.get("state") not in ("filled", "partial"):
             return
-        self._mark_sync_handled_cloid(res["cloid"])
         ex_px = float(res.get("avg_fill_px") or mid)
         f_qty = float(res.get("filled_qty") or q_part)
+        if f_qty <= 1e-12:
+            return
         ex_fee = float(res.get("fee_usd") or 0.0)
         ing = self._ingest_fill(
             {
@@ -2501,9 +2805,35 @@ class HyperliquidV2Engine:
             self._persist_cursor(conn)
             _save_ui_json(conn, _state_key("checklists", self.book), {"updated_at": now.isoformat(), "timeframe": tf, "bar_ts": meta["bar_ts"], "items": decs})
 
-        eq = max(self._equity(mark_mids), 1.0)
-        gross_now = sum(float(p["qty"]) * (mark_mids.get(a) or float(p["entry_px"])) for a, p in self.open_pos.items()) / eq
+        m_kelly = float(getattr(self.model, "kelly_frac", config.HL_KELLY_FRAC))
+        m_max_asset = float(getattr(self.model, "max_asset_w", config.HL_MAX_ASSET_FRAC))
+        m_max_gross = float(getattr(self.model, "max_gross_lev", config.HL_MAX_GROSS_LEV))
+        m_max_beta = float(getattr(self.model, "max_abs_beta", config.HL_MAX_ABS_BETA))
+        m_cvar_lim = float(getattr(self.model, "cvar_99_limit", config.HL_CVAR_99_LIMIT))
+
+        cov_cols, cur_cov, cur_betas, bars_per_day = _panel_cov_and_betas(panel, self.model.assets, tf)
+        col_idx = {c: idx_c for idx_c, c in enumerate(cov_cols)}
+        self._last_betas = {c: float(cur_betas[idx_c]) for idx_c, c in enumerate(cov_cols)}
+        gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
         now_ms = now.timestamp() * 1000.0
+
+        def _apply_cvar_cap(asset_name: str, side_s: int, cand_w: float, add_on: bool = False) -> float:
+            if asset_name not in col_idx or cand_w <= 0.0:
+                return cand_w
+            w_vec = np.zeros(len(cov_cols), dtype=np.float64)
+            for aa, pp in self.open_pos.items():
+                if aa in col_idx:
+                    px_a = mark_mids.get(aa) or float(pp.get("mark_px") or pp["entry_px"])
+                    w_vec[col_idx[aa]] = int(pp["side"]) * float(pp["qty"]) * px_a / max(eq, 1.0)
+            j_c = col_idx[asset_name]
+            w_vec[j_c] = (w_vec[j_c] + side_s * cand_w) if add_on else (side_s * cand_w)
+            _gl, nb, cv_f = portfolio_risk_metrics(w_vec, cur_cov, bars_per_day=bars_per_day, betas=cur_betas)
+            self._last_net_beta = nb
+            self._last_cvar_99_usd = cv_f * eq
+            if cv_f > m_cvar_lim and cv_f > 1e-9:
+                return cand_w * (m_cvar_lim / cv_f)
+            return cand_w
+
         # 1. Manage existing positions: tighten runner trail, check deterministic invalidations, winner-only AOC
         for a, pos in list(self.open_pos.items()):
             d = decs.get(a)
@@ -2528,14 +2858,36 @@ class HyperliquidV2Engine:
                 ex_r = d.get("short_exit_reasons") or []
             if ex_r:
                 self._close_position(a, mid, now, reason=str(ex_r[0]))
+                gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
                 continue
             # Winner-only Add-On Candle (AOC): strictly AFTER TP1 hit & unrealized > 0 (never martingale!)
             if self.model.use_aoc and detail.get("tp1_hit") and (not detail.get("aoc_added")) and (s * (mid - float(pos["entry_px"])) > 0):
                 aoc_ok = bool(d.get("aoc_long")) if s > 0 else bool(d.get("aoc_short"))
                 if aoc_ok and a in ws_mids and a in self.state.assets:
                     spec = self.state.assets[a]
-                    add_q = format_size(min(float(pos["qty"]) * 0.5, float(detail.get("orig_qty") or pos["qty"]) * 0.5), spec.sz_decimals)
-                    if add_q > 0 and add_q * mid >= 10.0 and (gross_now + add_q * mid / eq) <= config.HL_MAX_GROSS_LEV:
+                    cur_w_a = (float(pos["qty"]) * mid) / max(eq, 1.0)
+                    raw_add_q = min(float(pos["qty"]) * 0.5, float(detail.get("orig_qty") or pos["qty"]) * 0.5)
+                    add_w = min(
+                        (raw_add_q * mid) / max(eq, 1.0),
+                        max(0.0, m_max_asset - cur_w_a),
+                        m_max_asset * 0.5,
+                        max(0.0, m_max_gross - gross_now),
+                    )
+                    add_w = clip_weight_with_beta(add_w, s, cur_beta, float(self._last_betas.get(a, 1.0)), m_max_beta)
+                    add_w = _apply_cvar_cap(a, s, add_w, add_on=True)
+                    liq_px = self._estimated_or_live_liq_px(a, s, mid)
+                    rv_aoc = check_order_risk(
+                        asset=a, target_weight=s * (cur_w_a + add_w), cur_signed_qty=s * float(pos["qty"]),
+                        entry_px=float(pos["entry_px"]), mark_px=mid, liq_px=liq_px,
+                        sigma_jump=max(float(d.get("atr7") or mid * 0.01) / mid, 0.01),
+                        daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
+                        kill_tier=self.kill.tier, max_asset_frac=m_max_asset, cur_weight=s * cur_w_a,
+                    )
+                    if not rv_aoc.allowed:
+                        continue
+                    eff_add_w = max(0.0, abs(rv_aoc.clipped_weight) - cur_w_a)
+                    add_q = format_size((eff_add_w * eq) / mid, spec.sz_decimals)
+                    if add_q > 0 and add_q * mid >= MIN_NOTIONAL_USD:
                         lim_px = format_price(mid * (1.0015 if s > 0 else 0.9985), spec.sz_decimals, rounding="up" if s > 0 else "down")
                         intent = OrderIntent(
                             book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
@@ -2544,11 +2896,12 @@ class HyperliquidV2Engine:
                             signal_ts_ms=int(now_ms), seq=self._next_seq(),
                         )
                         res = self.router.submit(intent, best_bid=mid, best_ask=mid, maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee, live_broadcast=self.live_mode)
-                        if res.get("state") == "filled":
-                            self._mark_sync_handled_cloid(res["cloid"])
+                        if res.get("state") in ("filled", "partial"):
                             f_px = float(res.get("avg_fill_px") or mid)
                             f_q = float(res.get("filled_qty") or add_q)
                             f_fee = float(res.get("fee_usd") or 0.0)
+                            if f_q <= 1e-12:
+                                continue
                             ing = self._ingest_fill(
                                 {
                                     "tid": res.get("tid") or f"http:{res['cloid']}",
@@ -2566,10 +2919,10 @@ class HyperliquidV2Engine:
                                 strategy=f"{self.model.family}_aoc",
                                 mark_aoc=True,
                             )
-                            if ing.get("applied"):
-                                gross_now += (f_q * f_px) / eq
+                            if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                                gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
 
-        # 2. New GO entries (maker-first Alo passive limits, zero martingale, 0.50x half-Kelly risk budget)
+        # 2. New GO entries (maker-first Alo passive limits, zero martingale, model half-Kelly + beta + CVaR99 + liq caps)
         for a, d in decs.items():
             if d["side"] == 0 or a in self.open_pos or a not in ws_mids or a not in self.state.assets:
                 continue
@@ -2580,20 +2933,27 @@ class HyperliquidV2Engine:
             mid = ws_mids[a]
             side = int(d["side"])
             atr_frac = max(0.004, float(d["atr7"]) / mid)
-            room = max(0.0, config.HL_MAX_GROSS_LEV - gross_now)
+            room = max(0.0, m_max_gross - gross_now)
             if room < 0.03:
                 continue
-            risk_w = min(config.HL_MAX_ASSET_FRAC, (config.HL_KELLY_FRAC * 0.04 / atr_frac) * float(d["score"]), room)
+            risk_w = min(m_max_asset, (m_kelly * 0.04 / atr_frac) * float(d["score"]), room)
+            risk_w = clip_weight_with_beta(risk_w, side, cur_beta, float(self._last_betas.get(a, 1.0)), m_max_beta)
+            if risk_w < 0.03:
+                continue
+            risk_w = _apply_cvar_cap(a, side, risk_w, add_on=False)
+            if risk_w < 0.03:
+                continue
+            liq_px = self._estimated_or_live_liq_px(a, side, mid)
             rv = check_order_risk(
                 asset=a, target_weight=side * risk_w, cur_signed_qty=0.0, entry_px=mid, mark_px=mid,
-                liq_px=None, sigma_jump=max(atr_frac, 0.01),
+                liq_px=liq_px, sigma_jump=max(atr_frac, 0.01),
                 daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
-                kill_tier=self.kill.tier, max_asset_frac=config.HL_MAX_ASSET_FRAC,
+                kill_tier=self.kill.tier, max_asset_frac=m_max_asset,
             )
             if not rv.allowed:
                 continue
             qty = format_size(abs(rv.clipped_weight) * eq / mid, spec.sz_decimals)
-            if qty <= 0 or qty * mid < 10.0:
+            if qty <= 0 or qty * mid < MIN_NOTIONAL_USD:
                 continue
             m = st.metrics(sar_notional_usd=max(1000.0, qty * mid))
             use_alo = bool(self.model.use_maker)
@@ -2614,21 +2974,27 @@ class HyperliquidV2Engine:
             rules_meta = {
                 "playbook": d["playbook"], "entry_reasons": d["entry_reasons"], "strategy": f"{self.model.family}:{d['playbook']}",
                 "stop_px": float(d["stop_px"]), "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
-                "atr7": float(d["atr7"]), "due_at": due_at, "checklist": d["checklist"],
+                "ref_px": float(mid), "atr7": float(d["atr7"]), "due_at": due_at, "checklist": d.get("checklist") or {},
             }
             if res.get("state") == "acked":
                 self._pending_rules_meta[res["cloid"]] = rules_meta
-            elif res.get("state") == "filled":
-                self._mark_sync_handled_cloid(res["cloid"])
+            elif res.get("state") in ("filled", "partial"):
+                if res.get("state") == "partial":
+                    self._pending_rules_meta[res["cloid"]] = rules_meta
                 f_px = float(res.get("avg_fill_px") or mid)
                 f_qty = float(res.get("filled_qty") or qty)
                 f_fee = float(res.get("fee_usd") or 0.0)
+                if f_qty <= 1e-12:
+                    continue
+                stop_px_a, tp1_px_a, tp2_px_a = _reanchor_sl_tp(
+                    side, f_px, float(d["atr7"]), float(d["stop_px"]), raw_ref_px=mid,
+                )
                 detail = {
                     "rules_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
                     "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
                     "playbook": d["playbook"], "entry_reasons": d["entry_reasons"],
-                    "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]), "tp1_hit": False, "tp2_hit": False,
-                    "aoc_added": False, "orig_qty": f_qty, "atr7": float(d["atr7"]), "checklist": d["checklist"],
+                    "tp1_px": tp1_px_a, "tp2_px": tp2_px_a, "tp1_hit": False, "tp2_hit": False,
+                    "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px, "atr7": float(d["atr7"]), "checklist": d.get("checklist") or {},
                 }
                 ing = self._ingest_fill(
                     {
@@ -2644,16 +3010,16 @@ class HyperliquidV2Engine:
                         "fill_ts": now,
                         "source": "http_submit",
                     },
-                    stop_px=float(d["stop_px"]),
-                    tp_px=float(d["tp2_px"]),
+                    stop_px=stop_px_a,
+                    tp_px=tp2_px_a,
                     due_at=due_at,
                     strategy=rules_meta["strategy"],
                     detail_extra=detail,
                     decision_mid=mid,
                     modeled_cost_bps=self.state.account.taker_fee * 1e4,
                 )
-                if ing.get("applied"):
-                    gross_now += (f_qty * f_px) / eq
+                if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                    gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
 
     def _on_fly_position_closed(self, asset: str, pos: dict, net_lifetime_usd: float, now: datetime, reason: str) -> None:
         if self.fly_session is None or not self.fly_session.loaded:
@@ -2704,10 +3070,36 @@ class HyperliquidV2Engine:
                 "items": meta["ui_items"],
             })
 
-        eq = max(self._equity(mark_mids), 1.0)
-        gross_now = sum(float(p["qty"]) * (mark_mids.get(a) or float(p["entry_px"])) for a, p in self.open_pos.items()) / eq
+        m_kelly = float(getattr(self.model, "kelly_frac", config.HL_KELLY_FRAC))
+        m_max_asset = float(getattr(self.model, "max_asset_w", config.HL_MAX_ASSET_FRAC))
+        m_max_gross = float(getattr(self.model, "max_gross_lev", config.HL_MAX_GROSS_LEV))
+        m_max_beta = float(getattr(self.model, "max_abs_beta", config.HL_MAX_ABS_BETA))
+        m_cvar_lim = float(getattr(self.model, "cvar_99_limit", config.HL_CVAR_99_LIMIT))
+
+        cov_cols, cur_cov, cur_betas, bars_per_day = _panel_cov_and_betas(panel, self.model.assets, tf)
+        col_idx = {c: idx_c for idx_c, c in enumerate(cov_cols)}
+        self._last_betas = {c: float(cur_betas[idx_c]) for idx_c, c in enumerate(cov_cols)}
+        gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
         now_ms = now.timestamp() * 1000.0
-        # 1. Manage open positions (tighten runner trail, deterministic invalidation exit, winner-only AOC)
+
+        def _apply_cvar_cap(asset_name: str, side_s: int, cand_w: float, add_on: bool = False) -> float:
+            if asset_name not in col_idx or cand_w <= 0.0:
+                return cand_w
+            w_vec = np.zeros(len(cov_cols), dtype=np.float64)
+            for aa, pp in self.open_pos.items():
+                if aa in col_idx:
+                    px_a = mark_mids.get(aa) or float(pp.get("mark_px") or pp["entry_px"])
+                    w_vec[col_idx[aa]] = int(pp["side"]) * float(pp["qty"]) * px_a / max(eq, 1.0)
+            j_c = col_idx[asset_name]
+            w_vec[j_c] = (w_vec[j_c] + side_s * cand_w) if add_on else (side_s * cand_w)
+            _gl, nb, cv_f = portfolio_risk_metrics(w_vec, cur_cov, bars_per_day=bars_per_day, betas=cur_betas)
+            self._last_net_beta = nb
+            self._last_cvar_99_usd = cv_f * eq
+            if cv_f > m_cvar_lim and cv_f > 1e-9:
+                return cand_w * (m_cvar_lim / cv_f)
+            return cand_w
+
+        # 1. Manage open positions (tighten runner trail, deterministic invalidation exit, directional winner-only AOC)
         for a, pos in list(self.open_pos.items()):
             d = decs.get(a)
             mid = mark_mids.get(a)
@@ -2731,12 +3123,35 @@ class HyperliquidV2Engine:
                 ex_r = d.get("short_exit_reasons") or []
             if ex_r:
                 self._close_position(a, mid, now, reason=str(ex_r[0]))
+                gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
                 continue
-            if self.model.use_aoc and detail.get("tp1_hit") and (not detail.get("aoc_added")) and (s * (mid - float(pos["entry_px"])) > 0) and d.get("aoc_ok"):
+            aoc_flag = bool(d.get("aoc_long" if s > 0 else "aoc_short", d.get("aoc_ok", False)))
+            if self.model.use_aoc and detail.get("tp1_hit") and (not detail.get("aoc_added")) and (s * (mid - float(pos["entry_px"])) > 0) and aoc_flag:
                 if a in ws_mids and a in self.state.assets:
                     spec = self.state.assets[a]
-                    add_q = format_size(min(float(pos["qty"]) * 0.5, float(detail.get("orig_qty") or pos["qty"]) * 0.5), spec.sz_decimals)
-                    if add_q > 0 and add_q * mid >= 10.0 and (gross_now + add_q * mid / eq) <= config.HL_MAX_GROSS_LEV:
+                    cur_w_a = (float(pos["qty"]) * mid) / max(eq, 1.0)
+                    raw_add_q = min(float(pos["qty"]) * 0.5, float(detail.get("orig_qty") or pos["qty"]) * 0.5)
+                    add_w = min(
+                        (raw_add_q * mid) / max(eq, 1.0),
+                        max(0.0, m_max_asset - cur_w_a),
+                        m_max_asset * 0.5,
+                        max(0.0, m_max_gross - gross_now),
+                    )
+                    add_w = clip_weight_with_beta(add_w, s, cur_beta, float(self._last_betas.get(a, 1.0)), m_max_beta)
+                    add_w = _apply_cvar_cap(a, s, add_w, add_on=True)
+                    liq_px = self._estimated_or_live_liq_px(a, s, mid)
+                    rv_aoc = check_order_risk(
+                        asset=a, target_weight=s * (cur_w_a + add_w), cur_signed_qty=s * float(pos["qty"]),
+                        entry_px=float(pos["entry_px"]), mark_px=mid, liq_px=liq_px,
+                        sigma_jump=max(float(d.get("atr7") or mid * 0.01) / mid, 0.01),
+                        daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
+                        kill_tier=self.kill.tier, max_asset_frac=m_max_asset, cur_weight=s * cur_w_a,
+                    )
+                    if not rv_aoc.allowed:
+                        continue
+                    eff_add_w = max(0.0, abs(rv_aoc.clipped_weight) - cur_w_a)
+                    add_q = format_size((eff_add_w * eq) / mid, spec.sz_decimals)
+                    if add_q > 0 and add_q * mid >= MIN_NOTIONAL_USD:
                         lim_px = format_price(mid * (1.0015 if s > 0 else 0.9985), spec.sz_decimals, rounding="up" if s > 0 else "down")
                         intent = OrderIntent(
                             book=self.book, run_id=self.run_id, asset=a, asset_idx=spec.asset_idx,
@@ -2745,11 +3160,12 @@ class HyperliquidV2Engine:
                             signal_ts_ms=int(now_ms), seq=self._next_seq(),
                         )
                         res = self.router.submit(intent, best_bid=mid, best_ask=mid, maker_fee=self.state.account.maker_fee, taker_fee=self.state.account.taker_fee, live_broadcast=self.live_mode)
-                        if res.get("state") == "filled":
-                            self._mark_sync_handled_cloid(res["cloid"])
+                        if res.get("state") in ("filled", "partial"):
                             f_px = float(res.get("avg_fill_px") or mid)
                             f_q = float(res.get("filled_qty") or add_q)
                             f_fee = float(res.get("fee_usd") or 0.0)
+                            if f_q <= 1e-12:
+                                continue
                             ing = self._ingest_fill(
                                 {
                                     "tid": res.get("tid") or f"http:{res['cloid']}",
@@ -2767,10 +3183,10 @@ class HyperliquidV2Engine:
                                 strategy=f"{self.model.family}_aoc",
                                 mark_aoc=True,
                             )
-                            if ing.get("applied"):
-                                gross_now += (f_q * f_px) / eq
+                            if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                                gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
 
-        # 2. New Sweet-GO entries (maker-first Alo passive limits, 0.50x half-Kelly scaled over theta_exec)
+        # 2. New Sweet-GO entries (maker-first Alo passive limits, model half-Kelly + beta + CVaR99 + liq caps)
         for a, d in decs.items():
             if d["side"] == 0 or a in self.open_pos or a not in ws_mids or a not in self.state.assets:
                 continue
@@ -2781,22 +3197,29 @@ class HyperliquidV2Engine:
             mid = ws_mids[a]
             side = int(d["side"])
             atr_frac = max(0.004, float(d["atr7"]) / mid)
-            room = max(0.0, config.HL_MAX_GROSS_LEV - gross_now)
+            room = max(0.0, m_max_gross - gross_now)
             if room < 0.03:
                 continue
             excess = max(0.0, float(d["net_score"]) - float(d["threshold"]))
             conv = min(1.0, max(0.35, 0.35 + excess / 0.20))
-            risk_w = min(config.HL_MAX_ASSET_FRAC, (config.HL_KELLY_FRAC * 0.04 / atr_frac) * conv, room)
+            risk_w = min(m_max_asset, (m_kelly * 0.04 / atr_frac) * conv, room)
+            risk_w = clip_weight_with_beta(risk_w, side, cur_beta, float(self._last_betas.get(a, 1.0)), m_max_beta)
+            if risk_w < 0.03:
+                continue
+            risk_w = _apply_cvar_cap(a, side, risk_w, add_on=False)
+            if risk_w < 0.03:
+                continue
+            liq_px = self._estimated_or_live_liq_px(a, side, mid)
             rv = check_order_risk(
                 asset=a, target_weight=side * risk_w, cur_signed_qty=0.0, entry_px=mid, mark_px=mid,
-                liq_px=None, sigma_jump=max(atr_frac, 0.01),
+                liq_px=liq_px, sigma_jump=max(atr_frac, 0.01),
                 daily_pnl_pct=daily_loss_pct, daily_loss_limit_pct=config.HL_DAILY_LOSS_PCT,
-                kill_tier=self.kill.tier, max_asset_frac=config.HL_MAX_ASSET_FRAC,
+                kill_tier=self.kill.tier, max_asset_frac=m_max_asset,
             )
             if not rv.allowed:
                 continue
             qty = format_size(abs(rv.clipped_weight) * eq / mid, spec.sz_decimals)
-            if qty <= 0 or qty * mid < 10.0:
+            if qty <= 0 or qty * mid < MIN_NOTIONAL_USD:
                 continue
             m = st.metrics(sar_notional_usd=max(1000.0, qty * mid))
             use_alo = bool(self.model.use_maker)
@@ -2818,7 +3241,7 @@ class HyperliquidV2Engine:
                 "playbook": d["channel"], "entry_reasons": d["entry_reasons"],
                 "strategy": f"{self.model.family}:{d['channel']}",
                 "stop_px": float(d["stop_px"]), "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
-                "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "teacher_prior": float(d.get("teacher_prior") or 0.0), "due_at": due_at,
+                "ref_px": float(mid), "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "teacher_prior": float(d.get("teacher_prior") or 0.0), "due_at": due_at,
                 "sweet_score": float(d["sweet_score"]), "bitter_score": float(d["bitter_score"]),
                 "net_score": float(d["net_score"]), "threshold": float(d["threshold"]),
                 "x_sweet": np.asarray(d["x_sweet"], dtype=float).tolist(),
@@ -2828,16 +3251,23 @@ class HyperliquidV2Engine:
             }
             if res.get("state") == "acked":
                 self._pending_rules_meta[res["cloid"]] = fly_meta
-            elif res.get("state") == "filled":
-                self._mark_sync_handled_cloid(res["cloid"])
+            elif res.get("state") in ("filled", "partial"):
+                if res.get("state") == "partial":
+                    self._pending_rules_meta[res["cloid"]] = fly_meta
                 f_px = float(res.get("avg_fill_px") or mid)
                 f_qty = float(res.get("filled_qty") or qty)
                 f_fee = float(res.get("fee_usd") or 0.0)
+                if f_qty <= 1e-12:
+                    continue
+                stop_px_a, tp1_px_a, tp2_px_a = _reanchor_sl_tp(
+                    side, f_px, float(d["atr7"]), float(d["stop_px"]),
+                    raw_ref_px=mid, sl_frac=float(d["sl_frac"]),
+                )
                 detail = {
                     "rules_managed": True, "fly_managed": True, "fees_total_usd": round(f_fee, 6), "trims": [],
                     "fee_alloc_settled_usd": 0.0, "fund_alloc_settled_usd": 0.0, "trim_fees_settled_usd": 0.0,
                     "playbook": d["channel"], "channel": d["channel"], "scored_ts": meta["bar_ts"],
-                    "entry_reasons": d["entry_reasons"], "tp1_px": float(d["tp1_px"]), "tp2_px": float(d["tp2_px"]),
+                    "entry_reasons": d["entry_reasons"], "tp1_px": tp1_px_a, "tp2_px": tp2_px_a,
                     "tp1_hit": False, "tp2_hit": False, "aoc_added": False, "orig_qty": f_qty, "orig_entry_px": f_px,
                     "atr7": float(d["atr7"]), "sl_frac": float(d["sl_frac"]), "teacher_prior": float(fly_meta["teacher_prior"]),
                     "sweet_score": fly_meta["sweet_score"], "bitter_score": fly_meta["bitter_score"],
@@ -2859,16 +3289,16 @@ class HyperliquidV2Engine:
                         "fill_ts": now,
                         "source": "http_submit",
                     },
-                    stop_px=float(d["stop_px"]),
-                    tp_px=float(d["tp2_px"]),
+                    stop_px=stop_px_a,
+                    tp_px=tp2_px_a,
                     due_at=due_at,
                     strategy=fly_meta["strategy"],
                     detail_extra=detail,
                     decision_mid=mid,
                     modeled_cost_bps=self.state.account.taker_fee * 1e4,
                 )
-                if ing.get("applied"):
-                    gross_now += (f_qty * f_px) / eq
+                if ing.get("applied") or ing.get("reason") in ("already_applied_by_ws_or_recovery", "duplicate_tid"):
+                    gross_now, cur_beta, eq = self._portfolio_exposures(mark_mids)
 
     def _close_position(self, asset: str, mid: float, now: datetime, *, reason: str) -> None:
         pos = self.open_pos.get(asset)
@@ -2901,7 +3331,6 @@ class HyperliquidV2Engine:
             )
             if res.get("state") not in ("filled", "partial"):
                 continue
-            self._mark_sync_handled_cloid(res["cloid"])
             f_qty = float(res.get("filled_qty") or 0.0)
             if f_qty <= 1e-12:
                 continue
@@ -2950,21 +3379,31 @@ class HyperliquidV2Engine:
         return n
 
     def _equity(self, mids: dict[str, float]) -> float:
-        unrl = 0.0
-        for a, pos in self.open_pos.items():
-            mark = mids.get(a) or float(pos.get("mark_px") or pos["entry_px"])
-            unrl += int(pos["side"]) * float(pos["qty"]) * (mark - float(pos["entry_px"]))
-        return self.cash + unrl
+        with self._state_lock:
+            unrl = 0.0
+            for a, pos in self.open_pos.items():
+                mark = mids.get(a) or float(pos.get("mark_px") or pos["entry_px"])
+                unrl += int(pos["side"]) * float(pos["qty"]) * (mark - float(pos["entry_px"]))
+            return self.cash + unrl
 
     def _snapshot_equity(self, now: datetime, mids: dict[str, float]) -> None:
-        unrl = 0.0
-        gross = 0.0
-        for a, pos in self.open_pos.items():
-            mark = mids.get(a) or float(pos.get("mark_px") or pos["entry_px"])
-            unrl += int(pos["side"]) * float(pos["qty"]) * (mark - float(pos["entry_px"]))
-            gross += abs(float(pos["qty"]) * mark)
-        eq = self.cash + unrl
-        g_lev = gross / max(eq, 1.0)
+        with self._state_lock:
+            unrl = 0.0
+            gross = 0.0
+            for a, pos in self.open_pos.items():
+                mark = mids.get(a) or float(pos.get("mark_px") or pos["entry_px"])
+                unrl += int(pos["side"]) * float(pos["qty"]) * (mark - float(pos["entry_px"]))
+                gross += abs(float(pos["qty"]) * mark)
+            eq = self.cash + unrl
+            g_lev = gross / max(eq, 1.0)
+            cash_snap = self.cash
+            real_snap = self.realized
+            fees_snap = self.fees
+            fund_snap = self.funding
+            n_open = len(self.open_pos)
+            beta_snap = float(self._last_net_beta)
+            cvar_snap = float(self._last_cvar_99_usd)
+            kt_snap = self.kill.tier
         with transaction() as conn:
             conn.execute(
                 """INSERT INTO hl_equity (
@@ -2976,8 +3415,8 @@ class HyperliquidV2Engine:
                     realized_usd=EXCLUDED.realized_usd, fee_usd=EXCLUDED.fee_usd, funding_usd=EXCLUDED.funding_usd,
                     gross_leverage=EXCLUDED.gross_leverage, net_beta=EXCLUDED.net_beta, cvar_99_usd=EXCLUDED.cvar_99_usd,
                     n_open=EXCLUDED.n_open, kill_tier=EXCLUDED.kill_tier, quota_util=EXCLUDED.quota_util""",
-                (self.book, now.replace(second=0, microsecond=0), eq, self.cash, unrl, self.realized, self.fees, self.funding,
-                 g_lev, float(self._last_net_beta), float(self._last_cvar_99_usd), len(self.open_pos), self.kill.tier, self.quota.utilization()),
+                (self.book, now.replace(second=0, microsecond=0), eq, cash_snap, unrl, real_snap, fees_snap, fund_snap,
+                 g_lev, beta_snap, cvar_snap, n_open, kt_snap, self.quota.utilization()),
             )
 
     def _status_payload(self, now: datetime, mids: dict[str, float]) -> dict:
@@ -2989,8 +3428,6 @@ class HyperliquidV2Engine:
         elif isinstance(self.model, HLV2RulesModel):
             fam = self.model.family
         elif isinstance(self.model, HLFlyModel):
-            fam = self.model.family
-        elif isinstance(self.model, HLV2IntradayModel):
             fam = self.model.family
         elif self.model is not None:
             fam = "hl_v2_combo"
@@ -3020,7 +3457,7 @@ class HyperliquidV2Engine:
             "adaptive_alloc": (
                 dict(self.model.last_alloc_snapshot)
                 if isinstance(self.model, HLV3EnsembleModel) and getattr(self.model, "last_alloc_snapshot", None)
-                else (dict(self.model.last_snapshot) if isinstance(self.model, (HLV2IntradayModel, HLV2RulesModel)) and getattr(self.model, "last_snapshot", None) else (dict(self.fly_session.last_snapshot) if isinstance(self.model, HLFlyModel) and self.fly_session and self.fly_session.last_snapshot else None))
+                else (dict(self.model.last_snapshot) if isinstance(self.model, HLV2RulesModel) and getattr(self.model, "last_snapshot", None) else (dict(self.fly_session.last_snapshot) if isinstance(self.model, HLFlyModel) and self.fly_session and self.fly_session.last_snapshot else None))
             ),
             "updated_at": now.isoformat(),
         }
@@ -3111,6 +3548,10 @@ def main(stop_event: threading.Event | None = None) -> None:
         intraday.restore(conn)
         fly_eng.restore(conn)
 
+    # Reconcile pending order intents via HTTP strictly OUTSIDE restore()'s DB transaction!
+    if swing.live_mode:
+        swing.router.reconcile_pending_intents()
+
     # Share ONE WS multiplexer, VenueState, Parquet recorder, and hl_bars writer across all three books!
     intraday._owns_bars = False
     fly_eng._owns_bars = False
@@ -3155,6 +3596,7 @@ def main(stop_event: threading.Event | None = None) -> None:
             try:
                 now = datetime.now(timezone.utc)
                 swing.watchdog.heartbeat()
+                swing._drain_ws_queues()
                 _poll_flatten_request(swing, intraday, mids, fly_eng=fly_eng)
                 t_m = time.monotonic()
                 if t_m - swing._last_model >= MODEL_RELOAD_S:
@@ -3198,15 +3640,13 @@ def main(stop_event: threading.Event | None = None) -> None:
                         _save_ui_json(conn, _state_key("status", swing.book), sw_st)
                     swing._last_bar_flush = t_m
                 if swing.live_mode and swing.state and (t_m - swing._last_recon) >= RECONCILE_INTERVAL_S:
-                    swing._drain_live_fills()
-                    swing._sync_live_funding()
-                    rec = reconcile_live_account(swing.state, book=swing.book, fetch_fresh=True)
-                    swing._last_recon_ok = bool(rec.get("ok"))
+                    rec = swing._reconcile_live_now(now)
                     ev = swing.kill.evaluate(reconcile_ok=swing._last_recon_ok)
                     if ev:
+                        is_live_sw = bool(swing.live_mode or swing.book == LIVE_BOOK)
                         with transaction() as conn:
                             for det, tier, met, thr, msg in ev:
-                                persist_drift_event(conn, swing.book, det, tier, met, thr, msg)
+                                persist_drift_event(conn, swing.book, det, tier, met, thr, msg, pause_circuit=is_live_sw)
                     swing._last_recon = t_m
             except Exception as e:
                 log.exception("hl_engine loop error: %s", e)

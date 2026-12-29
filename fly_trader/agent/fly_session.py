@@ -102,6 +102,32 @@ COMMAND_MAX_AGE_S = 600.0          # an operator command older than this (queued
 _MPS_LOCK = threading.Lock()       # Apple Silicon MPS is not thread-safe across concurrent chain live phases
 
 
+def _chain_kw(fn, chain: str | None) -> dict:
+    """Pass ``chain=chain`` when ``chain`` is known and ``fn`` accepts a ``chain`` keyword (or ``**kwargs``). When ``fn`` delegates to
+    ``strategies.decide_all`` (``strategies.decide`` or ``fly_selector.teacher_scores``), also verifies
+    ``strategies.decide_all`` accepts ``chain`` so test stubs that monkeypatch ``decide_all`` without ``chain``
+    stay compatible while production always forwards ``chain``."""
+    if chain is None:
+        return {}
+    def _accepts_chain(target) -> bool:
+        params = inspect.signature(target).parameters
+        return "chain" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not _accepts_chain(fn):
+        return {}
+    if fn in (strategies.decide, fly_selector.teacher_scores) and not _accepts_chain(strategies.decide_all):
+        return {}
+    return {"chain": chain}
+
+
+def _load_fly_verified(boot: dict):
+    """Load a fly bootstrap passing ``expected_sha256`` when supported by ``fly_selector.load``."""
+    fn = fly_selector.load
+    params = inspect.signature(fn).parameters
+    if "expected_sha256" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(boot["path"], expected_sha256=boot.get("sha256"))
+    return fn(boot["path"])
+
+
 def _torch_load_verified(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None):
     """Load checkpoint via ``model_io.torch_load`` enforcing ``expected_sha256`` and ``allow_root`` containment."""
     p = Path(path).resolve()
@@ -292,7 +318,7 @@ class FlyBook:
                     self.teacher_groups = set(preloaded.get("teacher_groups") or ())
                     self.gate_sid = preloaded.get("gate_sid")
             else:
-                self.fly = fly_selector.load(boot["path"])
+                self.fly = _load_fly_verified(boot)
                 try:
                     self.connectome_name = current_connectome_path().name       # stamped on the activity files the console draws
                 except Exception:
@@ -315,7 +341,7 @@ class FlyBook:
         self.pending = plastic.PendingTags(net.n_kc, net.k_active)
         self.pending_fill = plastic.PendingTags(net.n_kc, net.k_active); self.fill_base: dict[tuple, float] = {}    # rows waiting for their live fill: their outcome
         self._tag_holds: dict[tuple, float] = {}                 # per-tag active hold horizon (tracks live selector hold overrides when gated)
-        self._tag_ypred: dict[tuple, float] = {}                 # per-tag end-to-end propagated y_pred (when D is active)
+        self._tag_x: dict[tuple, np.ndarray] = {}                # compact feature slice per pending tag for capture-time outcome-only e2e y_pred
         self._warmup_u0: list = []; self._warmup_k: list = []    # fallback row buffer if a legacy checkpoint lacks bootstrap plastic_init
         self.fill_choice = False
         self.bars: dict[str, deque] = {}; self.watch: dict[str, int] = {}
@@ -497,7 +523,8 @@ class FlyBook:
         if self.teacher_models is None:
             return {}
         try:
-            per = strategies.decide_all(self.teacher_models, X, X_COLS, t, off="")
+            ch = getattr(self, "chain", None)
+            per = strategies.decide_all(self.teacher_models, X, X_COLS, t, off="", **_chain_kw(strategies.decide_all, ch))
             return {k: np.asarray(v["allow"], bool) for k, v in per.items()}
         except Exception:
             log.exception("teacher decisions failed for this minute (the fly still trades)")
@@ -575,19 +602,33 @@ class FlyBook:
     def _restore_tags(self, conn) -> None:
         """Tags from ``fly_scored``: pending rows wait for their outcome again, 'awaiting_fill' rows (outcome learned) for
         their live position to close; rows past their time are resolved without."""
-        rows = conn.execute("SELECT ts, mint, strategy, x, score, line, state, outcome FROM fly_scored WHERE state IN ('pending', 'awaiting_fill') "
+        rows = conn.execute("SELECT ts, mint, strategy, hold_min, x, score, line, state, outcome FROM fly_scored WHERE state IN ('pending', 'awaiting_fill') "
                             "AND bootstrap_id = %s AND chain = %s ORDER BY ts", (self.boot_id, self.chain)).fetchall()
         rows = [r for r in rows if r["strategy"] in self.holds]; now = time.time()
+
+        def _row_hold_s(r) -> float:
+            hm = r.get("hold_min")
+            if hm is not None:
+                try:
+                    hv = float(hm) * 60.0
+                    if math.isfinite(hv) and hv > 0.0:
+                        return hv
+                except (TypeError, ValueError):
+                    pass
+            return self.holds[r["strategy"]]
+
         waiting = [r for r in rows if r["state"] == "awaiting_fill"]; rows = [r for r in rows if r["state"] == "pending"]
-        applied = [(r["ts"], r["mint"], r["strategy"]) for r in rows if r["ts"].timestamp() + self.holds[r["strategy"]] + LABEL_LAG_S <= self.applied_through]
+        applied = [(r["ts"], r["mint"], r["strategy"]) for r in rows if r["ts"].timestamp() + _row_hold_s(r) + LABEL_LAG_S <= self.applied_through]
         expired = [(r["ts"], r["mint"], r["strategy"]) for r in waiting
-                   if r["x"] is None or r["outcome"] is None or r["ts"].timestamp() + self.holds[r["strategy"]] + FILL_WAIT_S <= now]
+                   if r["x"] is None or r["outcome"] is None or r["ts"].timestamp() + _row_hold_s(r) + FILL_WAIT_S <= now]
         if applied or expired:
             with conn.cursor() as cur:
                 cur.executemany(RESOLVE_SQL, applied + expired)
         gone = set(expired)
-        todo = [r for r in rows if r["ts"].timestamp() + self.holds[r["strategy"]] + LABEL_LAG_S > self.applied_through and r["x"] is not None]
+        todo = [r for r in rows if r["ts"].timestamp() + _row_hold_s(r) + LABEL_LAG_S > self.applied_through and r["x"] is not None]
         fills = [r for r in waiting if (r["ts"], r["mint"], r["strategy"]) not in gone]
+        th_map = getattr(self, "_tag_holds", None)
+        tx_map = getattr(self, "_tag_x", None)
         for queue, rs_all in ((self.pending, todo), (self.pending_fill, fills)):
             groups: dict[tuple, list] = {}
             for r in rs_all:
@@ -599,7 +640,20 @@ class FlyBook:
                 rs, y, u0, k, w, j = parts
                 keys = [(t, r["mint"], name) for r in rs]
                 if queue is self.pending:
-                    self.pending.push(keys, np.full(len(rs), t), t + self.holds[name] + LABEL_LAG_S, y, u0, k, w, s=j)
+                    row_holds = np.array([_row_hold_s(r) for r in rs], dtype=np.float64)
+                    for h_val in np.unique(row_holds):
+                        sub = np.flatnonzero(row_holds == h_val)
+                        sli = torch.as_tensor(sub, device=y.device)
+                        keys_sub = [keys[idx_s] for idx_s in sub]
+                        if th_map is not None and float(h_val) != self.holds[name]:
+                            for ky in keys_sub:
+                                th_map[ky] = float(h_val)
+                        if tx_map is not None:
+                            for idx_s, ky in zip(sub, keys_sub):
+                                xr_i = rs[idx_s].get("x")
+                                if xr_i is not None:
+                                    tx_map[ky] = np.asarray(xr_i, dtype=np.float32)[self.idx]
+                        self.pending.push(keys_sub, np.full(len(sub), t), t + float(h_val) + LABEL_LAG_S, y[sli], u0[sli], k[sli], w[:, sli], s=j)
                     for r in rs:
                         self.watch[r["mint"]] = self.watch.get(r["mint"], 0) + 1
                 else:                                            # a traded row: it learns its fill whatever the teacher said
@@ -620,7 +674,8 @@ class FlyBook:
             rs = [rs[i] for i in loc]; Xr = Xr[loc]; li = torch.as_tensor(loc, device=Y.device); Y, u0, k = Y[li], u0[li], k[li]
         y = self._head(Y[:, j], tv, loc, j, u0)
         if config.FLY_TEACHER_GATE and self.teacher_live is not None:      # gated: it learns from its teacher's trades, as live
-            d = strategies.decide(self.teacher_live, Xr, X_COLS, t)
+            ch = getattr(self, "chain", "sol")
+            d = strategies.decide(self.teacher_live, Xr, X_COLS, t, **_chain_kw(strategies.decide, ch))
             w = torch.tensor([[float(d["strategy"][i] == name and bool(d["allow"][i])) for i in range(len(rs))]])
         elif config.FLY_TEACHER_GATE:
             w = torch.zeros((1, len(rs)))
@@ -645,7 +700,9 @@ class FlyBook:
         if boot is None or int(boot["id"]) == self.boot_id:
             return {"gate": gate} if gate is not None else None
         new_boot_id = int(boot["id"])
-        fly = fly_selector.load(boot["path"])
+        load_dev = brain_device.resolve()
+        with (_MPS_LOCK if load_dev.type == "mps" else contextlib.nullcontext()):
+            fly = _load_fly_verified(boot)
         try:
             connectome_name = current_connectome_path().name
         except Exception:
@@ -749,10 +806,11 @@ class FlyBook:
             #   teacher-gated pre-handover lifts the learned veto for live; autonomous post-handover drives live directly.
             live_allow = d["allow"] | vetoed if is_live_owner and vetoed is not None and vetoed.any() and not self.has_seat else None
             trades_live = bool(is_live_owner and self.trades_live(conn))
+            mk = getattr(self, "market", None)
             plan = paper_trading.plan_minute(ctx, book=self.BOOK, run_id=self.run_id, beat_no=self.beat_no, broker=self.broker, kind=self.KIND, mints=ctx.mints,
                                              infos=ctx.infos, scores=d["score"], threshold=d["threshold"], table=None, horizon_s=self.holds[self.names[0]],
                                              flat=config.FLY_SIZING == "flat", rows=paper_trading.Rows.of(d, live_allow=live_allow),
-                                             live_bypass_rotator=bool(trades_live and self.market.has("strategy_rotator")))
+                                             live_bypass_rotator=bool(trades_live and mk is not None and mk.has("strategy_rotator")))
             if trades_live:
                 live_entries, live_rebuy = plan["entries"], plan["rebuy"]
                 if not self.has_seat and not config.FLY_TEACHER_GATE and hasattr(self, "teacher_live"):
@@ -787,8 +845,12 @@ class FlyBook:
         ph = self._phase if self._phase is not None and self._phase["m1"] == ctx.m1 else {"picks": 0, "plan": None, "live": None}
         self._phase = None
         lp, self._live_pass = self._live_pass, None
-        if lp is not None and lp[0] == ctx.m1:           # the live phase decided on its teacher's pass: every row's score and tag now
-            self._score(conn, ctx, live_pass=lp[1:])
+        if lp is not None and lp[0] == ctx.m1:           # the live phase ran the fast path: full shadow score, capture, teacher_allow, and tags now
+            with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+                if len(lp) == 3 and lp[1] == "autonomous":
+                    self._score(conn, ctx, auto_parts=lp[2])
+                else:
+                    self._score(conn, ctx, live_pass=lp[1:])
         self._store_scored(conn)
         st = paper_trading.book_minute(ctx, ph["plan"]) if ph["plan"] is not None else None
         learned = self._learn(conn, ctx.m1_epoch)
@@ -863,10 +925,14 @@ class FlyBook:
     def _go_live(self, ctx, beat_id: int, entries: list, rebuy: dict) -> dict:
         """The wallet's orders of this minute, in their own savepoint: a wallet RPC timeout must not roll back the paper plan.
         Wrapped in a nested ``defer_submits_scope()`` so any rolled-back savepoint also discards buffered live submits."""
+        outer = live_mirror.has_deferred_scope()
         try:
-            with live_mirror.defer_submits_scope():
+            with live_mirror.defer_submits_scope() as sub_deferred:
                 with ctx.conn.transaction():
-                    return self._live(ctx, beat_id, entries, rebuy)
+                    res = self._live(ctx, beat_id, entries, rebuy)
+            if not outer:
+                live_mirror.flush_deferred_scope(sub_deferred)
+            return res
         except Exception as e:
             log.exception("%s: live minute %s failed; the paper minute stands", self.name, ctx.m1.isoformat())
             record_event("error", "fly_live", f"live minute failed: {type(e).__name__}: {str(e)[:160]}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
@@ -912,6 +978,46 @@ class FlyBook:
     def _empty_stats() -> dict:
         return {"n": 0, "sum_delta": 0.0, "sum_abs": 0.0, "step": 0.0, "capped": 0, "unknown": 0, "fill_n": 0, "fill_sum_delta": 0.0}
 
+    def _eval_outcome_e2e(self, tags: plastic.Tags, x_rows: list[np.ndarray | None], now: float) -> torch.Tensor | None:
+        """Recompute fresh, outcome-only end-to-end predictions at capture time ``now`` using
+        ``D_out = self.bank._only(~self.bank.fill.any(0))[0]`` (excluding fill columns and matching
+        ``train/fly_replay.py:_eval_tags_e2e``). Falls back cleanly to ``bank.pathway_scores(...)``
+        for any tag whose features are unavailable."""
+        bank_D = getattr(self.bank, "D", None)
+        if bank_D is None or not hasattr(self.bank, "_only"):
+            return None
+        self.bank.decay_to(now)
+        fill_any = self.bank.fill.any(0)
+        D_out = self.bank._only(~fill_any)[0]
+        if not bool((D_out != 0).any()):
+            return None
+        with torch.no_grad():
+            y_out_fb, _ = self.bank.pathway_scores(tags.y_dn, tags.u0, tags.k, s=tags.s)
+        yp = y_out_fb[0].float().clone()
+        have = [i for i, x in enumerate(x_rows) if x is not None]
+        if not have:
+            return yp
+        X_have = np.stack([x_rows[i] for i in have]).astype(np.float32)
+        s_have = np.asarray(tags.s[have], dtype=np.int64)
+        hi = torch.as_tensor(have, dtype=torch.long, device=self.bank.dev)
+        with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+            with torch.no_grad():
+                Y_p, u_p, k_p = self.fly.parts_all(X_have, D=D_out)
+                if config.FLY_SCORE == "teacher":
+                    Y_0, _, _ = self.fly.parts_all(X_have)
+                    ar = torch.arange(len(have), device=Y_p.device)
+                    s_t = torch.as_tensor(s_have, dtype=torch.long, device=Y_p.device)
+                    y_dn_have = tags.y_dn[hi].to(Y_p.device).float()
+                    y_eff = y_dn_have + (Y_p[ar, s_t] - Y_0[ar, s_t])
+                    yp[hi] = self.bank.frozen(y_eff, u_p, s=s_have).to(yp.device).float()
+                else:
+                    for j in np.unique(s_have):
+                        loc_j = np.flatnonzero(s_have == j)
+                        lj = torch.as_tensor(loc_j, dtype=torch.long, device=Y_p.device)
+                        sc_j = self.fly.net.readout(Y_p[lj, int(j)], u_p[lj], k_p[lj], D=None, s=int(j)) / self.fly.net.scale
+                        yp[hi[lj.to(hi.device)]] = sc_j.to(yp.device).float()
+        return yp
+
     def _learn(self, conn, now: float) -> dict:
         """Due tags teach the outcome pathway what their rows made: the book's realized return of a row it traded (a
         position still open waits for its sale, up to ``OUTCOME_WAIT_S``), else the label. A row the wallet bought too
@@ -929,10 +1035,10 @@ class FlyBook:
                 tags = tags.subset(~later)
         if tags is not None and len(tags):
             th = getattr(self, "_tag_holds", {})
-            yp_map = getattr(self, "_tag_ypred", {})
+            tx_map = getattr(self, "_tag_x", {})
             labels = np.array([np.nan if (lb := resolve_label(list(self.bars.get(m, ())), t, th.pop((t, m, name), self.holds[name]))) is None else lb
                                for t, m, name in tags.keys], dtype=np.float64)
-            yp_all = np.array([yp_map.pop(key, np.nan) for key in tags.keys], dtype=np.float64)
+            x_all = [tx_map.pop(key, None) for key in tags.keys]
             r = np.array([b[1] if config.FLY_OUTCOME_FROM_BOOK and (b := book.get(key, (None, None)))[0] == "closed" and b[1] is not None else lb
                           for key, lb in zip(tags.keys, labels)], dtype=np.float64)
             ok = np.isfinite(r)
@@ -943,17 +1049,10 @@ class FlyBook:
                 else:
                     self.watch.pop(m, None); self.bars.pop(m, None)
             stats.update(n=int(ok.sum()), unknown=int((~ok).sum()))
-            yp_ok = None
             if ok.any():
                 sub_tags = tags.subset(ok)
-                yp_sub = yp_all[ok]
-                if np.isfinite(yp_sub).any():
-                    if not np.isfinite(yp_sub).all():
-                        with torch.no_grad():
-                            y_out_fb, _ = self.bank.pathway_scores(sub_tags.y_dn, sub_tags.u0, sub_tags.k, s=sub_tags.s)
-                        fb_np = y_out_fb[0].float().cpu().numpy()
-                        yp_sub = np.where(np.isfinite(yp_sub), yp_sub, fb_np)
-                    yp_ok = torch.tensor(yp_sub, dtype=torch.float32, device=self.bank.dev)
+                x_sub = [x_all[i] for i in np.flatnonzero(ok)]
+                yp_ok = self._eval_outcome_e2e(sub_tags, x_sub, now)
                 st = self._teach(sub_tags, r[ok], now, "outcome", y_pred=yp_ok)
                 if st is not None:
                     stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
@@ -1032,7 +1131,8 @@ class FlyBook:
                             "p.realized_sol / NULLIF(p.cost_sol, 0) AS ret "
                             "FROM decisions d JOIN positions p ON p.entry_decision_id = d.id AND p.book = ANY(%s) "     # an aborted RH buy (no tokens, gas only) was no trade,
                             "AND COALESCE(p.forced_exit_kind, '') NOT IN ('aborted', 'operator') "                    # an operator's Sell Now no fill of the fly's
-                            "WHERE d.kind = %s AND d.ts = ANY(%s) AND d.mint = ANY(%s)",
+                            "WHERE d.kind = %s AND d.ts = ANY(%s) AND d.mint = ANY(%s) "
+                            "AND NOT COALESCE((d.detail->>'live_only')::boolean, false)",
                             ([self.BOOK, self.market.live_book], f"{self.KIND}_enter", ts, mints)).fetchall()
         book: dict = {}; live: dict = {}; b_exit: dict = {}; l_exit: dict = {}
         for r in rows:
@@ -1051,28 +1151,84 @@ class FlyBook:
         return book, live
 
     def _fast(self) -> bool:
-        """Whether the live phase decides on its teacher's pass alone (``_decide``): the gate is on with its teacher loaded,
-        and no one-time choice of the session (the readout's ν, the fill pathways) needs every row of the minute first."""
-        return bool(config.FLY_TEACHER_GATE) and self.teacher_live is not None and self.nu_set and not self.fill_choice
+        """Whether the live phase splits scoring (fast decision in ``on_minute``, shadow pass / capture / teacher_allow /
+        tags deferred to ``after_minute``):
+        - teacher-gated mode: teacher loaded and one-time session choices (ν, fill pathways) already done;
+        - autonomous mode (``FLY_TEACHER_GATE=False``, ``FLY_SCORE='own'``): when this book is the live owner."""
+        if config.FLY_TEACHER_GATE:
+            return self.teacher_live is not None and self.nu_set and not self.fill_choice
+        return bool(getattr(self, "LIVE", True)) and config.FLY_SCORE == "own"
+
+    def _decide_autonomous(self, ctx) -> dict:
+        """Live-phase fast path for default autonomous mode (``FLY_TEACHER_GATE=False``, ``FLY_SCORE='own'``):
+        runs ONLY the single plastic forward pass + ``fly_decide()`` before ``_go_live()``; defers the second
+        ``D=0`` shadow pass, ``_capture(H, ...)``, LightGBM ``_teacher_allow()``, ``PendingTags``, and
+        ``_scored_rows`` to ``after_minute()``."""
+        n = len(ctx.mints)
+        if not n:
+            empty = {"strategy": np.full(0, None, dtype=object), "score": np.full(0, -1.0), "hold_s": np.zeros(0),
+                     "threshold": np.full(0, np.inf), "tables": []}
+            return {"decision": empty, "picks": 0}
+        X = ctx.X[:, self.idx]
+        bank_D = getattr(self.bank, "D", None)
+        has_plastic_D = bool(bank_D is not None and bool((bank_D[0] != 0).any()))
+        with self.fly_lock:
+            if has_plastic_D:
+                Y_p, u_p, k_p = self.fly.parts_all(X, D=bank_D[0])
+            else:
+                Y_p, u_p, k_p = self.fly.parts_all(X)
+            trig = self.fly.triggers(ctx.X, X_COLS)
+            V = np.full((n, len(self.names)), -np.inf)
+            for j, name in enumerate(self.names):
+                loc = np.flatnonzero(trig[:, j])
+                if not len(loc):
+                    continue
+                li = torch.as_tensor(loc, device=Y_p.device)
+                with torch.no_grad():
+                    if has_plastic_D:
+                        sc = self.fly.net.readout(Y_p[li, j], u_p[li], k_p[li], D=None, s=j) / self.fly.net.scale
+                    else:
+                        sc, _ = self.bank.predict(Y_p[li, j], u_p[li], k_p[li], s=np.full(len(loc), j)); sc = sc[0]
+                V[loc, j] = sc.float().cpu().numpy()
+            if self.chain == "sol":
+                self.fly.lines = dict(self.lines["plastic"]); self.fly.sizings = {k: list(v) for k, v in self.sizing["plastic"].items()}
+            else:
+                self.fly.chain_lines[self.chain] = dict(self.lines["plastic"]); self.fly.chain_sizings[self.chain] = {k: list(v) for k, v in self.sizing["plastic"].items()}
+        ch = getattr(self, "chain", "sol")
+        d = fly_selector.fly_decide(self.fly, ctx.X, X_COLS, np.where(np.isfinite(V), V, -np.inf),
+                                    **_chain_kw(fly_selector.fly_decide, ch))
+        self._live_pass = (ctx.m1, "autonomous", (Y_p, u_p, k_p, has_plastic_D))
+        return {"decision": d, "picks": int(sum(1 for x in d["strategy"] if x is not None))}
 
     def _decide(self, ctx) -> dict:
-        """The live phase's scoring (live money first, CLAUDE.md): one pass of the teacher's stack over the minute's rows
-        gives its decision and its scores, then the fly scores only the rows its teacher would trade -- the input of its
-        learned veto, the one place its score decides. Every other row's score, the tags that teach the fly, the brain view
-        and the blind teacher's budget wait for ``after_minute`` (``_score`` on this pass). The decision is ``_score``'s."""
+        """The live phase's scoring (live money first, CLAUDE.md):
+        - in autonomous mode (``FLY_TEACHER_GATE=False``): single plastic forward pass + ``fly_decide()``;
+        - in teacher-gated mode: one pass of the teacher's stack gives its decision and scores, then the fly scores
+          only the rows its teacher would trade (propagating ``D=bank_D[0]`` end-to-end when ``FLY_SCORE='own'``
+          identically to ``_score()``). Everything else waits for ``after_minute()``."""
+        if not config.FLY_TEACHER_GATE:
+            return self._decide_autonomous(ctx)
         n = len(ctx.mints)
         if not n:
             return self._score(ctx.conn, ctx)
         ch = getattr(self, "chain", "sol")
-        per = strategies.decide_all(self.teacher_live, ctx.X, X_COLS, ctx.t_start, **({"chain": ch} if ch not in ("sol", "rh") else {}))
+        per = strategies.decide_all(self.teacher_live, ctx.X, X_COLS, ctx.t_start, **_chain_kw(strategies.decide_all, ch))
         td = self._teacher_decision(ctx, per)
         tv = fly_selector.teacher_scores_of(per, self.names, n) if config.FLY_SCORE == "teacher" else None
         V = np.full((n, len(self.names)), -np.inf); F = np.full((n, len(self.names)), np.nan)
         need = np.asarray([i for i in range(n) if td["allow"][i] and td["strategy"][i] in self.names], dtype=int)
         if len(need):
-            Xn = ctx.X[need]; trig = self.fly.triggers(Xn, X_COLS)
+            Xn = ctx.X[need]
+            X_sub = Xn[:, self.idx]
+            bank_D = getattr(self.bank, "D", None)
+            has_plastic_D = bool(config.FLY_SCORE == "own" and bank_D is not None and bool((bank_D[0] != 0).any()))
             with self.fly_lock:                               # another chain's live phase may be scoring on the same model
-                Y, u0, k = self.fly.parts_all(Xn[:, self.idx])
+                if has_plastic_D:
+                    Y_p, u_p, _k_p = self.fly.parts_all(X_sub, D=bank_D[0])
+                    Y, u0, k = self.fly.parts_all(X_sub)
+                else:
+                    Y, u0, k = self.fly.parts_all(X_sub)
+                    Y_p, u_p = Y, u0
                 for j, name in enumerate(self.names):         # score every teacher-allowed row even if a newer selector moved triggers
                     q = np.asarray([p for p, i in enumerate(need) if td["strategy"][i] == name and (tv is None or np.isfinite(tv[i, j]))], dtype=int)
                     if not len(q):
@@ -1080,15 +1236,20 @@ class FlyBook:
                     li = torch.as_tensor(q, device=Y.device); s = np.full(len(q), j)
                     y = self._head(Y[li, j], tv, need[q], j, u0[li])
                     with torch.no_grad():
-                        sc, _ = self.bank.predict(y, u0[li], k[li], s=s); fr = self.bank.frozen(y, u0[li], s=s)
-                    V[need[q], j] = sc[0].float().cpu().numpy(); F[need[q], j] = fr.float().cpu().numpy()
+                        if has_plastic_D:
+                            sc = self.fly.net.readout(Y_p[li, j], u_p[li], k[li], D=None, s=j) / self.fly.net.scale
+                        else:
+                            sc, _ = self.bank.predict(y, u0[li], k[li], s=s); sc = sc[0]
+                        fr = self.bank.frozen(y, u0[li], s=s)
+                    V[need[q], j] = sc.float().cpu().numpy(); F[need[q], j] = fr.float().cpu().numpy()
         self._live_pass = (ctx.m1, td, tv)
         d = self._gated(ctx, V, F, td)
         return {"decision": d, "picks": int(d["allow"].sum())}
 
-    def _score(self, conn, ctx, live_pass: tuple | None = None) -> dict:
+    def _score(self, conn, ctx, live_pass: tuple | None = None, auto_parts: tuple | None = None) -> dict:
         """Every eligible row scored by the plastic fly and its shadow and tagged, and the minute's decision. ``live_pass``:
-        (teacher decision, teacher scores) the live phase already decided on (``_decide``), reused."""
+        (teacher decision, teacher scores) the live phase already decided on (``_decide``), reused. ``auto_parts``:
+        (Y_p, u_p, k_p, has_plastic_D) from ``_decide_autonomous``, reused when full-brain capture is not needed."""
         n = len(ctx.mints); empty = {"strategy": np.full(n, None, dtype=object), "score": np.full(n, -1.0), "hold_s": np.zeros(n), "threshold": np.full(n, np.inf),
                                      "tables": [[] for _ in range(n)]}
         if not n:
@@ -1097,7 +1258,15 @@ class FlyBook:
         own_mode = config.FLY_SCORE == "own"
         bank_D = getattr(self.bank, "D", None)
         has_plastic_D = bool(own_mode and bank_D is not None and bool((bank_D[0] != 0).any()))
-        if has_plastic_D:
+        H = None
+        if auto_parts is not None and not self.capture_ok and auto_parts[3] == has_plastic_D:
+            if has_plastic_D:
+                Y_p, u_p, _k_p, _ = auto_parts
+                Y, u0, k = self.fly.parts_all(X)
+            else:
+                Y, u0, k, _ = auto_parts
+                Y_p, u_p = Y, u0
+        elif has_plastic_D:
             # End-to-end autonomous mode: propagate plastic KC→MBON weights D through the full connectome into DESCENDING
             Y_p, u_p, _k_p, H = self.fly.parts_all_h(X, D=bank_D[0])
             Y, u0, k = self.fly.parts_all(X)
@@ -1105,7 +1274,8 @@ class FlyBook:
             Y, u0, k, H = self.fly.parts_all_h(X)
             Y_p, u_p = Y, u0
         trig = self.fly.triggers(ctx.X, X_COLS)
-        self._capture(H, trig, ctx.t_start); del H
+        if H is not None:
+            self._capture(H, trig, ctx.t_start); del H
         if not self.nu_set or self.fill_choice:
             # Avoid estimating nu or choosing fill compartments on one tiny minute: buffer at least 256 rows if legacy
             # checkpoints lacked bootstrap plastic_init.
@@ -1137,7 +1307,7 @@ class FlyBook:
             td = self._teacher_decision(ctx) if gated and self.teacher_live is not None else None
             tv = self._teacher_scores(ctx.X, t)
         th_map = getattr(self, "_tag_holds", None)
-        yp_map = getattr(self, "_tag_ypred", None)
+        tx_map = getattr(self, "_tag_x", None)
         for j, name in enumerate(self.names):
             cand = trig[:, j]
             if td is not None:
@@ -1181,10 +1351,9 @@ class FlyBook:
                 if th_map is not None and h_val != self.holds[name]:
                     for ky in keys_sub:
                         th_map[ky] = float(h_val)
-                if has_plastic_D and yp_map is not None:
-                    for idx_s, ky in zip(sub, keys_sub):
-                        if np.isfinite(v[idx_s]):
-                            yp_map[ky] = float(v[idx_s])
+                if tx_map is not None:
+                    for row_i, ky in zip(lsub, keys_sub):
+                        tx_map[ky] = np.asarray(X[row_i], dtype=np.float32)
                 self.pending.push(keys_sub, np.full(len(sub), t), t + float(h_val) + LABEL_LAG_S, y[sli], u0[li[sli]], k[li[sli]], w[:, sli], s=j)
             for i in loc:
                 m = ctx.mints[i]; self.watch[m] = self.watch.get(m, 0) + 1
@@ -1202,7 +1371,7 @@ class FlyBook:
         if gated:                # never the ungated fly: it bought what the selector rejected and lost (2026-10-08)
             return {"decision": no_teacher(n), "picks": 0}
         ch = getattr(self, "chain", "sol")
-        d = fly_selector.fly_decide(self.fly, ctx.X, X_COLS, np.where(np.isfinite(V), V, -np.inf), **({"chain": ch} if ch not in ("sol", "rh") else {}))
+        d = fly_selector.fly_decide(self.fly, ctx.X, X_COLS, np.where(np.isfinite(V), V, -np.inf), **_chain_kw(fly_selector.fly_decide, ch))
         return {"decision": d, "picks": int(sum(1 for x in d["strategy"] if x is not None))}
 
     def _teacher_scores(self, X: np.ndarray, t) -> np.ndarray | None:
@@ -1210,7 +1379,8 @@ class FlyBook:
         plus its learned correction (config.FLY_SCORE = teacher), else None."""
         if config.FLY_SCORE != "teacher" or self.teacher_live is None:
             return None
-        return fly_selector.teacher_scores(self.teacher_live, X, t, self.names, X_COLS)
+        ch = getattr(self, "chain", None)
+        return fly_selector.teacher_scores(self.teacher_live, X, t, self.names, X_COLS, **_chain_kw(fly_selector.teacher_scores, ch))
 
     def _head(self, y_own: torch.Tensor, tv: np.ndarray | None, loc: np.ndarray, j: int, u0: torch.Tensor) -> torch.Tensor:
         """The head output the bank scores with: the fly's own decoder output, or (FLY_SCORE = teacher) the one under which
@@ -1224,9 +1394,8 @@ class FlyBook:
         ``decide_all`` on them, when the caller has it."""
         from .selector_session import fail_closed
         kw = {} if per is None else {"per": per}
-        ch = getattr(self, "chain", "sol")
-        if ch not in ("sol", "rh"):
-            kw = {**kw, "chain": ch}
+        ch = getattr(self, "chain", None)
+        kw = {**kw, **_chain_kw(strategies.decide, ch)}
         return fail_closed(self.teacher_groups, ctx.infos, strategies.decide(self.teacher_live, ctx.X, X_COLS, ctx.t_start, **kw))
 
     def _gated(self, ctx, V: np.ndarray, F: np.ndarray, td: dict | None = None) -> dict:
@@ -1355,9 +1524,11 @@ class FlyBook:
                 else:
                     rp = gov.picks_returns(ts, mint, H, sc, g("line"), lab); rf = gov.picks_returns(ts, mint, H, fsc, g("frozen_line"), lab)
                 recent = ts + H + LABEL_LAG_S > now - gov.IC_HOURS * 3600.0
-                out[name] = gov.check((rp, rf), (sc[recent], lab[recent]), self._drift(j), ic_frozen_rows=(fsc[recent], lab[recent]))
+                out[name] = gov.check((rp, rf), (sc[recent], lab[recent]), self._drift(j),
+                                      ic_frozen_rows=(fsc[recent], lab[recent]),
+                                      return_cap=strategies.RANDOM_REMOVAL_CAP)
             else:
-                out[name] = gov.check(None, None, self._drift(j))
+                out[name] = gov.check(None, None, self._drift(j), return_cap=strategies.RANDOM_REMOVAL_CAP)
         return out
 
     def _fill_checks(self, conn, now: float) -> dict:
@@ -1481,7 +1652,7 @@ class FlyBook:
         if count and len(self.rollbacks[name]) >= ROLLBACK_LIMIT:
             self.frozen = sorted(set(self.frozen) | {name})       # this strategy's learning only: the others keep learning
             from ..train import pipeline
-            pipeline.request_run(fly=True, reason=f"{name}: {len(self.rollbacks[name])} rollbacks in 7 days")
+            pipeline.request_run(fly=True, reason=f"{name}: {len(self.rollbacks[name])} rollbacks in 7 days", chain=self.chain)
             record_event("error", "fly", f"{name} learning frozen after {len(self.rollbacks[name])} rollbacks in 7 days; re-bootstrap requested",
                          {"rollbacks": self.rollbacks, "frozen": self.frozen})
 

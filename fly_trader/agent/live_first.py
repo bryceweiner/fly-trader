@@ -348,6 +348,20 @@ def has_open_rh_spot(conn=None) -> bool:
         return True
 
 
+def has_open_live(conn=None, chain: str = "sol") -> bool:
+    """True when ``chain``'s live book currently holds any open position (so boundary exits, take-profits,
+    stop-losses, and operator Sell Now must run even when ``LIVE_WITHOUT_HANDOVER=0`` and handover was cleared)."""
+    if chain == "rh_spot":
+        return has_open_rh_spot(conn)
+    book = markets.for_chain(chain).live_book
+    def _check(c) -> bool:
+        return c.execute("SELECT 1 FROM positions WHERE book = %s AND status = 'open' LIMIT 1", (book,)).fetchone() is not None
+    if conn is not None:
+        return _check(conn)
+    with transaction() as c:
+        return _check(c)
+
+
 def _call_commit_then_flush(m, fn):
     """Run ``fn(conn)`` inside a DB transaction with deferred order submission if ``m`` supports it, then flush
     live swap submissions ONLY AFTER Postgres commits the pre-trade decision rows (zero uncommitted txn during swaps)."""
@@ -362,15 +376,17 @@ def _call_commit_then_flush(m, fn):
 
 
 def chain_exits(chain: str, m1_epoch: float, live: bool, run_id: str | None = None) -> dict | None:
-    """The chain's live sales due at the minute boundary ``m1_epoch``, while its wallet trades, from the chain's mirror
-    (made now when the fly has not run a live minute yet: its book may still be loading). For ``rh_spot``, skips
-    eagerly constructing the mirror/executor when no open position or unsettled tx/intent exists."""
+    """The chain's live sales due at the minute boundary ``m1_epoch``, while its wallet trades OR while open live
+    positions exist on ``chain`` (even if ``LIVE_WITHOUT_HANDOVER=0`` and handover was cleared), from the chain's
+    mirror (made now when the fly has not run a live minute yet: its book may still be loading). For ``rh_spot``,
+    skips eagerly constructing the mirror/executor when no open position or unsettled tx/intent exists."""
     if not live or signing_refused(chain):
         return None
     with transaction() as conn:
-        if not trades_live(conn, chain, live):
+        open_live = has_open_live(conn, chain)
+        if not open_live and not trades_live(conn, chain, live):
             return None
-        if chain == "rh_spot" and mirror_of("rh_spot") is None and not has_open_rh_spot(conn):
+        if chain == "rh_spot" and mirror_of("rh_spot") is None and not open_live:
             return None
     m = mirror(chain)
     return _call_commit_then_flush(m, lambda conn: m.exits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), run_id=run_id))
@@ -378,15 +394,19 @@ def chain_exits(chain: str, m1_epoch: float, live: bool, run_id: str | None = No
 
 def chain_take_profits(chain: str, m1_epoch: float, prices: dict, live: bool, run_id: str | None = None) -> int:
     """The chain's live sales of positions whose minute closed at their take-profit line (``prices``: the minute's closes;
-    its mirror's ``take_profits``), in a transaction of their own while its wallet trades; how many went out. The line is
-    each position's own, set at its entry (agent/paper_trading.take_profit_x): a position bought without one is held."""
+    its mirror's ``take_profits``), in a transaction of their own while its wallet trades or while open live positions
+    exist (even if handover was cleared); how many went out. The line is each position's own, set at its entry
+    (agent/paper_trading.take_profit_x): a position bought without one is held."""
     if not live or signing_refused(chain):
         return 0
     m = mirror_of(chain)
     if m is None:
-        return 0
+        with transaction() as conn:
+            if not has_open_live(conn, chain):
+                return 0
+        m = mirror(chain)
     def _run(conn):
-        if not trades_live(conn, chain, live):
+        if not trades_live(conn, chain, live) and not has_open_live(conn, chain):
             return 0
         return m.take_profits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), prices=prices, run_id=run_id)
     return _call_commit_then_flush(m, _run)
@@ -394,14 +414,20 @@ def chain_take_profits(chain: str, m1_epoch: float, prices: dict, live: bool, ru
 
 def chain_stop_losses(chain: str, m1_epoch: float, prices: dict, live: bool, run_id: str | None = None) -> int:
     """The chain's live sales of positions whose minute closed at or below their ``stop_loss_frac`` line (``prices``: the
-    minute's closes; its mirror's ``stop_losses``), in a transaction of their own while its wallet trades; how many went out."""
+    minute's closes; its mirror's ``stop_losses``), in a transaction of their own while its wallet trades or while open
+    live positions exist (even if handover was cleared); how many went out."""
     if not live or signing_refused(chain):
         return 0
     m = mirror_of(chain)
-    if m is None or not hasattr(m, "stop_losses"):
+    if m is None:
+        with transaction() as conn:
+            if not has_open_live(conn, chain):
+                return 0
+        m = mirror(chain)
+    if not hasattr(m, "stop_losses"):
         return 0
     def _run(conn):
-        if not trades_live(conn, chain, live):
+        if not trades_live(conn, chain, live) and not has_open_live(conn, chain):
             return 0
         return m.stop_losses(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), prices=prices, run_id=run_id)
     return _call_commit_then_flush(m, _run)
@@ -413,13 +439,19 @@ SELL_NOW_WAIT_S = 90.0        # how long the operator's Sell Now waits for its s
 def sell_now(chain: str, position_id: int, wait_s: float = SELL_NOW_WAIT_S) -> dict:
     """The operator's Sell Now (the console's open positions, ui/api/overview.py): the chain's mirror sells one open live
     position at once (its ``sell_now``), then this waits up to ``wait_s`` for the sale to be booked. {"booked", "realized",
-    "cost", "error"} (not booked and no error: not filled yet); ValueError with the reason when nothing was sent."""
-    m = mirror_of(chain)
-    if m is None:
-        raise ValueError("this chain's live mirror is not running in this console")
+    "cost", "error"} (not booked and no error: not filled yet); ValueError with the reason when nothing was sent.
+    When signing is allowed and an open live position exists (even with ``LIVE_WITHOUT_HANDOVER=0`` and handover cleared),
+    lazily constructs ``mirror(chain)`` so live exposure is never stranded."""
     why = signing_refused(chain)
     if why:
         raise ValueError(f"its wallet may not sign: {why}")
+    m = mirror_of(chain)
+    if m is None:
+        with transaction() as conn:
+            open_live = has_open_live(conn, chain)
+        if not open_live:
+            raise ValueError("this chain's live mirror is not running in this console")
+        m = mirror(chain)
     did = _call_commit_then_flush(m, lambda conn: m.sell_now(conn, position_id))
     res = m.sale_result(did, wait_s)
     with transaction() as conn:

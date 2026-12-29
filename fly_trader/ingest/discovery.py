@@ -34,23 +34,44 @@ def insert_stats(conn, tok: dict) -> None:
     )
 
 
-def refresh_stats(conn, client: JupiterTokens) -> dict:
-    """token_stats for the selector's universe: every pump.fun PumpSwap token the stream saw trade in the last hour with a
-    pool above the selector's gate, so a point-in-time history accrues for the tokens actually traded."""
+def universe_mints(conn) -> list[str]:
+    """Mints traded on the stream in the last hour with a pool above the selector's gate."""
     from ..train.decisions import MIN_RESQ_SOL   # lazy: keeps the training stack out of the worker's import
     uni = conn.execute("SELECT DISTINCT mint FROM pump_minutes WHERE ts > now() - interval '1 hour' AND resq_sol >= %s",
                        (MIN_RESQ_SOL,)).fetchall()
-    mints = sorted(r["mint"] for r in uni)
-    toks = [t for t in client.search_many(mints) if t.get("id")] if mints else []
+    return sorted(r["mint"] for r in uni)
+
+
+def insert_many_stats(conn, toks: list[dict]) -> int:
     for tok in toks:
         insert_stats(conn, tok)
+    return len(toks)
+
+
+def refresh_stats(conn, client: JupiterTokens) -> dict:
+    """token_stats for the selector's universe: every pump.fun PumpSwap token the stream saw trade in the last hour with a
+    pool above the selector's gate, so a point-in-time history accrues for the tokens actually traded.
+
+    Pass ``conn=None`` (used by ``run_once`` / ``run_forever``) so the mint query and inserts run in short separate
+    transactions while the rate-limited HTTP call executes completely outside Postgres. Passing an explicit ``conn`` is
+    retained for callers and tests operating inside an existing transaction."""
+    if conn is None:
+        with transaction() as read_conn:
+            mints = universe_mints(read_conn)
+        toks = [t for t in client.search_many(mints) if t.get("id")] if mints else []
+        if toks:
+            with transaction() as write_conn:
+                insert_many_stats(write_conn, toks)
+        return {"universe": len(mints), "refreshed": len(toks)}
+    mints = universe_mints(conn)
+    toks = [t for t in client.search_many(mints) if t.get("id")] if mints else []
+    insert_many_stats(conn, toks)
     return {"universe": len(mints), "refreshed": len(toks)}
 
 
 def run_once() -> None:
     setup("discover")
-    with transaction() as conn:
-        print(json.dumps(refresh_stats(conn, JupiterTokens()), indent=1))
+    print(json.dumps(refresh_stats(None, JupiterTokens()), indent=1))
 
 
 def run_forever(stop_event=None) -> None:
@@ -67,8 +88,7 @@ def run_forever(stop_event=None) -> None:
     while not stopped["v"] and not (stop_event is not None and stop_event.is_set()):
         t0 = time.monotonic()
         try:
-            with transaction() as conn:
-                log.info("stats refresh %s", refresh_stats(conn, client))
+            log.info("stats refresh %s", refresh_stats(None, client))
         except Exception as e:
             err_s = f"{type(e).__name__}: {scrub(str(e))}"
             log.exception("token stats refresh error: %s", err_s)

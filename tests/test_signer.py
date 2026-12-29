@@ -285,23 +285,30 @@ def test_local_signer_wraps_rpc_errors_as_signer_unavailable():
 
 def test_signer_rpc_scrubs_api_key_on_http_error():
     import httpx
+    from fly_trader.chain.cluster_guard import clear_genesis_cache
     from fly_trader.signer.rpc import Rpc, RpcError as SignerRpcError
 
+    clear_genesis_cache()
     rpc = Rpc("https://mainnet.helius-rpc.com/?api-key=super-secret-key-999")
     rpc.http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(403, text="Forbidden")))
-    with pytest.raises(SignerRpcError) as exc:
-        rpc.call("getMultipleAccounts", [])
-    msg = str(exc.value)
-    assert "403" in msg
-    assert "super-secret-key-999" not in msg
-    assert "api-key" not in msg
+    try:
+        with pytest.raises(SignerRpcError) as exc:
+            rpc.call("getMultipleAccounts", [])
+        msg = str(exc.value)
+        assert "403" in msg
+        assert "super-secret-key-999" not in msg
+        assert "api-key" not in msg
+    finally:
+        clear_genesis_cache()
 
 
 def test_signer_rpc_fails_over_on_503_403_and_skips_cooldown_on_429():
     import json
     import httpx
+    from fly_trader.chain.cluster_guard import MAINNET_GENESIS_HASH, clear_genesis_cache
     from fly_trader.signer.rpc import Rpc, RpcError as SignerRpcError
 
+    clear_genesis_cache()
     primary = "https://primary-node.example.invalid"
     fb_dead = "https://dead-provider.example.invalid/?api-key=secret-fb-key"
     fb_ok = "https://healthy-fallback.example.invalid"
@@ -310,64 +317,77 @@ def test_signer_rpc_fails_over_on_503_403_and_skips_cooldown_on_429():
     def handler(req: httpx.Request) -> httpx.Response:
         url = str(req.url)
         body = json.loads(req.content)
-        seen.append(url)
+        if not seen or seen[-1] != url:
+            seen.append(url)
         if url == primary:
             return httpx.Response(503, json={"jsonrpc": "2.0", "id": body["id"],
                                              "error": {"code": -32005, "data": {"numSlotsBehind": 512},
                                                        "message": "Node is behind by 512 slots"}})
         if url == fb_dead:
             return httpx.Response(403, text="Forbidden")
+        if body["method"] == "getGenesisHash":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": MAINNET_GENESIS_HASH})
         if body["method"] == "getAccountInfo":
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
                                              "error": {"code": -32602, "message": "Invalid param"}})
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": 123_456})
 
-    rpc = Rpc(primary, fallback_urls=(fb_dead, fb_ok), unhealthy_ttl_s=60.0)
-    rpc.http = httpx.Client(transport=httpx.MockTransport(handler))
-    assert rpc.call("getSlot", []) == 123_456
-    assert seen == [primary, fb_dead, fb_ok]
+    try:
+        rpc = Rpc(primary, fallback_urls=(fb_dead, fb_ok), unhealthy_ttl_s=60.0)
+        rpc.http = httpx.Client(transport=httpx.MockTransport(handler))
+        assert rpc.call("getSlot", []) == 123_456
+        assert seen == [primary, fb_dead, fb_ok]
 
-    seen.clear()
-    assert rpc.call("getSlot", []) == 123_456
-    assert seen == [fb_ok]
+        seen.clear()
+        assert rpc.call("getSlot", []) == 123_456
+        assert seen == [fb_ok]
 
-    with pytest.raises(SignerRpcError, match="-32602"):
-        rpc.call("getAccountInfo", ["bad"])
+        with pytest.raises(SignerRpcError, match="-32602"):
+            rpc.call("getAccountInfo", ["bad"])
 
-    pinned = rpc.view(primary)
-    with pytest.raises(SignerRpcError) as exc:
-        pinned.call("getMultipleAccounts", [])
-    assert exc.value.failover is True and "503" in str(exc.value) and "-32005" in str(exc.value)
-    assert "secret-fb-key" not in str(exc.value) and primary not in str(exc.value)
+        pinned = rpc.view(primary)
+        with pytest.raises(SignerRpcError) as exc:
+            pinned.call("getMultipleAccounts", [])
+        assert exc.value.failover is True and "503" in str(exc.value) and "-32005" in str(exc.value)
+        assert "secret-fb-key" not in str(exc.value) and primary not in str(exc.value)
 
-    # Transient -32005 upstream HTTP 429 fails over for the call without cooling down primary
-    calls = {"p": 0}
+        # Transient -32005 upstream HTTP 429 fails over for the call without cooling down primary
+        clear_genesis_cache()
+        calls = {"p": 0}
 
-    def rl_handler(req: httpx.Request) -> httpx.Response:
-        url = str(req.url)
-        body = json.loads(req.content)
-        if url == primary:
-            calls["p"] += 1
-            if calls["p"] == 1:
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
-                                                 "error": {"code": -32005, "message": "upstream HTTP 429"}})
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": 100})
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": 200})
+        def rl_handler(req: httpx.Request) -> httpx.Response:
+            url = str(req.url)
+            body = json.loads(req.content)
+            if url == primary:
+                calls["p"] += 1
+                if calls["p"] == 1:
+                    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                                     "error": {"code": -32005, "message": "upstream HTTP 429"}})
+                if body["method"] == "getGenesisHash":
+                    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": MAINNET_GENESIS_HASH})
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": 100})
+            if body["method"] == "getGenesisHash":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": MAINNET_GENESIS_HASH})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": 200})
 
-    sr = Rpc(primary, fallback_urls=(fb_ok,), unhealthy_ttl_s=60.0)
-    sr.http = httpx.Client(transport=httpx.MockTransport(rl_handler))
-    assert sr.call("getSlot", []) == 200
-    assert sr.candidate_urls()[0] == primary
-    assert sr.call("getSlot", []) == 100
+        sr = Rpc(primary, fallback_urls=(fb_ok,), unhealthy_ttl_s=60.0)
+        sr.http = httpx.Client(transport=httpx.MockTransport(rl_handler))
+        assert sr.call("getSlot", []) == 200
+        assert sr.candidate_urls()[0] == primary
+        assert sr.call("getSlot", []) == 100
+    finally:
+        clear_genesis_cache()
 
 
 def test_http_rpc_multi_fallback_and_transient_429(monkeypatch):
     import json
     import httpx
     from fly_trader import config
+    from fly_trader.chain.cluster_guard import MAINNET_GENESIS_HASH, clear_genesis_cache
     from fly_trader.chain.rpc import HttpSolanaRpc
     from fly_trader.logging_setup import scrub
 
+    clear_genesis_cache()
     primary = "http://127.0.0.1:18899"
     fb_dead = "https://dead-fb.example.invalid/?api-key=secret-1"
     fb_ok = "https://ok-fb.example.invalid"
@@ -377,44 +397,53 @@ def test_http_rpc_multi_fallback_and_transient_429(monkeypatch):
     def handler(req: httpx.Request) -> httpx.Response:
         url = str(req.url)
         body = json.loads(req.content)
-        seen.append(url)
+        if not seen or seen[-1] != url:
+            seen.append(url)
         if url == primary:
             if mode["p"] == "503":
                 return httpx.Response(503, json={"error": {"code": -32005, "message": "Node is behind"}})
             if mode["p"] == "429":
                 return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
                                                  "error": {"code": -32005, "message": "upstream HTTP 429"}})
+            if body["method"] == "getGenesisHash":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": MAINNET_GENESIS_HASH})
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
                                              "result": {"context": {"slot": 1}, "value": 111}})
         if url == fb_dead:
             return httpx.Response(403, text="Forbidden")
+        if body["method"] == "getGenesisHash":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": MAINNET_GENESIS_HASH})
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
                                          "result": {"context": {"slot": 1}, "value": 222}})
 
-    rpc = HttpSolanaRpc(primary, fallback_urls=(fb_dead, fb_ok), health_ttl_s=60.0)
-    rpc._client = httpx.Client(transport=httpx.MockTransport(handler))
-    assert rpc.get_balance("Pubkey1111111111111111111111111111111111111") == 222
-    assert seen == [primary, fb_dead, fb_ok]
+    try:
+        rpc = HttpSolanaRpc(primary, fallback_urls=(fb_dead, fb_ok), health_ttl_s=60.0)
+        rpc._client = httpx.Client(transport=httpx.MockTransport(handler))
+        assert rpc.get_balance("Pubkey1111111111111111111111111111111111111") == 222
+        assert seen == [primary, fb_dead, fb_ok]
 
-    seen.clear()
-    assert rpc.get_balance("Pubkey1111111111111111111111111111111111111") == 222
-    assert seen == [fb_ok]
+        seen.clear()
+        assert rpc.get_balance("Pubkey1111111111111111111111111111111111111") == 222
+        assert seen == [fb_ok]
 
-    # Transient upstream 429 on primary does not cool down primary
-    rpc2 = HttpSolanaRpc(primary, fallback_urls=(fb_ok,), health_ttl_s=60.0)
-    rpc2._client = httpx.Client(transport=httpx.MockTransport(handler))
-    mode["p"] = "429"
-    assert rpc2.get_balance("Pubkey1111111111111111111111111111111111111") == 222
-    mode["p"] = "ok"
-    assert rpc2.get_balance("Pubkey1111111111111111111111111111111111111") == 111
+        # Transient upstream 429 on primary does not cool down primary
+        clear_genesis_cache()
+        rpc2 = HttpSolanaRpc(primary, fallback_urls=(fb_ok,), health_ttl_s=60.0)
+        rpc2._client = httpx.Client(transport=httpx.MockTransport(handler))
+        mode["p"] = "429"
+        assert rpc2.get_balance("Pubkey1111111111111111111111111111111111111") == 222
+        mode["p"] = "ok"
+        assert rpc2.get_balance("Pubkey1111111111111111111111111111111111111") == 111
 
-    # Comma-separated fallback URLs are secret and individually scrubbed
-    monkeypatch.setenv("SIGNER_RPC_FALLBACK_URLS", f"{fb_dead},{fb_ok}")
-    monkeypatch.setenv("SOLANA_RPC_FALLBACK_URLS", f"{fb_dead},{fb_ok}")
-    snap = config.summary()
-    assert "SIGNER_RPC_FALLBACK_URLS" not in snap and "SOLANA_RPC_FALLBACK_URLS" not in snap
-    redacted = scrub(f"failed {fb_dead} then {fb_ok}")
-    assert fb_dead not in redacted and fb_ok not in redacted
+        # Comma-separated fallback URLs are secret and individually scrubbed
+        monkeypatch.setenv("SIGNER_RPC_FALLBACK_URLS", f"{fb_dead},{fb_ok}")
+        monkeypatch.setenv("SOLANA_RPC_FALLBACK_URLS", f"{fb_dead},{fb_ok}")
+        snap = config.summary()
+        assert "SIGNER_RPC_FALLBACK_URLS" not in snap and "SOLANA_RPC_FALLBACK_URLS" not in snap
+        redacted = scrub(f"failed {fb_dead} then {fb_ok}")
+        assert fb_dead not in redacted and fb_ok not in redacted
+    finally:
+        clear_genesis_cache()
 
 
 def test_sign_swap_fails_over_atomically_on_503_and_not_on_policy_error():
@@ -471,7 +500,7 @@ def test_sign_swap_fails_over_atomically_on_503_and_not_on_policy_error():
     out = signer(rpc).sign_swap(swap_tx(), str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
     assert out["signature"] and primary in rpc.unhealthy and fallback in rpc.healthy
     fb_methods = [m for u, m in rpc.calls if u == fallback]
-    assert "accounts" in fb_methods and "token_accounts" in fb_methods and "simulate" in fb_methods
+    assert "accounts" in fb_methods and "simulate" in fb_methods and "token_accounts" not in fb_methods
 
     rpc2 = MultiRpc("sim_err"); wallet(rpc2); after_buy(rpc2)
     with pytest.raises(PolicyError, match="fails in simulation"):

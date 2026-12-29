@@ -157,7 +157,7 @@ def test_the_stack_keeps_correctness_where_it_ranks_inside_the_ev_picks(monkeypa
     rng = np.random.default_rng(3); days, per_day = 100, 400; n = days * per_day
     sig = rng.normal(size=n).astype(np.float32); bad = rng.random(n) < 0.3
     good = sig > 1.2
-    fwd = np.where(good, np.where(bad, -0.05, np.where(rng.random(n) < 0.85, 0.06, -0.03)), rng.normal(-0.01, 0.03, n)).astype(np.float32)
+    fwd = np.where(good, np.where(bad, -0.05, np.where(rng.random(n) < 0.80, 0.06, -0.03)), rng.normal(-0.01, 0.03, n)).astype(np.float32)
     ds = _set({h: fwd.copy() for h in S.HOLDS_MIN}, n, mints=[f"m{i % 150}" for i in range(n)], day_rows=per_day)
     ds.X[:, C["imb_5m"]] = sig; ds.X[:, C["ret_1m"]] = rng.normal(0, 0.02, n)
     p_stub = np.where(bad, 0.1, 0.8).astype(np.float32) + rng.normal(0, 0.01, n).astype(np.float32)

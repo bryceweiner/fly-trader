@@ -2,7 +2,7 @@
 // per connectome for the life of the tab), older minutes' activity as raw int8 (an LRU bounded by bytes, so playback
 // can prefetch ahead), and a pinned neuron's day.
 
-export type FlyName = 'memecoin' | 'kalshi'
+export type FlyName = 'memecoin' | 'kalshi' | 'hl'
 export type Mode = 'bootstrap' | '24h'
 
 export type GeometryRef = { url: string; meta_url: string; sha: string; n: number }
@@ -48,7 +48,8 @@ export type BrainPayload = {
   caption?: string
   caption_rest?: string
   flies?: FlyData[]
-  // version 1 carries the memecoin fly's fields at the top level
+  // version 1 carries a single fly's fields at the top level
+  fly?: FlyName
   minute?: string | null
   stamp?: string | null
   activity_b64?: string | null
@@ -67,7 +68,7 @@ export type Frame = { fly: FlyName; stamp: string; minute: string | null; rows: 
 export function normalise(p: BrainPayload): FlyData[] {
   if (p.flies) return p.flies
   return [{
-    name: 'memecoin', minute: p.minute ?? null, stamp: p.stamp ?? null, activity_b64: p.activity_b64 ?? null, n: p.geometry?.n ?? 0,
+    name: p.fly ?? 'memecoin', minute: p.minute ?? null, stamp: p.stamp ?? null, activity_b64: p.activity_b64 ?? null, n: p.geometry?.n ?? 0,
     rows: p.rows ?? 0, candidates: p.candidates ?? 0, pathways: p.pathways ?? { mode: 'bootstrap', key: 'none', reference: null, items: [], note: null, changed: 0 },
     strategies: p.strategies ?? [], index: null, note: null, minutes: p.minutes ?? [], running: !!p.running,
   }]

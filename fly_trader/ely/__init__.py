@@ -24,6 +24,7 @@ ELY_SPEC = register_spec(EvmChainSpec(
     _v4_wallet="ELY_V4_WALLET", _v4_backfill_rpm="ELY_V4_BACKFILL_RPM", _kyber_api="ELY_KYBER_API", _kyber_router="ELY_KYBER_ROUTER",
     _bot_key_env="ELY_BOT_PRIVATE_KEY", _bot_address="ELY_BOT_ADDRESS", _funding_addresses="ELY_FUNDING_ADDRESSES",
     _max_fee_rate="ELY_MAX_FEE_RATE", _v4_require_template="ELY_V4_REQUIRE_TEMPLATE",
+    _v4_state_view="ELY_V4_STATE_VIEW",
     ur_has_hop_price=True,
     hop_fee_by_class={"stable": "ELY_HOP_FEE_STABLE", "kntq": "ELY_HOP_FEE", "montra": "ELY_HOP_FEE_MONTRA", "stock": "ELY_HOP_FEE", "leveraged": "ELY_HOP_FEE"},
     extra_majors=("WHYPE", "KHYPE", "KNTQ", "UBTC"),

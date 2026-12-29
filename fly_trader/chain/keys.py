@@ -28,6 +28,7 @@ ENV_NAME = "BOT_PRIVATE_KEY"
 FILE_ENV_NAME = "BOT_PRIVATE_KEY_FILE"
 ENV_PATH = config.REPO_ROOT / ".env"
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?BOT_PRIVATE_KEY\s*=")
+_FILE_ENV_LINE = re.compile(r"^\s*(?:export\s+)?BOT_PRIVATE_KEY_FILE\s*=\s*\S")
 
 
 class WalletKeyError(RuntimeError):
@@ -98,20 +99,22 @@ def env_file_has_key(path: Path | None = None) -> bool:
     if not path.exists():
         return False
     with open(path, encoding="utf-8") as f:
-        return any(_ENV_LINE.match(line) for line in f)
+        return any(_ENV_LINE.match(line) or _FILE_ENV_LINE.match(line) for line in f)
 
 
 def create_wallet(env_path: Path | None = None, url: str | None = None) -> str:
     """Generate the bot keypair once and atomically write it to ``.env`` (mode 600). Returns the pubkey.
 
-    Refuses if ``BOT_PRIVATE_KEY`` is already present in the process environment or in the file, or if
-    ``env_path`` is a symlink. Serializes concurrent callers via a sibling advisory lock file and writes
+    Refuses if ``BOT_PRIVATE_KEY`` or ``BOT_PRIVATE_KEY_FILE`` is already present in the process environment or in the
+    file, or if ``env_path`` is a symlink. Serializes concurrent callers via a sibling advisory lock file and writes
     strictly via ``secret_io.atomic_write_secret`` (zero pre-chmod world-readable window, ``O_NOFOLLOW``).
     Only the pubkey is logged; a ``wallet_events(kind='created')`` row records the event.
     """
     path = Path(env_path) if env_path else ENV_PATH
     if os.environ.get(ENV_NAME, "").strip():
         raise WalletExists(f"{ENV_NAME} is already set in the environment; refusing to create another wallet")
+    if os.environ.get(FILE_ENV_NAME, "").strip():
+        raise WalletExists(f"{FILE_ENV_NAME} is already set in the environment; refusing to create another wallet")
     if path.is_symlink():
         raise OSError(f"refusing to write secret to symlink: {path}")
     lock_path = path.with_name(f".{path.name}.lock")
@@ -130,6 +133,8 @@ def create_wallet(env_path: Path | None = None, url: str | None = None) -> str:
                 existing = f.read()
         if any(_ENV_LINE.match(line) for line in existing.splitlines()):
             raise WalletExists(f"{path} already contains {ENV_NAME}; refusing to overwrite")
+        if any(_FILE_ENV_LINE.match(line) for line in existing.splitlines()):
+            raise WalletExists(f"{path} already contains {FILE_ENV_NAME}; refusing to overwrite")
         kp = Keypair()
         pubkey = str(kp.pubkey())
         secret_b58 = base58.b58encode(bytes(kp)).decode()

@@ -31,7 +31,7 @@ import pandas as pd
 
 from .. import config
 from ..db.connection import transaction
-from .alpha import MODEL_DIR, load_verified_hl_artifact
+from .alpha import MODEL_DIR, load_verified_hl_artifact, save_hl_artifact
 from .ensemble import compute_rolling_betas
 from .features import mtf_align_asof, rsi, signed_delta_ratio
 from .indicators import (
@@ -68,7 +68,7 @@ from .indicators import (
     ut_bot_trail,
     wilder_atr,
 )
-from .recorder import load_history_panel, load_max_history_panel, resample_asset_frame
+from .recorder import _agg_source, load_history_panel, load_max_history_panel, resample_asset_frame
 from .risk import blended_covariance, portfolio_risk_metrics
 from .validation import (
     ReplayResult,
@@ -120,8 +120,11 @@ def _pivot_ohlcv(panel: pd.DataFrame) -> dict[str, pd.DataFrame]:
     vol = work.pivot_table(index="ts", columns="asset", values="vol_usd", aggfunc="sum").reindex_like(close).fillna(0.0) if "vol_usd" in work.columns else pd.DataFrame(0.0, index=close.index, columns=close.columns)
     buy_v = work.pivot_table(index="ts", columns="asset", values="buy_vol_usd", aggfunc=lambda s: s.sum(min_count=1)).reindex_like(close) if "buy_vol_usd" in work.columns else pd.DataFrame(np.nan, index=close.index, columns=close.columns)
     sell_v = work.pivot_table(index="ts", columns="asset", values="sell_vol_usd", aggfunc=lambda s: s.sum(min_count=1)).reindex_like(close) if "sell_vol_usd" in work.columns else pd.DataFrame(np.nan, index=close.index, columns=close.columns)
-    fund = work.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="last").reindex_like(close).ffill().fillna(0.0) if "funding_1h" in work.columns else pd.DataFrame(0.0, index=close.index, columns=close.columns)
-    return {"open": open_, "high": high, "low": low, "close": close, "vol": vol, "buy_vol": buy_v, "sell_vol": sell_v, "funding": fund}
+    fund = work.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="mean").reindex_like(close).ffill().fillna(0.0) if "funding_1h" in work.columns else pd.DataFrame(0.0, index=close.index, columns=close.columns)
+    out = {"open": open_, "high": high, "low": low, "close": close, "vol": vol, "buy_vol": buy_v, "sell_vol": sell_v, "funding": fund}
+    if "source" in work.columns:
+        out["source"] = work.pivot_table(index="ts", columns="asset", values="source", aggfunc="last").reindex_like(close)
+    return out
 
 
 def hansen_spa(
@@ -197,8 +200,9 @@ def resample_panel_ohlcv(
                 "buy_vol_usd": lambda s: float(s.sum(min_count=1)),
                 "sell_vol_usd": lambda s: float(s.sum(min_count=1)),
                 "n_trades": lambda s: float(s.sum(min_count=1)),
-                "funding_1h": "last",
-                "premium_bps": "last",
+                "funding_1h": "mean",
+                "premium_bps": "mean",
+                "source": _agg_source,
             }
             rs = g.resample(tick_rule, label="left", closed="left", origin="epoch").agg(
                 {k: v for k, v in agg.items() if k in g.columns}
@@ -279,7 +283,22 @@ def compute_rules_bundle(mats: dict[str, pd.DataFrame], *, timeframe: str = "15m
     poc = causal_volume_profile_poc(high, low, close, vol, window=int(meta["poc_win"]), n_bins=16, step=4 if timeframe == "15min" else 2)
     lube = lube_time_at_price(close, atr14.fillna(atr7), window=int(meta["lube_win"]), band_mult=0.25)
 
-    vol_ma = vol.rolling(20, min_periods=5).mean().replace(0.0, np.nan)
+    # Regime-aware causal volume normalization: prevents 5-20x Binance->HL seam drops from starving rel_vol breakouts
+    src_df = mats.get("source")
+    if src_df is not None and not src_df.empty:
+        vol_ma = pd.DataFrame(np.nan, index=vol.index, columns=vol.columns, dtype=np.float64)
+        for col in vol.columns:
+            if col not in src_df.columns:
+                vol_ma[col] = vol[col].rolling(20, min_periods=5).mean()
+                continue
+            s_col = src_df[col].ffill().fillna("__default__").astype(str)
+            first_src = s_col.iloc[0] if len(s_col) else "__default__"
+            for reg_val, grp_idx in s_col.groupby(s_col).groups.items():
+                mp = 5 if reg_val == first_src else 2
+                vol_ma.loc[grp_idx, col] = vol.loc[grp_idx, col].rolling(20, min_periods=mp).mean()
+        vol_ma = vol_ma.replace(0.0, np.nan)
+    else:
+        vol_ma = vol.rolling(20, min_periods=5).mean().replace(0.0, np.nan)
     rel_vol = (vol / vol_ma).clip(0.0, 10.0).fillna(1.0)
     dr = signed_delta_ratio(buy_v, sell_v).fillna(0.0)
     cvd_ema = dr.ewm(span=4, min_periods=1).mean().fillna(0.0)
@@ -695,7 +714,7 @@ def replay_rules_slice(
     end_i: int,
     *,
     playbooks: tuple[str, ...] = ALL_PLAYBOOKS,
-    use_aoc: bool = True,
+    use_aoc: bool = False,
     use_maker: bool = True,
     capital_usd: float = 1000.0,
     kelly_frac: float = 0.50,
@@ -739,6 +758,7 @@ def replay_rules_slice(
     # Open position state per asset index j
     pos: dict[int, dict] = {}
     pending_entries: list[tuple[int, int, int, dict]] = []  # (fill_bar_gi, signal_bar_gi, j, dec)
+    pending_aocs: list[tuple[int, int]] = []                # (fill_bar_gi, j) scheduled at gi+1 open taker
     eq_curve: list[float] = []
     ts_list = [t.timestamp() for t in idx]
 
@@ -772,16 +792,17 @@ def replay_rules_slice(
             if fill_gi < gi or j in pos or not b["valid_np"][gi, j]:
                 continue
             o_px = float(b["o_np"][gi, j])
+            c_arr = float(b["c_np"][gi - 1, j]) if gi >= 1 else o_px
             c_sig = float(b["c_np"][sig_gi, j])
-            if o_px <= 0 or c_sig <= 0:
+            if o_px <= 0 or c_arr <= 0 or c_sig <= 0:
                 continue
-            # Maker-first Alo check: limit posted at the signal bar close (matching stop/TP anchors); fills only if bar touches <= limit (long) / >= limit (short)
+            # Maker-first Alo check: quote limit at arrival quote c_np[gi-1, j] (fixes latency_bars=2 stale limit!)
             side = int(dec["side"])
             if use_maker:
-                filled_maker = (float(b["l_np"][gi, j]) <= c_sig) if side > 0 else (float(b["h_np"][gi, j]) >= c_sig)
+                filled_maker = (float(b["l_np"][gi, j]) <= c_arr) if side > 0 else (float(b["h_np"][gi, j]) >= c_arr)
                 if not filled_maker:
                     continue
-                fill_px = c_sig
+                fill_px = c_arr
             else:
                 fill_px = o_px
 
@@ -819,14 +840,69 @@ def replay_rules_slice(
             n_trades += 1
             pb_name = str(dec["playbook"] or "unknown").split("+")[0]
             pb_counts[pb_name] = pb_counts.get(pb_name, 0) + 1
+            a7 = float(dec["atr7"])
+            sl_dist = min(2.0 * a7, max(1.5 * a7, abs(c_sig - float(dec["stop_px"]))))
+            stop_px_anch = (fill_px - sl_dist) if side > 0 else (fill_px + sl_dist)
+            tp1_px_anch = (fill_px + 1.0 * a7) if side > 0 else (fill_px - 1.0 * a7)
+            tp2_px_anch = (fill_px + 2.0 * a7) if side > 0 else (fill_px - 2.0 * a7)
             pos[j] = {
                 "side": side, "qty": qty, "orig_qty": qty, "entry_px": fill_px,
-                "stop_px": float(dec["stop_px"]), "tp1_px": float(dec["tp1_px"]), "tp2_px": float(dec["tp2_px"]),
+                "stop_px": stop_px_anch, "tp1_px": tp1_px_anch, "tp2_px": tp2_px_anch,
                 "tp1_hit": False, "tp2_hit": False, "aoc_added": False,
-                "entry_gi": gi, "playbook": pb_name, "atr7": float(dec["atr7"]),
+                "entry_gi": gi, "playbook": pb_name, "atr7": a7,
                 "net_acc": -(fee + imp),
             }
         pending_entries = still_pending
+
+        # 1b. Execute scheduled winner-only AOC add-ons at gi+1 open as taker with full portfolio risk caps
+        still_aocs: list[tuple[int, int]] = []
+        for fill_gi, j in pending_aocs:
+            if fill_gi > gi:
+                still_aocs.append((fill_gi, j))
+                continue
+            if fill_gi < gi or j not in pos or not b["valid_np"][gi, j]:
+                continue
+            p = pos[j]
+            s = int(p["side"])
+            o_px = float(b["o_np"][gi, j])
+            if not (math.isfinite(o_px) and o_px > 0 and p["tp1_hit"] and (not p["aoc_added"]) and (s * (o_px - p["entry_px"]) > 0)):
+                continue
+            unrl_now = sum(pp["side"] * pp["qty"] * (float(b["o_np"][gi, jj]) - pp["entry_px"]) for jj, pp in pos.items() if math.isfinite(b["o_np"][gi, jj]))
+            eq_now = max(cash + unrl_now, 1.0)
+            gross_now = sum(pp["qty"] * float(b["o_np"][gi, jj]) for jj, pp in pos.items() if math.isfinite(b["o_np"][gi, jj])) / eq_now
+            beta_now = sum(pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) * float(cur_betas[jj]) for jj, pp in pos.items() if math.isfinite(b["o_np"][gi, jj])) / eq_now
+            add_q = min(p["qty"] * 0.5, p["orig_qty"] * 0.5)
+            cur_w_j = (p["qty"] * o_px) / eq_now
+            add_w = min((add_q * o_px) / eq_now, max(0.0, max_asset_w - cur_w_j), max_asset_w * 0.5, max(0.0, max_gross_lev - gross_now))
+            if add_w * eq_now < 10.0:
+                continue
+            cand_beta = s * add_w * float(cur_betas[j])
+            if abs(beta_now + cand_beta) > max_abs_beta and abs(beta_now + cand_beta) > abs(beta_now):
+                continue
+            w_tmp = np.zeros(n_a, dtype=np.float64)
+            for jj, pp in pos.items():
+                w_tmp[jj] = pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) / eq_now
+            w_tmp[j] = s * (cur_w_j + add_w)
+            _gl, _nb, cv_f = portfolio_risk_metrics(w_tmp, cur_cov, bars_per_day=bars_per_day, betas=cur_betas)
+            if cv_f > cvar_99_limit and cv_f > 1e-9:
+                add_w *= cvar_99_limit / cv_f
+            add_not = add_w * eq_now
+            if add_not < 10.0:
+                continue
+            add_q = add_not / o_px
+            sig_b = max(0.004, p["atr7"] / o_px)
+            fee, imp = _cost_rate(add_not, float(b["v_np"][gi, j]), sig_b, passive=False)
+            old_q = p["qty"]
+            p["entry_px"] = (p["entry_px"] * old_q + o_px * add_q) / (old_q + add_q)
+            p["qty"] = old_q + add_q
+            p["aoc_added"] = True
+            p["net_acc"] -= fee + imp
+            cash -= fee + imp
+            total_fees += fee
+            total_imp += imp
+            n_trades += 1
+            pb_counts["aoc_addon"] = pb_counts.get("aoc_addon", 0) + 1
+        pending_aocs = still_aocs
 
         # 2. Charge hourly funding across crossed hours on open positions
         if li > 0:
@@ -916,25 +992,11 @@ def replay_rules_slice(
                 del pos[j]
                 continue
 
-            # 3e. Winner-only Add-On Candle (AOC): strictly AFTER TP1 hit & SL moved to BE & unrealized > 0!
-            if use_aoc and p["tp1_hit"] and (not p["aoc_added"]) and (s * (cl - p["entry_px"]) > 0):
+            # 3e. Schedule winner-only Add-On Candle (AOC) for gi+1 open taker execution (strictly post-TP1+BE & unrealized > 0!)
+            if use_aoc and (gi + 1 < end_i) and p["tp1_hit"] and (not p["aoc_added"]) and (s * (cl - p["entry_px"]) > 0):
                 aoc_ok = bool(dec_j.get("aoc_long")) if s > 0 else bool(dec_j.get("aoc_short"))
-                if aoc_ok:
-                    add_q = min(p["qty"] * 0.5, p["orig_qty"] * 0.5)
-                    add_not = add_q * cl
-                    eq_now = max(cash + sum(pp["side"] * pp["qty"] * (float(b["c_np"][gi, jj]) - pp["entry_px"]) for jj, pp in pos.items() if math.isfinite(b["c_np"][gi, jj])), 1.0)
-                    if add_not >= 10.0 and (add_not / eq_now) <= max_asset_w * 0.5:
-                        fee, imp = _cost_rate(add_not, vol_b, sig_b, passive=use_maker)
-                        old_q = p["qty"]
-                        p["entry_px"] = (p["entry_px"] * old_q + cl * add_q) / (old_q + add_q)
-                        p["qty"] = old_q + add_q
-                        p["aoc_added"] = True
-                        p["net_acc"] -= fee + imp
-                        cash -= fee + imp
-                        total_fees += fee
-                        total_imp += imp
-                        n_trades += 1
-                        pb_counts["aoc_addon"] = pb_counts.get("aoc_addon", 0) + 1
+                if aoc_ok and all(jj != j for _, jj in pending_aocs):
+                    pending_aocs.append((gi + 1, j))
 
         # 4. Schedule new entries at gi + lat from bar gi GO decisions
         if gi + lat < end_i:
@@ -1004,7 +1066,7 @@ class HLV2RulesModel:
     assets: list[str]
     timeframe: str = "4h"
     playbooks: tuple[str, ...] = ALL_PLAYBOOKS
-    use_aoc: bool = True
+    use_aoc: bool = False
     use_maker: bool = True
     kelly_frac: float = 0.50
     max_asset_w: float = 0.25
@@ -1256,7 +1318,7 @@ def train_and_validate_rules(
     days_15m: int = 180,
     holdout_days_15m: int = 30,
     holdout_days_htf: int = 180,
-    use_aoc: bool = True,
+    use_aoc: bool = False,
     use_maker: bool = True,
     assets: list[str] | None = None,
     kelly_frac: float | None = None,
@@ -1378,19 +1440,28 @@ def train_and_validate_rules(
     win = {**win, "deployable": win_deployable, "reason": win_reason, "metrics": win_metrics}
 
     if persist_trials:
+        use_global = len(tf_results) > 1
         with transaction() as conn:
             for tf, res_t in tf_results.items():
+                eff_neff = float(win_metrics["neff"]) if use_global else float(res_t["neff"])
+                eff_pbo = float(win_metrics["pbo"]) if use_global else float(res_t["pbo"])
+                eff_spa_p = float(win_metrics["spa_p"]) if use_global else float(res_t["spa_p"])
                 for j, (nm, pbs) in enumerate(res_t["cand_specs"]):
                     rj = res_t["dev_reps"][j]
-                    srj = psr_dsr(np.asarray(rj.daily_returns, dtype=np.float64), n_eff=res_t["neff"])
+                    srj = psr_dsr(np.asarray(rj.daily_returns, dtype=np.float64), n_eff=eff_neff)
                     _, loj, _ = stationary_bootstrap_ci(np.asarray(rj.daily_returns, dtype=np.float64), n_boot=200)
+                    is_global_win = (tf == best_tf and j == res_t["best_idx"])
+                    trial_reason = (
+                        win_reason if is_global_win
+                        else (res_t["reason"] if j == res_t["best_idx"] else f"evaluated in {RULES_FAMILY} [{tf}] ablation")
+                    )
                     record_trial(
                         conn, family=f"{RULES_FAMILY}_{tf}_{nm}",
                         params={"timeframe": tf, "playbooks": list(pbs), "use_aoc": use_aoc, "use_maker": use_maker, "kelly_frac": kf},
-                        res=rj, psr=srj["psr"], dsr=srj["dsr"], pbo=res_t["pbo"], spa_p=res_t["spa_p"],
-                        boot_ci_lo=loj, double_fric_bps=0.0, neff=res_t["neff"],
-                        promoted=(tf == best_tf and j == res_t["best_idx"] and res_t["deployable"]),
-                        reason=res_t["reason"] if j == res_t["best_idx"] else f"evaluated in {RULES_FAMILY} [{tf}] ablation",
+                        res=rj, psr=srj["psr"], dsr=srj["dsr"], pbo=eff_pbo, spa_p=eff_spa_p,
+                        boot_ci_lo=loj, double_fric_bps=0.0, neff=eff_neff,
+                        promoted=(is_global_win and win_deployable),
+                        reason=trial_reason,
                         data_version=RULES_DATA_VERSION, gate_fingerprint=RULES_GATE_FINGERPRINT,
                     )
 
@@ -1415,9 +1486,8 @@ def train_and_validate_rules(
     path = None
     if save_artifact:
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        path = MODEL_DIR / f"{RULES_FAMILY}_{best_tf}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.joblib"
-        joblib.dump(model, path)
-        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        path = MODEL_DIR / f"{RULES_FAMILY}_{best_tf}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.skops"
+        sha = save_hl_artifact(model, path)
         with transaction() as conn:
             row = conn.execute(
                 """INSERT INTO hl_models (family, artifact_path, sha256, data_version, gate_fingerprint, deployable, reason, metrics)

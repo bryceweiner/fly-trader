@@ -189,7 +189,7 @@ def check_signers_rotation(
     allowed_signers: str | Path | None,
     release_dir: Path | None = None,
 ) -> str | None:
-    """Modifying ``release/allowed_signers`` requires the offline ``bryce-recovery`` principal."""
+    """Modifying or omitting ``release/allowed_signers`` fails closed; rotation requires ``bryce-recovery``."""
     if not allowed_signers:
         return None
     sp = Path(allowed_signers)
@@ -197,13 +197,79 @@ def check_signers_rotation(
         return None
     installed_sha = sha256_file(sp)
     new_sha = _manifest_file_sha(m, "release/allowed_signers")
-    if new_sha is None and release_dir is not None:
+    if new_sha is None:
+        raise SystemExit("release manifest omits release/allowed_signers (refusing to delete or bypass trusted signers)")
+    if release_dir is not None:
         cand = release_dir / "release" / "allowed_signers"
-        if cand.is_file() and not cand.is_symlink():
-            new_sha = sha256_file(cand)
-    if new_sha is not None and new_sha != installed_sha and who != KEY_ROTATION_PRINCIPAL:
+        if not cand.is_file() or cand.is_symlink() or sha256_file(cand) != new_sha:
+            raise SystemExit("release/allowed_signers missing or sha256 mismatch in release directory")
+    if new_sha != installed_sha and who != KEY_ROTATION_PRINCIPAL:
         raise SystemExit("release modifies release/allowed_signers and must be signed by bryce-recovery")
-    return new_sha or installed_sha
+    return new_sha
+
+
+def _fetch_rotated_signers(
+    seq: int,
+    expected_sha: str,
+    head_manifest: dict,
+    *,
+    fetch_signers_fn=None,
+    base_url: str | None = None,
+) -> bytes:
+    """Fetch and hash-verify rotated ``allowed_signers`` for intermediate link ``seq``; fail closed if unavailable."""
+    rotated_bytes: bytes | None = None
+    if fetch_signers_fn is not None:
+        try:
+            rotated_bytes = fetch_signers_fn(seq, expected_sha)
+        except (FileNotFoundError, KeyError):
+            rotated_bytes = None
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                rotated_bytes = None
+            else:
+                raise TransientFetchError(f"HTTP {e.code} fetching rotated allowed_signers for seq {seq}") from e
+        except TransientFetchError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            raise TransientFetchError(f"network error fetching rotated allowed_signers for seq {seq}: {e}") from e
+    elif base_url:
+        # 1. Prefer archived releases/allowed_signers-<seq> (required for multi-step rotations).
+        try:
+            rotated_bytes = _http_bounded(f"{base_url}releases/allowed_signers-{seq}", max_bytes=MAX_SIGNERS_BYTES)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                rotated_bytes = None
+            else:
+                raise TransientFetchError(f"HTTP {e.code} fetching archived allowed_signers-{seq}") from e
+        except TransientFetchError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            raise TransientFetchError(f"network error fetching archived allowed_signers-{seq}: {e}") from e
+
+        # 2. Fallback to head release/allowed_signers only if its manifest hash matches this rotation.
+        if rotated_bytes is None and _manifest_file_sha(head_manifest, "release/allowed_signers") == expected_sha:
+            try:
+                rotated_bytes = _http_bounded(base_url + "release/allowed_signers", max_bytes=MAX_SIGNERS_BYTES)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    rotated_bytes = None
+                else:
+                    raise TransientFetchError(f"HTTP {e.code} fetching rotated allowed_signers") from e
+            except TransientFetchError:
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                raise TransientFetchError(f"network error fetching rotated allowed_signers: {e}") from e
+
+    if rotated_bytes is None:
+        raise SystemExit(
+            f"intermediate release {seq} rotated release/allowed_signers but verified signers could not be loaded (fail closed)"
+        )
+    if not isinstance(rotated_bytes, (bytes, bytearray)) or not rotated_bytes or len(rotated_bytes) > MAX_SIGNERS_BYTES:
+        raise SystemExit(f"intermediate release {seq} rotated allowed_signers invalid or oversized")
+    rotated_b = bytes(rotated_bytes)
+    if hashlib.sha256(rotated_b).hexdigest() != expected_sha:
+        raise SystemExit(f"intermediate release {seq} rotated allowed_signers sha256 mismatch")
+    return rotated_b
 
 
 def _default_fetch_release(base_url: str, seq: int) -> tuple[bytes, bytes]:
@@ -325,29 +391,22 @@ def verify_chain(
             prev_created = check_created_at_monotonic(link_m, prev_created)
             new_signers_sha = check_signers_rotation(link_m, link_who, active_signers_path)
 
-            if new_signers_sha and active_signers_sha and new_signers_sha != active_signers_sha:
-                # Legitimate bryce-recovery rotation in intermediate link k: advance active_signers if verifiable bytes are available.
-                rotated_bytes: bytes | None = None
-                if fetch_signers_fn is not None:
-                    try:
-                        rotated_bytes = fetch_signers_fn(k, new_signers_sha)
-                    except (FileNotFoundError, KeyError):
-                        rotated_bytes = None
-                elif base_url and _manifest_file_sha(head_manifest, "release/allowed_signers") == new_signers_sha:
-                    try:
-                        rotated_bytes = _http_bounded(base_url + "release/allowed_signers", max_bytes=MAX_SIGNERS_BYTES)
-                    except urllib.error.HTTPError as e:
-                        if e.code != 404:
-                            raise TransientFetchError(f"HTTP {e.code} fetching rotated allowed_signers") from e
-                    except (urllib.error.URLError, TimeoutError, OSError) as e:
-                        raise TransientFetchError(f"network error fetching rotated allowed_signers: {e}") from e
-                if rotated_bytes is not None and hashlib.sha256(rotated_bytes).hexdigest() == new_signers_sha:
-                    rot_path = Path(tmp_dir) / f"allowed_signers.{k}"
-                    rot_path.write_bytes(rotated_bytes)
-                    active_c["allowed_signers"] = str(rot_path)
-                    active_signers_path = rot_path
-                    active_signers_sha = new_signers_sha
-                    signers_rotated = True
+            if active_signers_sha is not None and new_signers_sha != active_signers_sha:
+                # Legitimate bryce-recovery rotation in intermediate link k: MUST load verified rotated signers or fail closed.
+                assert new_signers_sha is not None
+                rotated_b = _fetch_rotated_signers(
+                    k,
+                    new_signers_sha,
+                    head_manifest,
+                    fetch_signers_fn=fetch_signers_fn,
+                    base_url=base_url,
+                )
+                rot_path = Path(tmp_dir) / f"allowed_signers.{k}"
+                rot_path.write_bytes(rotated_b)
+                active_c["allowed_signers"] = str(rot_path)
+                active_signers_path = rot_path
+                active_signers_sha = new_signers_sha
+                signers_rotated = True
 
             prev_seq = int(link_m["seq"])
             expected_prev_sha = hashlib.sha256(link_raw_b).hexdigest()
@@ -390,6 +449,7 @@ def fetch(
     installed_created_at: int | None = None,
     allow_same_manifest: bool | None = None,
     fetch_release_fn=None,
+    fetch_signers_fn=None,
 ) -> tuple[dict, Path, bytes, str]:
     base = f"https://huggingface.co/{c['repo']}/resolve/{sha}/"
     raw = _http_bounded(base + "release.json", max_bytes=MAX_MANIFEST_BYTES)
@@ -440,6 +500,7 @@ def fetch(
             installed_manifest_sha256=installed_manifest_sha256,
             installed_created_at=installed_created_at,
             fetch_release_fn=fetch_release_fn,
+            fetch_signers_fn=fetch_signers_fn,
             base_url=base,
             head_who=who,
         )

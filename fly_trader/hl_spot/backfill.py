@@ -395,75 +395,79 @@ def backfill_spot(
     fatal_error: str | None = None
 
     try:
-        specs = sync_spot_universe(api_url=url, fetch_l2_top_n=0, persist=False)
-        selected_specs = _select_pairs(specs, pairs=pairs, min_day_vol_usd=min_day_vol_usd, max_pairs=max_pairs)
-        detail["n_pairs_selected"] = len(selected_specs)
+        specs = sync_spot_universe(api_url=url, fetch_l2_top_n=0, persist=False, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            stopped = True
+        else:
+            selected_specs = _select_pairs(specs, pairs=pairs, min_day_vol_usd=min_day_vol_usd, max_pairs=max_pairs)
+            detail["n_pairs_selected"] = len(selected_specs)
 
-        with httpx.Client(timeout=15.0) as cli:
-            for iv in ivs:
-                if stop_event is not None and stop_event.is_set():
-                    stopped = True
-                    break
-                end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-                iv_ms = INTERVAL_MS[iv]
-                window_start = max(0, end_ms - HL_MAX_CANDLE_BARS * iv_ms)
-                iv_dir = root / iv
-                iv_dir.mkdir(parents=True, exist_ok=True)
-
-                for spec in selected_specs:
+        if not stopped:
+            with httpx.Client(timeout=15.0) as cli:
+                for iv in ivs:
                     if stop_event is not None and stop_event.is_set():
                         stopped = True
                         break
-                    target = iv_dir / f"{safe_pair_name(spec.pair)}.parquet"
-                    start_ms = window_start
-                    if incremental and target.is_file():
-                        try:
-                            tbl = pq.read_table(target, columns=["ts_ms"])
-                            vals = [int(v) for v in tbl.column("ts_ms").to_pylist() if v is not None]
-                            if vals:
-                                last_ts = max(vals)
-                                start_ms = max(window_start, last_ts - 3 * iv_ms)
-                        except Exception as e:
-                            log.warning("hl_spot incremental read failed for %s (%s); fetching full window", target, e)
-                            start_ms = window_start
-                    try:
-                        raw = _post_candle_snapshot(
-                            cli,
-                            url,
-                            hl_coin=spec.hl_coin,
-                            interval=iv,
-                            start_ms=start_ms,
-                            end_ms=end_ms,
-                            stop_event=stop_event,
-                        )
+                    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                    iv_ms = INTERVAL_MS[iv]
+                    window_start = max(0, end_ms - HL_MAX_CANDLE_BARS * iv_ms)
+                    iv_dir = root / iv
+                    iv_dir.mkdir(parents=True, exist_ok=True)
+
+                    for spec in selected_specs:
                         if stop_event is not None and stop_event.is_set():
                             stopped = True
                             break
-                        parsed = _parse_candles(
-                            raw,
-                            pair=spec.pair,
-                            hl_coin=spec.hl_coin,
-                            interval=iv,
-                            end_ms=end_ms,
-                            drop_incomplete=True,
-                        )
-                        total_rows, added = _merge_and_write_parquet(target, parsed)
-                        st = detail["by_interval"][iv]
-                        st["pairs_ok"] += 1
-                        st["bars_total"] += total_rows
-                        st["bars_added"] += added
-                        total_bars_added += added
-                        pairs_succeeded.add(spec.pair)
-                    except Exception as e:
-                        msg = f"{type(e).__name__}: {e}"
-                        detail["by_interval"][iv]["pairs_err"] += 1
-                        detail["errors"].append({"pair": spec.pair, "hl_coin": spec.hl_coin, "interval": iv, "error": msg})
-                        log.warning("hl_spot backfill failed for %s (%s) %s: %s", spec.pair, spec.hl_coin, iv, msg)
-                    if sleep_s > 0 and _sleep_interruptible(sleep_s, stop_event):
-                        stopped = True
+                        target = iv_dir / f"{safe_pair_name(spec.pair)}.parquet"
+                        start_ms = window_start
+                        if incremental and target.is_file():
+                            try:
+                                tbl = pq.read_table(target, columns=["ts_ms"])
+                                vals = [int(v) for v in tbl.column("ts_ms").to_pylist() if v is not None]
+                                if vals:
+                                    last_ts = max(vals)
+                                    start_ms = max(window_start, last_ts - 3 * iv_ms)
+                            except Exception as e:
+                                log.warning("hl_spot incremental read failed for %s (%s); fetching full window", target, e)
+                                start_ms = window_start
+                        try:
+                            raw = _post_candle_snapshot(
+                                cli,
+                                url,
+                                hl_coin=spec.hl_coin,
+                                interval=iv,
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                stop_event=stop_event,
+                            )
+                            if stop_event is not None and stop_event.is_set():
+                                stopped = True
+                                break
+                            parsed = _parse_candles(
+                                raw,
+                                pair=spec.pair,
+                                hl_coin=spec.hl_coin,
+                                interval=iv,
+                                end_ms=end_ms,
+                                drop_incomplete=True,
+                            )
+                            total_rows, added = _merge_and_write_parquet(target, parsed)
+                            st = detail["by_interval"][iv]
+                            st["pairs_ok"] += 1
+                            st["bars_total"] += total_rows
+                            st["bars_added"] += added
+                            total_bars_added += added
+                            pairs_succeeded.add(spec.pair)
+                        except Exception as e:
+                            msg = f"{type(e).__name__}: {e}"
+                            detail["by_interval"][iv]["pairs_err"] += 1
+                            detail["errors"].append({"pair": spec.pair, "hl_coin": spec.hl_coin, "interval": iv, "error": msg})
+                            log.warning("hl_spot backfill failed for %s (%s) %s: %s", spec.pair, spec.hl_coin, iv, msg)
+                        if sleep_s > 0 and _sleep_interruptible(sleep_s, stop_event):
+                            stopped = True
+                            break
+                    if stopped:
                         break
-                if stopped:
-                    break
     except Exception as e:
         fatal_error = f"{type(e).__name__}: {e}"
         log.exception("hl_spot backfill_spot crashed")

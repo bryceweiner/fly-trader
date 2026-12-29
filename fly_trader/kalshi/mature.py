@@ -126,11 +126,14 @@ def bars_from_files(candle_path: str | None, trade_path: str | None) -> list[Bar
         if len(t):
             ends = (np.floor(_epoch_s(t["ts"]) / 60.0) * 60 + 60).astype(np.int64)
             for e, side, cnt, blk in zip(ends, t["taker_side"].to_numpy(), t["count"].to_numpy(), t["is_block"].to_numpy()):
-                f = flow[int(e)]
                 if side == "yes":
+                    f = flow[int(e)]
                     f[0] += float(cnt)
-                else:
+                elif side == "no":
+                    f = flow[int(e)]
                     f[1] += float(cnt)
+                else:
+                    continue
                 f[2] += 1; f[3] = max(f[3], float(cnt)); f[4] += float(cnt) if blk else 0.0
     out = []
     for r in c.itertuples(index=False):

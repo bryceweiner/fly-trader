@@ -5,8 +5,6 @@ import threading
 
 from .policy import PolicyError
 
-MAX_REPLY = 16 * 1024 * 1024
-
 
 class SignerUnavailable(RuntimeError):
     pass

@@ -149,6 +149,20 @@ def _latest_selector_snap(chain: str) -> dict | None:
     return None
 
 
+def _deployed_selector_snap(chain: str) -> dict | None:
+    """The selector actually deployed for ``chain`` (respecting operator pins, ``chain_ok``, and ``versus_deployed``)."""
+    from ..agent import selector_session
+    with transaction() as conn:
+        dep = selector_session.deployed(conn, chain)
+        if not dep:
+            return None
+        r = conn.execute("SELECT id, ts, path, note FROM brain_snapshots WHERE id = %s", (int(dep["id"]),)).fetchone()
+    if not r:
+        return None
+    meta = _parse_note(r["note"])
+    return {"id": int(r["id"]), "ts": r["ts"], "path": r["path"], "meta": meta, "deployable": True}
+
+
 def _current_fly(chain: str | None = None) -> dict | None:
     from . import fly_selector
     with transaction() as conn:
@@ -340,10 +354,26 @@ def _exec_selector(chain: str, stop_event: threading.Event | None, *, isolated: 
         if rc != 0:
             raise RuntimeError(f"train-selector --chain {chain} exited with status {rc} (see logs/train_slow_{chain}.log)")
         snap = _latest_selector_snap(chain)
-        return {"snapshot_id": snap["id"] if snap else None, "deployable": bool(snap and snap["deployable"]), "meta": snap["meta"] if snap else None}
+        dep = _deployed_selector_snap(chain)
+        return {
+            "snapshot_id": snap["id"] if snap else (dep["id"] if dep else None),
+            "deployable": bool(snap and snap["deployable"]),
+            "deployed_id": dep["id"] if dep else None,
+            "deployed_meta": dep["meta"] if dep else None,
+            "meta": dep["meta"] if dep else None,
+        }
     from . import selector
     wf = selector.main(stop_event=stop_event, chain=chain)
-    return {"snapshot_id": wf.get("snapshot_id"), "deployable": bool(wf.get("deployable")), "meta": wf.get("meta")}
+    if wf.get("stopped"):
+        return {"stopped": True}
+    dep = _deployed_selector_snap(chain)
+    return {
+        "snapshot_id": wf.get("snapshot_id"),
+        "deployable": bool(wf.get("deployable")),
+        "deployed_id": dep["id"] if dep else None,
+        "deployed_meta": dep["meta"] if dep else None,
+        "meta": dep["meta"] if dep else wf.get("meta"),
+    }
 
 
 def _exec_fly(chain: str, stop_event: threading.Event | None, *, isolated: bool = True) -> dict:
@@ -651,7 +681,12 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
                 sol_sel_id, sol_sel_dep = wf.get("snapshot_id"), wf.get("deployable")
             _save(selector_snapshot=sol_sel_id, selector_deployable=sol_sel_dep, selector_by_chain=sel_by_chain)
 
-            sel_snap = {"id": wf.get("snapshot_id"), "deployable": wf.get("deployable"), "meta": wf.get("meta")} if wf.get("snapshot_id") else _latest_selector_snap(c)
+            if "deployed_id" in wf or "deployed_meta" in wf:
+                dep_id = wf.get("deployed_id")
+                dep_meta = wf.get("deployed_meta")
+                sel_snap = {"id": dep_id, "deployable": True, "meta": dep_meta} if dep_id is not None else None
+            else:
+                sel_snap = {"id": wf.get("snapshot_id"), "deployable": wf.get("deployable"), "meta": wf.get("meta")} if wf.get("snapshot_id") else _deployed_selector_snap(c)
             cur_fly = _safe_current_fly(c)
             why_fly = _fly_rebootstrap_reason(c, st, sel_snap, cur_fly)
             if why_fly:

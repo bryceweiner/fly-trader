@@ -102,7 +102,7 @@ class MarketSpec:
 
     @property
     def all_books(self) -> tuple[str, ...]:
-        return (*self.books, *self.extra_books, *self.extra_live_books)
+        return (*self.books, *self.test_books, *self.extra_books, *self.extra_live_books)
 
     @property
     def all_live_books(self) -> tuple[str, ...]:
@@ -210,9 +210,9 @@ def for_chain(chain: str | None) -> MarketSpec:
 
 
 def for_book(book: str) -> MarketSpec:
-    """The market a book belongs to: an RH book by name, every other (Solana books, replay_* test books) Solana."""
+    """The market a book belongs to: an RH or ELY book by name, every other (Solana books, replay_* test books) Solana."""
     for m in MARKETS.values():
-        if book in m.books or book in m.extra_books or book in m.extra_live_books:
+        if book in m.all_books:
             return m
     return SOL
 

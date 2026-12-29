@@ -45,7 +45,10 @@ def test_a_25_percent_fall_within_5_minutes_sells_at_once(watch):
         w.observe("COIN", T0 + dt, px, now=T0 + dt)
     assert not _sales(pool)
     w.observe("COIN", T0 + 230, 0.89, now=T0 + 230)                        # 26 % under 1.2, 170 s after it
-    assert _sales(pool) == [("COIN", 0.89, 1.2, True, "sol")] and w.crashed("COIN", datetime.fromtimestamp(T0, timezone.utc)) == (T0 + 230, 0.89)
+    assert _sales(pool) == [("COIN", 0.89, 1.2, True, "sol")]
+    assert w.crashed("COIN", datetime.fromtimestamp(T0, timezone.utc)) is None   # unconfirmed until _confirm_live_quote succeeds
+    w._sell(*_sales(pool)[0])
+    assert w.crashed("COIN", datetime.fromtimestamp(T0, timezone.utc)) == (T0 + 230, 0.89)
 
 
 def test_a_slower_fall_prices_before_the_entry_and_coins_not_held_do_not_count(watch):
@@ -70,6 +73,8 @@ def test_paper_takes_the_first_price_5_seconds_after_the_crash(watch):
     w, pool = watch
     since = datetime.fromtimestamp(T0, timezone.utc)
     w.observe("COIN", T0 + 10, 1.2, now=T0 + 10); w.observe("COIN", T0 + 20, 0.85, now=T0 + 20)
+    assert w.crashed("COIN", since) is None                                 # unconfirmed until quote check succeeds
+    w._sell(*_sales(pool)[0])
     assert w.crashed("COIN", since) == (T0 + 20, 0.85)                      # no later price yet: the crash's own
     w.observe("COIN", T0 + 23, 0.8, now=T0 + 23)
     assert w.crashed("COIN", since) == (T0 + 20, 0.85)

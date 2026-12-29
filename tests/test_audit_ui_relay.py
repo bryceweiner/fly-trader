@@ -181,7 +181,10 @@ def test_security_headers_and_body_params_limits(audit_console):
         audit_console.get("/"),
     ):
         assert resp.headers["x-frame-options"] == "DENY"
-        assert resp.headers["content-security-policy"] == "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        assert resp.headers["content-security-policy"] == (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        )
         assert resp.headers["x-content-type-options"] == "nosniff"
         assert resp.headers["referrer-policy"] == "no-referrer"
 
@@ -526,10 +529,9 @@ def test_tools_and_scripts_hardening(tmp_path):
     vk_src = (ROOT / "tools" / "vendor_kalshi.py").read_text()
     assert not re.search(r"/(?:Users|home)/", vk_src)
 
-    # kalshi_*.sh stripped dead code
+    # kalshi_*.sh dead stubs removed (CLEAN-03)
     for name in ("kalshi_fly_after_selector.sh", "kalshi_selector_run.sh", "kalshi_selector_when_room.sh"):
-        lines = [l for l in (ROOT / "tools" / name).read_text().splitlines() if l.strip()]
-        assert lines[-1] == "exit 1" and len(lines) <= 5
+        assert not (ROOT / "tools" / name).exists()
 
     # restart_console.sh / pull_transfers.sh syntax checks
     assert subprocess.run(["bash", "-n", str(ROOT / "tools" / "restart_console.sh")]).returncode == 0

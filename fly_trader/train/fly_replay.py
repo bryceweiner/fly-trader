@@ -163,6 +163,8 @@ def _apply_plastic_init(bank: plastic.PlasticBank, pi: dict | None) -> tuple[boo
                 s_i = int(s_k)
                 if 0 <= s_i < bank.learn.shape[0]:
                     bank.alpha[:, bank.learn[s_i] & ~bank.fill[s_i]] *= float(rho)
+                    if hasattr(bank, "_fill_rate_x") and s_i < len(bank._fill_rate_x):
+                        bank._fill_rate_x[s_i] = float(rho)
             fill_info = {"source": "bootstrap", "compartments": pi.get("compartments"), "outcome_rate_x": pi.get("outcome_rate_x")}
     return True, fill_info
 
@@ -216,10 +218,10 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
             start_day = min_replay_start
         else:
             start_day = _default_start_day(len(dl))
-    ch_all = ds.chains()
-    if (ch_all != "sol").any():          # the other chain's evaluation needs training days of its own before it (RH_REPLAY_TRAIN_DAYS)
-        first_other = min(ds.day[ch_all != "sol"])
-        start_day = max(start_day, dl.index(first_other) + other_chain_lead() if first_other in dl else start_day)
+        ch_all = ds.chains()
+        if (ch_all != "sol").any():          # the other chain's evaluation needs training days of its own before it (RH_REPLAY_TRAIN_DAYS)
+            first_other = min(ds.day[ch_all != "sol"])
+            start_day = max(start_day, dl.index(first_other) + other_chain_lead() if first_other in dl else start_day)
     if len(dl) <= start_day + 2:
         raise RuntimeError(f"the corpus has {len(dl)} days; the replay needs more than {start_day + 2}")
     S = dl[start_day]
@@ -465,6 +467,7 @@ def _recalibrate(ds, order, ts_o, scores, lines, sizings, now, lags, holds_min, 
 
 def _governance(ds, order, ts_o, scores, lines, line_log, bank, now, lags, holds_min, counts, slots: Slots | None = None,
                 gate: np.ndarray | None = None) -> None:
+    from .strategies import RANDOM_REMOVAL_CAP
     is_dict = isinstance(bank, dict)
     default_ch = next(iter(bank)) if is_dict else "sol"
     for sl, s_, ci in _slots_of(slots, len(lags)):
@@ -497,7 +500,8 @@ def _governance(ds, order, ts_o, scores, lines, line_log, bank, now, lags, holds
             s1 = scores[c, s_, a1:b1]; f1 = scores[0, s_, a1:b1]; has = np.isfinite(s1) & np.isfinite(f1)
             if ci is not None:
                 has = has & (slots.cidx_o[a1:b1] == ci)
-            out = gov.check((rp, rf), (s1[has], y[r1][has]), drift[c], ic_frozen_rows=(f1[has], y[r1][has]))   # as live: against the frozen shadow
+            out = gov.check((rp, rf), (s1[has], y[r1][has]), drift[c], ic_frozen_rows=(f1[has], y[r1][has]),
+                            return_cap=RANDOM_REMOVAL_CAP)   # as live: against the frozen shadow (memecoin cap)
             ck = (ch, c, s_) if (ch, c, s_) in counts else (c, s_)
             counts[ck]["checks"] += 1
             for t in out["triggers"]:

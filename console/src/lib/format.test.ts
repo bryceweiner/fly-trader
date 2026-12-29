@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { normalise } from '../brain/data'
+import { rowFor } from '../components/StatusStrip'
 import { toCsv } from './csv'
-import { ago, amount, dt, hm, pct, pctPts, safeHref, shortAddr, sig, usd } from './format'
+import { ago, amount, dt, feeImpactUsd, hm, pct, pctPts, safeHref, shortAddr, sig, usd } from './format'
 import { topicKey } from './live'
 
 describe('formats match the Python side (fly_trader/ui/state.py)', () => {
@@ -21,6 +23,14 @@ describe('formats match the Python side (fly_trader/ui/state.py)', () => {
     expect(usd(1300)).toBe('$1,300.00')
     expect(usd(-2.5, 2, true)).toBe('-$2.50')
     expect(usd(2.5, 2, true)).toBe('+$2.50')
+  })
+  it('fee impact formats positive fees and negative maker rebates cleanly (LOW-04g)', () => {
+    expect(feeImpactUsd(0.12)).toBe('-$0.12')
+    expect(feeImpactUsd(-0.12)).toBe('+$0.12')
+    expect(feeImpactUsd(0)).toBe('$0.00')
+    expect(feeImpactUsd(null)).toBe('—')
+    expect(feeImpactUsd(undefined)).toBe('—')
+    expect(feeImpactUsd(-12.345, 2)).not.toContain('--')
   })
   it('significant digits like %g', () => {
     expect(sig(0.123456)).toBe('0.1235')
@@ -57,5 +67,24 @@ describe('helpers', () => {
     expect(safeHref('data:text/html,hi')).toBeNull()
     expect(safeHref('//evil.example/x')).toBeNull()
     expect(safeHref('https://ok.example/\nfoo')).toBeNull()
+  })
+  it('StatusStrip rowFor follows the active chain on /model (MED-27c)', () => {
+    expect(rowFor('/model', 'sol')).toBe('sol')
+    expect(rowFor('/model', 'rh')).toBe('rh')
+    expect(rowFor('/model', 'ely')).toBe('ely')
+    expect(rowFor('/trades', 'rh')).toBe('rh')
+    expect(rowFor('/', 'ely')).toBe('ely')
+    expect(rowFor('/data', 'rh')).toBe('sol')
+    expect(rowFor('/perps', 'sol')).toBe('hyperliquid')
+    expect(rowFor('/spot', 'sol', 'rh')).toBe('spot_rh')
+    expect(rowFor('/spot', 'sol', 'hl')).toBe('spot_hl')
+  })
+  it('brain normalise preserves hl fly name on version 1 payloads (MED-27b)', () => {
+    const hl = normalise({ version: 1, fly: 'hl', geometry: { url: '/g', meta_url: '/m', sha: 'a', n: 42 } })
+    expect(hl).toHaveLength(1)
+    expect(hl[0].name).toBe('hl')
+    expect(hl[0].n).toBe(42)
+    const fallback = normalise({ version: 1 })
+    expect(fallback[0].name).toBe('memecoin')
   })
 })

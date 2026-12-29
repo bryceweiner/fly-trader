@@ -6,7 +6,8 @@ broadcasting — updating it to ``'confirmed'`` or ``'failed'`` upon settlement.
 """
 from __future__ import annotations
 
-from decimal import Decimal
+import math
+from decimal import Decimal, InvalidOperation
 
 from ..agent import rails
 from ..chain.evm import is_address
@@ -29,9 +30,14 @@ def destinations(spec: EvmChainSpec) -> list[str]:
     return [a.lower() for a in spec.funding_addresses() if is_address(a)]
 
 
-def wallet(spec: EvmChainSpec, to: str, rpc=None) -> EvmWallet:
-    rpc = rpc or EvmChainRpc(spec)
-    key, addr = guard.check_withdrawal(spec, rpc, to)
+def wallet(spec: EvmChainSpec, to: str, rpc=None, *, guard_mod=None, wallet_cls=None, rpc_cls=None) -> EvmWallet:
+    rpc = rpc or (rpc_cls() if rpc_cls is not None else EvmChainRpc(spec))
+    if guard_mod is not None:
+        key, addr = guard_mod.check_withdrawal(rpc, to)
+    else:
+        key, addr = guard.check_withdrawal(spec, rpc, to)
+    if wallet_cls is not None:
+        return wallet_cls(rpc, key, addr)
     return EvmWallet(spec, rpc, key, addr)
 
 
@@ -48,7 +54,21 @@ def limits(spec: EvmChainSpec, w: EvmWallet, to: str) -> dict:
 
 def plan(spec: EvmChainSpec, lim: dict, amount: float | None) -> tuple[int, str | None]:
     unit = spec.market.unit
-    wei = lim["max"] if amount is None else int(Decimal(str(amount)) * WEI)
+    if amount is None:
+        wei = lim["max"]
+    else:
+        if isinstance(amount, bool):
+            return 0, "invalid amount"
+        try:
+            af = float(amount)
+        except (TypeError, ValueError):
+            return 0, "invalid amount"
+        if not math.isfinite(af):
+            return 0, "invalid amount"
+        try:
+            wei = int(Decimal(str(amount)) * WEI)
+        except (InvalidOperation, ValueError):
+            return 0, "invalid amount"
     if wei <= 0:
         return 0, "nothing to withdraw" if amount is None else "enter an amount"
     if wei > lim["max"]:
@@ -97,7 +117,7 @@ def book(conn, spec: EvmChainSpec, tx_id: int, ok: bool) -> None:
     rails.record_withdrawal(conn, {spec.u: int(tx["value_wei"]) / WEI, "to": tx["to_addr"], "hash": tx["hash"]}, spec.market.circuit_id)
 
 
-def settle_pending(spec: EvmChainSpec, w: EvmWallet) -> list[str]:
+def settle_pending(spec: EvmChainSpec, w: EvmWallet, *, settle_tx_fn=None) -> list[str]:
     from .exec import settle_tx
     q = (
         f"SELECT * FROM {spec.t('txs')} WHERE from_addr = %s AND kind = 'transfer' AND applied_at IS NULL "
@@ -106,19 +126,37 @@ def settle_pending(spec: EvmChainSpec, w: EvmWallet) -> list[str]:
     with transaction() as conn:
         rows = [dict(r) for r in conn.execute(q, (w.address,)).fetchall()]
     for tx in rows:
-        settle_tx(spec, w, tx)
+        if settle_tx_fn is not None:
+            settle_tx_fn(w, tx)
+        else:
+            settle_tx(spec, w, tx)
     with transaction() as conn:
         return [r["hash"] for r in conn.execute(q, (w.address,)).fetchall()]
 
 
-def withdraw(spec: EvmChainSpec, amount: float | None, to: str, rpc=None, w: EvmWallet | None = None) -> dict:
+def withdraw(
+    spec: EvmChainSpec,
+    amount: float | None,
+    to: str,
+    rpc=None,
+    w: EvmWallet | None = None,
+    *,
+    guard_mod=None,
+    wallet_cls=None,
+    rpc_cls=None,
+    settle_tx_fn=None,
+    receipt_wait_s: float | None = None,
+) -> dict:
     to = to.lower()
     if w is None:
-        w = wallet(spec, to, rpc)
+        w = wallet(spec, to, rpc, guard_mod=guard_mod, wallet_cls=wallet_cls, rpc_cls=rpc_cls)
+    elif guard_mod is not None:
+        guard_mod.check_withdrawal(w.rpc, to)
     else:
         guard.check_withdrawal(spec, w.rpc, to)
-    with w.lock, chain_lock(spec.chain):
-        if left := settle_pending(spec, w):
+    wait_s = RECEIPT_WAIT_S if receipt_wait_s is None else float(receipt_wait_s)
+    with w.lock, chain_lock(spec.scope):
+        if left := settle_pending(spec, w, settle_tx_fn=settle_tx_fn):
             raise WithdrawRefused(f"an earlier withdrawal ({left[0]}) has not landed yet: try again in a few minutes")
         lim = limits(spec, w, to)
         wei, why = plan(spec, lim, amount)
@@ -131,12 +169,12 @@ def withdraw(spec: EvmChainSpec, amount: float | None, to: str, rpc=None, w: Evm
             )
         except NoReceipt as e:
             return {"status": "pending", "hash": e.tx_hash, "wei": wei, "to": to, "block": None}
-        rc = w.wait(s["hash"], RECEIPT_WAIT_S)
+        rc = w.wait(s["hash"], wait_s)
         if rc is None:
             return {"status": "pending", "hash": s["hash"], "wei": wei, "to": to, "block": None}
         with transaction() as conn:
             res = w.record_receipt(conn, s["id"], rc)
     status = "mined_ok" if res["ok"] else "reverted"
-    record_event("info" if res["ok"] else "warning", f"{spec.chain}_wallet",
+    record_event("info" if res["ok"] else "warning", f"{spec.scope}_wallet",
                  f"withdrawal of {wei / WEI:.6f} {spec.market.unit} to {to}: {status}", {"hash": s["hash"]})
     return {"status": status, "hash": s["hash"], "wei": wei, "to": to, "block": res["block"]}

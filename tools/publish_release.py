@@ -41,7 +41,7 @@ import urllib.request
 from pathlib import Path
 
 PROD_HF_REPO = "bryceweiner/fly-trader"
-ARCHIVE_REL_RE = re.compile(r"^releases/release-[0-9]+\.json(?:\.sig)?\Z")
+ARCHIVE_REL_RE = re.compile(r"^releases/(?:release-[0-9]+\.json(?:\.sig)?|allowed_signers-[0-9]+)\Z")
 TABLE_NAME_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]*(?:\.parquet)?\Z")
 KEY_ROTATION_PRINCIPAL = "bryce-recovery"
 PRIVATE_LEAK_RE = re.compile(
@@ -216,6 +216,7 @@ def fetch_existing_archive(
     if prev_seq > 0:
         prev_json = dest / "releases" / f"release-{prev_seq}.json"
         prev_sig = dest / "releases" / f"release-{prev_seq}.json.sig"
+        prev_signers = dest / "releases" / f"allowed_signers-{prev_seq}"
         if not (prev_json.is_file() and prev_sig.is_file()):
             raw_prev = _get("release.json", allow_404=True)
             sig_prev = _get("release.json.sig", allow_404=True)
@@ -225,6 +226,14 @@ def fetch_existing_archive(
                     prev_json.parent.mkdir(parents=True, exist_ok=True)
                     prev_json.write_bytes(raw_prev)
                     prev_sig.write_bytes(sig_prev)
+                    if not prev_signers.is_file():
+                        want_sha = next(
+                            (f.get("sha256") for f in (prev_m.get("files") or []) if isinstance(f, dict) and f.get("path") == "release/allowed_signers"),
+                            None,
+                        )
+                        raw_signers = _get("release/allowed_signers", allow_404=True)
+                        if raw_signers is not None and (want_sha is None or hashlib.sha256(raw_signers).hexdigest() == want_sha):
+                            prev_signers.write_bytes(raw_signers)
                     if not any(int(e.get("seq") or 0) == prev_seq for e in chain):
                         chain.append({
                             "seq": prev_seq,
@@ -243,13 +252,28 @@ def archive_release(
     raw_sig: bytes,
     *,
     existing_chain: list[dict] | None = None,
+    signers_bytes: bytes | None = None,
+    prev_signers_sha: str | None = None,
 ) -> dict:
-    """Write ``releases/release-<seq>.json`` + ``.sig`` and append/merge into ``release_chain.jsonl`` inside ``staged_dir``."""
+    """Write ``releases/release-<seq>.json`` + ``.sig``, archive ``releases/allowed_signers-<seq>`` on initial release
+    or rotation, and append/merge into ``release_chain.jsonl`` inside ``staged_dir``."""
     seq = int(manifest["seq"])
     rel_dir = staged_dir / "releases"
     rel_dir.mkdir(parents=True, exist_ok=True)
     (rel_dir / f"release-{seq}.json").write_bytes(raw_manifest)
     (rel_dir / f"release-{seq}.json.sig").write_bytes(raw_sig)
+    if signers_bytes is None:
+        staged_signers = staged_dir / "release" / "allowed_signers"
+        if staged_signers.is_file() and not staged_signers.is_symlink():
+            signers_bytes = staged_signers.read_bytes()
+    cur_signers_sha = next(
+        (f.get("sha256") for f in (manifest.get("files") or []) if isinstance(f, dict) and f.get("path") == "release/allowed_signers"),
+        None,
+    )
+    if signers_bytes is not None and (prev_signers_sha is None or cur_signers_sha != prev_signers_sha):
+        if cur_signers_sha is not None and hashlib.sha256(signers_bytes).hexdigest() != cur_signers_sha:
+            raise SystemExit(f"staged release/allowed_signers sha256 mismatch for seq {seq}")
+        (rel_dir / f"allowed_signers-{seq}").write_bytes(signers_bytes)
     entry = {
         "seq": seq,
         "sha256": hashlib.sha256(raw_manifest).hexdigest(),
@@ -265,6 +289,26 @@ def archive_release(
     lines = [json.dumps(by_seq[k], sort_keys=True, separators=(",", ":")) for k in sorted(by_seq)]
     (staged_dir / "release_chain.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return entry
+
+
+def verify_staged_release(wt: Path, staged_dir: Path, principal: str) -> str:
+    """Verify the signed staging dir directly against ``wt/release/allowed_signers`` with ``principal``."""
+    trusted = wt / "release" / "allowed_signers"
+    if not trusted.is_file():
+        raise SystemExit(
+            f"missing {trusted}: self-hosted installs would refuse the release. Add release/allowed_signers (and commit) first"
+        )
+    r = subprocess.run(
+        [sys.executable, str(wt / "deploy" / "fly_update.py"), "verify", str(staged_dir), str(trusted), principal],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip()
+        raise SystemExit(
+            f"staged release failed verification against {trusted} (principal={principal!r}): {err}"
+        )
+    return (r.stdout or "").strip()
 
 
 def assert_fast_forward(worktree: Path, remote: str = "public", remote_branch: str = "distribution") -> None:
@@ -447,6 +491,8 @@ def main() -> None:
             fly_version = fly_versions.get("sol") or next(iter(fly_versions.values()), None)
         prev_signers_sha = next((f.get("sha256") for f in (prev_manifest.get("files") or []) if f.get("path") == "release/allowed_signers"), None)
         cur_signers_sha = next((f.get("sha256") for f in files if f.get("path") == "release/allowed_signers"), None)
+        if cur_signers_sha is None:
+            raise SystemExit("staged release omits release/allowed_signers (self-hosted installs refuse releases without trusted signers)")
         if prev_signers_sha is not None and cur_signers_sha != prev_signers_sha and a.principal != KEY_ROTATION_PRINCIPAL:
             raise SystemExit(
                 f"release/allowed_signers changed vs previous release: must sign with --principal {KEY_ROTATION_PRINCIPAL}"
@@ -461,17 +507,17 @@ def main() -> None:
         print("signing release.json (approve the Touch ID / agent prompt)")
         sh("ssh-keygen", "-Y", "sign", "-f", str(a.key), "-n", "fly-trader-release", str(st / "release.json"))
         raw_sig = (st / "release.json.sig").read_bytes()
-        pub = a.key.read_text().strip() if a.key.suffix == ".pub" else sh("ssh-keygen", "-y", "-f", str(a.key))
-        trusted = wt / "release" / "allowed_signers"
-        material = pub.split()[1] if len(pub.split()) > 1 else pub
-        if not trusted.exists() or material not in trusted.read_text():
-            raise SystemExit("this key is not in the distribution's release/allowed_signers: self-hosted installs would refuse the "
-                             "release. Add it there (and commit) first")
-        signers = Path(d) / "allowed_signers"
-        signers.write_text(f'{a.principal} namespaces="fly-trader-release" {pub}\n')
-        print(sh(sys.executable, str(wt / "deploy" / "fly_update.py"), "verify", str(st), str(signers), a.principal))
+        print(verify_staged_release(wt, st, a.principal))
         existing_chain = fetch_existing_archive(a.repo, st, prev_seq=seq, strict=not a.dry_run)
-        archive_release(st, man, raw_manifest, raw_sig, existing_chain=existing_chain)
+        archive_release(
+            st,
+            man,
+            raw_manifest,
+            raw_sig,
+            existing_chain=existing_chain,
+            signers_bytes=(st / "release" / "allowed_signers").read_bytes(),
+            prev_signers_sha=prev_signers_sha,
+        )
         classes = sorted({f["class"] for f in files})
         print(f"release {seq + 1}: {len(files)} files ({', '.join(classes)}), commit {commit[:10]}, prev {str(prev)[:12]}")
         print(f"manifest sha256 (a new server's EXPECT_MANIFEST): {hashlib.sha256(raw_manifest).hexdigest()}")

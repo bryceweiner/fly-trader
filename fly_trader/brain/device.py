@@ -130,10 +130,10 @@ def rows_for(n_edges: int, n_neurons: int, dev: torch.device | None = None, *, c
              free: int | None = None) -> int:
     """Rows of one batch this device can afford on a graph of ``n_edges`` and ``n_neurons`` — a share of the free
     memory over the measured per-row cost — never more than ``ceiling`` (the caller's own reason for a limit) and
-    never fewer than ``MIN_ROWS``."""
+    never fewer than ``min(ceiling, MIN_ROWS)``."""
     per_row = 4.0 * (n_edges + 2 * n_neurons) * (TRAIN_FACTOR if training else FORWARD_FACTOR)
     budget = (free if free is not None else free_bytes(dev)) * BUDGET_SHARE - FIXED_BYTES
-    return int(max(MIN_ROWS, min(ceiling, budget // per_row)))
+    return int(min(ceiling, max(MIN_ROWS, int(budget // per_row))))
 
 
 def seed_all(seed: int) -> None:
@@ -148,5 +148,5 @@ def empty_cache(dev: torch.device | None = None) -> None:
     dev = dev or resolve()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
-    elif dev.type == "mps" and hasattr(torch, "mps"):
+    elif dev.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
         torch.mps.empty_cache()

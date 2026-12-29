@@ -70,22 +70,30 @@ def _selector(ds, out: Path, stop, chain: str = "sol") -> tuple[object | None, l
     path = out / "selector.skops"
     if path.exists():
         m = model_io.load_selector(path, allow_root=out)
+        m_meta = getattr(m, "metrics", None) or {}
+        m_chain = m_meta.get("chain") or (m_meta.get("data") or {}).get("chain")
+        if m_chain != chain:
+            raise RuntimeError(f"{path} was fit for chain {m_chain!r}, not {chain!r}")
         if str(m.trained_through) != str(ds.days[-1]):
             raise RuntimeError(f"{path} was fit through {m.trained_through}, this set ends {ds.days[-1]}: another last day")
         lo, hi = (date.fromisoformat(x) for x in m.blind["holdout_days"])
         return m, [d for d in ds.days if lo <= d <= hi]
+    prev_cache_dir = S.CACHE_DIR
     S.CACHE_DIR = out / "stack_cache"
-    t0 = time.time(); stack = S.fit_stack(ds, stop)
-    for c in stack.components:
-        log.info("component %-28s %s - %s", c["name"], "PASSED" if c["passed"] else "dropped", c["reason"])
-    if stop is not None and stop.is_set():
-        return None, []
-    if not stack.fits or not stack.holdout_days:
-        raise RuntimeError("the stack has no strategy or no holdout: there is nothing to match a fly to, or to score it on")
-    models = S.final_models(ds, stack)
-    blind = S.final_models(ds, stack, exclude_days=stack.holdout_days)
-    holdout = S.score_holdout(ds, blind, stack.holdout_days)
-    by_chain = S.score_holdout_by_chain(ds, blind, stack.holdout_days)
+    try:
+        t0 = time.time(); stack = S.fit_stack(ds, stop)
+        for c in stack.components:
+            log.info("component %-28s %s - %s", c["name"], "PASSED" if c["passed"] else "dropped", c["reason"])
+        if stop is not None and stop.is_set():
+            return None, []
+        if not stack.fits or not stack.holdout_days:
+            raise RuntimeError("the stack has no strategy or no holdout: there is nothing to match a fly to, or to score it on")
+        models = S.final_models(ds, stack)
+        blind = S.final_models(ds, stack, exclude_days=stack.holdout_days)
+        holdout = S.score_holdout(ds, blind, stack.holdout_days)
+        by_chain = S.score_holdout_by_chain(ds, blind, stack.holdout_days)
+    finally:
+        S.CACHE_DIR = prev_cache_dir
     ev = models["strategies"].get("ev") or next(iter(models["strategies"].values()))
     final = SEL.SelectorModel(gbm=ev["gbm"], scaler=ev["scaler"], cols=ev["cols"], threshold=ev["line"], horizon_min=ev["hold_min"],
                               trained_through=str(ds.days[-1]), sizing=ev["sizing"])
@@ -115,8 +123,12 @@ def _fly(ds, out: Path, sub: str, models: dict, exclude_days, epochs, match_days
     d = out / sub; d.mkdir(exist_ok=True)
     teacher, fit, note = FS.matched_teacher(ds, models, exclude_days=exclude_days)
     if (d / "fly.pt").exists():
+        saved_note = json.loads((d / "note.json").read_text())
+        n_chain = saved_note.get("chain") or (saved_note.get("data") or {}).get("chain")
+        if n_chain != chain:
+            raise RuntimeError(f"{d / 'note.json'} was trained for chain {n_chain!r}, not {chain!r}")
         fly = FS.load(d / "fly.pt", allow_root=out); fly.teacher = teacher
-        return fly, json.loads((d / "note.json").read_text()), teacher
+        return fly, saved_note, teacher
     log.info("%s: %s", sub, note)
     fly, info = FS.bootstrap_matched(ds, teacher, fit, epochs=epochs, stop=stop, teacher_note=note, checkpoint=d / "bootstrap.ckpt.pt", match_days=match_days)
     if fly is None:

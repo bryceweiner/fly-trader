@@ -489,13 +489,15 @@ def _row_to_dict(cur, row) -> dict:
 _SOL_INFLIGHT_SQL = ", ".join(f"'{s}'" for s in markets.SOL_INFLIGHT_ORDER_STATUSES)
 _INFLIGHT_QUERIES = (
     ("orders", f"SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ({_SOL_INFLIGHT_SQL})", "sol_live_orders"),
+    ("wallet_events", "SELECT count(*) AS n FROM wallet_events WHERE kind = 'withdrawal_pending'", "sol_pending_withdrawals"),
+    ("ata_closes", "SELECT count(*) AS n FROM ata_closes WHERE status IN ('pending', 'submitted')", "sol_pending_ata_closes"),
     ("rh_intents", "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_open_intents"),
     ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "rh_pending_txs"),
     ("rh_spot_intents", "SELECT count(*) AS n FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_spot_open_intents"),
     ("rh_spot_txs", "SELECT count(*) AS n FROM rh_spot_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "rh_spot_pending_txs"),
     ("ely_intents", "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "ely_open_intents"),
     ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "ely_pending_txs"),
-    ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'partial', 'unknown')", "hl_open_intents"),
+    ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE book LIKE 'live%' AND state IN ('pending', 'sent', 'acked', 'partial', 'unknown')", "hl_open_intents"),
 )
 
 

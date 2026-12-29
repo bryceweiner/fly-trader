@@ -217,10 +217,11 @@ class ExecutionWorker:
 
     def reconcile_startup(self, conn=None) -> dict:
         """Resolve any unsettled live Solana orders (``created``, ``ordered``, ``submitted``, ``confirming``,
-        ``executed``, ``execute_error``) on-chain before accepting entries, and settle any pending ``ata_closes`` rows.
-        Uses ``searchTransactionHistory=True`` and finalized expiry verification. Before marking any ``signature IS NULL``
-        order ``'unsent'``, scans ``getSignaturesForAddress(bot_pubkey, limit=50)`` for unbooked recent transactions.
-        Fails closed (pauses entries) on ambiguity or RPC failure."""
+        ``executed``, ``execute_error``, ``unknown``) on-chain before accepting entries, and settle any pending
+        ``ata_closes`` and ``withdrawal_pending`` rows. Uses ``searchTransactionHistory=True`` and finalized expiry
+        verification. Before marking any ``signature IS NULL`` order ``'unsent'``, scans
+        ``getSignaturesForAddress(bot_pubkey, limit=50)`` for unbooked recent transactions. Fails closed (pauses
+        entries) on ambiguity or RPC failure."""
         summary = {"checked": 0, "confirmed": 0, "failed": 0, "expired": 0, "unresolved": 0, "paused": False}
         rpc = getattr(self.broker, "rpc", None)
         if rpc is None:
@@ -230,6 +231,11 @@ class ExecutionWorker:
             broker_live.settle_closes(rpc)
         except Exception:
             log.warning("startup settle_closes failed", exc_info=True)
+        try:
+            from ..chain import withdraw as sol_withdraw
+            sol_withdraw.check_pending_withdrawals(rpc)
+        except Exception:
+            log.warning("startup check_pending_withdrawals failed", exc_info=True)
         query = (
             "SELECT id, decision_id, ts, side, input_mint, output_mint, amount_in, signature, "
             "last_valid_block_height, status, execute_request FROM orders "
@@ -447,7 +453,7 @@ class ExecutionWorker:
                                   ref_price=req.ref_price if req.side == "buy" else sell_ref_price,
                                   decimals=req.decimals, forced_kind=req.forced_kind)
             if not fr.ok:
-                if self._counts(req) and fr.status != "price_ran":     # the market ran away from the decision: no execution failed
+                if self._counts(req) and fr.status not in ("price_ran", "quote_degraded"):     # market ran away or quote guard refused: no execution failed
                     with transaction() as conn:
                         rails.record_failure(conn, fr.error or fr.status or "swap failed")
                 return ExecResult(req, False, error=fr.error or fr.status, retryable=req.side == "buy" and fr.fill_id is None)
@@ -485,7 +491,7 @@ class ExecutionWorker:
                         if fr.deposit_lamports < 0:                # the swap closed the token account itself: its deposit is back
                             ledger.refund_deposits(conn, "live", req.mint)
                         proceeds = fr.lamports_delta / config.LAMPORTS_PER_SOL
-                        price = fr.price_sol if fr.price_sol is not None else (proceeds / max(abs(fr.token_delta) / (10 ** req.decimals), 1e-12))
+                        price = fr.price_sol if fr.price_sol is not None else (max(proceeds, 0.0) / max(abs(fr.token_delta) / (10 ** req.decimals), 1e-12))
                         if req.forced_kind == "dead_bag_sweep":    # a written-off position's tokens: what they fetch is that position's
                             pid = ledger.last_dead_bag(conn, "live", req.mint)
                             if pid is not None:

@@ -638,7 +638,7 @@ def _train_chain(chain: str, days: int | None = None, horizon_min: int = HOLD_MI
     prog.update(f"selector ({mk.chain}): saved", 1, 1, force=True, chain=mk.chain, snapshot_id=sid, deployable=stack.deployable, deploy_reason=stack.reason)
     log.info("[%s] selector saved: %s (snapshot %d) — %s: %s", mk.chain, path, sid, "put to work" if stack.deployable else "NOT put to work", stack.reason)
     return {"chain": mk.chain, "snapshot_id": sid, "deployable": stack.deployable, "deploy_reason": stack.reason, "line": final.threshold, "components": stack.components,
-            "holdout": holdout, "chains": by_chain}
+            "holdout": holdout, "chains": by_chain, "meta": final.metrics}
 
 
 def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None, chain: str | None = None) -> dict:
@@ -669,39 +669,3 @@ def main(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threa
             return {"stopped": True, "chains": out}
     lead = out.get("sol") or next(iter(out.values()))
     return {**lead, "chains": out}
-
-
-def main_single(days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None, chain: str = "sol") -> dict:
-    """The single-strategy selector (before 2026-09-15); kept for comparison runs. ``days``: None = the whole corpus."""
-    from ..ops.reset import reset_training_stats
-    reset_training_stats("selector", reason=f"selector training ({chain})", chain=chain)
-    prog.set_stop_event(stop_event); prog.clear()
-    prog.update(f"selector ({chain}): building decision points", 0, 1, force=True)
-    t0 = time.time(); ds = build(days=days, horizon_min=horizon_min, chain=chain)
-    prog.update("selector: decision points ready", 1, 1, force=True, rows=int(len(ds.y)), tokens=int(len(set(ds.mint.tolist()))), days=len(ds.days),
-                universe_mean=float(ds.fwd_pess.mean()))
-    log.info("[%s] decision points: %d rows, %d days, universe mean %+.2f%% (%.0fs)", chain, len(ds.y), len(ds.days), ds.fwd_pess.mean() * 100, time.time() - t0)
-    wf = walk_forward(ds, stop=stop_event)
-    p = wf["pooled"]; rb = wf["random"]
-    log.info("[%s] selector walk-forward, evaluation half at line %s: n=%s mean %s median %s win %s PF %s days positive %s/%s | random %s", chain, _pct(wf["line"]), p["n"],
-             _pct(p["mean"]), _pct(p["median"]), _pct(p["win"], ".0f"), f"{p['pf']:.2f}" if p["pf"] else "-", p["days_positive"], p["days"], _pct(rb["mean"]))
-    prog.update("selector: walk-forward done", 1, 1, force=True, walk_forward=p, random_baseline=rb, line=wf["line"])
-    if stop_event is not None and stop_event.is_set():
-        return wf
-    prog.update("selector: fitting the deployable model on every day", 0, 1, force=True)
-    deployable, why = deploy_decision({"n": p["n"], "mean": p["mean"], "days": p.get("active_days", p.get("days")), "p_val": p.get("p_val")}, rb)
-    final = fit(ds, np.ones(len(ds.y), bool), seed=99); final.threshold = wf["line"]; final.sizing = wf["sizing"]
-    bk = wf["bankroll"]
-    if bk:
-        log.info("bankroll replay of the backtest trades: sized %.2fx (worst drawdown %.0f%%) vs fixed %g SOL %.2fx (worst drawdown %.0f%%)",
-                 bk["sized"]["multiple"] or 0, bk["sized"]["max_drawdown"] * 100, config.MAX_POSITION_SOL, bk["fixed"]["multiple"] or 0, bk["fixed"]["max_drawdown"] * 100)
-    final.metrics = {"chain": chain, "walk_forward": p, "random_baseline": rb, "line": wf["line"], "lines": wf["lines"], "selection_days": wf.get("selection_days"),
-                     "evaluation_days": wf.get("evaluation_days"), "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact", "data": data_version(chain), "deployable": deployable, "deploy_reason": why,
-                     "sizing": wf["sizing"], "bankroll": bk, "model": {"kind": "ev", "line": wf["line"], "min_age_h": MIN_AGE_H,
-                                                                               "min_resq_sol": MIN_RESQ_SOL, "min_vol_15m_sol": MIN_VOL_15M_SOL},
-                     "ic_by_day": wf["ic"], "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1])}
-    path, sid = save(final, chain=chain)
-    record_event("info", "selector", f"[{chain}] selector saved (snapshot {sid})", {"chain": chain, "path": str(path), "line": final.threshold, "deployable": deployable, "reason": why, **p})
-    prog.update("selector: saved", 1, 1, force=True, chain=chain, snapshot_id=sid, path=str(path), line=final.threshold, deployable=deployable, deploy_reason=why)
-    log.info("[%s] selector saved: %s (snapshot %d, line %s) — %s: %s", chain, path, sid, _pct(final.threshold), "put to work" if deployable else "NOT put to work", why)
-    return {**wf, "chain": chain, "snapshot_id": sid, "deployable": deployable, "deploy_reason": why}

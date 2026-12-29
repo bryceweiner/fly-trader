@@ -26,7 +26,7 @@ from ...ops import wallets
 from .. import runtime
 from ..cache import ttl_cache
 from ..hub import ActionError, TopicError, action, topic
-from ..state import amount, hl_enabled, kalshi_enabled, runs_elsewhere, usd
+from ..state import amount, hl_enabled, hl_has_account, kalshi_enabled, runs_elsewhere, usd
 
 log = logging.getLogger(__name__)
 
@@ -191,18 +191,38 @@ def hl_wallet_summary(addr: str) -> dict:
         import httpx
         url = config.HL_API_URL
         with httpx.Client(timeout=8.0) as cli:
-            chs = cli.post(url, json={"type": "clearinghouseState", "user": addr}).json() or {}
+            r_chs = cli.post(url, json={"type": "clearinghouseState", "user": addr})
+            r_chs.raise_for_status()
+            chs = r_chs.json()
+            if not isinstance(chs, dict):
+                raise ValueError(f"unexpected clearinghouseState payload: {type(chs).__name__}")
             ms = chs.get("marginSummary") or {}
+            if not isinstance(ms, dict):
+                raise ValueError(f"unexpected marginSummary payload: {type(ms).__name__}")
             perp_eq = float(ms.get("accountValue") or 0.0)
             perp_wd = float(chs.get("withdrawable") or 0.0)
-            aps = [p for p in (chs.get("assetPositions") or []) if abs(float(((p.get("position") or {}).get("szi")) or 0.0)) > 1e-12]
+            raw_aps = chs.get("assetPositions") or []
+            if not isinstance(raw_aps, list):
+                raise ValueError(f"unexpected assetPositions payload: {type(raw_aps).__name__}")
+            aps = [
+                p for p in raw_aps
+                if isinstance(p, dict) and abs(float(((p.get("position") or {}).get("szi")) or 0.0)) > 1e-12
+            ]
             pos_ntl = sum(abs(float(((p.get("position") or {}).get("positionValue")) or 0.0)) for p in aps)
-            schs = cli.post(url, json={"type": "spotClearinghouseState", "user": addr}).json() or {}
+            r_schs = cli.post(url, json={"type": "spotClearinghouseState", "user": addr})
+            r_schs.raise_for_status()
+            schs = r_schs.json()
+            if not isinstance(schs, dict):
+                raise ValueError(f"unexpected spotClearinghouseState payload: {type(schs).__name__}")
             spot_usdc = 0.0
             for b in schs.get("balances") or []:
-                if str(b.get("coin") or "").upper() == "USDC":
+                if isinstance(b, dict) and str(b.get("coin") or "").upper() == "USDC":
                     spot_usdc = max(0.0, float(b.get("total") or 0.0) - float(b.get("hold") or 0.0))
-            oo = cli.post(url, json={"type": "openOrders", "user": addr}).json() or []
+            r_oo = cli.post(url, json={"type": "openOrders", "user": addr})
+            r_oo.raise_for_status()
+            oo = r_oo.json()
+            if not isinstance(oo, list):
+                raise ValueError(f"unexpected openOrders payload: {type(oo).__name__}")
         free_usdc = perp_wd + spot_usdc
         tot_usd = perp_eq + spot_usdc
         out.update(
@@ -495,7 +515,7 @@ def _drawdown_policies(cids: list[int]) -> dict[int, dict]:
         return {cid: rails.drawdown_policy(conn, cid) for cid in cids}
 
 
-def _open_live_count(cid: int) -> int:
+def _open_live_count(cid: int) -> int | None:
     try:
         if cid == rails.KALSHI_CIRCUIT:
             r = q1("SELECT count(*) AS n FROM kalshi_positions WHERE book LIKE 'live_kalshi%%' AND status = 'open'")
@@ -510,7 +530,8 @@ def _open_live_count(cid: int) -> int:
             r = q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (LIVE_BOOK[cid][0],))
         return int((r or {}).get("n") or 0)
     except Exception:
-        return 0
+        log.warning("_open_live_count failed for circuit %s; returning None (unknown)", cid, exc_info=True)
+        return None
 
 
 def _rh_mr_status() -> dict:
@@ -624,7 +645,7 @@ def live_books(params: dict) -> dict:
     for cid in cids:
         book, unit = LIVE_BOOK[cid]; pol = pols[cid]
         if cid == rails.HYPERLIQUID_CIRCUIT:
-            hl_book = "live_hl_v2" if (config.HL_LIVE_ENABLED and config.HL_WALLET_ADDRESS and config.HL_PRIVATE_KEY) else "shadow_hl_v2"
+            hl_book = "live_hl_v2" if (config.HL_LIVE_ENABLED and hl_has_account() and config.HL_PRIVATE_KEY) else "shadow_hl_v2"
             pm = q("SELECT ts, equity_usd AS wealth, n_open FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 180", (hl_book,))[::-1]
             peak = 0.0
             marks = []
@@ -1058,7 +1079,7 @@ def _hyperliquid_settings(pol: dict) -> list[dict]:
     hl_addr = (config.HL_WALLET_ADDRESS or "").strip()
     has_key = bool((config.HL_PRIVATE_KEY or "").strip())
     return _rows([
-        ("Money", "live enabled" if (config.HL_LIVE_ENABLED and hl_addr and has_key) else "paper only (default-deny)",
+        ("Money", "live enabled" if (config.HL_LIVE_ENABLED and hl_has_account() and has_key) else "paper only (default-deny)",
          "Unified Hyperliquid v2.0 execution contract (shadow_hl_v2 / live_hl_v2); live requires HL_LIVE_ENABLED=1, delegated agent key, and deployable CPCV model."),
         ("HL_ENABLED / HL_LIVE_ENABLED", f"{'1' if config.HL_ENABLED else '0'} / {'1' if config.HL_LIVE_ENABLED else '0'}",
          "Controls Hyperliquid v2 page, status strip, and hl_engine worker."),

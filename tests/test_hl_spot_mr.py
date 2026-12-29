@@ -1729,7 +1729,7 @@ def test_r3_r4_regression_guards(tmp_path, monkeypatch):
         def rehydrate_after_gap(self):
             rehydrate_calls.append(fake_clock[0])
 
-        def on_ws_rows(self, _rows):
+        def on_ws_rows(self, _rows, *, exits_only: bool = False):
             return None
 
         def flush_mark(self):

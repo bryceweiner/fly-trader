@@ -418,7 +418,8 @@ class EnvDocument:
                 continue
             doc.lines.append(_Line(raw=raw_line, key=key, export_prefix=prefix))
             doc.raw_present_keys.add(key)
-            doc.values[key] = _strip_matching_quotes(v_part.strip())
+            v_stripped = v_part.strip()
+            doc.values[key] = "" if v_stripped.startswith("#") else _strip_matching_quotes(v_stripped)
         # Drop trailing synthetic empty element if original text ended with newline
         if doc.lines and doc.lines[-1].raw == "" and doc.lines[-1].key is None and text.endswith(("\n", "\r")):
             doc.lines.pop()
@@ -455,6 +456,10 @@ class EnvDocument:
             if line.key in remove:
                 continue
             if line.key in updates:
+                if line.key in self.values and updates[line.key] == self.values[line.key]:
+                    out_lines.append(line.raw)
+                    written.add(line.key)
+                    continue
                 if line.key not in written:
                     out_lines.append(f"{line.export_prefix}{line.key}={_format_env_value(updates[line.key])}")
                     written.add(line.key)

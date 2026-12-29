@@ -857,6 +857,21 @@ def _cmd_check_restart_safety(args) -> None:
     raise SystemExit(0 if res["safe"] else 2)
 
 
+def _current_argv() -> list[str]:
+    """Return the actual OS argv for the current process (preferring ``/proc/self/cmdline`` on Linux)."""
+    from pathlib import Path
+    proc_cmd = Path("/proc/self/cmdline")
+    if proc_cmd.is_file():
+        try:
+            raw = proc_cmd.read_bytes()
+            parts = [a.decode("utf-8", "replace") for a in raw.split(b"\x00") if a]
+            if parts:
+                return parts
+        except OSError:
+            pass
+    return [sys.executable, *sys.argv]
+
+
 def _cmd_train_worker(args) -> int:
     """Standalone training pipeline daemon for its own systemd cgroup (never shares fly-trader.service's MemoryMax)."""
     import os
@@ -873,7 +888,7 @@ def _cmd_train_worker(args) -> int:
         signal.signal(sig, lambda _s, _f: stop_event.set())
 
     lock_conn = pipeline.acquire_train_lock()
-    cmd = [sys.executable, "-m", "fly_trader", "train-worker"]
+    cmd = _current_argv()
     row_id = None
     code = 0
     try:

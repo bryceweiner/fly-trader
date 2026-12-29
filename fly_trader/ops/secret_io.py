@@ -112,7 +112,6 @@ def atomic_write_secret(path: Path | str, content: str | bytes, *, mode: int = 0
             try:
                 if os.name == "posix":
                     os.fchmod(tfd, mode)
-                os.ftruncate(tfd, 0)
                 os.lseek(tfd, 0, os.SEEK_SET)
                 view = memoryview(data)
                 written = 0
@@ -121,6 +120,7 @@ def atomic_write_secret(path: Path | str, content: str | bytes, *, mode: int = 0
                     if n <= 0:
                         raise OSError("short write during EBUSY fallback")
                     written += n
+                os.ftruncate(tfd, len(data))
                 os.fsync(tfd)
             finally:
                 os.close(tfd)

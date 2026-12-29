@@ -3,6 +3,7 @@ Cached 60 s; a failed fetch keeps the last good value (and its timestamp, so the
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 
@@ -24,7 +25,7 @@ def _cached(key: str, fetch) -> tuple[float, float]:
         return hit
     try:
         val = float(fetch())
-        if val > 0:
+        if math.isfinite(val) and val > 0:
             hit = (val, time.time())
             with _lock:
                 _cache[key] = hit

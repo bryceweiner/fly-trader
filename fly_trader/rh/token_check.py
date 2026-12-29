@@ -30,11 +30,12 @@ has_delegatecall = _core.has_delegatecall
 clone_target = _core.clone_target
 judge = _core.judge
 creator_can_move = _core.creator_can_move
+probe_amount_for_decimals = _core.probe_amount_for_decimals
 simulate_round_trip = _core.simulate_round_trip
 _word_address = _core._word_address
 _str = _core._str
 
 
-def check(rpc, token: str) -> dict:
+def check(rpc, token: str, **kwargs) -> dict:
     """The contract check of ``token`` using the shared core and ``rh.templates``."""
-    return _core.check(rpc, token, templates_mod=templates)
+    return _core.check(rpc, token, templates_mod=templates, **kwargs)

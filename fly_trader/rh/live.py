@@ -43,6 +43,8 @@ from .. import config
 from ..agent import live_first, live_mirror, rails
 from ..agent.live_mirror import GAP_MAX, GAP_TRADES, MARK_WAIT_S, SWEEP_S, LiveMirrorBase
 from ..db.connection import transaction
+from ..evm.live import RECOVER_S, has_unsettled_db, unsettled_buy_mints
+from ..evm.spec import spec_for
 from ..evm.wallet import chain_lock
 from ..execution import ledger
 from ..markets import RH, RH_CIRCUIT
@@ -75,6 +77,7 @@ class RhLiveMirror(LiveMirrorBase):
             executor = RhExecutor(RhWallet(RhRpc()))
         self.ex = executor
         self.last_reconcile = 0.0
+        self.last_recover = -math.inf
         self.last_reconciled: dict | None = None
         super().__init__(horizon_s)
 
@@ -130,18 +133,21 @@ class RhLiveMirror(LiveMirrorBase):
     def _v4_refused(self, e: dict) -> bool:
         return e["info"].get("source") == "v4" and not RH.has("v4_wallet")
 
+    def _unsettled_buy_mints(self, conn, mints: list[str], m1: datetime) -> set[str]:
+        return unsettled_buy_mints(conn, spec_for("rh"), mints, m1)
+
     def _buy(self, e: dict, size: float, route, retry: int = 0) -> bool:
         pool, quote = route
-        return self.ex.submit(RhRequest(kind="buy", token=e["mint"].lower(), quote_asset=quote, amount_in=int(size * A.WEI), slippage_bps=config.SLIPPAGE_ENTRY_BPS,
-                                        max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS, pool=pool, decision_id=e["decision_id"], hold_s=e.get("hold_s"),
-                                        strategy=e.get("strategy"), decimals=int(e["info"].get("decimals") or 18), ref_price=e.get("ref_price"), retry=retry,
-                                        add=e.get("of_entry") is not None))
+        return self._submit_order(RhRequest(kind="buy", token=e["mint"].lower(), quote_asset=quote, amount_in=int(size * A.WEI), slippage_bps=config.SLIPPAGE_ENTRY_BPS,
+                                            max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS, pool=pool, decision_id=e["decision_id"], hold_s=e.get("hold_s"),
+                                            strategy=e.get("strategy"), decimals=int(e["info"].get("decimals") or 18), ref_price=e.get("ref_price"), retry=retry,
+                                            add=e.get("of_entry") is not None))
 
     def _sell(self, conn, p: dict, did: int | None, slip: float, forced_kind: str | None = None) -> bool:
         pool = pool_of(conn, p.get("pool"))
-        return self.ex.submit(RhRequest(kind="sell", token=p["mint"], quote_asset=(p.get("quote_asset") or (pool or {}).get("quote_asset") or ZERO), amount_in=int(p["qty"]),
-                                        slippage_bps=slip, max_slippage_bps=config.SLIPPAGE_FORCED_BPS, pool=pool, decision_id=did, position_id=int(p["id"]),
-                                        forced_kind=forced_kind, decimals=int(p.get("decimals") or 18)))
+        return self._submit_order(RhRequest(kind="sell", token=p["mint"], quote_asset=(p.get("quote_asset") or (pool or {}).get("quote_asset") or ZERO), amount_in=int(p["qty"]),
+                                            slippage_bps=slip, max_slippage_bps=config.SLIPPAGE_FORCED_BPS, pool=pool, decision_id=did, position_id=int(p["id"]),
+                                            forced_kind=forced_kind, decimals=int(p.get("decimals") or 18)))
 
     def _targeted(self, conn, e: dict) -> None:
         conn.execute("UPDATE decisions SET book_targets = array_append(COALESCE(book_targets, '{}'), %s) WHERE id = %s", (BOOK, e["decision_id"]))
@@ -155,10 +161,30 @@ class RhLiveMirror(LiveMirrorBase):
         """The minute's bookkeeping (agent/live_mirror.LiveMirrorBase.after) and the latest reconcile."""
         return {**super().after(conn, ctx, run_id=run_id, beat_id=beat_id), "reconcile": self.last_reconciled}
 
+    def _maybe_recover(self, now: float) -> None:
+        if now - self.last_recover < RECOVER_S or not hasattr(self.ex, "recover"):
+            return
+        need = bool(self.ex.pending())
+        if not need:
+            try:
+                need = has_unsettled_db(spec_for("rh"), getattr(self.wallet, "address", None))
+            except Exception:
+                log.debug("live rh unsettled DB check failed", exc_info=True)
+                return
+        self.last_recover = now
+        if not need:
+            return
+        try:
+            self.ex.recover()
+        except Exception:
+            log.warning("live rh periodic recover failed", exc_info=True)
+
     def idle(self) -> None:
-        """Between minutes, never in front of an intent (agent/live_first.py): the waiting wealth mark once the executor has
-        nothing queued or in flight; mid-minute, the hourly sweep and the reconcile every ``RECONCILE_S``."""
+        """Between minutes, never in front of an intent (agent/live_first.py): periodic recovery for unsettled txs,
+        the waiting wealth mark once the executor has nothing queued or in flight; mid-minute, the hourly sweep and
+        the reconcile every ``RECONCILE_S``."""
         now = time.time()
+        self._maybe_recover(now)
         self._mark_when_idle(now)
         if not live_first.mid_minute(now) or self.ex.pending():
             return
@@ -196,13 +222,6 @@ class RhLiveMirror(LiveMirrorBase):
             return A.wealth(conn, native, reserved, ctx.prices, lambda m: ctx.resqs.get(m) or ctx.last_resq(m), ctx.fee)
         finally:
             self.wallet.lock.release()
-
-    def gap(self, conn) -> dict:
-        """Live vs its paper mirror on the same decisions (agent/live_mirror.gap: an operator's Sell Now, a trade paper added
-        to on a re-pick and a position the reconciler found gone from the wallet left out); pauses circuit 3's entries when
-        live trails by more than ``GAP_MAX`` per trade. Reads no state of the mirror."""
-        return live_mirror.gap(conn, book=BOOK, mirror=MIRROR, add_kind="fly_rh_add", circuit=RH_CIRCUIT, source="rh_live", trades=GAP_TRADES, gap_max=GAP_MAX,
-                               alert="RH entries paused: live trails its paper mirror by {gap:.1f} points per trade", reconciled=True, tag_circuit=True)
 
     def sweep(self, conn, m1) -> int:
         """Sell the last week's dead-bag tokens (their proceeds are booked onto the latest dead-bag of the token,
