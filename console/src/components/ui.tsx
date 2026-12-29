@@ -340,9 +340,9 @@ export function Loaded<T>({ state, children, height = 90 }: { state: { data: T |
 
 export function Address({ value }: { value: string }) {
   return (
-    <span className="d-flex gap-2 align-items-start">
+    <span className="d-flex gap-2 align-items-stretch">
       <code className="addr flex-grow-1">{value}</code>
-      <button type="button" className="btn btn-sm btn-light" title="Copy" onClick={() => { void navigator.clipboard?.writeText(value).catch(() => undefined) }}><Icon name="copy" /></button>
+      <button type="button" className="btn btn-sm btn-light justify-content-center" title="Copy" aria-label="Copy address" onClick={() => { void navigator.clipboard?.writeText(value).catch(() => undefined) }}><Icon name="copy" /></button>
     </span>
   )
 }

@@ -67,6 +67,7 @@ fi
 [ -z "$T" ] || [ -e "data/corpus/wallet_skill/$T" ] || \
   echo "fly-trader: WARNING the wallet-skill table $T is missing or did not match its sha256; the paper selector will not trade and the fly's skill inputs read as zero until it is present (data/corpus/wallet_skill/$T)"
 mkdir -p fly_trader/ui/static/brain && cp models/geometry/* fly_trader/ui/static/brain/ 2>/dev/null || true
+fly-trader migrate-connectome --quiet-missing
 if [ -f seed/release_seed.json ]; then
   fly-trader apply-release /app --bootstrap        # the shipped models, registered by file hash (fresh ids), idempotently
 else

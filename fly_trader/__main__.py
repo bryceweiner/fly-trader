@@ -64,6 +64,22 @@ def _cmd_build_connectome(args):
     connectome_build.main(annotations=args.annotations)
 
 
+def _cmd_migrate_connectome(args):
+    import json
+    from .brain import connectome
+    try:
+        res = connectome.migrate_connectome_v2(
+            path=args.path,
+            geometry_dir=args.geometry_dir,
+            write_sha256_sidecar=True,
+        )
+    except FileNotFoundError:
+        if args.quiet_missing:
+            return
+        raise
+    print(json.dumps(res))
+
+
 def _cmd_run(args):
     from .agent import runner
     runner.main()
@@ -575,6 +591,11 @@ def build_parser() -> argparse.ArgumentParser:
     bc = sub.add_parser("backtest-corpus"); bc.add_argument("--max-tokens", type=int, default=None); bc.add_argument("--days", type=int, default=None)
     bc.add_argument("--fees", default="0.003,0.0055"); bc.add_argument("--only", default=None); bc.add_argument("--universe", default="graduation", choices=["graduation", "mature"]); bc.set_defaults(fn=_cmd_backtest_corpus)
     b = sub.add_parser("build-connectome"); b.add_argument("--annotations", default=None); b.set_defaults(fn=_cmd_build_connectome)
+    mc = sub.add_parser("migrate-connectome", help="verify and upgrade an authentic pre-v2 connectome archive to v2 canonical content_sha256 + sidecar")
+    mc.add_argument("--path", default=None, help="explicit connectome .npz path (default: current.txt)")
+    mc.add_argument("--geometry-dir", default=None, help="static brain geometry directory to sync (default: fly_trader/ui/static/brain)")
+    mc.add_argument("--quiet-missing", action="store_true", help="exit 0 quietly when no connectome is installed yet")
+    mc.set_defaults(fn=_cmd_migrate_connectome)
     sub.add_parser("run").set_defaults(fn=_cmd_run)
     s = sub.add_parser("swap-smoke"); s.add_argument("--sol", type=float, default=0.01); s.set_defaults(fn=_cmd_swap_smoke)
     sub.add_parser("status").set_defaults(fn=_cmd_status)

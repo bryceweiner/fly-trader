@@ -246,6 +246,76 @@ def test_crypto02_connectome_intermediate_symlink_full_digest_and_external_sha(t
             cn.Connectome(p_mut, device="cpu", allow_root=cdir)
 
 
+def test_crypto02_connectome_migrate_v1_to_v2_and_reject_tamper(tmp_path, monkeypatch):
+    cdir = tmp_path / "connectome"
+    gdir = tmp_path / "geometry"
+    cdir.mkdir(parents=True)
+    gdir.mkdir(parents=True)
+    monkeypatch.setattr(cn, "CONNECTOME_DIR", cdir)
+    monkeypatch.setattr(cn, "CURRENT_FILE", cdir / "current.txt")
+    monkeypatch.setattr(cn, "SCALE_FILE", cdir / "scale.json")
+
+    arrays = _full_connectome_arrays()
+    v1_sha = cn.compute_legacy_v1_content_sha256(arrays)
+    v2_sha = cn.compute_content_sha256(arrays)
+    assert v1_sha != v2_sha
+
+    art = cdir / "fafb783_legacy.npz"
+    np.savez_compressed(art, **{**arrays, "content_sha256": np.array(v1_sha)})
+    (cdir / "current.txt").write_text("fafb783_legacy.npz\n")
+    (cdir / "scale.json").write_text(json.dumps({
+        "connectome": "fafb783_legacy.npz",
+        "content_sha256": v1_sha,
+        "s": 0.004,
+    }))
+    for gname in ("geometry.json", "geometry_full.json"):
+        (gdir / gname).write_text(json.dumps({
+            "version": 1,
+            "connectome_file": "fafb783_legacy.npz",
+            "connectome_sha256": v1_sha,
+        }))
+
+    # Pre-migration load strictly fails closed (with migration hint).
+    with pytest.raises(ValueError, match="migrate-connectome"):
+        cn.Connectome.load(device="cpu")
+
+    # Tampered v1 archive is refused by migrate_connectome_v2 and never gets a sidecar.
+    bad = cdir / "tampered_v1.npz"
+    bad_arrays = {**arrays, "values_raw": arrays["values_raw"] * 2.0, "content_sha256": np.array(v1_sha)}
+    np.savez_compressed(bad, **bad_arrays)
+    with pytest.raises(ValueError, match="refusing to migrate"):
+        cn.migrate_connectome_v2(bad, geometry_dir=gdir)
+    assert not (cdir / "tampered_v1.npz.sha256").exists()
+
+    # Authentic v1 archive upgrades cleanly to v2 + sidecar + scale.json + geometry*.json.
+    res = cn.migrate_connectome_v2(geometry_dir=gdir)
+    assert res["status"] == "migrated"
+    assert res["old_content_sha256"] == v1_sha
+    assert res["content_sha256"] == v2_sha
+    assert res["scale_updated"] is True
+    assert set(res["geometry_updated"]) == {"geometry.json", "geometry_full.json"}
+    side = cdir / "fafb783_legacy.npz.sha256"
+    assert side.exists() and side.read_text().strip() == res["file_sha256"]
+    assert json.loads((cdir / "scale.json").read_text())["content_sha256"] == v2_sha
+    assert json.loads((gdir / "geometry.json").read_text())["connectome_sha256"] == v2_sha
+    assert json.loads((gdir / "geometry_full.json").read_text())["connectome_sha256"] == v2_sha
+
+    # Strict Connectome.load() now passes with both canonical v2 digest and .sha256 sidecar.
+    loaded = cn.Connectome.load(device="cpu")
+    assert loaded.content_sha256 == v2_sha
+    assert loaded.file_sha256 == res["file_sha256"]
+
+    # Idempotent re-run reports already_v2.
+    res2 = cn.migrate_connectome_v2(geometry_dir=gdir)
+    assert res2["status"] == "already_v2"
+    assert res2["content_sha256"] == v2_sha
+
+    # Corrupt sidecar is rejected rather than overwritten.
+    side.write_text("0" * 64 + "\n")
+    with pytest.raises(ValueError, match="sha256"):
+        cn.migrate_connectome_v2(geometry_dir=gdir)
+
+
 def test_crypto02_kalshi_selector_safe_non_pickle_round_trip_and_rejections(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
     monkeypatch.setattr(k_sel, "SELECTOR_DIR", tmp_path / "kalshi_selectors")

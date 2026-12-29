@@ -33,7 +33,7 @@ export const NAV: NavGroup[] = [
   ] },
   { label: 'System', icon: 'bx-cog', items: [
     { to: '/processes', label: 'Processes', icon: 'settings' },
-    { to: '/safety', label: 'Safety & wallet', icon: 'shield' },
+    { to: '/safety', label: 'Safety & wallets', icon: 'shield' },
     { to: '/logs', label: 'Logs', icon: 'logs' },
   ] },
 ]
@@ -110,7 +110,7 @@ function OperatorBox() {
       </a>
       <ul className="dropdown-menu dropdown-menu-end" style={open ? { display: 'block', right: 0, top: '100%' } : undefined}>
         <li><NavLink className="dropdown-item d-flex align-items-center gap-2" to="/processes"><i className="bx bx-cog fs-5" />Processes</NavLink></li>
-        <li><NavLink className="dropdown-item d-flex align-items-center gap-2" to="/safety"><i className="bx bx-shield-quarter fs-5" />Safety & wallet</NavLink></li>
+        <li><NavLink className="dropdown-item d-flex align-items-center gap-2" to="/safety"><i className="bx bx-shield-quarter fs-5" />Safety & wallets</NavLink></li>
         <li><NavLink className="dropdown-item d-flex align-items-center gap-2" to="/logs"><i className="bx bx-terminal fs-5" />Logs</NavLink></li>
         <li><div className="dropdown-divider mb-0" /></li>
         <li><span className="dropdown-item-text d-block small text-muted2 px-3 py-2">{meta ? `fly-trader ${meta.version}` : ''}</span></li>

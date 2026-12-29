@@ -93,7 +93,7 @@ export default function Safety() {
   const [stopTarget, setStopTarget] = useState<Circuit | null>(null)
   return (
     <>
-      <PageHead title="Safety & wallet" icon="bx-shield-quarter" chain={false} />
+      <PageHead title="Safety & wallets" icon="bx-shield-quarter" chain={false} />
       <SafetyKpis wallets={wal.data} circuits={rails.data?.circuits} />
       <Loaded state={rails} height={110}>
         {(d) => <NetworkControls circuits={d.circuits} observer={d.observer} restricted={restricted} onStop={(c) => setStopTarget(c)} />}

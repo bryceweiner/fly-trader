@@ -134,6 +134,17 @@ def compute_content_sha256(z) -> str:
     return h.hexdigest()
 
 
+def compute_legacy_v1_content_sha256(z) -> str:
+    """Pre-v2 connectome content digest (untagged concatenation of core arrays) used solely to verify
+    authenticity of existing v1 archives before ``migrate_connectome_v2`` upgrades them to v2."""
+    h = hashlib.sha256()
+    for key in ("indices", "values_raw", "W_KM0", "root_ids"):
+        h.update(np.ascontiguousarray(z[key]).tobytes())
+    h.update(str(z["pop_ranges"]).encode("utf-8"))
+    h.update(str(z["nt_sign_mode"]).encode("utf-8"))
+    return h.hexdigest()
+
+
 def _verify_content_sha256(
     z,
     expected: str,
@@ -161,8 +172,30 @@ def _verify_content_sha256(
             raise ValueError(f"connectome artifact missing {missing} required for content_sha256 verification")
         return
     actual = compute_content_sha256(z)
-    if not hmac.compare_digest(actual, expected.strip().lower()):
-        raise ValueError(f"connectome content_sha256 mismatch (expected {expected[:12]}..., got {actual[:12]}...)")
+    exp = expected.strip().lower()
+    if not hmac.compare_digest(actual, exp):
+        hint = ""
+        if all(k in files for k in ("indices", "values_raw", "W_KM0", "root_ids", "pop_ranges", "nt_sign_mode")):
+            if hmac.compare_digest(compute_legacy_v1_content_sha256(z), exp):
+                hint = "; authentic v1 digest — run `fly-trader migrate-connectome` to upgrade to v2"
+        raise ValueError(f"connectome content_sha256 mismatch (expected {expected[:12]}..., got {actual[:12]}...{hint})")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        model_io._fsync_dir(p.parent)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def save_connectome(path: str | Path, arrays: dict, *, write_sha256_sidecar: bool = False) -> tuple[str, str]:
@@ -186,20 +219,124 @@ def save_connectome(path: str | Path, arrays: dict, *, write_sha256_sidecar: boo
         raise
     _, file_sha = model_io.load_verified_bytes(p, allow_root=p.parent)
     if write_sha256_sidecar:
-        side = p.with_name(p.name + ".sha256")
-        sfd, stmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{side.name}.", suffix=".tmp")
-        stmp = Path(stmp_name)
-        try:
-            with os.fdopen(sfd, "w", encoding="utf-8") as f:
-                f.write(file_sha + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(stmp, side)
-            model_io._fsync_dir(p.parent)
-        except Exception:
-            stmp.unlink(missing_ok=True)
-            raise
+        _atomic_write_text(p.with_name(p.name + ".sha256"), file_sha + "\n")
     return file_sha, chash
+
+
+def migrate_connectome_v2(
+    path: str | Path | None = None,
+    *,
+    geometry_dir: str | Path | None = None,
+    write_sha256_sidecar: bool = True,
+) -> dict:
+    """Verify an existing connectome archive and upgrade authentic legacy v1 digests to v2 atomically.
+
+    Refuses corrupted or tampered files: an archive whose embedded ``content_sha256`` matches neither the
+    v2 canonical digest nor the exact pre-v2 v1 digest raises ``ValueError`` and is never modified. Also
+    refuses if an existing ``.sha256`` sidecar disagrees with the on-disk bytes. Syncs matching ``scale.json``
+    and static 3D brain ``geometry*.json`` metadata when their ``content_sha256`` / ``connectome_sha256``
+    equaled the verified old v1 digest.
+    """
+    is_default = path is None
+    p = current_connectome_path() if is_default else Path(path)
+    eff_root = CONNECTOME_DIR if is_default else None
+    side = p.with_name(p.name + ".sha256")
+    eff_sha: str | None = None
+    if side.exists() or side.is_symlink():
+        try:
+            if eff_root is not None:
+                side_raw, _ = model_io.load_verified_bytes(side, allow_root=eff_root)
+            else:
+                _reject_unrooted_symlinks(side)
+                _, side_raw, _ = model_io._read_verified_bytes_and_sha(side, allow_root=None)
+            eff_sha = side_raw.decode("utf-8", errors="strict").strip().split()[0]
+        except (UnicodeDecodeError, IndexError, model_io.UnsafeModel) as e:
+            raise ValueError(f"invalid connectome sidecar {side}: {e}") from e
+    try:
+        if eff_root is not None:
+            raw, file_sha = model_io.load_verified_bytes(p, allow_root=eff_root, expected_sha256=eff_sha)
+        else:
+            _reject_unrooted_symlinks(p)
+            _, raw, file_sha = model_io._read_verified_bytes_and_sha(p, expected_sha256=eff_sha, allow_root=None)
+        z = model_io.load_npz_bytes(raw, name=p.name)
+    except model_io.UnsafeModel as e:
+        raise ValueError(str(e)) from e
+
+    files = set(z.files) if hasattr(z, "files") else set(z.keys())
+    required = ("indices", "values_raw", "W_KM0", "M_KM", "root_ids", "pop_ranges", "nt_sign_mode", "s0")
+    missing = [k for k in required if k not in files]
+    if missing:
+        raise ValueError(f"connectome artifact missing {missing} required for v2 digest")
+
+    embedded = str(z["content_sha256"]).strip().lower() if "content_sha256" in files else ""
+    if not embedded:
+        raise ValueError("connectome artifact missing content_sha256")
+    v2_sha = compute_content_sha256(z)
+    v1_sha = compute_legacy_v1_content_sha256(z)
+
+    if hmac.compare_digest(v2_sha, embedded):
+        status = "already_v2"
+        old_sha = v1_sha
+        new_file_sha = file_sha
+        if write_sha256_sidecar and eff_sha is None:
+            _atomic_write_text(side, new_file_sha + "\n")
+    elif hmac.compare_digest(v1_sha, embedded):
+        arrays = {k: z[k] for k in files}
+        new_file_sha, v2_sha = save_connectome(p, arrays, write_sha256_sidecar=write_sha256_sidecar)
+        status = "migrated"
+        old_sha = v1_sha
+    else:
+        raise ValueError(
+            f"connectome content_sha256 failed both v2 and legacy v1 verification "
+            f"(embedded {embedded[:12]}..., v2 {v2_sha[:12]}..., v1 {v1_sha[:12]}...); refusing to migrate"
+        )
+
+    scale_updated = False
+    scale_path = SCALE_FILE if is_default else (p.parent / "scale.json")
+    if scale_path.exists() and not scale_path.is_symlink():
+        try:
+            scale_data = json.loads(scale_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise ValueError(f"corrupt connectome scale file {scale_path}: {e}") from e
+        if (
+            isinstance(scale_data, dict)
+            and scale_data.get("connectome") in (str(p), p.name)
+            and scale_data.get("content_sha256") in (None, "", old_sha)
+            and scale_data.get("content_sha256") != v2_sha
+        ):
+            scale_data["content_sha256"] = v2_sha
+            _atomic_write_text(scale_path, json.dumps(scale_data, indent=1) + "\n")
+            scale_updated = True
+
+    gdir = Path(geometry_dir) if geometry_dir is not None else (Path(__file__).resolve().parents[1] / "ui" / "static" / "brain")
+    geometry_updated: list[str] = []
+    for gname in ("geometry.json", "geometry_full.json"):
+        gp = gdir / gname
+        if not gp.exists() or gp.is_symlink():
+            continue
+        try:
+            gmeta = json.loads(gp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(gmeta, dict)
+            and gmeta.get("connectome_file") == p.name
+            and gmeta.get("connectome_sha256") == old_sha
+        ):
+            gmeta["connectome_sha256"] = v2_sha
+            _atomic_write_text(gp, json.dumps(gmeta))
+            geometry_updated.append(gname)
+
+    return {
+        "status": status,
+        "path": str(p),
+        "file_sha256": new_file_sha,
+        "old_content_sha256": old_sha,
+        "content_sha256": v2_sha,
+        "sidecar": str(side) if side.exists() else None,
+        "scale_updated": scale_updated,
+        "geometry_updated": geometry_updated,
+    }
 
 
 MB_POPS = ("KC", "MBON_APP", "MBON_AV", "MBON_OTHER")    # the mushroom-body block the build keeps apart from the sparse graph

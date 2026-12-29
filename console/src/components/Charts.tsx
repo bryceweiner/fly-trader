@@ -112,12 +112,13 @@ export function DonutChart({ labels, values, height = 260, center, centerLabel, 
 export function RadialGauge({ value, label, display, height = 230, color = '#ff2fb9' }: { value: number | null | undefined; label: string; display?: string; height?: number; color?: string }) {
   const o = base(height)
   const v = Math.max(0, Math.min(1, Number(value ?? 0))) * 100
+  const nameOffsetY = Math.round(height * 0.34)
   const options: ApexOptions = {
     ...o,
     colors: [color],
     chart: { ...o.chart, type: 'radialBar' },
-    plotOptions: { radialBar: { startAngle: -135, endAngle: 135, hollow: { size: '68%' }, track: { background: '#2b2540', strokeWidth: '100%' },
-      dataLabels: { name: { show: true, color: AXIS, fontSize: '12px', fontFamily: MONO, offsetY: 24 }, value: { show: true, color: '#f3eefc', fontSize: '28px', fontWeight: 500, fontFamily: MONO, offsetY: -12,
+    plotOptions: { radialBar: { startAngle: -135, endAngle: 135, offsetY: -10, hollow: { size: '68%' }, track: { background: '#2b2540', strokeWidth: '100%' },
+      dataLabels: { name: { show: true, color: AXIS, fontSize: '11px', fontFamily: MONO, offsetY: nameOffsetY }, value: { show: true, color: '#f3eefc', fontSize: height <= 210 ? '24px' : '28px', fontWeight: 500, fontFamily: MONO, offsetY: 6,
         formatter: () => display ?? `${v.toFixed(0)}%` } } } },
     stroke: { lineCap: 'butt' },
     labels: [label],

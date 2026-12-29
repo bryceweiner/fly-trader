@@ -674,7 +674,7 @@ details.expander, pre.log, .addr,
   gap: 0.35rem;
   transition: background 120ms, color 120ms, border-color 120ms;
 }
-.btn i { font-size: 15px; }
+.btn i { font-size: 15px; margin: 0; line-height: 1; }
 .btn-light {
   --bs-btn-color: var(--text-primary);
   --bs-btn-bg: var(--bg-surface);

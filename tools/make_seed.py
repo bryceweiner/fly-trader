@@ -171,6 +171,9 @@ def main(out: Path) -> None:
         cdir = config.BRAIN_DIR / "connectome"; current = (cdir / "current.txt").read_text().strip()
         for name in ("current.txt", "scale.json", current):
             shutil.copy2(cdir / name, models / "connectome" / name)
+        sidecar = cdir / f"{current}.sha256"
+        if sidecar.exists() and not sidecar.is_symlink():
+            shutil.copy2(sidecar, models / "connectome" / sidecar.name)
         # The fly's inputs include wallet skill: config.json names the fitted (h, L) that FLY_VERSION carries, and the day's
         # table maps wallets to skill deciles. The newest table ships in the signed release (~300 MB: too big for GitHub, so
         # a git checkout has only its name and sha256, and docker/bootstrap.sh downloads and checks it); the engine falls
