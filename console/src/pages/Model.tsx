@@ -5,7 +5,7 @@
 import type { ApexOptions } from 'apexcharts'
 import type { ReactNode } from 'react'
 import { useNow, useTopic, type TopicState } from '../lib/hooks'
-import { ago, dt, int, num, pct, pctPts } from '../lib/format'
+import { ago, dt, formatTrigger, int, num, pct, pctPts } from '../lib/format'
 import { Callout, Caption, Card, Empty, Expander, Help, KVList, Loaded, Md, Metric, Metrics, Progress, RowGroup, Widget, WidgetGrid, type WidgetColor } from '../components/ui'
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { ApexChart, BarChart, RadialGauge } from '../components/Charts'
@@ -256,7 +256,7 @@ function StrategiesCard({ st }: { st: Stack }) {
             { label: 'trades (evaluation)', value: int(s.n_eval) },
             { label: 'winning (evaluation)', value: pctPts(s.win_eval, 0, false) },
             { label: 'profit factor (evaluation)', value: num(s.pf_eval, 2) },
-            { label: 'trigger', value: <code style={{ whiteSpace: 'normal', wordBreak: 'break-all' }}>{s.trigger}</code> },
+            { label: 'trigger', value: <code title={s.trigger} style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>{formatTrigger(s.trigger)}</code> },
           ]} />
         </div>
       ))}
@@ -267,27 +267,28 @@ function StrategiesCard({ st }: { st: Stack }) {
 function ComponentsCard({ st }: { st: Stack }) {
   const kept = st.components.filter((c) => c.kept).length
   const cols: Col<Component>[] = [
-    { key: 'component', label: 'component' },
+    { key: 'component', label: 'component', wrap: true,
+      render: (r) => <span style={{ display: 'inline-block', minWidth: 120, maxWidth: 165, overflowWrap: 'anywhere' }}>{r.component}</span> },
     { key: 'kept', label: 'kept', render: (r) => (r.kept == null ? null : <Pill color={r.kept ? 'green' : 'gray'}>{r.kept ? 'kept' : 'dropped'}</Pill>) },
-    { key: 'why', label: 'why', wrap: true, render: (r) => <span style={{ display: 'inline-block', minWidth: 240 }}>{r.why}</span> },
-    { key: 'win_sel', label: 'winning (selection)', num: true, render: (r) => pctPts(r.win_sel, 0, false) },
-    { key: 'win_eval', label: 'winning (evaluation)', num: true, render: (r) => pctPts(r.win_eval, 0, false) },
-    { key: 'pf_eval', label: 'profit factor (evaluation)', num: true, render: (r) => num(r.pf_eval, 2) },
-    { key: 'total_eval', label: 'total (evaluation)', num: true, render: (r) => signed(r.total_eval, num(r.total_eval, 2, true)),
+    { key: 'why', label: 'why', wrap: true, render: (r) => <span style={{ display: 'inline-block', minWidth: 140 }}>{r.why}</span> },
+    { key: 'win_sel', label: 'win (sel)', num: true, render: (r) => pctPts(r.win_sel, 0, false) },
+    { key: 'win_eval', label: 'win (eval)', num: true, render: (r) => pctPts(r.win_eval, 0, false) },
+    { key: 'pf_eval', label: 'PF (eval)', num: true, render: (r) => num(r.pf_eval, 2) },
+    { key: 'total_eval', label: 'total (eval)', num: true, render: (r) => signed(r.total_eval, num(r.total_eval, 2, true)),
       help: "Sum of the net returns of the evaluation half's trades (1.00 = one position's cost)." },
-    { key: 'n_eval', label: 'trades (evaluation)', num: true, render: (r) => int(r.n_eval) },
-    { key: 'trials', label: 'settings tried', num: true, render: (r) => int(r.trials) },
+    { key: 'n_eval', label: 'trades (eval)', num: true, render: (r) => int(r.n_eval) },
+    { key: 'trials', label: 'trials', num: true, render: (r) => int(r.trials) },
     { key: 'best', label: 'best reached', wrap: true, help: 'The most profitable setting this component tried on the selection half, whether or not it cleared the bars.',
-      render: (r) => <span style={{ display: 'inline-block', minWidth: 230 }}>{r.best}</span> },
+      render: (r) => <span style={{ display: 'inline-block', minWidth: 135 }}>{r.best}</span> },
     { key: 'params', label: 'parameters', wrap: true,
-      render: (r) => <code style={{ display: 'block', minWidth: 380, whiteSpace: 'normal', wordBreak: 'break-word' }}>{r.params}</code> },
+      render: (r) => <code title={r.params} style={{ display: 'block', minWidth: 175, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{formatTrigger(r.params)}</code> },
   ]
   return (
     <Card title="Components" icon="bx-git-branch" sub={`every component the selector tried: ${kept} kept, ${st.components.length - kept} dropped, and why`}>
       {st.fallback && (
         <Callout kind="warning">No setting reached 65 % winning trades on both halves: this model trades the most profitable system that passes profit factor 1.3 and the deploy rule instead.</Callout>
       )}
-      <DataTable rows={st.components} cols={cols} filename="selector-components" />
+      <DataTable rows={st.components} cols={cols} filename="selector-components" compact />
     </Card>
   )
 }

@@ -2,7 +2,7 @@
 // (whole brain), a minute slider per fly — plus playback through the last 24 hours and a pinned neuron's history.
 // Variant "memecoin" is the Overview's (the Solana fly's 41,756 neurons, topic brain.memecoin); "flies" is the Kalshi
 // overview's (the whole brain with both flies, topic brain.flies).
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { Callout, Caption, Card, Help, Icon, Segmented, Toggle } from '../components/ui'
 import { hm } from '../lib/format'
 import { useStored, useTopic } from '../lib/hooks'
@@ -358,11 +358,12 @@ function BrainView({ data, variant, mode, setMode, error }: { data: BrainPayload
 }
 
 function MinuteSlider({ label, minutes, value, onPick }: { label: string; minutes: string[]; value: string | null; onPick: (i: number) => void }) {
+  const uid = useId()
   const i = value ? minutes.indexOf(value) : -1
   return (
     <div className="brain-slider">
       <div className="head"><span>{label}</span><span className="val">{value ? stampLabel(value) : '—'}</span></div>
-      <input type="range" min={0} max={Math.max(0, minutes.length - 1)} step={1} value={i < 0 ? 0 : i} aria-label={label}
+      <input id={uid} name="brain-minute" type="range" min={0} max={Math.max(0, minutes.length - 1)} step={1} value={i < 0 ? 0 : i} aria-label={label}
         onChange={(e) => onPick(Number(e.target.value))} />
       <div className="ends"><span>{stampLabel(minutes[0])}</span><span>{stampLabel(minutes[minutes.length - 1])}</span></div>
     </div>
@@ -374,6 +375,7 @@ function Legend({ meta, groups, tints, hiddenPops, setHiddenPops, hiddenGroups, 
   hiddenPops: Set<string>; setHiddenPops: Dispatch<SetStateAction<Set<string>>>; hiddenGroups: Set<string>; setHiddenGroups: Dispatch<SetStateAction<Set<string>>>
   open: boolean; setOpen: (v: boolean) => void
 }) {
+  const uid = useId()
   const flip = (set: Dispatch<SetStateAction<Set<string>>>, name: string, on: boolean) =>
     set((s) => { const n = new Set(s); if (on) n.delete(name); else n.add(name); return n })
   return (
@@ -390,7 +392,7 @@ function Legend({ meta, groups, tints, hiddenPops, setHiddenPops, hiddenGroups, 
             const [lo, hi] = meta.pop_ranges[name], on = !hiddenPops.has(name)
             return (
               <label key={name} className={on ? '' : 'off'}>
-                <input type="checkbox" checked={on} onChange={(e) => flip(setHiddenPops, name, e.target.checked)} />
+                <input id={`${uid}-pop-${name}`} name={`pop-${name}`} type="checkbox" checked={on} onChange={(e) => flip(setHiddenPops, name, e.target.checked)} />
                 <span className="sw" style={{ background: rgbCss(popColor(name)) }} />{`${name} · ${hi - lo}`}
               </label>
             )
@@ -400,7 +402,7 @@ function Legend({ meta, groups, tints, hiddenPops, setHiddenPops, hiddenGroups, 
             const on = !hiddenGroups.has(g)
             return (
               <label key={g} className={on ? '' : 'off'}>
-                <input type="checkbox" checked={on} onChange={(e) => flip(setHiddenGroups, g, e.target.checked)} />
+                <input id={`${uid}-grp-${g}`} name={`group-${g}`} type="checkbox" checked={on} onChange={(e) => flip(setHiddenGroups, g, e.target.checked)} />
                 <span className="sw line" style={{ background: rgbCss(tints[g] || tints.shared) }} />{g}
               </label>
             )

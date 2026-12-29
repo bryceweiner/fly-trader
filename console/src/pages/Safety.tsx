@@ -381,8 +381,8 @@ function WithdrawDialog({ wallet, opening, onClose }: { wallet: WalletChain; ope
         {p.blockers.length > 0 && <Callout kind="error">Withdraw: {p.blockers.join('; ')}.</Callout>}
         {plan.error && <Callout kind="error">{plan.error}</Callout>}
         <div className="mb-3">
-          <label className="form-label d-flex align-items-center gap-1">To <Help text={`Only your own wallets: ${p.setting} in .env.`} /></label>
-          <select className="form-select" value={to ?? p.to ?? ''} disabled={locked} onChange={(e) => setTo(e.target.value)}>
+          <label className="form-label d-flex align-items-center gap-1" htmlFor={`${wallet.chain}-wd-to`}>To <Help text={`Only your own wallets: ${p.setting} in .env.`} /></label>
+          <select id={`${wallet.chain}-wd-to`} name={`${wallet.chain}-wd-to`} className="form-select" value={to ?? p.to ?? ''} disabled={locked} onChange={(e) => setTo(e.target.value)}>
             {p.destinations.map((d) => <option key={d} value={d}>{d}</option>)}
           </select>
         </div>
@@ -396,7 +396,7 @@ function WithdrawDialog({ wallet, opening, onClose }: { wallet: WalletChain; ope
               {!all && (
                 <div className="mb-3">
                   <label className="form-label" htmlFor={`${wallet.chain}-wd-amt`}>Amount ({p.unit})</label>
-                  <input id={`${wallet.chain}-wd-amt`} className="form-control num" type="number" inputMode="decimal" min={0} step={p.step}
+                  <input id={`${wallet.chain}-wd-amt`} name={`${wallet.chain}-wd-amt`} className="form-control num" type="number" inputMode="decimal" min={0} step={p.step}
                     placeholder={p.placeholder} value={text} disabled={locked} onChange={(e) => setText(e.target.value)}
                     onBlur={() => { const v = parseAmount(text); if (v !== null) setText(v.toFixed(6)) }} />
                   {text.trim() !== '' && typed === null && (
@@ -594,7 +594,7 @@ function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }
       {canLiq && (
         <div className="p-3" style={{ borderRadius: 0, background: '#1f1119', border: '2px solid var(--red)' }}>
           <label className="d-flex align-items-start gap-2 mb-0" style={{ cursor: 'pointer' }}>
-            <input type="checkbox" className="form-check-input mt-1" checked={liquidate} disabled={busy} onChange={(e) => setLiquidate(e.target.checked)} />
+            <input id={`panic-liq-${c.id}`} name={`panic-liq-${c.id}`} type="checkbox" className="form-check-input mt-1" checked={liquidate} disabled={busy} onChange={(e) => setLiquidate(e.target.checked)} />
             <span>
               <b>{openUnknown ? 'Also sell any open live positions right now (count unavailable)' : `Also sell all ${openLive} open live position${openLive === 1 ? '' : 's'} right now`}</b>
               <span className="d-block small" style={{ opacity: 0.85 }}>Sends immediate market exits through the live mirror (may take up to 90 s per position).</span>
@@ -1023,7 +1023,7 @@ function DrawdownCard({ b, c, observer, restricted, loading }: { b?: LiveBook; c
             <Help text={`Drawdown below peak wealth at which live and paper books on ${c.scope} halt new entries. Applies immediately without restarting. .env default: ${fmtPct(c.drawdown_default)}.`} />
           </label>
           <div className="input-group input-group-sm">
-            <input id={`dd-limit-${c.id}`} className="form-control num" type="number" inputMode="decimal" min={1} max={99} step={1}
+            <input id={`dd-limit-${c.id}`} name={`dd-limit-${c.id}`} className="form-control num" type="number" inputMode="decimal" min={1} max={99} step={1}
               value={draft} disabled={readOnly || busy} onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && changed) void saveLimit() }} />
             <span className="input-group-text">%</span>
@@ -1041,7 +1041,7 @@ function DrawdownCard({ b, c, observer, restricted, loading }: { b?: LiveBook; c
         </div>
         <div>
           <label className="form-check d-flex align-items-center gap-2 mb-0" style={{ cursor: readOnly || busy ? 'default' : 'pointer' }}>
-            <input className="form-check-input mt-0" type="checkbox" checked={c.drawdown_ignored} disabled={readOnly || busy}
+            <input id={`dd-ignore-${c.id}`} name={`dd-ignore-${c.id}`} className="form-check-input mt-0" type="checkbox" checked={c.drawdown_ignored} disabled={readOnly || busy}
               onChange={(e) => void toggleIgnore(e.target.checked)} />
             <span className="form-check-label" style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>Ignore drawdown halt</span>
             <Help text={`Completely disables drawdown halts on ${c.scope} (live kill switch on drawdown and paper book drawdown halts). Execution circuit breakers and manual pause still apply.`} />

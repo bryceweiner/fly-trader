@@ -72,7 +72,7 @@ export default function Trades() {
       <PageHead title="Trades" icon="bx-transfer">
         <label className="d-inline-flex align-items-center gap-2 m-0" htmlFor="trades-book">
           <span className="form-label m-0">Book</span><Help text={help} />
-          <select id="trades-book" className="form-select form-select-sm" style={{ width: 200 }} value={book} onChange={(e) => setBook(e.target.value)}>
+          <select id="trades-book" name="trades-book" className="form-select form-select-sm" style={{ width: 200 }} value={book} onChange={(e) => setBook(e.target.value)}>
             {books.map((x) => <option key={x} value={x}>{x}</option>)}
           </select>
         </label>

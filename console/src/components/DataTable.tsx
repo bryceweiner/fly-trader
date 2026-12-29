@@ -1,6 +1,6 @@
 // Dashtreme's DataTables, in React: "Show N entries", search, Copy / CSV / Print, sortable striped rows, "Showing x to y
 // of z entries" and pagination. Columns render cells and give raw values for sorting, searching and export.
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { download, toCsv } from '../lib/csv'
 import { useStored } from '../lib/hooks'
 import { useFeedback } from './feedback'
@@ -38,6 +38,7 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
   initialSort?: { key: string; desc?: boolean }; pageSize?: number; compact?: boolean
 }) {
   const fb = useFeedback()
+  const uid = useId()
   const [sort, setSort] = useState<{ key: string; desc: boolean } | null>(initialSort ? { key: initialSort.key, desc: !!initialSort.desc } : null)
   const [filter, setFilter] = useState('')
   const [size, setSize] = useStored<number>(`dt:${filename}:size`, pageSize ?? 10)
@@ -121,7 +122,7 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
     <div className="dt">
       <div className="dt-top">
         <label className="dt-len">Show
-          <select className="form-select form-select-sm" value={size} onChange={(e) => { setSize(Number(e.target.value)); setPage(0) }}>
+          <select id={`${uid}-len`} name={`${filename}-len`} className="form-select form-select-sm" value={size} onChange={(e) => { setSize(Number(e.target.value)); setPage(0) }}>
             {SIZES.map((s) => <option key={s} value={s}>{s || 'All'}</option>)}
           </select>entries</label>
         <div className="btn-group dt-buttons" role="group">
@@ -129,7 +130,7 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
           <button type="button" className="btn btn-sm btn-light" onClick={() => download(`${filename}.csv`, toCsv(cols.map((c) => c.label), exportRows()))}>CSV</button>
           <button type="button" className="btn btn-sm btn-light" onClick={print}>Print</button>
         </div>
-        {search && <label className="dt-search">Search:<input className="form-control form-control-sm" value={filter} onChange={(e) => { setFilter(e.target.value); setPage(0) }} /></label>}
+        {search && <label className="dt-search">Search:<input id={`${uid}-search`} name={`${filename}-search`} className="form-control form-control-sm" value={filter} onChange={(e) => { setFilter(e.target.value); setPage(0) }} /></label>}
       </div>
       <div className="ftable-wrap" style={{ maxHeight: height }}>
         <table className={`ftable ${compact ? 'compact' : ''}`}>

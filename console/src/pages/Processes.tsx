@@ -1,7 +1,7 @@
 // Processes: every worker thread with what it does, its state, start/stop, autostart and recent activity; the event log
 // (fly_trader/ui/api/processes.py). Dashtreme layout: a KPI row of colour widgets, one colour widget card per worker
 // (its colour is its state), the event log as a DataTable beside the last 24 hours by level.
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { useApp } from '../context'
 import { action, readTopic } from '../lib/api'
 import { useNow, useStored, useTopic } from '../lib/hooks'
@@ -45,6 +45,7 @@ function RestartSafeButton({
   variant?: string; disabled?: boolean; help?: string; restricted?: boolean; title: string; confirmLabel: string; danger?: boolean; description: ReactNode
 }) {
   const fb = useFeedback()
+  const ackId = useId()
   const [checking, setChecking] = useState(false)
   const [busy, setBusy] = useState(false)
   const [safety, setSafety] = useState<RestartSafety | null>(null)
@@ -140,7 +141,7 @@ function RestartSafeButton({
                 </div>
               ) : (
                 <label className="form-check d-flex align-items-start gap-2 mt-2 mb-0" style={{ cursor: 'pointer' }}>
-                  <input type="checkbox" className="form-check-input mt-1" checked={ack} disabled={busy} onChange={(e) => setAck(e.target.checked)} />
+                  <input id={ackId} name="force_unsafe" type="checkbox" className="form-check-input mt-1" checked={ack} disabled={busy} onChange={(e) => setAck(e.target.checked)} />
                   <span>I understand the risk to open positions/in-flight orders and want to proceed (sends <code>force_unsafe=true</code>).</span>
                 </label>
               )}

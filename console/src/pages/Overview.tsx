@@ -305,7 +305,7 @@ function RisingPanel() {
       <div className="d-flex flex-wrap align-items-end gap-2 mt-3">
         <div>
           <label className="form-label" htmlFor="rising-go-live">Go-live (this machine's time)</label>
-          <input id="rising-go-live" className="form-control" type="datetime-local" max="9999-12-31T23:59" value={when} disabled={d.observer} onChange={(e) => setEdit(e.target.value)} />
+          <input id="rising-go-live" name="rising-go-live" className="form-control" type="datetime-local" max="9999-12-31T23:59" value={when} disabled={d.observer} onChange={(e) => setEdit(e.target.value)} />
         </div>
         <ActionButton label="Save" icon="calendar" name="overview.rising_go_live" body={{ at: iso }} variant="primary" disabled={d.observer || !iso || when === saved} onDone={() => setEdit(null)}
           confirm={{ title: `Go-live ${iso ? localText(iso) : ''}?`, confirmLabel: 'Save', danger: true,

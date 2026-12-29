@@ -221,6 +221,7 @@ export default function SpotTrades() {
               <span className="form-label m-0">Book</span>
               <select
                 id="spot-trades-book"
+                name="spot-trades-book"
                 className="form-select form-select-sm"
                 style={{ width: 170 }}
                 value={book}
@@ -234,6 +235,7 @@ export default function SpotTrades() {
               <span className="form-label m-0">Rows</span>
               <select
                 id="spot-trades-limit"
+                name="spot-trades-limit"
                 className="form-select form-select-sm"
                 style={{ width: 90 }}
                 value={limit}
@@ -251,6 +253,7 @@ export default function SpotTrades() {
             <span className="form-label m-0">Rows</span>
             <select
               id="spot-trades-limit-hl"
+              name="spot-trades-limit-hl"
               className="form-select form-select-sm"
               style={{ width: 90 }}
               value={limit}

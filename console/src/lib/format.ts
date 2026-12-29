@@ -126,3 +126,53 @@ export function safeHref(u: string | null | undefined): string | null {
     return null
   }
 }
+
+function fmtCompactNum(v: number): string {
+  if (!Number.isFinite(v)) return String(v)
+  const a = Math.abs(v)
+  if (a < 1e-12) return '0'
+  if (Number.isInteger(v)) return String(v)
+  if (a >= 100) return String(Number(v.toFixed(2)))
+  if (a >= 1e-4) return String(Number(v.toPrecision(4)))
+  return v.toExponential(3)
+}
+
+function fmtTriggerVal(v: unknown): string {
+  if (typeof v === 'number') return fmtCompactNum(v)
+  if (v === null || v === undefined) return String(v)
+  if (typeof v === 'boolean' || typeof v === 'string') return String(v)
+  if (Array.isArray(v)) return `[${v.map(fmtTriggerVal).join(', ')}]`
+  if (typeof v === 'object') {
+    const entries = Object.entries(v as Record<string, unknown>)
+    return `{${entries.map(([k, val]) => `${k}: ${fmtTriggerVal(val)}`).join(', ')}}`
+  }
+  return String(v)
+}
+
+/** Compact axis tick formatter — snaps IEEE-754 near-zero epsilon ticks to "0". */
+export function fmtAxis(v: number): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return ''
+  const a = Math.abs(v)
+  if (a < 1e-12) return '0'
+  return a >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 0 }) : a >= 10 ? v.toFixed(1) : a >= 1 ? v.toFixed(2) : a >= 0.01 ? v.toFixed(3) : v.toPrecision(2)
+}
+
+/** Human-readable rendering of JSON strategy triggers and component parameter dicts with rounded floats. */
+export function formatTrigger(raw: string | null | undefined): string {
+  if (!raw || !raw.trim()) return '—'
+  const s = raw.trim()
+  try {
+    const parsed: unknown = JSON.parse(s)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const entries = Object.entries(parsed as Record<string, unknown>)
+      if (entries.length === 0) return '—'
+      return entries.map(([k, val]) => `${k}: ${fmtTriggerVal(val)}`).join(', ')
+    }
+    return fmtTriggerVal(parsed)
+  } catch {
+    return s.replace(/-?\d+\.\d{5,}(?:e[+-]?\d+)?/gi, (m) => {
+      const parsed = Number(m)
+      return Number.isFinite(parsed) ? fmtCompactNum(parsed) : m
+    })
+  }
+}

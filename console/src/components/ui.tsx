@@ -267,9 +267,13 @@ export function Pills<T extends string>({ options, value, onChange }: { options:
 }
 
 export function Toggle({ label, checked, onChange, help, disabled }: { label: ReactNode; checked: boolean; onChange: (v: boolean) => void; help?: ReactNode; disabled?: boolean }) {
+  const uid = useId()
+  const fieldName = typeof label === 'string'
+    ? label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || uid
+    : uid
   return (
     <label className="form-check form-switch d-inline-flex align-items-center gap-2 mb-0" style={{ cursor: disabled ? 'default' : 'pointer' }}>
-      <input className="form-check-input" type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+      <input id={uid} name={fieldName} className="form-check-input" type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="form-check-label" style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>{label}</span>
       <Help text={help} />
     </label>

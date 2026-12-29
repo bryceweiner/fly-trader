@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { normalise } from '../brain/data'
 import { rowFor } from '../components/StatusStrip'
 import { toCsv } from './csv'
-import { ago, amount, dt, feeImpactUsd, hm, pct, pctPts, safeHref, shortAddr, sig, usd } from './format'
+import { ago, amount, dt, feeImpactUsd, fmtAxis, formatTrigger, hm, pct, pctPts, safeHref, shortAddr, sig, usd } from './format'
 import { topicKey } from './live'
 
 describe('formats match the Python side (fly_trader/ui/state.py)', () => {
@@ -35,6 +35,26 @@ describe('formats match the Python side (fly_trader/ui/state.py)', () => {
   it('significant digits like %g', () => {
     expect(sig(0.123456)).toBe('0.1235')
     expect(sig(5)).toBe('5')
+  })
+  it('axis ticks snap floating-point epsilon noise around zero to "0"', () => {
+    expect(fmtAxis(0)).toBe('0')
+    expect(fmtAxis(-0)).toBe('0')
+    expect(fmtAxis(-5.6e-17)).toBe('0')
+    expect(fmtAxis(3.5e-18)).toBe('0')
+    expect(fmtAxis(0.0005)).toBe('0.00050')
+    expect(fmtAxis(0.025)).toBe('0.025')
+    expect(fmtAxis(-1.234)).toBe('-1.23')
+    expect(fmtAxis(15.67)).toBe('15.7')
+    expect(fmtAxis(1500)).toBe('1,500')
+    expect(fmtAxis(Number.NaN)).toBe('')
+  })
+  it('formatTrigger renders JSON triggers and params with rounded floats', () => {
+    expect(formatTrigger('{"neg_ret_1m": 0.020223726151757644, "min_liq": 1500, "zero": -1e-17}')).toBe('neg_ret_1m: 0.02022, min_liq: 1500, zero: 0')
+    expect(formatTrigger('{"nested": {"a": 1234.56789}, "tags": [1, 0.3333333]}')).toBe('nested: {a: 1234.57}, tags: [1, 0.3333]')
+    expect(formatTrigger('{}')).toBe('—')
+    expect(formatTrigger('')).toBe('—')
+    expect(formatTrigger(null)).toBe('—')
+    expect(formatTrigger('neg_ret_1m >= 0.020223726151757644')).toBe('neg_ret_1m >= 0.02022')
   })
   it('times in UTC', () => {
     const now = Date.parse('2026-10-16T12:00:00Z')

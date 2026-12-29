@@ -81,7 +81,7 @@ export function SearchBox() {
   return (
     <div className="search-bar-box dropdown-large" ref={box} style={{ maxWidth: 600 }}>
       <i className="bx bx-search" />
-      <input ref={input} className="form-control search-control" placeholder="Search a token, mint or signature…  ( / )" value={text}
+      <input ref={input} id="global-search" name="q" aria-label="Search a token, mint or signature" className="form-control search-control" placeholder="Search a token, mint or signature…  ( / )" value={text}
         role="combobox" aria-expanded={open && q.length > 0} aria-controls="search-results" aria-autocomplete="list"
         onChange={(e) => { setText(e.target.value); setOpen(true) }} onFocus={() => setOpen(true)} onKeyDown={onKey} />
       {open && q.length > 0 && (

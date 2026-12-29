@@ -162,7 +162,7 @@ export default function Logs() {
             <div className="toolbar">
               <div className="field">
                 <label className="form-label" htmlFor="log-name">Log</label>
-                <select id="log-name" className="form-select form-select-sm" style={{ minWidth: 220 }} value={pick} onChange={(e) => setName(e.target.value)}>
+                <select id="log-name" name="log-name" className="form-select form-select-sm" style={{ minWidth: 220 }} value={pick} onChange={(e) => setName(e.target.value)}>
                   {(fileList.length ? fileList : [{ name: pick, exists: true, size: 0, mtime: null }]).map((f) => (
                     <option key={f.name} value={f.name}>{TITLES[f.name] ? `${TITLES[f.name]} (${f.name})` : f.name}{f.exists ? '' : ' — no file'}</option>
                   ))}
@@ -170,7 +170,7 @@ export default function Logs() {
               </div>
               <div className="field">
                 <label className="form-label" htmlFor="log-n">Lines</label>
-                <select id="log-n" className="form-select form-select-sm" value={n} onChange={(e) => setN(e.target.value as (typeof SIZES)[number])}>
+                <select id="log-n" name="log-n" className="form-select form-select-sm" value={n} onChange={(e) => setN(e.target.value as (typeof SIZES)[number])}>
                   {SIZES.map((s) => <option key={s} value={s}>last {s}</option>)}
                 </select>
               </div>
@@ -180,7 +180,7 @@ export default function Logs() {
               </div>
               <div className="field" style={{ flex: '1 1 200px' }}>
                 <label className="form-label" htmlFor="log-q">Search</label>
-                <input id="log-q" className="form-control form-control-sm" placeholder="Filter lines by text…" value={text} onChange={(e) => setText(e.target.value)} />
+                <input id="log-q" name="log-q" className="form-control form-control-sm" placeholder="Filter lines by text…" value={text} onChange={(e) => setText(e.target.value)} />
               </div>
               <div className="field">
                 <span className="form-label">&nbsp;</span>

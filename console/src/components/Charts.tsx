@@ -4,6 +4,9 @@
 // redraws without flicker.
 import ApexCharts, { type ApexOptions } from 'apexcharts'
 import { useEffect, useRef } from 'react'
+import { fmtAxis } from '../lib/format'
+
+export { fmtAxis }
 
 export const PALETTE = ['#ff2fb9', '#8b5cf6', '#b6ff3b', '#3d9bff', '#ffb020', '#14b8a6', '#d9c8f5', '#ff4d6d']
 const GRID = '#2b2540'
@@ -129,10 +132,4 @@ export function RadialGauge({ value, label, display, height = 230, color = '#ff2
       {label && <div className="radial-label">{label}</div>}
     </div>
   )
-}
-
-export function fmtAxis(v: number): string {
-  if (v === null || v === undefined || !Number.isFinite(v)) return ''
-  const a = Math.abs(v)
-  return a >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 0 }) : a >= 10 ? v.toFixed(1) : a >= 1 ? v.toFixed(2) : a >= 0.01 ? v.toFixed(3) : v.toPrecision(2)
 }
