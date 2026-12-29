@@ -1187,6 +1187,58 @@ def test_low02c_restore_tags_restores_hold_min(monkeypatch):
         conn.rollback()
 
 
+def test_restore_tags_gpu_device_alignment(monkeypatch):
+    """_restored_parts must align ``w`` to ``y.device`` and _restore_tags must not crash on non-CPU accelerators (ROCm/CUDA/MPS)."""
+    monkeypatch.setattr(config, "FLY_TEACHER_GATE", False)
+    monkeypatch.setattr(config, "FLY_SCORE", "own")
+    # 1. Always-on device check via PyTorch 'meta' device (catches CPU-vs-GPU index mismatch even on CPU-only CI).
+    b_meta = object.__new__(fly_session.FlyBook)
+    b_meta.__dict__.update(
+        chain="sol", boot_id=9992, names=["ev"], holds={"ev": 7200.0}, idx=np.arange(2),
+        teacher_live=None,
+        fly=SimpleNamespace(parts_all=lambda X: (
+            torch.zeros((len(X), 1), device="meta"),
+            torch.zeros((len(X), 2), device="meta"),
+            torch.zeros((len(X), 2), device="meta"),
+        )),
+    )
+    parts = b_meta._restored_parts(100.0, "ev", [{"x": [1.0, 2.0], "score": 0.25, "line": 0.10}])
+    assert parts is not None
+    _rs, y_m, _u0_m, _k_m, w_m, _j = parts
+    assert w_m.device == y_m.device == torch.device("meta")
+
+    # 2. Full _restore_tags round-trip on a real non-CPU accelerator when present (MPS on macOS, CUDA/ROCm on Linux).
+    accel = (
+        torch.device("cuda") if torch.cuda.is_available()
+        else (torch.device("mps") if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else None)
+    )
+    if accel is not None:
+        t_row = T0 - timedelta(minutes=30)
+        b = object.__new__(fly_session.FlyBook)
+        b.__dict__.update(
+            chain="sol", boot_id=9992, names=["ev"], holds={"ev": 7200.0}, idx=np.arange(2),
+            applied_through=t_row.timestamp() - 60.0,
+            teacher_live=None, watch={}, _tag_holds={}, _tag_x={},
+            pending=plastic.PendingTags(2, 1), pending_fill=plastic.PendingTags(2, 1), fill_base={},
+            fly=SimpleNamespace(parts_all=lambda X: (
+                torch.zeros((len(X), 1), device=accel),
+                torch.zeros((len(X), 2), device=accel),
+                torch.ones((len(X), 2), device=accel),
+            )),
+            bank=SimpleNamespace(dev=accel),
+        )
+        mint = _fresh_mint("GPU_RT")
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO fly_scored (ts, mint, strategy, hold_min, x, score, line, bootstrap_id, state, chain) "
+                "VALUES (%s, %s, 'ev', 60, %s, 0.25, 0.10, 9992, 'pending', 'sol')",
+                (t_row, mint, [1.0, 2.0]),
+            )
+            b._restore_tags(conn)
+            assert len(b.pending) == 1
+            conn.rollback()
+
+
 # ---------------------------------------------------------------------------
 # LOW-02d: _enter_kind seat-aware, FlyBook._outcomes excludes live_only, live_only_plan populates paid/rebuy
 # ---------------------------------------------------------------------------

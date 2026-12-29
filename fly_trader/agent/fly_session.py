@@ -644,6 +644,7 @@ class FlyBook:
                     for h_val in np.unique(row_holds):
                         sub = np.flatnonzero(row_holds == h_val)
                         sli = torch.as_tensor(sub, device=y.device)
+                        sli_w = sli if w.device == y.device else torch.as_tensor(sub, device=w.device)
                         keys_sub = [keys[idx_s] for idx_s in sub]
                         if th_map is not None and float(h_val) != self.holds[name]:
                             for ky in keys_sub:
@@ -653,7 +654,7 @@ class FlyBook:
                                 xr_i = rs[idx_s].get("x")
                                 if xr_i is not None:
                                     tx_map[ky] = np.asarray(xr_i, dtype=np.float32)[self.idx]
-                        self.pending.push(keys_sub, np.full(len(sub), t), t + float(h_val) + LABEL_LAG_S, y[sli], u0[sli], k[sli], w[:, sli], s=j)
+                        self.pending.push(keys_sub, np.full(len(sub), t), t + float(h_val) + LABEL_LAG_S, y[sli], u0[sli], k[sli], w[:, sli_w], s=j)
                     for r in rs:
                         self.watch[r["mint"]] = self.watch.get(r["mint"], 0) + 1
                 else:                                            # a traded row: it learns its fill whatever the teacher said
@@ -681,7 +682,7 @@ class FlyBook:
             w = torch.zeros((1, len(rs)))
         else:
             w = plastic.row_weights(torch.tensor([[float(r["score"]) for r in rs]]), torch.tensor([float(rs[0]["line"])]))
-        return rs, y, u0, k, w, j
+        return rs, y, u0, k, w.to(device=y.device), j
 
     def prepare_reload(self) -> dict | None:
         """Background-thread phase of model/gate reloading: reads DB and loads any newer selector gate or bootstrap
