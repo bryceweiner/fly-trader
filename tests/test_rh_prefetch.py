@@ -174,3 +174,74 @@ def test_the_next_pass_starts_when_a_minute_can_be_written(monkeypatch):
     assert stream._wait_s(m - 60, now=m + 30.0) == pytest.approx(0.05)          # overdue: at once
     assert stream._wait_s(m, now=m + 30.0) == pytest.approx(2.0)                # written: the poll, at most
     assert stream._wait_s(m, now=m + 59.0) == pytest.approx(2.0)
+
+
+def test_hypersync_all_blocks_populates_block_hashes_for_prefetch():
+    from fly_trader.evm import hypersync as EH, prefetch as EP
+    for hs_mod, pre_cls, hs_factory in (
+        (H, prefetch.Prefetch, lambda client: H.HyperSync("tok", url="https://hs.test", client=client)),
+        (EH, EP.Prefetch, lambda client: EH.HyperSync("tok", url="https://hs.test", service="ely_hypersync", client=client)),
+    ):
+        bodies = []
+
+        def handle(request):
+            body = json.loads(request.content); bodies.append(body)
+            blks = [
+                {"number": b, "timestamp": hex(1000 + b), "hash": f"0x{b:064x}", "parent_hash": f"0x{b - 1:064x}"}
+                for b in range(10, 13)
+            ]
+            return httpx.Response(200, json={"data": [{"logs": [], "blocks": blks}], "next_block": 13, "archive_height": 12})
+
+        hs = hs_factory(httpx.Client(transport=httpx.MockTransport(handle)))
+        _, through, ts = hs.get_logs_sel([hs_mod.selection(["0xaa"], [["0xt0"]])], 10, 12, upto=True, tries=1, all_blocks=True)
+        assert through == 12 and ts[12] == 1012
+        assert set(bodies[0]["field_selection"]["block"]) >= {"number", "timestamp", "hash", "parent_hash"}
+        assert hs.last_blocks[12]["hash"] == f"0x{12:064x}"
+        assert hs.last_blocks[12]["parentHash"] == f"0x{11:064x}"
+        pre = pre_cls(FakeRpc(hs=hs), 10, 12, [], ts, [], "hypersync", blocks=hs.last_blocks)
+        assert pre.block(12)["hash"] == f"0x{12:064x}" and pre.block(11)["parentHash"] == f"0x{10:064x}"
+
+
+def test_stream_one_pass_skips_index_when_prefetch_at_archive_tip(monkeypatch):
+    """When HyperSync archive_height == cursor (pre.hi < rng[0]), one_pass must skip index.run_once (no wasted reorg_check RPCs)
+    and clear any prior transient error in rh_stream_status."""
+    index_calls = []
+    status_writes = []
+
+    class EmptyPre(prefetch.Prefetch):
+        pass
+
+    class StubRpc:
+        hs = object()
+
+        def block_number(self):
+            return 200
+
+    monkeypatch.setattr(stream, "_head", lambda rpc: 200)
+    monkeypatch.setattr(prefetch, "fetch", lambda rpc, lo, hi: EmptyPre(rpc, lo, lo - 1, [], {}, [], "hypersync"))
+    monkeypatch.setattr(index, "run_once", lambda *a, **k: index_calls.append((a, k)) or {"through": 195})
+    monkeypatch.setattr(prices, "run_once", lambda *a, **k: {})
+    monkeypatch.setattr("fly_trader.rh.wallet_skill.daily", lambda: 0)
+    monkeypatch.setattr("fly_trader.rh.wallet_skill.load_today", lambda: {})
+    monkeypatch.setattr(stream.minutes, "run_once", lambda *a, **k: {"minutes": 0, "through": 1_790_000_000})
+    monkeypatch.setattr("fly_trader.rh.v4_universe.note", lambda logs: None)
+    monkeypatch.setattr("fly_trader.rh.meta.run_once", lambda: {})
+    monkeypatch.setattr(stream, "corpus_apart", lambda: {})
+    monkeypatch.setattr(stream, "_status", lambda **kv: status_writes.append(kv))
+
+    with transaction() as conn:
+        old = conn.execute("SELECT block, range_blocks, detail FROM rh_scan WHERE name = %s", (index.CURSOR,)).fetchone()
+        conn.execute("INSERT INTO rh_scan (name, block, range_blocks) VALUES (%s, 195, 500) "
+                     "ON CONFLICT (name) DO UPDATE SET block = 195, range_blocks = 500", (index.CURSOR,))
+    try:
+        out = stream.one_pass(StubRpc())
+        assert index_calls == []
+        assert out["index_through"] == 195 and out["behind_blocks"] == 5
+        assert status_writes and status_writes[-1]["error"] is None
+    finally:
+        with transaction() as conn:
+            if old is None:
+                conn.execute("DELETE FROM rh_scan WHERE name = %s", (index.CURSOR,))
+            else:
+                conn.execute("UPDATE rh_scan SET block = %s, range_blocks = %s, detail = %s WHERE name = %s",
+                             (old["block"], old["range_blocks"], json.dumps(old["detail"]) if old["detail"] is not None else None, index.CURSOR))

@@ -78,6 +78,7 @@ class HyperSync:
         self.http = client or httpx.Client(timeout=httpx.Timeout(120.0, connect=5.0), limits=httpx.Limits(keepalive_expiry=120.0),
                                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         self.height = 0
+        self.last_blocks: dict[int, dict] = {}
 
     def _post(self, body: dict, live: bool = False, tries: int = TRIES) -> dict:
         err = None
@@ -126,17 +127,27 @@ class HyperSync:
         return (logs, through) if upto else logs
 
     def get_logs_sel(self, sels: list[dict], lo: int, hi: int, upto: bool = False, tries: int = TRIES, all_blocks: bool = False):
-        out, ts, frm = [], {}, lo
+        out, ts, blk_hdrs, frm = [], {}, {}, lo
         live = hi - lo + 1 <= LIVE_SPAN
+        block_fields = ["number", "timestamp", "hash", "parent_hash"] if all_blocks else ["number", "timestamp"]
         while frm <= hi:
             body = {"from_block": frm, "to_block": hi + 1, "logs": sels,
-                    "field_selection": {"log": LOG_FIELDS, "block": ["number", "timestamp"]}}
+                    "field_selection": {"log": LOG_FIELDS, "block": block_fields}}
             if all_blocks:
                 body["include_all_blocks"] = True
             d = self._post(body, live=live, tries=tries)
             for part in d.get("data") or []:
                 for b in part.get("blocks") or []:
-                    ts[int(b["number"])] = int(b["timestamp"], 16) if isinstance(b["timestamp"], str) else int(b["timestamp"])
+                    bn = int(b["number"])
+                    bt = int(b["timestamp"], 16) if isinstance(b["timestamp"], str) else int(b["timestamp"])
+                    ts[bn] = bt
+                    if all_blocks:
+                        hdr: dict[str, str] = {"number": hex(bn), "timestamp": hex(bt)}
+                        if b.get("hash"):
+                            hdr["hash"] = str(b["hash"]).lower()
+                        if b.get("parent_hash"):
+                            hdr["parentHash"] = str(b["parent_hash"]).lower()
+                        blk_hdrs[bn] = hdr
                 out += part.get("logs") or []
             nxt = int(d.get("next_block") or hi + 1)
             ah = d.get("archive_height")
@@ -155,4 +166,5 @@ class HyperSync:
             if k not in seen:
                 seen.add(k); logs.append(to_rpc_log(g, ts))
         logs.sort(key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16)))
+        self.last_blocks = blk_hdrs
         return logs, (min(hi, frm - 1) if upto else hi), ts

@@ -317,6 +317,33 @@ def start_block(rpc, spec: EvmChainSpec) -> int:
     return block_at(rpc, datetime.fromisoformat(spec.start_day()).replace(tzinfo=timezone.utc).timestamp())
 
 
+def _prune_tip_hashes(th: dict[str, str]) -> dict[str, str]:
+    if len(th) <= MAX_TIP_HASHES:
+        return th
+    keep = set(sorted(th, key=int)[-MAX_TIP_HASHES:])
+    return {k: v for k, v in th.items() if k in keep}
+
+
+def _block_header(rpc, n: int) -> dict | None:
+    """Block header ``n`` carrying ``hash``/``parentHash``. Serves from ``Prefetch._blocks`` in memory when present
+    (zero RPC calls); never returns a timestamp-only Prefetch stub lacking ``hash``."""
+    cached = getattr(rpc, "_blocks", None)
+    if isinstance(cached, dict) and n in cached:
+        hb = cached[n]
+        if isinstance(hb, dict) and hb.get("hash"):
+            return hb
+    raw_rpc = getattr(rpc, "_rpc", rpc)
+    blk_src = getattr(raw_rpc, "blocks", None)
+    if blk_src is not None and blk_src is not raw_rpc:
+        try:
+            hb = blk_src.block(n)
+            if isinstance(hb, dict) and hb.get("hash"):
+                return hb
+        except Exception:
+            pass
+    return raw_rpc.block(n)
+
+
 def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minutes_tbl: str, minutes_cursor: str,
                 at: int, detail: dict | None, chain: str) -> tuple[int, dict] | None:
     """Verify rolling ``block_hash`` / ``parentHash`` continuity at ``at``. On mismatch, delete rows after the
@@ -324,19 +351,47 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
     if at < 0:
         return None
     det = dict(detail or {})
+    tip_hashes: dict[str, str] = {str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()}
     tip_hash = det.get("tip_hash")
+    tip_block = det.get("tip_block")
+    if tip_block is not None:
+        if int(tip_block) != at:
+            tip_hash = tip_hashes.get(str(at))
+    elif tip_hashes and str(at) not in tip_hashes:
+        # Legacy cursor row where block advanced past tip_hash (e.g. timestamp-only Prefetch stub): never false-reorg.
+        return None
     if not isinstance(tip_hash, str) or not tip_hash:
         return None
-    blk_at = rpc.block(at)
-    if not blk_at or not blk_at.get("hash"):
-        return None
-    blk_next = rpc.block(at + 1)
-    at_ok = blk_at["hash"].lower() == tip_hash.lower()
-    next_ok = (not blk_next or not blk_next.get("parentHash") or blk_next["parentHash"].lower() == tip_hash.lower())
-    if at_ok and next_ok:
-        return None
-    tip_hashes: dict[str, str] = {str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()}
-    tip_hashes[str(at)] = tip_hash.lower()
+    tip_lo = tip_hash.lower()
+
+    cached = getattr(rpc, "_blocks", None)
+    if isinstance(cached, dict) and (at + 1) in cached:
+        blk_next = cached[at + 1]
+        ph = blk_next.get("parentHash") if isinstance(blk_next, dict) else None
+        if isinstance(ph, str) and ph:
+            if ph.lower() == tip_lo:
+                return None
+            # Confirm against canonical RPC before rewinding in case HyperSync lagged or diverged momentarily.
+            blk_at = _block_header(rpc, at)
+            if blk_at and blk_at.get("hash") and str(blk_at["hash"]).lower() == tip_lo:
+                rpc_next = _block_header(getattr(rpc, "_rpc", rpc), at + 1)
+                if not rpc_next or not rpc_next.get("parentHash") or str(rpc_next["parentHash"]).lower() == tip_lo:
+                    return None
+        else:
+            blk_at = _block_header(rpc, at)
+            if not blk_at or not blk_at.get("hash") or str(blk_at["hash"]).lower() == tip_lo:
+                return None
+    else:
+        blk_at = _block_header(rpc, at)
+        if not blk_at or not blk_at.get("hash"):
+            return None
+        blk_next = _block_header(rpc, at + 1)
+        at_ok = str(blk_at["hash"]).lower() == tip_lo
+        next_ok = (not blk_next or not blk_next.get("parentHash") or str(blk_next["parentHash"]).lower() == tip_lo)
+        if at_ok and next_ok:
+            return None
+
+    tip_hashes[str(at)] = tip_lo
     fork_block = max(-1, at - MAX_REORG_LOOKBACK - 1)
     for b in range(at, max(-1, at - MAX_REORG_LOOKBACK - 1), -1):
         known = tip_hashes.get(str(b))
@@ -345,8 +400,8 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
             known = r["block_hash"].lower() if r and r["block_hash"] else None
         if not known:
             continue
-        cb = rpc.block(b)
-        if cb and cb.get("hash") and cb["hash"].lower() == known:
+        cb = _block_header(rpc, b)
+        if cb and cb.get("hash") and str(cb["hash"]).lower() == known:
             fork_block = b
             break
     min_ts_row = conn.execute(f"SELECT min(ts) AS t FROM {swaps_tbl} WHERE block > %s", (fork_block,)).fetchone()
@@ -363,12 +418,16 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
     kept = {k: v for k, v in tip_hashes.items() if int(k) <= fork_block}
     new_tip = None
     if fork_block >= 0:
-        fb = rpc.block(fork_block)
+        fb = _block_header(rpc, fork_block)
         if fb and fb.get("hash"):
-            new_tip = fb["hash"].lower()
+            new_tip = str(fb["hash"]).lower()
             kept[str(fork_block)] = new_tip
     det["tip_hash"] = new_tip
-    det["tip_hashes"] = kept
+    if new_tip is not None:
+        det["tip_block"] = int(fork_block)
+    else:
+        det.pop("tip_block", None)
+    det["tip_hashes"] = _prune_tip_hashes(kept)
     log.warning("%s reorg detected at block %d (fork=%d): dropped %d swaps, %d liq", chain, at, fork_block, n_sw, n_lq)
     record_event("warning", f"{chain}_index", f"reorg detected at block {at}; rewound to {fork_block}",
                  {"at": at, "fork_block": fork_block, "dropped_swaps": n_sw, "dropped_liquidity": n_lq})
@@ -377,18 +436,21 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
 
 def _record_tip(rpc, hi: int, detail: dict | None) -> dict:
     det = dict(detail or {})
+    th = _prune_tip_hashes({str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()})
     try:
-        hb = rpc.block(hi)
+        hb = _block_header(rpc, hi)
     except Exception:
-        return det
-    if hb and hb.get("hash"):
-        h = hb["hash"].lower()
+        hb = None
+    if isinstance(hb, dict) and hb.get("hash"):
+        h = str(hb["hash"]).lower()
+        det["tip_block"] = int(hi)
         det["tip_hash"] = h
-        th = {str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()}
         th[str(hi)] = h
-        if len(th) > MAX_TIP_HASHES:
-            for k in sorted(th, key=int)[:-MAX_TIP_HASHES]:
-                th.pop(k, None)
+        det["tip_hashes"] = _prune_tip_hashes(th)
+    else:
+        # Never retain a prior block's tip_hash after advancing the cursor to hi.
+        det["tip_hash"] = None
+        det.pop("tip_block", None)
         det["tip_hashes"] = th
     return det
 

@@ -79,7 +79,10 @@ def one_pass(rpc, skill=None) -> dict:
         rng = scan.next_range(at, int(r["range_blocks"] or scan.START_RANGE), head - config.RH_CONFIRMATIONS)
         if rng is not None:                                     # one query for everything the pass reads (rh/prefetch.py)
             pre = src = prefetch.fetch(rpc, *rng); lap("logs")
-            ix = index.run_once(src, max_ranges=1, head=pre.hi)
+            if pre.hi >= rng[0]:
+                ix = index.run_once(src, max_ranges=1, head=pre.hi)
+            else:
+                ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
         else:
             ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
         lap("index")
@@ -106,7 +109,7 @@ def one_pass(rpc, skill=None) -> dict:
            "minutes": mn, "meta": mt, "corpus": cp, "mode": "backfill" if behind > LIVE_LAG_BLOCKS else "live", "timings_s": tm,
            "logs_from": pre.source if pre is not None else ("hypersync" if hasattr(rpc, "hs") else "rpc"),
            "memory_reads": {"served": pre.served, "passed": pre.passed} if pre is not None else None, "hypersync": prefetch.status() or None}
-    _status(**{k: v for k, v in out.items() if k != "minutes"}, minutes_through=mn.get("through"))
+    _status(**{k: v for k, v in out.items() if k != "minutes"}, minutes_through=mn.get("through"), error=None)
     return out
 
 

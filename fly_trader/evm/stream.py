@@ -121,7 +121,10 @@ def one_pass(spec: EvmChainSpec, rpc, skill=None) -> dict:
         rng = scan.next_range(at, int(r["range_blocks"] or scan.START_RANGE), head - spec.confirmations())
         if rng is not None:
             pre = src = prefetch.fetch(spec, rpc, *rng); lap("logs")
-            ix = index.run_once(spec, src, max_ranges=1, head=pre.hi)
+            if pre.hi >= rng[0]:
+                ix = index.run_once(spec, src, max_ranges=1, head=pre.hi)
+            else:
+                ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
         else:
             ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
         lap("index")
@@ -145,7 +148,7 @@ def one_pass(spec: EvmChainSpec, rpc, skill=None) -> dict:
            "logs_from": pre.source if pre is not None else ("hypersync" if hasattr(rpc, "hs") else "rpc"),
            "memory_reads": {"served": pre.served, "passed": pre.passed} if pre is not None else None,
            "hypersync": prefetch.status(spec) or None}
-    _status(spec, **{k: v for k, v in out.items() if k != "minutes"}, minutes_through=mn.get("through"))
+    _status(spec, **{k: v for k, v in out.items() if k != "minutes"}, minutes_through=mn.get("through"), error=None, last_error=None)
     return out
 
 
@@ -184,7 +187,7 @@ def main(spec: EvmChainSpec, stop_event: threading.Event | None = None) -> None:
             stop.wait(_wait_s(spec, out))
         except Exception as e:
             log.warning("%s pass failed: %s", spec.stream_worker, str(e)[:200])
-            _status(spec, last_error=str(e)[:200])
+            _status(spec, error=str(e)[:200], last_error=str(e)[:200])
             stop.wait(5.0)
 
 

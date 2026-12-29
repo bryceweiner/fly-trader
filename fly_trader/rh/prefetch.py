@@ -130,16 +130,29 @@ def selections(conn) -> list[dict]:
 class Prefetch:
     """The stream's rpc for one pass, answering the fetched range's log reads from memory (module docstring)."""
 
-    def __init__(self, rpc, lo: int, hi: int, logs: list[dict], times: dict[int, int], sels: list[dict], source: str):
+    def __init__(self, rpc, lo: int, hi: int, logs: list[dict], times: dict[int, int], sels: list[dict], source: str,
+                 blocks: dict[int, dict] | None = None):
         self._rpc, self.lo, self.hi, self.logs, self.times, self.sels, self.source = rpc, lo, hi, logs, times, sels, source
+        self._blocks: dict[int, dict] = dict(blocks or {})
         self.served = 0; self.passed = 0; self.served_last = False
 
     def __getattr__(self, name):
         return getattr(self._rpc, name)
 
     def block(self, tag, full: bool = False):
-        if isinstance(tag, int) and not full and tag in self.times:
-            return {"number": hex(tag), "timestamp": hex(self.times[tag])}
+        if isinstance(tag, int) and not full:
+            if tag in self._blocks:
+                return dict(self._blocks[tag])
+            if tag in self.times:
+                return {"number": hex(tag), "timestamp": hex(self.times[tag])}
+        blk_src = getattr(self._rpc, "blocks", None)
+        if blk_src is not None and blk_src is not self._rpc:
+            try:
+                b = blk_src.block(tag, full)
+                if b is not None:
+                    return b
+            except Exception:
+                pass
         return self._rpc.block(tag, full)
 
     def get_logs_multi(self, addresses, from_block: int, to_block: int, topics=None) -> list[dict]:
@@ -168,7 +181,7 @@ def fetch(rpc, lo: int, hi: int) -> Prefetch:
         try:
             logs, through, times = hs.get_logs_sel(sels, lo, hi, upto=True, tries=LIVE_TRIES, all_blocks=True)
             _recovered()
-            return Prefetch(rpc, lo, through, logs, times, sels, "hypersync")
+            return Prefetch(rpc, lo, through, logs, times, sels, "hypersync", blocks=getattr(hs, "last_blocks", None))
         except Exception as e:                                  # whatever HyperSync's failure, the pass goes on without it
             _failed(e)
     addrs = sorted({a for s in sels for a in (s.get("address") or [])})

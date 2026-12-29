@@ -616,8 +616,106 @@ def test_evm_reorg_check_rewinds_swaps_and_minutes():
         res = eindex.reorg_check(conn, ReorgRpc(), scan_tbl="ely_scan", swaps_tbl="ely_swaps", liq_tbl="ely_liquidity",
                                  minutes_tbl="ely_minutes", minutes_cursor="ely_minutes", at=101, detail=detail, chain="ely")
         assert res is not None and res[0] == 100 and res[1]["tip_hash"] == "0xcanon100"
+        assert res[1]["tip_block"] == 100
         left = [r["block"] for r in conn.execute("SELECT block FROM ely_swaps WHERE pool_id = %s", (pid,)).fetchall()]
         assert left == [100]
+        conn.rollback()
+
+
+def test_evm_reorg_check_and_record_tip_with_prefetch_zero_rpc_and_no_false_reorgs():
+    """Live HyperSync Prefetch passes must update tip_hash/tip_block in memory with zero RPC calls, never false-reorg
+    across consecutive passes (including after RPC fallback), clear stale tip_hash on header errors, recover cleanly
+    from legacy mismatched cursor rows, and keep tip_hashes bounded by MAX_TIP_HASHES."""
+    from fly_trader.rh import prefetch as rpre
+    from fly_trader.evm import prefetch as epre
+
+    def h(n: int, fork: str = "a") -> str:
+        return "0x" + f"{fork}{n:063x}"
+
+    class SpyRpc:
+        def __init__(self, fork_from: int | None = None, fail_block: bool = False):
+            self.calls: list[int] = []
+            self.fork_from = fork_from
+            self.fail_block = fail_block
+
+        def block(self, n, full: bool = False):
+            self.calls.append(n)
+            if self.fail_block:
+                raise RuntimeError("rpc timeout")
+            fk = "b" if (self.fork_from is not None and n >= self.fork_from) else "a"
+            pfk = "b" if (self.fork_from is not None and n - 1 >= self.fork_from) else "a"
+            return {"number": hex(n), "timestamp": hex(1_790_000_000 + n), "hash": h(n, fk), "parentHash": h(n - 1, pfk)}
+
+    def make_blocks(lo: int, hi: int, fork_from: int | None = None) -> dict[int, dict]:
+        out = {}
+        for n in range(lo, hi + 1):
+            fk = "b" if (fork_from is not None and n >= fork_from) else "a"
+            pfk = "b" if (fork_from is not None and n - 1 >= fork_from) else "a"
+            out[n] = {"number": hex(n), "timestamp": hex(1_790_000_000 + n), "hash": h(n, fk), "parentHash": h(n - 1, pfk)}
+        return out
+
+    with transaction() as conn:
+        for pre_cls in (rpre.Prefetch, epre.Prefetch):
+            rpc = SpyRpc()
+            # Pass 1: RPC fallback (times={}, blocks=None) writes initial tip_hash & tip_block at block 100.
+            pre1 = pre_cls(rpc, 91, 100, [], {}, [], "rpc")
+            detail = eindex._record_tip(pre1, 100, {})
+            assert detail["tip_block"] == 100 and detail["tip_hash"] == h(100) and rpc.calls == [100]
+
+            # Pass 2: HyperSync Prefetch 101..110 verifies continuity & updates tip in memory with ZERO RPC calls.
+            rpc.calls.clear()
+            blks2 = make_blocks(101, 110)
+            pre2 = pre_cls(rpc, 101, 110, [], {n: 1_790_000_000 + n for n in blks2}, [], "hypersync", blocks=blks2)
+            assert eindex.reorg_check(conn, pre2, scan_tbl="ely_scan", swaps_tbl="ely_swaps", liq_tbl="ely_liquidity",
+                                      minutes_tbl="ely_minutes", minutes_cursor="ely_minutes", at=100, detail=detail, chain="ely") is None
+            detail = eindex._record_tip(pre2, 110, detail)
+            assert detail["tip_block"] == 110 and detail["tip_hash"] == h(110) and rpc.calls == []
+
+            # Pass 3: HyperSync Prefetch 111..120 also makes ZERO RPC calls and triggers no false reorg.
+            blks3 = make_blocks(111, 120)
+            pre3 = pre_cls(rpc, 111, 120, [], {n: 1_790_000_000 + n for n in blks3}, [], "hypersync", blocks=blks3)
+            assert eindex.reorg_check(conn, pre3, scan_tbl="ely_scan", swaps_tbl="ely_swaps", liq_tbl="ely_liquidity",
+                                      minutes_tbl="ely_minutes", minutes_cursor="ely_minutes", at=110, detail=detail, chain="ely") is None
+            detail = eindex._record_tip(pre3, 120, detail)
+            assert detail["tip_block"] == 120 and detail["tip_hash"] == h(120) and rpc.calls == []
+
+            # Timestamp-only Prefetch stub (no blocks dict): _record_tip bypasses stub and reads hash from underlying RPC.
+            pre_stub = pre_cls(rpc, 121, 125, [], {125: 1_790_000_125}, [], "hypersync")
+            detail = eindex._record_tip(pre_stub, 125, detail)
+            assert detail["tip_block"] == 125 and detail["tip_hash"] == h(125) and rpc.calls == [125]
+
+            # Real reorg at block 125 (common ancestor at 120): detected via Prefetch parentHash mismatch + RPC confirm.
+            rpc_reorg = SpyRpc(fork_from=121)
+            blks_reorg = make_blocks(126, 130, fork_from=121)
+            pre_reorg = pre_cls(rpc_reorg, 126, 130, [], {n: 1_790_000_000 + n for n in blks_reorg}, [], "hypersync", blocks=blks_reorg)
+            res = eindex.reorg_check(conn, pre_reorg, scan_tbl="ely_scan", swaps_tbl="ely_swaps", liq_tbl="ely_liquidity",
+                                     minutes_tbl="ely_minutes", minutes_cursor="ely_minutes", at=125, detail=detail, chain="ely")
+            assert res is not None and res[0] == 120 and res[1]["tip_block"] == 120 and res[1]["tip_hash"] == h(120)
+
+        # Transient RPC failure in _record_tip clears tip_hash instead of keeping a stale prior block's hash.
+        bad_detail = eindex._record_tip(SpyRpc(fail_block=True), 200, {"tip_block": 190, "tip_hash": h(190), "tip_hashes": {"190": h(190)}})
+        assert bad_detail["tip_hash"] is None and "tip_block" not in bad_detail
+
+        # Legacy corrupted detail (at=300, tip_hash from block 250, 200 bloated tip_hashes) does not false-reorg and prunes on next record.
+        bloated = {str(k): h(k) for k in range(50, 251)}
+        legacy = {"tip_hash": h(250), "tip_hashes": bloated}
+        rpc_ok = SpyRpc()
+        assert eindex.reorg_check(conn, rpc_ok, scan_tbl="ely_scan", swaps_tbl="ely_swaps", liq_tbl="ely_liquidity",
+                                  minutes_tbl="ely_minutes", minutes_cursor="ely_minutes", at=300, detail=legacy, chain="ely") is None
+        assert rpc_ok.calls == []
+        pruned = eindex._record_tip(rpc_ok, 310, legacy)
+        assert pruned["tip_block"] == 310 and pruned["tip_hash"] == h(310)
+        assert len(pruned["tip_hashes"]) == eindex.MAX_TIP_HASHES
+
+        # _block_header prefers raw_rpc.blocks when present and falls back to raw_rpc if .blocks raises.
+        blk_rpc = SpyRpc()
+        main_rpc = SpyRpc()
+        main_rpc.blocks = blk_rpc
+        assert eindex._block_header(main_rpc, 400)["hash"] == h(400)
+        assert blk_rpc.calls == [400] and main_rpc.calls == []
+        blk_rpc.fail_block = True
+        assert eindex._block_header(main_rpc, 401)["hash"] == h(401)
+        assert main_rpc.calls == [401]
         conn.rollback()
 
 
