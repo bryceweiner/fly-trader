@@ -26,6 +26,8 @@ from .. import config
 from ..agent import live_first, live_mirror, rails
 from ..agent.live_mirror import GAP_MAX, GAP_TRADES, MARK_WAIT_S, SWEEP_S, LiveMirrorBase
 from ..db.connection import transaction
+from ..evm.live import RECOVER_S, has_unsettled_db, unsettled_buy_mints
+from ..evm.spec import rh_spot_spec
 from ..evm.wallet import chain_lock
 from ..execution import ledger
 from ..markets import RH, RH_SPOT_CIRCUIT
@@ -63,6 +65,7 @@ class RhSpotLiveMirror(LiveMirrorBase):
             executor = RhSpotExecutor(RhSpotWallet(RhRpc()))
         self.ex = executor
         self.last_reconcile = 0.0
+        self.last_recover = -math.inf
         self.last_reconciled: dict | None = None
         super().__init__(horizon_s)
 
@@ -131,6 +134,9 @@ class RhSpotLiveMirror(LiveMirrorBase):
     def _v4_refused(self, e: dict) -> bool:
         return (e.get("info") or {}).get("source") == "v4" and not SPOT_MARKET.has("v4_wallet")
 
+    def _unsettled_buy_mints(self, conn, mints: list[str], m1: datetime) -> set[str]:
+        return unsettled_buy_mints(conn, rh_spot_spec(), mints, m1)
+
     def _size(self, e: dict, line: float, table: list | None, bankroll: float, cash: float, resq, **kw) -> tuple[float, str]:
         """Impact-safe fixed sizing for RH Spot MR (never uses memecoin Kelly tables)."""
         try:
@@ -182,7 +188,7 @@ class RhSpotLiveMirror(LiveMirrorBase):
 
     def _buy(self, e: dict, size: float, route, retry: int = 0) -> bool:
         pool, quote = route
-        return self.ex.submit(RhRequest(
+        return self._submit_order(RhRequest(
             kind="buy",
             token=e["mint"].lower(),
             quote_asset=quote,
@@ -201,7 +207,7 @@ class RhSpotLiveMirror(LiveMirrorBase):
 
     def _sell(self, conn, p: dict, did: int | None, slip: float, forced_kind: str | None = None) -> bool:
         pool = pool_of(conn, p.get("pool"))
-        return self.ex.submit(RhRequest(
+        return self._submit_order(RhRequest(
             kind="sell",
             token=p["mint"],
             quote_asset=(p.get("quote_asset") or (pool or {}).get("quote_asset") or ZERO),
@@ -225,7 +231,7 @@ class RhSpotLiveMirror(LiveMirrorBase):
         t_lo = {t.lower() for t in targets}
         n = 0
         with self.exit_lock:
-            inflight = self.orders.pending()
+            inflight = self._pending_tokens()
             for p in ledger.open_positions(conn, self.book):
                 mk = self._key(p["mint"])
                 if mk not in t_lo or mk in inflight:
@@ -248,8 +254,8 @@ class RhSpotLiveMirror(LiveMirrorBase):
             self._settled(conn, ctx, run_id, beat_id, r)
         ex = self.exits(conn, m1=m1, run_id=run_id, beat_id=beat_id)
         opens = ledger.open_positions(conn, self.book)
-        inflight = self.orders.pending()
-        selling = self.orders.selling()
+        inflight = self._pending_tokens()
+        selling = self._selling_tokens()
         held_mints = {self._key(p["mint"]) for p in opens if self._key(p["mint"]) not in selling} | (inflight - selling)
         n_open_cur = len(opens) + sum(
             1 for r in list(self.sent.values())
@@ -402,8 +408,27 @@ class RhSpotLiveMirror(LiveMirrorBase):
             except Exception:
                 self.log.warning("%s gap check after settled exit failed", self.LOG_NAME, exc_info=True)
 
+    def _maybe_recover(self, now: float) -> None:
+        if now - self.last_recover < RECOVER_S or not hasattr(self.ex, "recover"):
+            return
+        need = bool(self.ex.pending())
+        if not need:
+            try:
+                need = has_unsettled_db(rh_spot_spec(), getattr(self.wallet, "address", None))
+            except Exception:
+                log.debug("live rh spot unsettled DB check failed", exc_info=True)
+                return
+        self.last_recover = now
+        if not need:
+            return
+        try:
+            self.ex.recover()
+        except Exception:
+            log.warning("live rh spot periodic recover failed", exc_info=True)
+
     def idle(self) -> None:
         now = time.time()
+        self._maybe_recover(now)
         self._mark_when_idle(now)
         if not live_first.mid_minute(now) or self.ex.pending():
             return
@@ -436,36 +461,6 @@ class RhSpotLiveMirror(LiveMirrorBase):
             return A.wealth(conn, native, reserved, ctx.prices, lambda m: ctx.resqs.get(m) or ctx.last_resq(m), ctx.fee)
         finally:
             self.wallet.lock.release()
-
-    def _mark_minute(self, conn, ctx, beat_id: int) -> dict | None:
-        """Override to strictly isolate ``wealth_marks`` rebase lookup to Circuit 6 (``RH_SPOT_CIRCUIT``)."""
-        ctx = copy.copy(ctx)
-        ctx.conn = conn
-        m1 = ctx.m1
-        ledger.mark_positions(conn, self.book, ctx.prices, {}, m1)
-        w = self._wealth(conn, ctx)
-        self.due_mark = None
-        if w is None:
-            return None
-        rebase = rails.kill_rebase_at(conn, RH_SPOT_CIRCUIT)
-        pk = conn.execute(
-            "SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)",
-            (self.book, rebase, rebase),
-        ).fetchone()
-        peak = max(float(pk["pk"] or 0.0), w["wealth"])
-        conn.execute(
-            "INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-            "ON CONFLICT (beat_id, book) DO UPDATE SET sol_free = EXCLUDED.sol_free, positions_value = EXCLUDED.positions_value, "
-            "exit_cost = EXCLUDED.exit_cost, wealth = EXCLUDED.wealth, peak = EXCLUDED.peak, drawdown = EXCLUDED.drawdown, "
-            "exposure = EXCLUDED.exposure, n_open = EXCLUDED.n_open",
-            (beat_id, self.book, m1, w["native"], w["value"], w["exit_cost"], w["wealth"], peak,
-             (1.0 - w["wealth"] / peak) if peak > 0 else 0.0, w["exposure"], w["n_open"]),
-        )
-        killed = self._drawdown(conn, m1, w, peak, rebase)
-        setattr(self, self.WALLET, w["native"])
-        self.last_mark = {"minute": m1.isoformat(), "wealth": w["wealth"], self.WALLET: w["native"], "killed": bool(killed)}
-        return self.last_mark
 
     def gap(self, conn) -> dict:
         return live_mirror.gap(

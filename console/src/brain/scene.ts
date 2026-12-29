@@ -9,8 +9,8 @@ import type { FlyName, Geometry } from './data'
 const EMPHASIS_SIZE = 2.4, BASE_SIZE = 1.1, DIM = 0.35, REST = 0.7
 type RGB = [number, number, number]
 const WARM: RGB = [1.0, 0.55, 0.15], COOL: RGB = [0.25, 0.6, 1.0], GREEN: RGB = [0.2, 0.9, 0.35], RED: RGB = [1.0, 0.25, 0.2]
-const FLY_WARM: Record<FlyName, RGB> = { memecoin: WARM, kalshi: [1.0, 0.35, 0.75] }     // the Kalshi fly lights magenta/teal
-const FLY_COOL: Record<FlyName, RGB> = { memecoin: COOL, kalshi: [0.3, 0.9, 0.85] }
+const FLY_WARM: Record<FlyName, RGB> = { memecoin: WARM, kalshi: [1.0, 0.35, 0.75], hl: WARM }     // the Kalshi fly lights magenta/teal
+const FLY_COOL: Record<FlyName, RGB> = { memecoin: COOL, kalshi: [0.3, 0.9, 0.85], hl: COOL }
 export const POP_COLORS: Record<string, RGB> = {
   KC: [1.0, 0.8, 0.2], MBON_APP: [0.3, 0.95, 0.4], MBON_AV: [1.0, 0.3, 0.3], MBON_OTHER: [1.0, 0.65, 0.2],
   DAN_PAM: [0.95, 0.3, 0.9], DAN_PPL1: [0.8, 0.25, 0.8], DAN_OTHER: [0.7, 0.3, 0.7],
@@ -299,6 +299,7 @@ export class BrainScene {
       const a = layers[0]?.activity ?? null
       this.activity = a && a.length === n ? a : null; this.owner = null
     }
+    const singleFly: FlyName = layers[0]?.name ?? 'memecoin'
     const hcol = this.hcolAttr.array as Float32Array, hstr = this.hstrAttr.array as Float32Array
     let glowing = 0
     for (let i = 0; i < n; i++) {
@@ -307,7 +308,7 @@ export class BrainScene {
       if (!this.activity || (this.owner && !this.owner[i])) { r = b[0] * REST; g = b[1] * REST; bl = b[2] * REST }
       else {
         const v = this.activity[i] / 127, mag = Math.abs(v), m = Math.pow(mag, 0.7)
-        const fly: FlyName = this.owner && this.owner[i] === 2 ? 'kalshi' : 'memecoin'
+        const fly: FlyName = this.owner ? (this.owner[i] === 2 ? 'kalshi' : 'memecoin') : singleFly
         const h = v >= 0 ? FLY_WARM[fly] : FLY_COOL[fly]
         r = b[0] * DIM * (1 - m) + h[0] * m; g = b[1] * DIM * (1 - m) + h[1] * m; bl = b[2] * DIM * (1 - m) + h[2] * m
         if (mag > GLOW_MIN) {                                     // the glow: strength 0..1 above the threshold, in that fly's hue, a hot core toward white

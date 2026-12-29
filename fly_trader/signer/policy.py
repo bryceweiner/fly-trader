@@ -45,6 +45,9 @@ ATA_RENT_LAMPORTS = 2_039_280
 TOKEN_ACCOUNT_SIZE = 165
 BASE_FEE_LAMPORTS = 5_000
 OPENED_FOR_OTHERS_MAX = 2            # empty vault accounts a swap may open at the wallet's expense
+MAX_ATA_CREATES = 4                  # wSOL + output + up to 2 intermediate hops
+MAX_TOKEN_ACCOUNT_RENT_LAMPORTS = ATA_RENT_LAMPORTS + 1_000_000  # covers Token-2022 account extensions while blocking SOL stuffing
+MAX_TOTAL_RENT_CREDIT_LAMPORTS = MAX_ATA_CREATES * MAX_TOKEN_ACCOUNT_RENT_LAMPORTS
 MAX_JUPITER_PLATFORM_FEE_BPS = 100   # 1.0%: blocks abusive platform-fee skimming
 MAX_JUPITER_SLIPPAGE_BPS = 1_500     # 15.0%: covers forced exits + retries while blocking 100%-slippage drains
 MAX_TOKEN2022_TRANSFER_FEE_BPS = 100 # 1.0%: immutable transfer fee ceiling unless mint is explicitly allowlisted
@@ -173,6 +176,8 @@ class JupiterIxInfo:
     slippage_bps: int
     platform_fee_bps: int
     in_amount: int | None
+    in_mint: Pubkey | None = None
+    out_mint: Pubkey | None = None
     uses_token_ledger: bool = False
     token_ledger: Pubkey | None = None
     ledger_source_accounts: tuple[Pubkey, ...] = ()
@@ -185,6 +190,7 @@ class SwapCheck:
     priority_lamports: int
     creates_atas: int
     opens: list[Pubkey] = field(default_factory=list)   # the token accounts its ATA instructions open for the trading wallet
+    closes: list[Pubkey] = field(default_factory=list)  # the token accounts its CloseAccount instructions close for the trading wallet
     writable: list[Pubkey] = field(default_factory=list)  # every account the transaction may write (lookup tables resolved)
     quoted_out: int = 0
     slippage_bps: int = 0
@@ -318,7 +324,8 @@ def check_jupiter_ix(data: bytes, acc: list[Pubkey], trading: Pubkey, *,
         if slip_bps > max_slippage_bps:
             raise PolicyError(f"Jupiter route_v2 slippage {slip_bps} bps exceeds cap {max_slippage_bps}")
         return JupiterIxInfo(quoted_out=quoted_out, slippage_bps=slip_bps,
-                             platform_fee_bps=max(plat_fee_bps, extra_bps), in_amount=ix_in)
+                             platform_fee_bps=max(plat_fee_bps, extra_bps), in_amount=ix_in,
+                             in_mint=ix_in_m, out_mint=ix_out_m)
 
     if disc == JUP_DISC_SHARED_ROUTE_V2:
         if len(data) < 35 or len(acc) < 10:
@@ -352,7 +359,8 @@ def check_jupiter_ix(data: bytes, acc: list[Pubkey], trading: Pubkey, *,
         if slip_bps > max_slippage_bps:
             raise PolicyError(f"Jupiter shared_accounts_route_v2 slippage {slip_bps} bps exceeds cap {max_slippage_bps}")
         return JupiterIxInfo(quoted_out=quoted_out, slippage_bps=slip_bps,
-                             platform_fee_bps=max(plat_fee_bps, extra_bps), in_amount=ix_in)
+                             platform_fee_bps=max(plat_fee_bps, extra_bps), in_amount=ix_in,
+                             in_mint=ix_in_m, out_mint=ix_out_m)
 
     # v1 route / shared_accounts_route (and *_with_token_ledger variants)
     is_shared = disc in (JUP_DISC_SHARED_ROUTE, JUP_DISC_SHARED_ROUTE_LEDGER)
@@ -385,7 +393,8 @@ def check_jupiter_ix(data: bytes, acc: list[Pubkey], trading: Pubkey, *,
             raise PolicyError("Jupiter shared_accounts_route output mint mismatch")
         token_ledger = None if has_in_amt else acc[11]
         return JupiterIxInfo(quoted_out=quoted_out, slippage_bps=slip_bps, platform_fee_bps=plat_fee_bps,
-                             in_amount=ix_in, uses_token_ledger=(not has_in_amt), token_ledger=token_ledger,
+                             in_amount=ix_in, in_mint=ix_in_m, out_mint=ix_out_m,
+                             uses_token_ledger=(not has_in_amt), token_ledger=token_ledger,
                              ledger_source_accounts=(src, prog_src) if not has_in_amt else ())
     else:
         min_accs = 8 if not has_in_amt else 6
@@ -407,7 +416,8 @@ def check_jupiter_ix(data: bytes, acc: list[Pubkey], trading: Pubkey, *,
                 raise PolicyError("Jupiter route source is not the trading wallet's ATA for the input mint")
         token_ledger = None if has_in_amt else acc[7]
         return JupiterIxInfo(quoted_out=quoted_out, slippage_bps=slip_bps, platform_fee_bps=plat_fee_bps,
-                             in_amount=ix_in, uses_token_ledger=(not has_in_amt), token_ledger=token_ledger,
+                             in_amount=ix_in, in_mint=in_mint, out_mint=ix_out_m,
+                             uses_token_ledger=(not has_in_amt), token_ledger=token_ledger,
                              ledger_source_accounts=(src,) if not has_in_amt else ())
 
 
@@ -499,6 +509,8 @@ def check_swap_static(tx: VersionedTransaction, trading: Pubkey, resolve_alt, ma
         raise PolicyError("not a transaction message")
     static = list(msg.account_keys)
     n_sign = msg.header.num_required_signatures
+    if len(tx.signatures) != n_sign:
+        raise PolicyError(f"transaction has {len(tx.signatures)} signature slot(s), expected {n_sign}")
     try:
         idx = static.index(trading)
     except ValueError:
@@ -510,15 +522,25 @@ def check_swap_static(tx: VersionedTransaction, trading: Pubkey, resolve_alt, ma
     cu_limit: int | None = None
     cu_price = 0
     cu_price_seen = False
-    creates, jup_ixs, opens = 0, 0, []
+    creates, jup_ixs, opens, closes = 0, 0, [], []
+    wrap_lamports, sys_transfers = 0, 0
     seen_ledgers: dict[Pubkey, Pubkey] = {}
     jup_info: JupiterIxInfo | None = None
-    n_non_cb = sum(1 for ix in msg.instructions if static[ix.program_id_index] != COMPUTE_BUDGET)
+    n_non_cb = 0
+    for ix in msg.instructions:
+        if not (0 <= ix.program_id_index < len(static)):
+            raise PolicyError(f"instruction program_id_index {ix.program_id_index} is out of range")
+        if static[ix.program_id_index] != COMPUTE_BUDGET:
+            n_non_cb += 1
     for ix in msg.instructions:
         prog = static[ix.program_id_index]
         if prog not in SWAP_PROGRAMS:
             raise PolicyError(f"program {prog} is not one a swap may call")
-        data = bytes(ix.data); acc = [keys[i] for i in bytes(ix.accounts)]
+        data = bytes(ix.data)
+        ix_accs = bytes(ix.accounts)
+        if any(i >= len(keys) for i in ix_accs):
+            raise PolicyError("instruction account index is out of range")
+        acc = [keys[i] for i in ix_accs]
         tag = data[0] if data else None
         if prog == COMPUTE_BUDGET:
             if tag == 2:
@@ -537,22 +559,38 @@ def check_swap_static(tx: VersionedTransaction, trading: Pubkey, resolve_alt, ma
             elif tag not in (1, 4):                        # heap frame, loaded-accounts limit: harmless
                 raise PolicyError(f"compute-budget instruction {tag} not expected")
         elif prog == SYSTEM:
-            if tag != 2 or len(acc) < 2:                    # only Transfer: wrapping SOL into our own wSOL account
+            if len(data) != 12 or struct.unpack_from("<I", data, 0)[0] != 2 or len(acc) != 2:
                 raise PolicyError("only a SOL wrap into the trading wallet's wSOL account may use the System program")
             if acc[0] != trading or acc[1] != wsol:
                 raise PolicyError("a System transfer that is not the trading wallet's own SOL wrap")
+            if in_mint is not None and in_mint != NATIVE_MINT:
+                raise PolicyError("System SOL wrap transfer is only permitted on buys (in_mint == wSOL)")
+            sys_transfers += 1
+            wrap_lamports += struct.unpack_from("<Q", data, 4)[0]
         elif prog in (TOKEN, TOKEN_2022):
             if tag == 17:                                    # SyncNative
                 continue
             if tag == 9 and len(acc) >= 3:                   # CloseAccount(account, destination, owner)
                 if acc[1] != trading or acc[2] != trading:
                     raise PolicyError("a token account close that does not return its rent to the trading wallet")
+                if acc[0] not in closes:
+                    closes.append(acc[0])
                 continue
             raise PolicyError(f"token instruction {tag} is not part of a swap (transfer, approve, authority changes are refused)")
         elif prog == ATA:
-            if tag not in (None, 0, 1) or len(acc) < 3 or acc[2] != trading:   # Create / CreateIdempotent for our wallet
+            if tag not in (None, 0, 1) or len(data) > 1 or len(acc) < 3 or acc[2] != trading:   # Create / CreateIdempotent for our wallet
                 raise PolicyError("an associated-token-account instruction for another wallet")
+            if len(acc) < 6:
+                raise PolicyError("malformed associated-token-account instruction (expected at least 6 accounts)")
+            if acc[0] != trading:
+                raise PolicyError("associated-token-account payer is not the trading wallet")
+            if acc[4] != SYSTEM or acc[5] not in (TOKEN, TOKEN_2022):
+                raise PolicyError("malformed associated-token-account instruction system/token program accounts")
+            if acc[1] != ata(trading, acc[3], acc[5]):
+                raise PolicyError("associated-token-account address does not match derived ATA")
             creates += 1
+            if creates > MAX_ATA_CREATES:
+                raise PolicyError(f"swap creates {creates} associated token accounts (cap {MAX_ATA_CREATES})")
             if acc[1] not in opens:                          # (payer, the account, wallet, mint, ...)
                 opens.append(acc[1])
         elif prog == JUPITER_V6:
@@ -580,12 +618,20 @@ def check_swap_static(tx: VersionedTransaction, trading: Pubkey, resolve_alt, ma
             jup_info = info
     if jup_ixs == 0 or jup_info is None:
         raise PolicyError("swap transaction contains no Jupiter v6 swap instruction")
+    if sys_transfers > 0:
+        eff_in_mint = in_mint if in_mint is not None else jup_info.in_mint
+        eff_out_mint = out_mint if out_mint is not None else jup_info.out_mint
+        eff_in_amount = in_amount if in_amount is not None else jup_info.in_amount
+        if (eff_in_mint is not None and eff_in_mint != NATIVE_MINT) or eff_out_mint == NATIVE_MINT:
+            raise PolicyError("System SOL wrap transfer is only permitted on buys (in_mint == wSOL)")
+        if eff_in_amount is not None and wrap_lamports > eff_in_amount:
+            raise PolicyError(f"System SOL wrap total {wrap_lamports} lamports exceeds ordered in_amount {eff_in_amount}")
     effective_cu = cu_limit if cu_limit is not None else min(SOLANA_MAX_COMPUTE_UNITS, SOLANA_DEFAULT_CU_PER_IX * max(1, n_non_cb))
     prio = (effective_cu * cu_price + 999_999) // 1_000_000
     if prio > max_priority_lamports:
         raise PolicyError(f"priority fee {prio} lamports is above the cap {max_priority_lamports}")
     return SwapCheck(
-        signer_index=idx, fee_payer=static[0], priority_lamports=prio, creates_atas=creates, opens=opens,
+        signer_index=idx, fee_payer=static[0], priority_lamports=prio, creates_atas=creates, opens=opens, closes=closes,
         writable=writable_keys(msg, keys), quoted_out=jup_info.quoted_out, slippage_bps=jup_info.slippage_bps,
         uses_token_ledger=jup_info.uses_token_ledger,
     )
@@ -673,16 +719,37 @@ def check_swap_effects(pre: Snapshot, post: Snapshot, *, in_mint: Pubkey, out_mi
         )
 
     sol = post.lamports - pre.lamports
+    wsol_delta = 0
+    rent_credit_total = 0
+    rent_credit_accounts = 0
     by_mint: dict[Pubkey, int] = {}
     for addr in set(pre.tokens) | set(post.tokens):
         mint = (pre.tokens.get(addr) or post.tokens.get(addr))[0]
         a0 = (pre.tokens.get(addr) or (mint, 0, 0))
         a1 = (post.tokens.get(addr) or (mint, 0, 0))
+        d_lam = a1[2] - a0[2]
         if mint == NATIVE_MINT:                               # wrapped SOL counts as SOL: by lamports
-            sol += a1[2] - a0[2]
+            sol += d_lam
+            wsol_delta += d_lam
         else:
             by_mint[mint] = by_mint.get(mint, 0) + (a1[1] - a0[1])
-            sol += a1[2] - a0[2]                               # rent of token accounts opened or closed
+            if d_lam > 0:
+                if d_lam > MAX_TOKEN_ACCOUNT_RENT_LAMPORTS:
+                    raise PolicyError(
+                        f"token account {addr} lamport increase {d_lam} exceeds rent cap {MAX_TOKEN_ACCOUNT_RENT_LAMPORTS}"
+                    )
+                rent_credit_accounts += 1
+                rent_credit_total += d_lam
+                if rent_credit_accounts > MAX_ATA_CREATES or rent_credit_total > MAX_TOTAL_RENT_CREDIT_LAMPORTS:
+                    raise PolicyError(
+                        f"swap token-account rent credit ({rent_credit_accounts} account(s), {rent_credit_total} lamports) "
+                        f"exceeds cap ({MAX_ATA_CREATES} accounts, {MAX_TOTAL_RENT_CREDIT_LAMPORTS} lamports)"
+                    )
+            sol += d_lam                                      # rent of token accounts opened or closed
+    if wsol_delta > ATA_RENT_LAMPORTS:
+        raise PolicyError(
+            f"the swap leaves {wsol_delta} extra lamports stranded in wrapped SOL (cap {ATA_RENT_LAMPORTS})"
+        )
     for mint, d in by_mint.items():
         if d < 0 and mint != in_mint:
             raise PolicyError(f"the swap would reduce another holding ({mint})")
@@ -718,14 +785,22 @@ def check_swap_effects(pre: Snapshot, post: Snapshot, *, in_mint: Pubkey, out_mi
         if ix_slippage_bps is not None:
             if not isinstance(ix_slippage_bps, int) or isinstance(ix_slippage_bps, bool) or not (0 <= ix_slippage_bps < 10_000):
                 raise PolicyError(f"invalid Jupiter slippage_bps {ix_slippage_bps!r}")
-            max_slip = min(cap_slip, ix_slippage_bps)
+            if ix_slippage_bps > cap_slip:
+                raise PolicyError(f"Jupiter slippage {ix_slippage_bps} bps exceeds cap {cap_slip}")
+            eff_slip = ix_slippage_bps
         else:
-            max_slip = cap_slip
-        min_quoted = max(1, (sim_out * (10_000 - max_slip)) // 10_000)
-        if quoted_out < min_quoted:
+            eff_slip = cap_slip
+        onchain_min = (quoted_out * (10_000 - eff_slip)) // 10_000
+        if onchain_min < min_out:
             raise PolicyError(
-                f"Jupiter quoted_out {quoted_out} is below simulated output floor {min_quoted} "
-                f"(sim_out={sim_out}, max_slip_bps={max_slip})"
+                f"Jupiter on-chain minimum {onchain_min} (quoted_out={quoted_out}, slippage_bps={eff_slip}) "
+                f"is below ordered min_out {min_out}"
+            )
+        min_sim_floor = max(1, (sim_out * (10_000 - cap_slip)) // 10_000)
+        if onchain_min < min_sim_floor:
+            raise PolicyError(
+                f"Jupiter on-chain minimum {onchain_min} (quoted_out={quoted_out}, slippage_bps={eff_slip}) "
+                f"is below simulated output floor {min_sim_floor} (sim_out={sim_out}, max_slippage_bps={cap_slip})"
             )
     return result
 

@@ -367,12 +367,23 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
     return {"seq": seed.get("seq"), "snapshots": ids}
 
 
-def ready_for_restart() -> tuple[bool, str]:
-    """Safe to recreate the container: no order in flight."""
-    with transaction() as conn:
-        o = conn.execute("SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed') "
-                         "AND ts > now() - interval '10 minutes'").fetchone()["n"]
-    return (not o, "ready" if not o else f"busy: {o} order(s)")
+def ready_for_restart(within_min: int = 60, conn=None) -> tuple[bool, str]:
+    """Safe to recreate the container: delegates to ``safety_check.positions_near_exit(workers=None)``."""
+    from . import safety_check
+    chk = safety_check.positions_near_exit(workers=None, within_min=within_min, conn=conn)
+    if chk.get("unknown_state"):
+        return False, f"busy: unknown state ({chk.get('error') or 'database check failed'})"
+    if chk.get("safe"):
+        return True, "ready"
+    reasons: list[str] = []
+    unsafe_live = chk.get("unsafe_live") or []
+    in_flight = chk.get("in_flight") or []
+    if unsafe_live:
+        reasons.append(f"{len(unsafe_live)} live position(s) within {chk.get('window_min', within_min)}m of exit")
+    if in_flight:
+        summary = ", ".join(f"{x.get('kind')}={x.get('count')}" for x in in_flight)
+        reasons.append(f"in-flight ({summary})")
+    return False, "busy: " + ("; ".join(reasons) if reasons else "unsafe to restart")
 
 
 def health() -> tuple[bool, str]:

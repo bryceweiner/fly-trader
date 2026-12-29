@@ -186,19 +186,20 @@ def test_simulate_trades_1m_stop_loss_and_concurrency_cap():
 
 
 def test_check_rh_mr_gate_market_native_and_artifact_tamper_rejected(tmp_path):
+    assert not hasattr(mr_1h, "check_rh_mr_gate")
     good_dev = {"n": 300, "days": 40, "clip_bp": 300.0, "pf": 1.45, "p": 0.0005}
-    good_hld = {"n": 150, "days": 30, "clip_bp": 180.0, "pf": 1.25, "p": 0.02}
-    ok, msg = mr_1h.check_rh_mr_gate(good_dev, good_hld, n_trials=9)
+    good_hld = {"n": 150, "days": 30, "clip_bp": 180.0, "pf": 1.25, "p": 0.01}
+    ok, msg = mr_1h.check_per_strategy_gate(good_dev, good_hld, n_dev_trials=9, n_holdout_strats=3)
     assert ok is True and "passed" in msg
 
     # Bonferroni failure on dev
     weak_dev = {**good_dev, "p": 0.02}
-    ok2, msg2 = mr_1h.check_rh_mr_gate(weak_dev, good_hld, n_trials=9)
+    ok2, msg2 = mr_1h.check_per_strategy_gate(weak_dev, good_hld, n_dev_trials=9, n_holdout_strats=3)
     assert ok2 is False and "Bonferroni" in msg2
 
     # Holdout failure
     weak_hld = {**good_hld, "clip_bp": -50.0, "pf": 0.9, "p": 0.8}
-    ok3, _ = mr_1h.check_rh_mr_gate(good_dev, weak_hld, n_trials=9)
+    ok3, _ = mr_1h.check_per_strategy_gate(good_dev, weak_hld, n_dev_trials=9, n_holdout_strats=3)
     assert ok3 is False
 
     # Artifact save + SHA-256 tamper rejection

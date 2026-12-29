@@ -1,36 +1,53 @@
-"""The vendored Kalshi stack is better_bot's code line for line, minus the sports sections: a fresh run of the vendoring
-script reproduces the files exactly (skipped where better_bot is not checked out), and the fee model is unchanged."""
-import importlib.util
-import sys
+"""Unit tests for the pure Kalshi fee & orderbook sizing module (``fly_trader.kalshi.fees``)
+and confirmation that the dead vendored stack has been removed."""
 from pathlib import Path
 
 import pytest
 
+from fly_trader.kalshi import fees as kf
+
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "tools" / "vendor_kalshi.py"
 
 
-def _script():
-    spec = importlib.util.spec_from_file_location("vendor_kalshi", SCRIPT); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-    return mod
+def test_dead_vendor_directory_is_pruned():
+    import importlib
+    assert not (ROOT / "fly_trader" / "kalshi" / "vendor").exists()
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("fly_trader.kalshi." + "vendor")
 
 
-def test_vendored_files_match_a_fresh_strip():
-    mod = _script()
-    if mod.DEFAULT_SOURCE is None or not mod.DEFAULT_SOURCE.exists():
-        pytest.skip("better_bot source not available")
-    for name, text in mod.render(mod.DEFAULT_SOURCE).items():
-        assert (mod.DEST / name).read_text() == text, name
+def test_fee_model_and_orderbook_sizing_math():
+    assert kf.kalshi_fee_rate_cents(50) == pytest.approx(1.75)
+    assert kf.kalshi_fee_rate_cents(90) == pytest.approx(0.63)
+    assert kf.effective_price_cents(90) == pytest.approx(90.63)
+    assert kf.kalshi_trading_fee_cents(50, 100) == 175
+    assert kf.kalshi_trading_fee_cents(50, 1) == 2
+    assert kf.net_odds_at(50.0) == pytest.approx(1.0)
+    assert kf.net_odds_at(0.0) == 0.0
 
+    # Per-series fee cache halves fees for 0.5x series and defaults to 1.0x for unknown series.
+    orig = dict(kf._series_fee_cache)
+    try:
+        kf._series_fee_cache["KXHALF"] = {"fee_type": "quadratic", "fee_multiplier": 0.5}
+        assert kf.series_fee_multiplier("KXHALF-26-A") == pytest.approx(0.5)
+        assert kf.kalshi_fee_rate_cents(50, "KXHALF-26-A") == pytest.approx(0.875)
+        assert kf.series_fee_multiplier("KXUNK-26-A") == pytest.approx(kf.DEFAULT_FEE_MULTIPLIER)
+    finally:
+        kf._series_fee_cache.clear()
+        kf._series_fee_cache.update(orig)
 
-def test_sports_symbols_are_gone_and_fee_model_is_intact():
-    from fly_trader.kalshi.vendor import kalshi_client as kc, book_sizing, venue_kalshi
-    for name in ("LEAGUE_TO_KALSHI_SERIES", "match_event_for_matchup", "get_market_odds_sync", "sync_kalshi_team_abbrevs_sync", "kalshi_league_token"):
-        assert not hasattr(kc, name), name
-    assert "team_matching" not in sys.modules
-    assert kc.kalshi_fee_rate_cents(50) == pytest.approx(1.75) and kc.kalshi_fee_rate_cents(90) == pytest.approx(0.63)
-    assert kc.effective_price_cents(90) == pytest.approx(90.63)
-    assert kc.kalshi_trading_fee_cents(50, 100) == 175
-    book = book_sizing.parse_kalshi_orderbook({"orderbook_fp": {"yes_dollars": [["0.40", "10"]], "no_dollars": [["0.55", "20"]]}}, "T")
+    book = kf.parse_kalshi_orderbook(
+        {"orderbook_fp": {"yes_dollars": [["0.40", "10"]], "no_dollars": [["0.55", "20"]]}},
+        "KXTEST-1",
+    )
     assert book.best_ask("yes") == 45 and book.best_ask("no") == 60
-    assert venue_kalshi.KalshiVenue().payout_cents(3) == 300
+    assert kf.validate_against_quote(book, "yes", 45) is True
+    assert kf.validate_against_quote(book, "yes", 50) is False
+
+    fill = kf.fill_budget(book, "yes", 0.70, 500, min_payout_cents=25)
+    assert fill.is_fillable and fill.quantity == 10 and fill.limit_price_cents == 45
+    assert fill.fee_cents == kf.kalshi_trading_fee_cents(45, 10, "KXTEST-1")
+    assert fill.cost_cents == 450 + fill.fee_cents
+
+    walked = kf.walk_book(book, "yes", 0.70, 10_000, kelly_fraction=0.25, min_payout_cents=25)
+    assert walked.is_fillable and walked.quantity <= 20

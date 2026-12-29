@@ -226,7 +226,7 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
     for c in cpools:                                     # never overwrite a known pool with a different pair unless confirmed on-chain
         pair = (c["base"], c["quote"])
         existing = pools.get(c["pool"])
-        if existing is None:
+        if existing is None or existing == ("", ""):
             pools[c["pool"]] = pair
         elif existing != pair:
             log.warning("helius: ignoring conflicting CreatePoolEvent for %s (have %s, got %s)", c["pool"][:12], existing, pair)
@@ -252,6 +252,8 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
         by_pool.setdefault(t["pool"], []).append(t)
     for pool, legs in by_pool.items():
         base, quote = pools[pool]
+        if not base or not quote:
+            continue
         last = legs[-1]; sgn = 1 if last["side"] == "buy" else -1
         post_q, post_b = last["pqr"] + sgn * last["q"], last["pbr"] - sgn * last["base"]
         if post_q < 0 or post_b <= 0:
@@ -310,22 +312,28 @@ class Pools:
         return len(rows)
 
     def resolve(self, rpc, pools: list[str]) -> int:
-        """Read unknown pool accounts (``rpc``: chain/rpc.HttpSolanaRpc); a pool that is not a PumpSwap pool maps to
-        ('', '') so its trades are dropped."""
+        """Read unknown pool accounts (``rpc``: chain/rpc.HttpSolanaRpc); an existing account that is not a PumpSwap pool
+        maps to ('', '') so its trades are dropped. Missing accounts (``acc is None``) are not cached so transient RPC lag
+        or not-yet-indexed pools can still be resolved on retry or via CreatePoolEvent."""
         n = 0
         for i in range(0, len(pools), RESOLVE_BATCH):
             chunk = pools[i:i + RESOLVE_BATCH]
             v = (rpc.call("getMultipleAccounts", [chunk, {"encoding": "base64", "commitment": "processed"}]) or {}).get("value") or []
             for pool, acc in zip(chunk, v):
-                if acc and acc.get("owner") == AMM:
-                    d = base64.b64decode(acc["data"][0])
+                if not isinstance(acc, dict) or "owner" not in acc:
+                    continue
+                if acc.get("owner") == AMM:
+                    raw_data = acc.get("data")
+                    d = base64.b64decode(raw_data[0]) if isinstance(raw_data, list) and raw_data else b""
                     if len(d) >= 107:
                         self.map[pool] = (_pk(d, 43), _pk(d, 75))
+                        n += 1
                     elif pool not in self.map:
                         self.map[pool] = ("", "")
+                        n += 1
                 elif pool not in self.map:
                     self.map[pool] = ("", "")
-                n += 1
+                    n += 1
         while len(self.map) > MAX_POOLS:
             self.map.pop(next(iter(self.map)))
         return n
@@ -343,7 +351,7 @@ class HeliusFeed:
         self.emit, self.pools, self.pumpfun = emit, Pools(), pumpfun
         self._rpc = rpc
         self.delivered: dict[str, float] = {}                   # signature -> when it went out
-        self.wm = 0.0; self.last_amm = 0.0; self.connected: dict[str, bool] = {AMM: False, PUMP: False}
+        self.wm = 0.0; self.last_amm = 0.0; self.last_amm_trade = 0.0; self.connected: dict[str, bool] = {AMM: False, PUMP: False}
         self.pending: Counter = Counter()                       # minute start -> transactions of it still on their way
         self.fetching: dict[str, dict] = {}                     # signature -> {slot, minute, first, n}: cut-off transactions to fetch
         self.waiting: list[dict] = []                           # transactions waiting for their pools' mints
@@ -357,10 +365,10 @@ class HeliusFeed:
         return self._rpc
 
     def up(self, now: float | None = None) -> bool:
-        if not self.connected.get(AMM, False) or self.last_amm <= 0.0:
+        if not self.connected.get(AMM, False) or self.last_amm_trade <= 0.0:
             return False
         now_m = time.monotonic() if (now is None or now >= 1_000_000_000.0) else now
-        return now_m - self.last_amm < STALE_S
+        return now_m - self.last_amm_trade < STALE_S
 
     # ---- one transaction ----
     def _deliver(self, sig: str, slot: int, evs: list, payer: str | None, minute: int | None,
@@ -380,8 +388,11 @@ class HeliusFeed:
                     e.setdefault("commitment", commitment)
             self.emit(out, "helius")
             for e in out:
-                if e["pool"] == "pump-amm" and e["action"] in ("buy", "sell"):
-                    self.wm = max(self.wm, e["timestamp"] / 1000.0)
+                if e["pool"] == "pump-amm" and e["action"] in ("buy", "sell") and e.get("mint"):
+                    ts_s = e["timestamp"] / 1000.0
+                    if math.isfinite(ts_s) and ts_s > self.wm:
+                        self.wm = ts_s
+                        self.last_amm_trade = now
         return True
 
     def on_logs(self, program: str, msg: dict) -> None:
@@ -417,7 +428,7 @@ class HeliusFeed:
                 if dropped.get("minute") is not None:
                     self.pending[dropped["minute"]] -= 1
                 self.stats["waiting_dropped"] += 1
-            self.waiting.append({"sig": sig, "slot": slot, "evs": evs, "payer": None, "minute": m, "commitment": comm})
+            self.waiting.append({"sig": sig, "slot": slot, "evs": evs, "payer": None, "minute": m, "commitment": comm, "first": time.monotonic()})
             if m is not None:
                 self.pending[m] += 1
 
@@ -463,7 +474,7 @@ class HeliusFeed:
                         if dropped.get("minute") is not None:
                             self.pending[dropped["minute"]] -= 1
                         self.stats["waiting_dropped"] += 1
-                    self.waiting.append({"sig": sig, "slot": int(tx.get("slot") or f["slot"]), "evs": evs, "payer": payer, "minute": m, "commitment": "confirmed"})
+                    self.waiting.append({"sig": sig, "slot": int(tx.get("slot") or f["slot"]), "evs": evs, "payer": payer, "minute": m, "commitment": "confirmed", "first": now})
                     if m is not None:
                         self.pending[m] += 1
                 self.stats["backfilled"] += 1
@@ -501,11 +512,16 @@ class HeliusFeed:
                 self.stats["resolve_errors"] += 1
                 log.warning("helius pool read failed: %s", type(e).__name__)
                 return
+        now = time.monotonic()
         still = []
         for w in self.waiting:
             if self._deliver(w["sig"], w["slot"], w["evs"], w["payer"], w["minute"], commitment=w.get("commitment")):
                 if w["minute"] is not None:
                     self.pending[w["minute"]] -= 1
+            elif now - w.get("first", now) > BACKFILL_GIVE_UP_S:
+                if w["minute"] is not None:
+                    self.pending[w["minute"]] -= 1
+                self.stats["resolve_lost"] += 1
             else:
                 still.append(w)
         self.waiting = still
@@ -551,7 +567,9 @@ class HeliusFeed:
         await asyncio.gather(self._connection(AMM, stop), self._connection(PUMP, stop), self._fetch_loop(stop), self._resolve_loop(stop))
 
     def status(self) -> dict:
-        return {**{k: int(v) for k, v in self.stats.items()}, "up": self.up(), "connected": {k[:4]: v for k, v in self.connected.items()},
+        now_m = time.monotonic()
+        return {**{k: int(v) for k, v in self.stats.items()}, "up": self.up(now_m), "connected": {k[:4]: v for k, v in self.connected.items()},
                 "fetching": len(self.fetching), "waiting": len(self.waiting), "pools": len(self.pools.map), "watermark": self.wm,
-                "amm_age_s": round(time.monotonic() - self.last_amm, 2) if self.last_amm > 0.0 else None,
+                "amm_age_s": round(now_m - self.last_amm, 2) if self.last_amm > 0.0 else None,
+                "amm_trade_age_s": round(now_m - self.last_amm_trade, 2) if self.last_amm_trade > 0.0 else None,
                 "lag_s": round(time.time() - self.wm, 2) if self.wm else None}

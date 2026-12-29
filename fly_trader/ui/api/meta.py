@@ -15,7 +15,7 @@ from ...db.queries import q
 from .. import runtime
 from ..hub import ACTIONS, topic
 from ..security import REMOTE_ALLOWED_ACTIONS
-from ..state import hl_enabled, market_info, setting
+from ..state import hl_enabled, market_info, rh_spot_visible, setting
 
 _CODE_LOCK = threading.Lock()
 _CODE_CACHE: dict | None = None
@@ -113,11 +113,12 @@ def meta(params: dict) -> dict:
     from ...ops import autoupdate
     restricted = bool((params or {}).get("remote_restricted", False))
     allowed = sorted(REMOTE_ALLOWED_ACTIONS) if restricted else sorted(ACTIONS)
+    rh_spot_on = rh_spot_visible()
     return {"pid": os.getpid(), "hosts_workers": runtime.HOSTS_WORKERS, "kalshi": False, "hyperliquid": hl_enabled(),
             "perp_venue": "hyperliquid", "perp_books": HL_BOOKS, "hl_books": HL_BOOKS, "rh": bool(config.RH_ENABLED),
             "ely": bool(config.ELY_ENABLED),
-            "spot_enabled": bool(config.RH_SPOT_ENABLED or config.HL_SPOT_ENABLED),
-            "spot_chains": [c for c, on in (("rh", config.RH_SPOT_ENABLED), ("hl", config.HL_SPOT_ENABLED)) if on],
+            "spot_enabled": bool(rh_spot_on or config.HL_SPOT_ENABLED),
+            "spot_chains": [c for c, on in (("rh", rh_spot_on), ("hl", config.HL_SPOT_ENABLED)) if on],
             "markets": [market_info(m) for m in markets.enabled()],
             "kalshi_books": {}, "kalshi_default_book": None,
             "kalshi_segment": None, "kalshi_live": False,

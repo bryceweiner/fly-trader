@@ -13,11 +13,12 @@ import {
 import { BrainScene, popColor, rgbCss, strategyTints, type Layer, type SceneLine } from './scene'
 import './brain.css'
 
-export type BrainVariant = 'memecoin' | 'flies'
+export type BrainVariant = 'memecoin' | 'flies' | 'hl'
 
 const MODES = ['bootstrap', '24h'] as const
 const MODE_LABELS: Record<Mode, string> = { bootstrap: 'since bootstrap', '24h': 'last 24 h' }
 const OWNERS = ['kalshi', 'memecoin'] as const
+type WholeOwner = (typeof OWNERS)[number]
 const SPEEDS = ['1', '4', '16'] as const
 type Speed = (typeof SPEEDS)[number]
 const SPEED_LABELS: Record<Speed, string> = { '1': '1×', '4': '4×', '16': '16×' }
@@ -27,6 +28,11 @@ const HEAD: Record<BrainVariant, { title: string; sub: string; live: string; hei
     title: "The fly's brain", height: 560,
     sub: "the 41,756 neurons it runs on, lit by each minute's scoring (warm = positive, cool = negative); green and red lines are the KC→MBON synapses it has changed most",
     live: 'Show the newest minute as it arrives; moving the slider turns this off.',
+  },
+  hl: {
+    title: "The HL fly's brain", height: 560,
+    sub: "the 41,756 non-visual neurons the Hyperliquid fly runs on (GRN_SWEET = GO / GRN_BITTER = NO-GO); green and red lines are its PAM/PPL1 learned KC→MBON synapses",
+    live: 'Show the newest scored bar as it arrives; moving the slider turns this off.',
   },
   flies: {
     title: 'One brain, two flies', height: 620,
@@ -59,10 +65,11 @@ function after(minutes: string[], at: string): number {
 type Chosen = Partial<Record<FlyName, string | null>>     // a fly's picked minute; null: it had none yet (playback)
 
 export function BrainPanel({ variant }: { variant: BrainVariant }) {
-  const flies = variant === 'flies'
-  const [storedMode, setMode] = useStored<Mode>(flies ? 'kbrain_pmode' : 'brain_pmode', 'bootstrap')
+  const modeKey = variant === 'flies' ? 'kbrain_pmode' : variant === 'hl' ? 'hlbrain_pmode' : 'brain_pmode'
+  const topicName = variant === 'flies' ? 'brain.flies' : variant === 'hl' ? 'brain.hl' : 'brain.memecoin'
+  const [storedMode, setMode] = useStored<Mode>(modeKey, 'bootstrap')
   const mode: Mode = MODES.includes(storedMode) ? storedMode : 'bootstrap'
-  const t = useTopic<BrainPayload>(flies ? 'brain.flies' : 'brain.memecoin', { mode })
+  const t = useTopic<BrainPayload>(topicName, { mode })
   const [last, setLast] = useState<BrainPayload | undefined>(undefined)       // the previous payload stays up while a new mode loads
   useEffect(() => { if (t.data) setLast(t.data) }, [t.data])
   const data = t.data ?? last
@@ -78,9 +85,11 @@ export function BrainPanel({ variant }: { variant: BrainVariant }) {
 
 function BrainView({ data, variant, mode, setMode, error }: { data: BrainPayload; variant: BrainVariant; mode: Mode; setMode: (m: Mode) => void; error?: string }) {
   const whole = variant === 'flies'
+  const singleFly: FlyName = variant === 'hl' ? 'hl' : 'memecoin'
   const flies = useMemo(() => normalise(data), [data])
-  const [storedOwner, setOwner] = useStored<FlyName>('kbrain_owner', 'kalshi')
-  const owner: FlyName = whole ? (OWNERS.includes(storedOwner) ? storedOwner : 'kalshi') : 'memecoin'
+  const [storedOwner, setOwner] = useStored<WholeOwner>('kbrain_owner', 'kalshi')
+  const wholeOwner: WholeOwner = OWNERS.includes(storedOwner) ? storedOwner : 'kalshi'
+  const owner: FlyName = whole ? wholeOwner : singleFly
   const [storedSpeed, setSpeed] = useStored<Speed>('brain_speed', '1')
   const speed: Speed = SPEEDS.includes(storedSpeed) ? storedSpeed : '1'
   const [legendOpen, setLegendOpen] = useStored<boolean>('brain_legend', true)
@@ -273,7 +282,7 @@ function BrainView({ data, variant, mode, setMode, error }: { data: BrainPayload
   const lit = valid.filter((v) => v.act).map((v) => v.f.name).join(',')
   const pinned = useMemo(() => {
     if (pin === null || !meta) return null
-    if (!whole) return { fly: 'memecoin' as FlyName, sub: pin }
+    if (!whole) return { fly: singleFly, sub: pin }
     const other: FlyName = owner === 'kalshi' ? 'memecoin' : 'kalshi', on = lit.split(',')
     for (const name of (on.includes(owner) || !on.includes(other) ? [owner, other] : [other, owner])) {
       const ix = indices[name]
@@ -282,7 +291,7 @@ function BrainView({ data, variant, mode, setMode, error }: { data: BrainPayload
       if (k >= 0) return { fly: name, sub: k }
     }
     return null
-  }, [pin, meta, whole, owner, indices, lit])
+  }, [pin, meta, whole, singleFly, owner, indices, lit])
 
   // ---- what the card says
   const notes = valid.filter((v) => v.note).map((v) => (whole ? `${v.f.name}: ${v.note}` : v.note!))
@@ -319,7 +328,7 @@ function BrainView({ data, variant, mode, setMode, error }: { data: BrainPayload
         {whole && (
           <div className="field">
             <span className="lbl">Central brain shows</span>
-            <Segmented options={OWNERS} value={owner} onChange={setOwner} />
+            <Segmented options={OWNERS} value={wholeOwner} onChange={setOwner} />
           </div>
         )}
         <div className="field">

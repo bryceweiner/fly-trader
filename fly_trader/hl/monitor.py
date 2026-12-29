@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from ..agent import rails
+from . import LIVE_BOOK
 
 MARKOUT_HORIZONS: tuple[tuple[str, float], ...] = (
     ("m_1s", 1.0),
@@ -270,18 +271,30 @@ def update_due_markouts(conn, book: str, mid_prices: dict[str, float], now: date
     return updated
 
 
-def persist_drift_event(conn, book: str, detector: str, tier: int, metric: float, threshold: float, message: str, detail: dict | None = None) -> None:
+def persist_drift_event(
+    conn,
+    book: str,
+    detector: str,
+    tier: int,
+    metric: float,
+    threshold: float,
+    message: str,
+    detail: dict | None = None,
+    *,
+    pause_circuit: bool | None = None,
+) -> None:
     conn.execute(
         """INSERT INTO hl_drift_events (book, detector, tier, metric, threshold, message, detail)
            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
         (book, detector, int(tier), float(metric), float(threshold), message, json.dumps(detail or {})),
     )
-    if tier >= 2:
+    should_pause = (book == LIVE_BOOK) if pause_circuit is None else bool(pause_circuit)
+    if tier >= 2 and should_pause:
         rails.pause_entries(conn, f"hl_v2 tier {tier}: {message}", circuit_id=rails.HYPERLIQUID_CIRCUIT)
 
 
-def maybe_auto_resume_ws_pause(conn) -> bool:
-    """Clear circuit 5 ``entries_paused`` ONLY when paused strictly by transient ``ws_gap`` with zero later breaches."""
+def maybe_auto_resume_ws_pause(conn, *, book: str = LIVE_BOOK) -> bool:
+    """Clear circuit 5 ``entries_paused`` ONLY when paused strictly by transient ``ws_gap`` with zero later live breaches."""
     row = conn.execute(
         "SELECT entries_paused, kill_switch, tripped FROM circuit_state WHERE id = %s FOR UPDATE",
         (rails.HYPERLIQUID_CIRCUIT,),
@@ -301,14 +314,14 @@ def maybe_auto_resume_ws_pause(conn) -> bool:
         return False
     pause_ts = ev["ts"]
     other_drift = conn.execute(
-        "SELECT 1 FROM hl_drift_events WHERE tier >= 2 AND detector <> 'ws_gap' AND ts >= %s LIMIT 1",
-        (pause_ts,),
+        "SELECT 1 FROM hl_drift_events WHERE book = %s AND tier >= 2 AND detector <> 'ws_gap' AND ts >= %s LIMIT 1",
+        (book, pause_ts),
     ).fetchone()
     if other_drift is not None:
         return False
     rec_fail = conn.execute(
-        "SELECT 1 FROM hl_reconcile_events WHERE ok = false AND ts >= %s LIMIT 1",
-        (pause_ts,),
+        "SELECT 1 FROM hl_reconcile_events WHERE book = %s AND ok = false AND ts >= %s LIMIT 1",
+        (book, pause_ts),
     ).fetchone()
     if rec_fail is not None:
         return False

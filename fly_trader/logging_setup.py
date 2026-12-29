@@ -36,12 +36,20 @@ _CTX_HEX64 = re.compile(
 RING: dict[str, collections.deque] = {}
 _configured: set[str] = set()
 _lock = threading.Lock()
+_secret_cache_lock = threading.Lock()
+_secret_cache_fp: tuple[tuple[str, str | None], ...] | None = None
+_secret_cache_vals: tuple[str, ...] = ()
 
 
-def _secret_literals() -> list[str]:
+def _secret_literals() -> tuple[str, ...]:
+    global _secret_cache_fp, _secret_cache_vals
+    fp = tuple((name, os.environ.get(name)) for name in config.SECRET_ENV_NAMES)
+    with _secret_cache_lock:
+        if fp == _secret_cache_fp:
+            return _secret_cache_vals
     found: set[str] = set()
-    for name in config.SECRET_ENV_NAMES:
-        val = config.env_str(name)
+    for name, raw in fp:
+        val = raw.strip() if raw is not None and raw.strip() != "" else None
         if not val:
             continue
         parts = [p.strip() for p in val.split(",")] if name.endswith("_URLS") else [val]
@@ -59,7 +67,11 @@ def _secret_literals() -> list[str]:
                             found.add(urllib.parse.unquote(parsed.password))
                     except Exception:
                         pass
-    return sorted(found, key=len, reverse=True)
+    vals = tuple(sorted(found, key=len, reverse=True))
+    with _secret_cache_lock:
+        _secret_cache_fp = fp
+        _secret_cache_vals = vals
+    return vals
 
 
 def scrub(text: str) -> str:
@@ -80,12 +92,15 @@ def scrub(text: str) -> str:
 
 class _ScrubFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, "_fly_scrubbed", False):
+            return True
         try:
             msg = record.getMessage()
         except Exception:
             msg = str(record.msg)
         record.msg = scrub(msg)
         record.args = ()
+        record._fly_scrubbed = True
         return True
 
 

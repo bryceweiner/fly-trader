@@ -1,20 +1,20 @@
 """fly-trader's Kalshi REST client: one persistent, authenticated SDK client on a private event-loop thread, paced under
 the account's rate tier, every call logged to ``api_calls`` (service 'kalshi'; the key never appears).
 
-The vendored better_bot client (``kalshi/vendor/kalshi_client.py``) opens and closes an SDK client per call, which is
-right for a daily batch and wrong for a history pull of tens of thousands of candlestick requests or a trading loop.
-This wrapper keeps the same authentication (``Configuration.api_key_id`` / ``private_key_pem``, RSA-PSS by the SDK) and
-the same ``call_api`` transport, adds the endpoints better_bot never needed — subaccounts, resting (GTC, post-only)
-orders, cancel/amend, the historical tier, series and events — and passes ``KALSHI_SUBACCOUNT`` on every portfolio and
-order call. Prices cross this boundary in cents (ints) and contracts as floats; the exchange's fixed-point dollar
-strings are converted here and nowhere else. Paths and body fields verified against kalshi-python-async 3.10 on
-2026-09-22 (``docs.kalshi.com``): V2 orders are ``POST /portfolio/orders`` with ``yes_price``/``no_price`` in cents.
+Requests are authenticated via ``kalshi/auth.py`` (RSA-PSS-SHA256 with strict key-file checks) over the SDK's
+``call_api`` transport, covering subaccounts, resting (GTC, post-only) orders, cancel/amend, the historical tier,
+series, and events, passing ``KALSHI_SUBACCOUNT`` on every portfolio and order call. Prices cross this Python boundary
+in whole cents (ints) and contracts as floats; V2 event-order endpoints (``POST /portfolio/events/orders``,
+``DELETE /portfolio/events/orders/{id}``, ``POST /portfolio/events/orders/{id}/amend``) use unified YES-book
+``side`` (``"bid"``/``"ask"``), fixed-point dollar ``price``, fixed-point ``count``, and matching-engine
+``exchange_index``.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -85,20 +85,22 @@ class KalshiRest:
         self._exchange_idx_cache: dict[str, int] = {}
 
     def exchange_index_of(self, ticker: str) -> int:
-        """Cached Kalshi matching-engine shard (``exchange_index``) for ``ticker``."""
-        tk = str(ticker or "")
+        """Cached Kalshi matching-engine shard (``exchange_index``) for ``ticker``.
+        Fails closed (raises) if the market lookup fails or omits ``exchange_index``."""
+        tk = str(ticker or "").strip()
+        if not tk:
+            raise ValueError("ticker is required for exchange_index lookup")
         if tk in self._exchange_idx_cache:
             return self._exchange_idx_cache[tk]
-        try:
-            m = self.market(tk)
-            idx = m.get("exchange_index")
-            if idx is not None:
-                val = int(idx)
-                self._exchange_idx_cache[tk] = val
-                return val
-        except Exception as e:
-            log.warning("kalshi market %s exchange_index lookup failed (defaulting to 0): %s", tk, e)
-        return 0
+        m = self.market(tk)
+        idx = m.get("exchange_index") if isinstance(m, dict) else None
+        if idx is None or isinstance(idx, bool):
+            raise RuntimeError(f"kalshi market {tk} response missing exchange_index")
+        val = int(idx)
+        if val < 0:
+            raise ValueError(f"kalshi market {tk} returned invalid negative exchange_index {val}")
+        self._exchange_idx_cache[tk] = val
+        return val
 
     # ---- lifecycle ----
     def auth_headers(self, method: str, url_or_path: str, ts_ms: int | None = None) -> dict[str, str]:
@@ -266,6 +268,8 @@ class KalshiRest:
         return int(d["subaccount_number"])
 
     def transfer_between_subaccounts(self, from_subaccount: int, to_subaccount: int, amount_cents: int) -> dict:
+        if isinstance(amount_cents, bool) or not isinstance(amount_cents, (int, float)) or not math.isfinite(float(amount_cents)) or int(amount_cents) <= 0:
+            raise ValueError(f"amount_cents must be finite and > 0, got {amount_cents!r}")
         body = {"client_transfer_id": str(uuid.uuid4()), "from_subaccount": int(from_subaccount), "to_subaccount": int(to_subaccount), "amount_cents": int(amount_cents)}
         return self.request("POST", "/portfolio/subaccounts/transfer", body=body)
 
@@ -318,6 +322,8 @@ class KalshiRest:
                      exchange_index: int | None = None) -> dict:
         """Buy (or sell) ``count`` contracts of ``side`` ('yes'|'no') at ``price_cents`` each via Kalshi V2
         ``POST /portfolio/events/orders`` (unified YES-referenced ``bid``/``ask`` single book)."""
+        if isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(float(count)) or float(count) <= 0.0:
+            raise ValueError(f"count must be finite and > 0, got {count!r}")
         book_side, yes_cents = self._v2_book_order(side, price_cents, action)
         ex_idx = self.exchange_index_of(ticker) if exchange_index is None else int(exchange_index)
         body = {
@@ -343,6 +349,8 @@ class KalshiRest:
 
     def amend_order(self, order_id: str, ticker: str, side: str, price_cents: int, count: float, client_order_id: str, subaccount: int | None = None,
                     action: str = "buy", expiration_ts: int | None = None, exchange_index: int | None = None) -> dict:
+        if isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(float(count)) or float(count) <= 0.0:
+            raise ValueError(f"count must be finite and > 0, got {count!r}")
         book_side, yes_cents = self._v2_book_order(side, price_cents, action)
         ex_idx = self.exchange_index_of(ticker) if exchange_index is None else int(exchange_index)
         body = {
@@ -399,12 +407,17 @@ def fund(usd: float, to_subaccount: int | None = None) -> dict:
     """Move ``usd`` from the primary account into the fly's subaccount."""
     if config.KALSHI_DEPRECATED or not config.KALSHI_ENABLED:
         raise RuntimeError("Kalshi is deprecated and disabled; refusing to fund subaccount")
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(float(usd)) or float(usd) <= 0.0:
+        raise ValueError(f"fund usd must be finite and > 0, got {usd!r}")
+    amount_cents = int(round(float(usd) * 100.0))
+    if amount_cents <= 0:
+        raise ValueError(f"fund usd {usd!r} rounds to {amount_cents} cents (must be >= 1 cent)")
     from ..db.apilog import record_event
     to = config.KALSHI_SUBACCOUNT if to_subaccount is None else int(to_subaccount)
     if to <= 0:
         raise RuntimeError("no subaccount: run fly-trader kalshi-subaccount create first")
-    out = KalshiRest(subaccount=0).transfer_between_subaccounts(0, to, int(round(usd * 100)))
-    record_event("info", "kalshi", f"funded subaccount {to} with ${usd:.2f}", {"transfer": out})
+    out = KalshiRest(subaccount=0).transfer_between_subaccounts(0, to, amount_cents)
+    record_event("info", "kalshi", f"funded subaccount {to} with ${float(usd):.2f}", {"transfer": out})
     return out
 
 

@@ -6,7 +6,7 @@ and the taker flow by side) covering ``WINDOW_S`` (7 days). ``features(t_end, me
 vector for one side: every price is the side's own (a NO contract's ask is 100 minus the YES bid), so both sides share
 one definition and one model. ``EventState`` holds the latest YES quote of every sibling market of an event, for the
 sibling-implied probability, the count of near-certain legs and the strike-ladder residual. Category, recurrence, time
-to close and the fee multiplier come from ``MarketMeta``. Fees are the vendored better_bot model
+to close and the fee multiplier come from ``MarketMeta``. Fees use ``kalshi/fees.py``
 (``effective_price_cents``): warm its per-series cache from ``kalshi_series`` with ``warm_fees`` before building.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from .vendor import kalshi_client as kc
+from . import fees as kfees
 
 KALSHI_FEATURE_VERSION = 5          # 2: archive candles rescaled; 3: outcome-blind event sample; 4: time features anchored on what was known at decision time;
                                     # 5: the maker label is the arms' order (one tick above the bid, the order's lifetime, fills from taker-sell prints)
@@ -80,12 +80,8 @@ class MarketMeta:
 
 
 def warm_fees(conn) -> int:
-    """The vendored fee model's per-series cache from ``kalshi_series`` (no network)."""
-    n = 0
-    for r in conn.execute("SELECT ticker, fee_type, fee_multiplier FROM kalshi_series").fetchall():
-        kc._series_fee_cache[r["ticker"]] = {"fee_type": r["fee_type"], "fee_multiplier": float(r["fee_multiplier"] if r["fee_multiplier"] is not None else kc.DEFAULT_FEE_MULTIPLIER)}
-        n += 1
-    return n
+    """Populate the per-series fee cache from ``kalshi_series`` (no network)."""
+    return kfees.warm_fees(conn)
 
 
 def side_prices(bar: Bar, side: str) -> tuple[float, float, float]:
@@ -193,11 +189,11 @@ class MarketState:
         f[KIDX["yes_ask"]] = bar.yes_ask if math.isfinite(bar.yes_ask) else 100.0
         f[KIDX["mid"]] = mid if math.isfinite(mid) else 50.0
         f[KIDX["spread"]] = (bar.yes_ask - bar.yes_bid) if math.isfinite(bar.yes_ask) and math.isfinite(bar.yes_bid) else 99.0
-        f[KIDX["last"]] = (bar.last if yes else 100.0 - bar.last) if math.isfinite(bar.last) else f[KIDX["mid"]]
+        f[KIDX["last"]] = (bar.last if yes else 100.0 - bar.last) if math.isfinite(bar.last) else float("nan")
         f[KIDX["side_ask"]] = ask if math.isfinite(ask) else 100.0
         f[KIDX["side_bid"]] = bid if math.isfinite(bid) else 0.0
         f[KIDX["side_mid"]] = mid_s if math.isfinite(mid_s) else 50.0
-        f[KIDX["eff_price"]] = kc.effective_price_cents(min(max(f[KIDX["side_ask"]], 1.0), 99.0), meta.ticker) if math.isfinite(ask) else 100.0
+        f[KIDX["eff_price"]] = kfees.effective_price_cents(min(max(f[KIDX["side_ask"]], 1.0), 99.0), meta.ticker) if math.isfinite(ask) else 100.0
         f[KIDX["dist_mid"]] = abs(f[KIDX["mid"]] - 50.0)
         f[KIDX["fee_mult"]] = meta.fee_multiplier; f[KIDX["maker_fee"]] = meta.maker_fee
         # history of the side's mid (cents); returns are differences, not ratios: a contract's scale is fixed

@@ -45,6 +45,7 @@ import pandas as pd
 from scipy import stats
 
 from .. import config
+from ..train import model_io
 
 log = logging.getLogger(__name__)
 
@@ -889,6 +890,17 @@ class HourlyBarState:
         st.vols20.append(vol_usd)
         st.n_bars += 1
         st.last_bar_ts_ms = ts_ms
+        # Clear any stale pre-gap forming or pending state superseded by this finalized bar.
+        if st.min_ts_ms >= 0 and (st.min_ts_ms // iv_ms) * iv_ms <= ts_ms:
+            st.last_folded_min_ts_ms = max(st.last_folded_min_ts_ms, st.min_ts_ms)
+            st.min_ts_ms = -1
+            st.min_exchange_confirmed = False
+        if st.cur_h_ms is not None and st.cur_h_ms <= ts_ms:
+            st.cur_h_ms = None
+            st.cur_min_count = 0
+            st.cur_exchange_confirmed = False
+        while st.pending_closed and st.pending_closed[0].ts_ms <= ts_ms:
+            st.pending_closed.popleft()
 
         donchian_hi20 = float(max(st.prev_highs20)) if len(st.prev_highs20) == 20 else float("nan")
         st.prev_highs20.append(float(bar.high))
@@ -1178,19 +1190,27 @@ class HourlyBarState:
             ))
         return bars
 
-    def hydrate_hourly_bars(self, pair: str, df_1h: pd.DataFrame, *, hl_coin: str | None = None) -> list[BarEvaluation]:
-        """Replay historical closed 1h bars in ascending ``ts_ms`` order to warm up streaming state.
+    def hydrate_hourly_bars(
+        self,
+        pair: str,
+        df_1h: pd.DataFrame,
+        *,
+        hl_coin: str | None = None,
+        already_native: bool = False,
+    ) -> list[BarEvaluation]:
+        """Replay historical closed bars in ascending ``ts_ms`` order to warm up streaming state.
 
-        When ``self.timeframe != "1h"``, resamples complete UTC buckets via ``resample_from_1h`` first.
+        When ``self.timeframe != "1h"`` and ``already_native=False``, resamples complete UTC buckets via
+        ``resample_from_1h`` first. Pass ``already_native=True`` when supplying native ``4h`` / ``1d`` bars.
         For full cross-sectional parity (Top-K, ``rs_rank``, ``xs_momentum_top``), prefer
         ``hydrate_all_hourly_bars``.
         """
-        if self.timeframe == "15m":
+        if self.timeframe == "15m" and not already_native:
             raise ValueError("HourlyBarState(timeframe='15m') cannot hydrate from 1h bars; use native 15m bars or timeframe in ('1h', '4h', '1d')")
         if df_1h is None or df_1h.empty:
             return []
         src = df_1h
-        if self.timeframe != "1h":
+        if self.timeframe != "1h" and not already_native:
             res_map = resample_from_1h({pair: df_1h}, self.timeframe)
             src = res_map.get(pair)
             if src is None or src.empty:
@@ -1205,18 +1225,19 @@ class HourlyBarState:
         bars_by_pair: dict[str, pd.DataFrame],
         *,
         max_bars: int | None = 200,
+        already_native: bool = False,
     ) -> dict[str, list[BarEvaluation]]:
-        """Hydrate ALL pairs' 1h bars jointly so Top-K, ``rs_rank``, and ``xs_momentum_top`` match batch.
+        """Hydrate ALL pairs' bars jointly so Top-K, ``rs_rank``, and ``xs_momentum_top`` match batch.
 
-        When ``self.timeframe != "1h"``, aggregates complete UTC buckets via ``resample_from_1h`` first
-        (using the exact same helper as batch training) before slicing each pair to ``max_bars`` and
-        evaluating each timestamp group in ``(ts_ms, 0 if UBTC else 1, pair)`` order.
+        When ``self.timeframe != "1h"`` and ``already_native=False``, aggregates complete UTC buckets via
+        ``resample_from_1h`` first (using the exact same helper as batch training). Pass ``already_native=True``
+        when ``bars_by_pair`` already holds native ``self.timeframe`` (``4h`` / ``1d``) bars.
         """
-        if self.timeframe == "15m":
+        if self.timeframe == "15m" and not already_native:
             raise ValueError("HourlyBarState(timeframe='15m') cannot hydrate from 1h bars; use native 15m bars or timeframe in ('1h', '4h', '1d')")
         if not bars_by_pair:
             return {}
-        work_by_pair = resample_from_1h(bars_by_pair, self.timeframe) if self.timeframe != "1h" else bars_by_pair
+        work_by_pair = bars_by_pair if (already_native or self.timeframe == "1h") else resample_from_1h(bars_by_pair, self.timeframe)
         by_ts: dict[int, list[tuple[str, _PairHourlyState, _ClosedBar]]] = {}
         for pair in sorted(work_by_pair.keys()):
             df = work_by_pair[pair]
@@ -1250,6 +1271,11 @@ class HourlyBarState:
         st.cur_h_ms = None
         st.cur_min_count = 0
         st.cur_exchange_confirmed = False
+        if st.last_bar_ts_ms is not None and cur_ts <= st.last_bar_ts_ms:
+            return
+        # Official exchange-confirmed WS candle already queued for this bucket supersedes partial 1m aggregation.
+        if any(b.ts_ms == cur_ts and b.exchange_confirmed for b in st.pending_closed):
+            return
         if not has_coverage:
             self.dropped_partial_bars += 1
             log.warning(
@@ -1335,13 +1361,18 @@ class HourlyBarState:
             n_minutes=self.min_bar_minutes,
             exchange_confirmed=True,
         )
-        if st.pending_closed and st.pending_closed[-1].ts_ms == ts_i:
-            st.pending_closed[-1] = bar
-            return True
+        for idx, existing in enumerate(st.pending_closed):
+            if existing.ts_ms == ts_i:
+                st.pending_closed[idx] = bar
+                return True
         if not st.pending_closed or ts_i > st.pending_closed[-1].ts_ms:
             st.pending_closed.append(bar)
             return True
-        return False
+        merged = list(st.pending_closed)
+        merged.append(bar)
+        merged.sort(key=lambda b: b.ts_ms)
+        st.pending_closed = deque(merged)
+        return True
 
     def update_minute(
         self,
@@ -1569,7 +1600,13 @@ def load_15m_parquet(history_dir: Path | None = None, *, compute_atr: bool = Fal
 def load_4h_parquet(history_dir: Path | None = None, *, bars_1h: dict[str, pd.DataFrame] | None = None) -> dict[str, pd.DataFrame]:
     """Load ``4h/*.parquet`` and fill any missing pairs by causally resampling complete 4-bar buckets from ``1h``."""
     direct = _load_interval_parquet("4h", history_dir=history_dir, compute_atr=True)
-    src = bars_1h if bars_1h is not None else load_hourly_parquet(history_dir=history_dir)
+    if bars_1h is not None:
+        src = bars_1h
+    elif not direct:
+        src = load_hourly_parquet(history_dir=history_dir)
+    else:
+        root = Path(history_dir) if history_dir is not None else (config.DATA_DIR / "hl_spot_history" / "v1")
+        src = load_hourly_parquet(history_dir=history_dir) if (root / "1h").exists() else {}
     if not direct:
         return resample_4h_from_1h(src)
     missing = {p: df for p, df in src.items() if p not in direct}
@@ -2982,14 +3019,6 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _check_under_root(path: Path, allow_root: Path) -> Path:
-    resolved = path.resolve(strict=True)
-    root = allow_root.resolve(strict=False)
-    if resolved != root and root not in resolved.parents:
-        raise ValueError(f"artifact path {resolved} escapes allow_root {root}")
-    return resolved
-
-
 def _sanitize_json(obj: Any) -> Any:
     """Recursively replace non-finite floats with None so strict JSON (``allow_nan=False``) succeeds."""
     if obj is None or isinstance(obj, (bool, str)):
@@ -3040,13 +3069,24 @@ def load_verified_artifact(
     expected_sha256: str | None = None,
     allow_root: Path | None = None,
 ) -> dict:
-    p = _check_under_root(Path(path), allow_root or config.BRAIN_DIR)
-    actual = _sha256_file(p)
-    if not expected_sha256 or actual.lower() != expected_sha256.lower():
-        raise ValueError(f"hl_spot_mr artifact sha256 mismatch for {p}: expected {expected_sha256}, got {actual}")
-    data = json.loads(p.read_text(encoding="utf-8"))
+    """Load and parse a JSON artifact from a single ``O_NOFOLLOW`` verified-bytes read (zero TOCTOU)."""
+    root = Path(allow_root) if allow_root is not None else config.BRAIN_DIR
+    if not isinstance(expected_sha256, str) or not expected_sha256.strip():
+        raise ValueError(f"hl_spot_mr artifact sha256 mismatch for {path}: expected non-empty sha256")
+    try:
+        raw, _actual = model_io.load_verified_bytes(
+            Path(path),
+            allow_root=root,
+            expected_sha256=expected_sha256,
+        )
+    except model_io.UnsafeModel as e:
+        msg = str(e)
+        if "escapes allowed root" in msg or "parent traversal" in msg:
+            raise ValueError(f"artifact path {path} escapes allow_root {root}: {msg}") from e
+        raise ValueError(f"hl_spot_mr artifact verification failed for {path}: {msg}") from e
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict) or data.get("kind") != SNAPSHOT_KIND:
-        raise ValueError(f"invalid hl_spot_mr artifact payload in {p}")
+        raise ValueError(f"invalid hl_spot_mr artifact payload in {path}")
     return data
 
 

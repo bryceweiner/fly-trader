@@ -65,10 +65,19 @@ class EvmRpc:
             r = self._client.post(self.url, json={"jsonrpc": "2.0", "id": rid, "method": method, "params": params or []})
             status = r.status_code
             r.raise_for_status()
-            body = r.json()
+            try:
+                body = r.json()
+            except ValueError:
+                err = "non-JSON response"
+                raise EvmRpcError(method, {"message": err}) from None
+            if not isinstance(body, dict):
+                err = f"unexpected response shape {type(body).__name__}"
+                raise EvmRpcError(method, {"message": err})
             if body.get("error"):
-                err = str((body["error"] or {}).get("message", ""))[:200]
-                raise EvmRpcError(method, body["error"])
+                raw_err = body["error"]
+                err_msg = str(raw_err.get("message") or raw_err) if isinstance(raw_err, dict) else str(raw_err)
+                err = scrub(err_msg)[:200]
+                raise EvmRpcError(method, raw_err)
             ok = True
             return body.get("result")
         except httpx.HTTPError as e:

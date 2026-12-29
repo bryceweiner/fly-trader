@@ -530,13 +530,18 @@ def test_kalshi_fly_replay_trigger_only_skips_untriggered_and_matches_full(monke
     monkeypatch.setattr(KR.selector, "MIN_LINE_TRADES", 5)
     fly.lines["favorite"] = -1.0
 
-    # Measure rows passed to fly.parts_all during replay
-    seen_rows = 0
+    # Measure rows passed to fly.parts_all during replay (both frozen D=None and E2E plastic D!=None passes)
+    seen_frozen = 0
+    seen_plastic = 0
     real_parts = fly.parts_all
 
     def spy_parts(X, D=None):
-        nonlocal seen_rows
-        seen_rows += len(X)
+        nonlocal seen_frozen, seen_plastic
+        assert bool(fly.triggers(X, fly.cols).any(1).all())  # zero untriggered rows ever sent through FlyNet!
+        if D is None:
+            seen_frozen += len(X)
+        else:
+            seen_plastic += len(X)
         return real_parts(X, D=D)
 
     monkeypatch.setattr(fly, "parts_all", spy_parts)
@@ -546,7 +551,8 @@ def test_kalshi_fly_replay_trigger_only_skips_untriggered_and_matches_full(monke
     total_hist = int(hist_mask.sum())
     trig_hist = int(fly.triggers(ds.X[hist_mask], ds.cols).any(1).sum())
     assert trig_hist < total_hist // 2
-    assert seen_rows == trig_hist  # zero untriggered rows sent through FlyNet!
+    assert seen_frozen == trig_hist  # exact 1x frozen pass over triggered rows only
+    assert seen_plastic <= 2 * trig_hist  # E2E D propagation + settled tag eval on triggered rows only
 
     # Compare against forcing full-batch evaluation (verifying bit-for-bit identical frozen & plastic replay)
     monkeypatch.setattr(fly, "parts_all", real_parts)
@@ -559,8 +565,9 @@ def test_kalshi_fly_replay_trigger_only_skips_untriggered_and_matches_full(monke
 
     out_opt2 = KR.run(ds=ds, fly=fly, boot=boot, start_day=9, configs=[(0.0, math.inf), (1e-3, 3.0)], save_verdict=False)
     assert out_opt["passed"] == out_opt2["passed"]
+    assert out_opt.get("reason") == out_opt2.get("reason")
     assert out_opt["frozen"] == out_opt2["frozen"]
-    assert out_opt["evaluation"] == out_opt2["evaluation"]
+    assert out_opt.get("evaluation") == out_opt2.get("evaluation")
     assert out_opt["learning"] == out_opt2["learning"]
     # Verify default start_day = max(DEFAULT_START, len(dl) - DEFAULT_REPLAY_DAYS)
     monkeypatch.setattr(KR, "DEFAULT_START", 4)

@@ -101,7 +101,7 @@ def _wipe(conn, plan: list[tuple[str, str]], out_dir: Path | None) -> dict[str, 
 PAPER_RACE_BOOKS = {m.chain: m.paper_books for m in markets.MARKETS.values()}
 
 
-def reset_paper_books(chains=("sol", "rh"), reason: str = "live funds arrived", archive: bool = True) -> dict:
+def reset_paper_books(chains=("sol", "rh", "ely"), reason: str = "live funds arrived", archive: bool = True) -> dict:
     """Archive and clear the paper race books of ``chains``: positions (open ones too), orders, fills, wealth marks, their
     decisions (never one a live book references) and their halts. Run with the engine stopped; a paper book's cash is
     derived from its capital and these rows (execution/ledger.py), so it restarts from the configured capital."""

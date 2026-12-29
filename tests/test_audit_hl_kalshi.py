@@ -42,6 +42,7 @@ from fly_trader.kalshi import (
     client as k_client,
     engine as k_engine,
     features as k_feat,
+    fees as k_fees,
     fly as k_fly,
     fly_replay as k_replay,
     fly_session as k_session,
@@ -52,7 +53,6 @@ from fly_trader.kalshi import (
     selector as k_sel,
     stream as k_stream,
 )
-from fly_trader.kalshi.vendor import book_sizing as v_bs, config as v_cfg, kalshi_client as v_kc
 
 
 # =====================================================================
@@ -115,18 +115,6 @@ def test_hl_risk_kelly_sanitizes_inf_and_enforces_beta_after_clipping():
     assert np.all(np.isfinite(w))
     assert np.max(np.abs(w)) <= 0.20 + 1e-9
     assert abs(float(w @ betas)) <= 0.10 + 1e-6
-
-
-def test_hl_risk_avellaneda_stoikov_hysteresis_before_post_only_clamp():
-    # prev_bid crosses best_ask; hysteresis must be applied BEFORE post-only touch clamping.
-    bid, ask = hl_risk.avellaneda_stoikov_quote(
-        100.0, 0.0, best_bid=99.9, best_ask=100.1, sz_decimals=2,
-        prev_bid=100.5, prev_ask=99.5, hysteresis_bps=500.0,
-    )
-    assert math.isfinite(bid) and math.isfinite(ask)
-    assert bid < 100.1
-    assert ask > 99.9
-    assert bid < ask
 
 
 def test_hl_router_monotonic_nonce_strict_ioc_resting_and_limits(monkeypatch):
@@ -203,40 +191,28 @@ def test_hl_router_monotonic_nonce_strict_ioc_resting_and_limits(monkeypatch):
     assert not cres["ok"]
     assert cloid_unk in r_live.get_resting_snapshot()
 
-    # schedule_cancel enforces daily limit of 10.
+    # schedule_cancel deadline refreshes are NOT capped at 10/day (HL caps triggered cancels, not deadline pushes).
     ok_sc = MagicMock()
     ok_sc.status_code = 200
     ok_sc.raise_for_status.return_value = None
     ok_sc.json.return_value = {"status": "ok"}
     ok_sc.headers = {}
     monkeypatch.setattr("fly_trader.hl.router.httpx.Client", lambda **kw: _FakeCli(ok_sc))
-    for _ in range(hl_router.SCHEDULE_CANCEL_DAILY_LIMIT):
+    for _ in range(15):
         assert r_live.schedule_cancel(lead_s=15.0)["ok"]
-    blocked = r_live.schedule_cancel(lead_s=15.0)
-    assert not blocked["ok"]
+    err_sc = MagicMock()
+    err_sc.status_code = 200
+    err_sc.raise_for_status.return_value = None
+    err_sc.json.return_value = {"status": "err", "response": "Cannot set scheduled cancel time until enough volume traded"}
+    err_sc.headers = {}
+    monkeypatch.setattr("fly_trader.hl.router.httpx.Client", lambda **kw: _FakeCli(err_sc))
+    err_res = r_live.schedule_cancel(lead_s=15.0)
+    assert not err_res["ok"] and "volume" in err_res["reason"]
 
     # update_leverage wired cleanly.
+    monkeypatch.setattr("fly_trader.hl.router.httpx.Client", lambda **kw: _FakeCli(ok_sc))
     monkeypatch.setattr("fly_trader.hl.router.build_update_leverage_action", lambda idx, lev, is_cross=True: {"type": "updateLeverage", "asset": idx, "isCross": is_cross, "leverage": lev})
     assert r_live.update_leverage(0, 3, is_cross=True, live_broadcast=True)["ok"]
-
-    # execute_pair_atomic forwards best_bid/best_ask and escalates unwind collar.
-    calls: list[dict] = []
-    def _fake_submit(it, **kw):
-        calls.append({"strategy": it.strategy, "limit_px": it.limit_px, "bid": kw.get("best_bid"), "ask": kw.get("best_ask"), "ro": it.reduce_only})
-        if it.strategy == "leg_a":
-            return {"state": "filled", "filled_qty": 1.0, "avg_fill_px": 100.0, "fee_usd": 0.01}
-        if it.strategy == "leg_b":
-            return {"state": "cancelled", "filled_qty": 0.0}
-        if len(calls) == 3:
-            return {"state": "partial", "filled_qty": 0.4, "avg_fill_px": 99.5, "fee_usd": 0.01}
-        return {"state": "filled", "filled_qty": 0.6, "avg_fill_px": 99.0, "fee_usd": 0.01}
-    monkeypatch.setattr(r, "submit", _fake_submit)
-    la = hl_router.OrderIntent(book="shadow_hl_v2", run_id="r1", asset="BTC", asset_idx=0, sz_decimals=4, side=1, qty=1.0, limit_px=100.0, tif="Ioc", reduce_only=False, strategy="leg_a", signal_ts_ms=1)
-    lb = hl_router.OrderIntent(book="shadow_hl_v2", run_id="r1", asset="ETH", asset_idx=1, sz_decimals=4, side=-1, qty=1.0, limit_px=50.0, tif="Ioc", reduce_only=False, strategy="leg_b", signal_ts_ms=1)
-    pres = r.execute_pair_atomic(la, lb, best_bid=99.8, best_ask=100.2)
-    assert pres["orphan_unwound"] is True
-    assert calls[2]["bid"] == 99.8 and calls[2]["ask"] == 100.2
-    assert calls[3]["limit_px"] < calls[2]["limit_px"]  # escalated collar for sell unwind
 
 
 def test_hl_ws_feed_monotonic_staleness_reconnect_rebuild_and_sync_assets(monkeypatch):
@@ -395,7 +371,6 @@ def test_hl_engine_state_persist_flatten_and_cloid_cap(monkeypatch):
     eng.model_id = 1
     eng.model = None
     eng._state_lock = threading.RLock()
-    eng._sync_handled_cloids = {}
     eng.day_start_eq = 1234.5
     eng.last_day = date(2026, 12, 27)
     eng._last_hour_settled = 499999
@@ -408,9 +383,7 @@ def test_hl_engine_state_persist_flatten_and_cloid_cap(monkeypatch):
     eng._last_alloc_snapshot = None
     eng._persist_cursor(MagicMock())
     assert store[hl_engine.ENGINE_STATE_KEY]["shadow_hl_v2"]["day_start_eq"] == 1234.5
-    for i in range(10_050):
-        eng._mark_sync_handled_cloid(f"0x{i:032x}")
-    assert len(eng._sync_handled_cloids) <= 10_000
+    assert not hasattr(eng, "_sync_handled_cloids")
 
     # Flatten request polling honors pending request and marks status=done.
     closed: list[str] = []
@@ -436,19 +409,15 @@ def test_hl_engine_state_persist_flatten_and_cloid_cap(monkeypatch):
 
 
 def test_kalshi_vendor_gates_and_ceiled_fees():
+    assert config.KALSHI_DEPRECATED is True
     assert config.KALSHI_ENABLED is False
     assert config.KALSHI_LIVE_ENABLED is False
-    assert v_cfg.ENABLE_VENUE_KALSHI is False
-    assert v_cfg.ENABLE_KALSHI_CALIBRATION is False
-    assert v_cfg.PROP_BUDGET_FRACTION == config.KALSHI_MAX_SLATE_FRACTION
-    with pytest.raises(RuntimeError):
-        v_kc._require_writes_enabled("place_order")
 
-    # Ceiled maker & book_sizing fees (never undercharge by rounding down).
+    # Ceiled maker & orderbook fees (never undercharge by rounding down).
     raw = 0.0175 * 1.0 * 1.0 * 0.5 * 0.5 * 100.0  # 0.4375 cents
     assert k_paper.order_maker_fee_cents(50.0, 1.0, "T-1", True) == math.ceil(round(raw, 6))
-    book = v_bs.OrderBook(ticker="T-1", yes_bids=[v_bs.BookLevel(49, 10)], no_bids=[v_bs.BookLevel(49, 10)])
-    fill = v_bs.fill_budget(book, "yes", 0.90, 500, min_payout_cents=100)
+    book = k_fees.OrderBook(ticker="T-1", yes_bids=(k_fees.BookLevel(49, 10),), no_bids=(k_fees.BookLevel(49, 10),))
+    fill = k_fees.fill_budget(book, "yes", 0.90, 500, min_payout_cents=100)
     assert fill.is_fillable and isinstance(fill.fee_cents, int)
     expected_ceiled = math.ceil(round(float(config.KALSHI_FEE_FACTOR) * fill.quantity * (fill.vwap_cents / 100.0) * (1.0 - fill.vwap_cents / 100.0) * 100.0, 6))
     assert fill.fee_cents >= expected_ceiled

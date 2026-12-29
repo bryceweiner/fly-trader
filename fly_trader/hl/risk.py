@@ -1,11 +1,10 @@
-"""Stage 4 Independent Portfolio Risk Engine & Optimal Execution Math.
+"""Stage 4 Independent Portfolio Risk Engine & Position Veto Math.
 
 Alpha outputs target weights ONLY; this module holds sole order-submission veto:
   - Ledoit-Wolf shrinkage + downside-tail stress correlation blend + eigenvalue floor before Kelly inversion
-  - Fractional Kelly (``λ_K ∈ [0.10, 0.25]``), CVaR99 cap, single-asset notional cap, gross leverage cap, net beta cap
+  - Fractional Kelly (``λ_K ∈ [0.05, 0.50]``), CVaR99 cap, single-asset notional cap, gross leverage cap, net beta cap
   - Hard ban on martingale / averaging down into losing positions
   - Mark-to-liquidation buffer check (``> k_liq * σ_jump``)
-  - Almgren-Chriss active slicing & Avellaneda-Stoikov / GLFT passive Alo quoting with hysteresis
 """
 from __future__ import annotations
 
@@ -14,8 +13,6 @@ from dataclasses import dataclass
 
 import numpy as np
 from sklearn.covariance import LedoitWolf
-
-from .venue import format_price, tick_size_at
 
 
 # ---------------------------------------------------------------- Blended Ledoit-Wolf + Tail-Stress Covariance
@@ -257,6 +254,37 @@ def fractional_kelly_weights(
     return np.where(np.isfinite(w), w, 0.0)
 
 
+def clip_weight_with_beta(
+    cand_w: float,
+    side: int,
+    cur_beta: float,
+    asset_beta: float,
+    max_abs_beta: float,
+) -> float:
+    """Clip unsigned candidate weight ``cand_w >= 0`` so ``|cur_beta + side * w * asset_beta| <= max_abs_beta``."""
+    if not (
+        math.isfinite(cand_w) and cand_w > 0.0
+        and math.isfinite(cur_beta)
+        and math.isfinite(asset_beta)
+        and math.isfinite(max_abs_beta) and max_abs_beta >= 0.0
+    ):
+        return 0.0
+    sgn = 1.0 if int(side) > 0 else (-1.0 if int(side) < 0 else 0.0)
+    if sgn == 0.0:
+        return 0.0
+    slope = sgn * float(asset_beta)
+    if abs(slope) <= 1e-12:
+        return float(cand_w) if abs(cur_beta) <= max_abs_beta + 1e-12 else 0.0
+    proj = cur_beta + slope * float(cand_w)
+    if abs(proj) <= max_abs_beta + 1e-12:
+        return float(cand_w)
+    if slope > 0.0:
+        max_w = max(0.0, (max_abs_beta - cur_beta) / slope)
+    else:
+        max_w = max(0.0, (cur_beta + max_abs_beta) / (-slope))
+    return float(min(cand_w, max_w))
+
+
 # ---------------------------------------------------------------- Position-level Hard Risk Vetoes
 @dataclass(frozen=True)
 class RiskVeto:
@@ -376,78 +404,3 @@ def check_order_risk(
             return RiskVeto(False, 0.0, f"liq buffer {dist * 100:.1f}% <= required {need * 100:.1f}%")
 
     return RiskVeto(True, w, "ok")
-
-
-# ---------------------------------------------------------------- Almgren-Chriss & Avellaneda-Stoikov
-def almgren_chriss_schedule(total_qty: float, n_slices: int, sigma: float, eta_temp: float, risk_aversion: float = 1e-5) -> list[float]:
-    """Almgren-Chriss (2001) optimal front-loaded active trade trajectory summing to ``total_qty``."""
-    k = max(1, int(n_slices))
-    if k == 1 or abs(total_qty) <= 0:
-        return [float(total_qty)]
-    kappa = math.sqrt(max(risk_aversion * (sigma ** 2) / max(eta_temp, 1e-12), 1e-8))
-    grid = np.linspace(0.0, float(k), k + 1)
-    # Remaining inventory x(t) = X * sinh(kappa * (T - t)) / sinh(kappa * T)
-    denom = math.sinh(kappa * k)
-    if not math.isfinite(denom) or denom <= 1e-12:
-        return [float(total_qty) / k] * k
-    rem = [total_qty * math.sinh(kappa * (k - t)) / denom for t in grid]
-    return [float(rem[i] - rem[i + 1]) for i in range(k)]
-
-
-def avellaneda_stoikov_quote(
-    fair_px: float,
-    inv_norm: float,
-    *,
-    gamma: float = 0.15,
-    sigma: float = 0.002,
-    tau: float = 1.0,
-    k_fill: float = 1.5,
-    best_bid: float,
-    best_ask: float,
-    sz_decimals: int,
-    prev_bid: float | None = None,
-    prev_ask: float | None = None,
-    hysteresis_bps: float = 1.5,
-) -> tuple[float, float]:
-    """Compute post-only ``Alo`` ``(bid_px, ask_px)`` skewed by inventory & strictly >= 1 tick inside opposing touch.
-
-    Dimensionless units are aligned in bps throughout (``gamma`` in bps^-1, ``k_fill`` in bps^-1,
-    ``sigma_bps = sigma * 1e4``) before converting once via ``1e-4``. Hysteresis is applied BEFORE
-    strict post-only touch clamping and rounding so stale previous quotes can never cross the touch.
-    """
-    if not (
-        math.isfinite(fair_px) and fair_px > 0
-        and math.isfinite(best_bid) and math.isfinite(best_ask)
-        and 0 < best_bid < best_ask
-        and math.isfinite(inv_norm) and math.isfinite(gamma)
-        and math.isfinite(sigma) and sigma >= 0
-        and math.isfinite(tau) and tau >= 0
-        and math.isfinite(k_fill)
-    ):
-        raise ValueError("invalid non-finite or crossed inputs to avellaneda_stoikov_quote")
-    q = float(np.clip(inv_norm, -1.0, 1.0))
-    gamma_bps = max(gamma, 1e-4)
-    k_bps = max(k_fill, 1e-4)
-    var_tau_bps2 = max((sigma * 1e4) ** 2 * tau, 1e-6)
-    skew_frac = float(np.clip(q * gamma_bps * var_tau_bps2 * 1e-4, -0.05, 0.05))
-    res_px = fair_px * (1.0 - skew_frac)
-    half_frac = (math.log1p(gamma_bps / k_bps) / gamma_bps + 0.5 * gamma_bps * var_tau_bps2) * 1e-4
-    half_frac = float(np.clip(half_frac, 1.5e-4, 0.05))
-    tick = tick_size_at(fair_px, sz_decimals)
-    raw_bid = res_px * (1.0 - half_frac)
-    raw_ask = res_px * (1.0 + half_frac)
-    # Apply hysteresis BEFORE post-only touch clamping so a stale prev quote never crosses the touch
-    if prev_bid is not None and math.isfinite(prev_bid) and prev_bid > 0 and abs(raw_bid - prev_bid) / prev_bid * 1e4 < hysteresis_bps:
-        raw_bid = prev_bid
-    if prev_ask is not None and math.isfinite(prev_ask) and prev_ask > 0 and abs(raw_ask - prev_ask) / prev_ask * 1e4 < hysteresis_bps:
-        raw_ask = prev_ask
-    # Enforce strict post-only offset (>= 1 tick below best_ask for bid, >= 1 tick above best_bid for ask)
-    bid = format_price(min(raw_bid, best_ask - tick), sz_decimals, rounding="down")
-    ask = format_price(max(raw_ask, best_bid + tick), sz_decimals, rounding="up")
-    if bid >= best_ask:
-        bid = format_price(best_ask - tick, sz_decimals, rounding="down")
-    if ask <= best_bid:
-        ask = format_price(best_bid + tick, sz_decimals, rounding="up")
-    if bid >= ask:
-        bid = format_price(min(bid, ask - tick), sz_decimals, rounding="down")
-    return bid, ask

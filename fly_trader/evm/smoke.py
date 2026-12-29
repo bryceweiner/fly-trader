@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .. import config
 from ..db.connection import transaction
-from ..ops.secret_io import atomic_write_secret
+from ..ops.secret_io import atomic_write_secret, file_lock
 from . import accounting as A, kyber as K, router
 from .exec import EvmExecutor, EvmRequest
 from .rpc import EvmChainRpc
@@ -22,22 +22,31 @@ SMOKE = "smoke"
 def new_key(spec: EvmChainSpec, env_path: Path | None = None) -> str:
     from coincurve import PrivateKey
     path = Path(env_path or config.REPO_ROOT / ".env")
-    text = path.read_text() if path.exists() else ""
+    if path.is_symlink():
+        raise OSError(f"refusing to read or overwrite symlink: {path}")
+    lock_path = path.with_name(f".{path.name}.lock")
     key_env, addr_env = spec._bot_key_env, spec._bot_address
-    if re.search(rf"^{key_env}=\S", text, re.M) or config.env_str(key_env):
-        raise SystemExit(f"{key_env} is already set: refusing to replace a key that may hold funds")
-    while True:
-        key = os.urandom(32)
-        try:
-            PrivateKey(key); break
-        except ValueError:
-            continue
-    addr = address_of(key)
-    text = re.sub(rf"^{addr_env}=.*\n?", "", text, flags=re.M)
-    if text and not text.endswith("\n"):
-        text += "\n"
-    text += f"# the {spec.market.name} bot wallet (fly-trader {spec.chain}-wallet new); fund it with {spec.market.unit}\n{key_env}=0x{key.hex()}\n{addr_env}={addr}\n"
-    atomic_write_secret(path, text, mode=0o600)
+    with file_lock(lock_path):
+        if path.is_symlink():
+            raise OSError(f"refusing to read or overwrite symlink: {path}")
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        if re.search(rf"^(?:export\s+)?{re.escape(key_env)}=\S", text, re.M) or config.env_str(key_env):
+            raise SystemExit(f"{key_env} is already set: refusing to replace a key that may hold funds")
+        while True:
+            key = os.urandom(32)
+            try:
+                PrivateKey(key); break
+            except ValueError:
+                continue
+        addr = address_of(key)
+        text = re.sub(rf"^(?:export\s+)?{re.escape(addr_env)}=.*\n?", "", text, flags=re.M)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += (
+            f"# the {spec.market.name} bot wallet (fly-trader {spec.chain}-wallet new); "
+            f"fund it with {spec.market.unit}\n{key_env}=0x{key.hex()}\n{addr_env}={addr}\n"
+        )
+        atomic_write_secret(path, text, mode=0o600)
     return addr
 
 
@@ -50,9 +59,10 @@ def run(spec: EvmChainSpec, size: float = 0.05, cap: float = 0.25) -> dict:
     if native < int(need * WEI):
         raise SystemExit(f"the {spec.market.name} wallet {w.address} holds {native / WEI:.6f} {spec.market.unit}: fund at least {need:.4f}")
     zero = "0x" + "00" * 20
+    lp_col = "is_pons" if spec.chain == "rh" else "is_launchpad"
     q = (f"SELECT p.pool_id, p.token, p.currency0, p.currency1, p.fee, p.tick_spacing, p.hooks, p.quote_asset "
          f"FROM {spec.t('pools')} p JOIN {spec.t('tokens')} t ON t.token = p.token "
-         f"WHERE t.status = 'graduated' AND p.is_launchpad AND (p.quote_asset = %s) = %s "
+         f"WHERE t.status = 'graduated' AND p.{lp_col} AND (p.quote_asset = %s) = %s "
          f"ORDER BY (SELECT count(*) FROM {spec.t('swaps')} s WHERE s.pool_id = p.pool_id) DESC LIMIT 1")
     with transaction() as conn:
         pools = {k: dict(v) for k, v in (("native", conn.execute(q, (zero, True)).fetchone()),

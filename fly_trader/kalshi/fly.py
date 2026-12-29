@@ -139,11 +139,11 @@ def _stack_teacher(ds: DecisionSet, train: np.ndarray, stop=None):
     return KalshiTeacher(S.final_models(sub, stack, spec=KALSHI), RobustScaler.fit(sub.X, seed=7), ds.cols), stack
 
 
-def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | None = None) -> tuple[KalshiTeacher | None, str, int | None]:
+def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | None = None, segment: str | None = None) -> tuple[KalshiTeacher | None, str, int | None]:
     """The newest deployable Kalshi selector as the teacher (enforcing the blind-fit purge when ``calib_start`` is
     given so the teacher never saw the fly's calibration week, matching train/fly_selector.deployed_teacher)."""
     with transaction() as conn:
-        r = kselector.latest_current(conn)
+        r = kselector.latest_current(conn, segment=segment)
     if r is None:
         return None, TEACHER_NOTE, None
     m = kselector.load_snapshot(int(r["id"]))
@@ -249,11 +249,13 @@ def bootstrap(ds: DecisionSet, Sday: date, epochs: int = F.EPOCHS, stop: threadi
             al_w = teacher_allow_w[known, j]
             target = len(taken_idx(ds.ts[ci], ds.mint[ci], hs[ci], np.flatnonzero(al_w)))
             cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], hs[ci], E[known, j], y[ci],
-                                          rule="match", target_trades=target, allow_unfilled=(arm == "maker"))
+                                          rule="match", target_trades=target, allow_unfilled=(arm == "maker"),
+                                          return_cap=None)
         else:
             eff_rule = calib_rule if calib_rule != "match" else "selector"
             cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], hs[ci], E[known, j], y[ci],
-                                          rule=eff_rule, allow_unfilled=(arm == "maker"))
+                                          rule=eff_rule, allow_unfilled=(arm == "maker"),
+                                          return_cap=None)
         fly.lines[name], fly.sizings[name] = cal.line, cal.sizing
         per[name] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "arm": arm}
     d = kalshi_decide(fly, ds.X[wi], ds.cols, E, ds.hold_s[wi]) if len(wi) else {"strategy": np.array([], dtype=object)}
@@ -308,16 +310,18 @@ def latest_deployable(conn) -> dict | None:
     return F.latest_deployable(conn, KIND, KALSHI_FLY_VERSION)
 
 
-def main(days: int | None = None, epochs: int | None = None, stop_event: threading.Event | None = None) -> dict:
+def main(days: int | None = None, epochs: int | None = None, stop_event: threading.Event | None = None, segment: str | None = None) -> dict:
     """Bootstrap a Kalshi fly to trade from tomorrow on, taught by the deployable Kalshi selector (or a refit stack)."""
     from ..ops.reset import reset_training_stats
     reset_training_stats(KIND, reason="kalshi fly bootstrap")
     prog.set_stop_event(stop_event); prog.clear()
     prog.update("kalshi fly: building decision points", 0, 1, force=True)
-    ds = KD.build(days=days); Sday = ds.days[-1] + timedelta(days=1)
-    teacher, note, taught_by = deployed_teacher(ds, ds.day < Sday - timedelta(days=CALIB_DAYS + PURGE_DAYS), calib_start=Sday - timedelta(days=CALIB_DAYS))
+    ds = KD.build(days=days)
+    ds, seg = kselector._filter_segment(ds, segment)
+    Sday = ds.days[-1] + timedelta(days=1)
+    teacher, note, taught_by = deployed_teacher(ds, ds.day < Sday - timedelta(days=CALIB_DAYS + PURGE_DAYS), calib_start=Sday - timedelta(days=CALIB_DAYS), segment=seg)
     log.info("kalshi fly bootstrap teacher: %s", note)
-    fly, info = bootstrap(ds, Sday, epochs=F.EPOCHS if epochs is None else epochs, stop=stop_event, teacher=teacher, teacher_note=note)
+    fly, info = bootstrap(ds, Sday, epochs=F.EPOCHS if epochs is None else epochs, stop=stop_event, teacher=teacher, teacher_note=note, segment=seg)
     if fly is None:
         return {"stopped": True, **info}
     info["teacher_snapshot"] = taught_by

@@ -57,17 +57,18 @@ def explorer(chain: str, kind: str, value: str) -> str:
 
 
 # ---------------------------------------------------------------- the memecoin fly
-def _pathways(mode: str) -> dict:
-    """The fly-wide top learned KC→MBON pathways (Overview's 3D view draws the same), with each neuron's cell type."""
-    fly, _ = setting(markets.SOL.fly_status_key)          # system_state()["fly"] without the rest of the system state: one brain for both chains
-    out = {"mode": mode, "items": [], "note": None, "changed": 0, "reference": None, "bootstrap": fly.get("bootstrap"), "running": brain._running(fly),
-           "drift": fly.get("drift_by_strategy") or {}}
+def _pathways(mode: str, chain: str = "sol") -> dict:
+    """The chain's fly-wide top learned KC→MBON pathways, with each neuron's cell type."""
+    mk = markets.for_chain(chain)
+    fly, _ = setting(mk.fly_status_key)
+    out = {"mode": mode, "chain": mk.chain, "chain_name": mk.name, "items": [], "note": None, "changed": 0, "reference": None,
+           "bootstrap": fly.get("bootstrap"), "running": brain._running(fly), "drift": fly.get("drift_by_strategy") or {}}
     if not out["running"]:
-        out["note"] = "The fly is not running, so no learned pathway is read."
+        out["note"] = f"The {mk.name} fly is not running, so no learned pathway is read."
         return out
     try:
         meta = brain.geometry()
-        p = brain.pathways(mode, fly, meta)
+        p = brain.pathways(mode, fly, meta, chain=mk.chain)
     except Exception as e:                                 # no annotations or connectome on this install, a state file mid-write
         out["note"] = f"The learned pathways cannot be read here: {scrub(f'{type(e).__name__}: {e}')[:300]}"
         return out
@@ -202,7 +203,7 @@ def token(params: dict) -> dict:
             "decisions": decisions, "positions": positions, "fills": fills,
             "pnl": {"closed": len(closed), "realized": sum(_f(p["realized_sol"]) or 0.0 for p in closed), "open": sum(1 for p in positions if p["status"] == "open"),
                     "wins": sum(1 for p in closed if (_f(p["realized_sol"]) or 0) > 0)},
-            "pathways": _pathways(mode)}
+            "pathways": _pathways(mode, chain)}
 
 
 # ---------------------------------------------------------------- the visual (Kalshi) fly

@@ -22,9 +22,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))     # runnable as a script from any directory
@@ -64,17 +66,55 @@ def _sha(pth: Path) -> str:
 
 def _atomic_swap_dir(tmp: Path, out: Path) -> None:
     backup: Path | None = None
-    if out.exists():
-        backup = out.parent / f".{out.name}.old.{tmp.name.rsplit('.', 1)[-1]}"
+    if out.exists() or out.is_symlink():
+        backup = out.parent / f".{out.name}.old.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         out.rename(backup)
     try:
         tmp.rename(out)
-    except Exception:
+    except BaseException:
         if backup is not None and backup.exists() and not out.exists():
             backup.rename(out)
         raise
     if backup is not None and backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
+
+
+def _atomic_swap_subdirs(tmp_root: Path, out: Path, names: tuple[str, ...] = ("models", "seed")) -> None:
+    """Atomically replace ONLY ``out/<name>`` subdirectories (preserving ``.git`` and all other files in ``out``).
+    Rolls back every earlier swapped subdirectory if a subsequent swap fails."""
+    tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    swapped: list[tuple[Path, Path, Path | None]] = []
+    try:
+        for name in names:
+            src = tmp_root / name
+            dst = out / name
+            backup: Path | None = None
+            if dst.exists() or dst.is_symlink():
+                backup = out / f".{name}.old.{tag}"
+                dst.rename(backup)
+            try:
+                src.rename(dst)
+            except BaseException:
+                if backup is not None and backup.exists() and not dst.exists():
+                    backup.rename(dst)
+                raise
+            swapped.append((src, dst, backup))
+    except BaseException:
+        for src, dst, backup in reversed(swapped):
+            try:
+                if dst.exists():
+                    dst.rename(src)
+            except OSError:
+                pass
+            if backup is not None and backup.exists() and not dst.exists():
+                try:
+                    backup.rename(dst)
+                except OSError:
+                    pass
+        raise
+    for _src, _dst, backup in swapped:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def main(out: Path) -> None:
@@ -120,8 +160,8 @@ def main(out: Path) -> None:
     v = verdicts_by_chain.get("sol")
 
     out = out.resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_root = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=str(out.parent)))
+    out.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix=".make_seed.tmp.", dir=str(out)))
     try:
         models = tmp_root / "models"
         (models / "policies").mkdir(parents=True, exist_ok=True)
@@ -198,10 +238,9 @@ def main(out: Path) -> None:
         for f in sorted(models.rglob("*")):             # the server's apply-release refuses anything that could run code
             if f.is_file():
                 model_io.check_file(f)
-        _atomic_swap_dir(tmp_root, out)
-    except BaseException:
+        _atomic_swap_subdirs(tmp_root, out, ("models", "seed"))
+    finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
-        raise
     fly_summary = ({c: f"#{fl['id']} ({Path(rows[int(fl['id'])]['path']).name})" for c, fl in flies_by_chain.items()}
                    if flies_by_chain else "none (selector in seat by default)")
     print(f"seed written to {out}/: selectors {by_chain}, flies {fly_summary}, connectome {current}, skill table {tables[-1].name}")

@@ -26,9 +26,14 @@ DRIFT_MIN = 1e-3             # at most this far from its bootstrap, a channel ha
 IC_MARGIN = 0.02             # how far the plastic fly's IC must trail its frozen shadow's to count as learning's harm
 
 
-def shadow_check(r_plastic: np.ndarray, r_frozen: np.ndarray, min_trades: int = SHADOW_MIN_TRADES) -> tuple[bool, dict]:
+def shadow_check(r_plastic: np.ndarray, r_frozen: np.ndarray, min_trades: int = SHADOW_MIN_TRADES,
+                 return_cap: float | None = None) -> tuple[bool, dict]:
     rp, rf = np.asarray(r_plastic, dtype=np.float64), np.asarray(r_frozen, dtype=np.float64)
     rp, rf = rp[np.isfinite(rp)], rf[np.isfinite(rf)]
+    if return_cap is not None:
+        from .strategies import clip_returns
+        rp = clip_returns(rp, return_cap=return_cap)
+        rf = clip_returns(rf, return_cap=return_cap)
     d = {"n_plastic": int(len(rp)), "n_frozen": int(len(rf)), "mean_plastic": float(rp.mean()) if len(rp) else None, "mean_frozen": float(rf.mean()) if len(rf) else None}
     if len(rp) < min_trades or len(rf) < min_trades:
         return False, d
@@ -59,13 +64,13 @@ def picks_returns(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np
 
 
 def check(shadow: tuple[np.ndarray, np.ndarray] | None, ic_rows: tuple[np.ndarray, np.ndarray] | None, drift: float,
-          ic_frozen_rows: tuple[np.ndarray, np.ndarray] | None = None) -> dict:
+          ic_frozen_rows: tuple[np.ndarray, np.ndarray] | None = None, return_cap: float | None = None) -> dict:
     """All three checks; ``triggers`` lists the ones that tripped. ``ic_frozen_rows``: the frozen shadow's scores and the
     labels of the same rows as ``ic_rows``. A channel at or below ``DRIFT_MIN`` trips nothing (what would have tripped is
-    ``not_counted``)."""
+    ``not_counted``). ``return_cap``: optional upper return clip for ``shadow_check`` (None leaves returns unclipped)."""
     out = {"triggers": [], "drift": float(drift)}
     if shadow is not None:
-        t, d = shadow_check(*shadow); out["shadow"] = d
+        t, d = shadow_check(*shadow, return_cap=return_cap); out["shadow"] = d
         if t:
             out["triggers"].append("shadow")
     if ic_rows is not None:

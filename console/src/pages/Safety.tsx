@@ -53,7 +53,7 @@ type HlSpotMrStatus = {
 }
 type Circuit = {
   id: number; chain?: string; network?: string; section: string; title: string; scope: string; kill_switch: boolean; kill_reason: string | null; drawdown_kill?: boolean
-  tripped: boolean; fail_count: number; entries_paused: boolean; open_live?: number; can_liquidate?: boolean; halted: { book: string; reason: string | null }[]
+  tripped: boolean; fail_count: number; entries_paused: boolean; open_live?: number | null; can_liquidate?: boolean; halted: { book: string; reason: string | null }[]
   drawdown_limit: number; drawdown_default: number; drawdown_custom: number | null; drawdown_ignored: boolean
   rh_mr?: RhMrStatus; hl_spot_mr?: HlSpotMrStatus
 }
@@ -508,7 +508,7 @@ function NetworkControls({ circuits, observer, restricted, onStop }: { circuits:
           const name = c.network || c.section
           const stopped = c.entries_paused
           const autoBlocked = c.kill_switch || c.tripped
-          const openLive = c.open_live ?? 0
+          const openLive = c.open_live
           const statusColor = stopped || autoBlocked ? 'red' : 'green'
           const statusText = stopped ? 'Stopped' : c.kill_switch ? 'Kill switch' : c.tripped ? 'Circuit tripped' : 'Active'
           return (
@@ -521,7 +521,7 @@ function NetworkControls({ circuits, observer, restricted, onStop }: { circuits:
                     <Pill color={statusColor}>{statusText}</Pill>
                   </div>
                   <div className="small" style={{ color: 'var(--fly-muted)' }}>
-                    {openLive > 0 ? `${openLive} open live` : '0 open live'}
+                    {openLive == null ? 'open live unknown' : openLive > 0 ? `${openLive} open live` : '0 open live'}
                     {stopped ? ' · paused by operator' : autoBlocked ? ' · halted by rail' : ' · entries allowed'}
                   </div>
                 </div>
@@ -560,8 +560,9 @@ function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }
   const [liquidate, setLiquidate] = useState(false)
   const [busy, setBusy] = useState(false)
   const name = c.network || c.section
+  const openUnknown = c.open_live == null
   const openLive = c.open_live ?? 0
-  const canLiq = Boolean(c.can_liquidate) && openLive > 0
+  const canLiq = Boolean(c.can_liquidate) && (openUnknown || openLive > 0)
   const settle = c.id === 2 ? 'open positions will still run to settlement' : 'open positions will still exit on schedule'
 
   const submit = async () => {
@@ -583,7 +584,7 @@ function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }
         <button type="button" className="btn btn-light" disabled={busy} onClick={onClose}>Cancel</button>
         <button type="button" className="btn btn-danger" disabled={busy} onClick={submit}>
           {busy ? <span className="spinner-border spinner-border-sm me-1" /> : <Icon name="stop" />}
-          {canLiq && liquidate ? `Stop & sell ${openLive} open` : `Stop ${name}`}
+          {canLiq && liquidate ? (openUnknown ? 'Stop & sell all open' : `Stop & sell ${openLive} open`) : `Stop ${name}`}
         </button>
       </>
     )}>
@@ -595,7 +596,7 @@ function EmergencyStopDialog({ c, onClose }: { c: Circuit; onClose: () => void }
           <label className="d-flex align-items-start gap-2 mb-0" style={{ cursor: 'pointer' }}>
             <input type="checkbox" className="form-check-input mt-1" checked={liquidate} disabled={busy} onChange={(e) => setLiquidate(e.target.checked)} />
             <span>
-              <b>Also sell all {openLive} open live position{openLive === 1 ? '' : 's'} right now</b>
+              <b>{openUnknown ? 'Also sell any open live positions right now (count unavailable)' : `Also sell all ${openLive} open live position${openLive === 1 ? '' : 's'} right now`}</b>
               <span className="d-block small" style={{ opacity: 0.85 }}>Sends immediate market exits through the live mirror (may take up to 90 s per position).</span>
             </span>
           </label>

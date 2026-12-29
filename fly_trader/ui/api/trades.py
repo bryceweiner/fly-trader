@@ -57,8 +57,9 @@ def summary(params: dict) -> dict:
     trade and per day, and how the trades exited and which strategy took them. Uses ``ops/book_stats.money_summary``
     and ``ops/wallets.money`` (single source of truth matching Overview and Home)."""
     mk = market_param(params); book = _book(params, mk)
+    wm = money(mk) if book == mk.live_book else None
     with transaction() as conn:
-        ms = money_summary(conn, mk, book, live=(book == mk.live_book), wallet_money=money(mk) if book == mk.live_book else None)
+        ms = money_summary(conn, mk, book, live=(book == mk.live_book), wallet_money=wm)
     n, wins = ms["closed"], ms["wins"]
     cum, run = [], 0.0
     for r in q(f"SELECT closed_at, realized_sol FROM positions WHERE book = %s AND {CLOSED_FILTER} AND closed_at IS NOT NULL ORDER BY closed_at, id", (book,)):

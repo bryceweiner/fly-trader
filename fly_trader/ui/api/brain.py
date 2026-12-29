@@ -34,7 +34,7 @@ from ...db.queries import q, q1
 from ...ops.reset import activity_dir, fly_state_dir, hl_activity_dir, hl_fly_state_dir, kalshi_activity_dir, kalshi_fly_state_dir
 from ..cache import ttl_cache
 from ..hub import TopicError, topic
-from ..state import kalshi_enabled, kalshi_state, system_state
+from ..state import kalshi_enabled, kalshi_state, market_param, parse_note, system_state
 
 GEOMETRY_DIR = Path(__file__).resolve().parents[1] / "static" / "brain"
 EMPHASIS = ["KC", "MBON_APP", "MBON_AV", "MBON_OTHER"]
@@ -107,11 +107,25 @@ def weights(boot_path: str):
     return pw.bootstrap_weights(boot_path)
 
 
+def _state_filename(fly_name: str, chain: str = "sol") -> str:
+    """Canonical plastic state filename matching ``agent/fly_session.py`` and ``ops/reset.py``."""
+    if fly_name == "memecoin" and chain and chain != "sol":
+        return f"state_{chain}.pt"
+    return "state.pt"
+
+
+def _snap_chain(row: dict) -> str:
+    note = row.get("note")
+    if isinstance(note, dict):
+        return str(note.get("chain") or "sol")
+    return str(parse_note(note).get("chain") or "sol")
+
+
 @ttl_cache(30, maxsize=16)
-def _pathways(mode: str, boot_id: int, boot_path: str, connectome_file: str, state_mtime: float, ref_path: str | None, mbon_offset: int, state_dir: str) -> dict:
+def _pathways(mode: str, boot_id: int, boot_path: str, connectome_file: str, state_mtime: float, ref_path: str | None, mbon_offset: int, state_dir: str, state_file: str = "state.pt") -> dict:
     kc, mbon, n_app, n_av = pairs(connectome_file); w0, learn, strategies = weights(boot_path)
-    state = Path(state_dir) / "state.pt"
-    out = {"mode": mode, "key": f"{mode}:{boot_id}:{int(state_mtime)}:{ref_path or ''}", "reference": None, "items": [], "note": None, "changed": 0}
+    state = Path(state_dir) / state_file
+    out = {"mode": mode, "key": f"{mode}:{boot_id}:{int(state_mtime)}:{ref_path or ''}:{state_file}", "reference": None, "items": [], "note": None, "changed": 0}
     if not state.exists():
         out["note"] = "the fly has not written its state yet"; return out
     D, bid = pw.bank_D(state)
@@ -132,10 +146,10 @@ def empty_pathways(mode: str) -> dict:
     return {"mode": mode, "key": f"{mode}:none", "reference": None, "items": [], "note": None, "changed": 0}
 
 
-def pathways(mode: str, fly: dict, meta: dict, fly_name: str = "memecoin") -> dict:
+def pathways(mode: str, fly: dict, meta: dict, fly_name: str = "memecoin", chain: str = "sol") -> dict:
     """The pathway payload for the mode (bootstrap | 24h), or an empty one with the reason. ``meta`` may be the sub-graph
     or the full geometry (the MBON offset is the fly's own sub-graph offset either way, since KC/MBON rows precede every
-    excluded population)."""
+    excluded population). For ``memecoin``, scopes state file and 24h reference snapshots to ``chain``."""
     boot_id = fly.get("bootstrap"); _, state_dir = _dirs(fly_name); snap_kind = FLY_SNAP_KIND[fly_name]
     if not boot_id:
         return empty_pathways(mode)
@@ -145,10 +159,14 @@ def pathways(mode: str, fly: dict, meta: dict, fly_name: str = "memecoin") -> di
     ref = None
     if mode == "24h":
         rows = q("SELECT ts, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 400", (snap_kind,))
+        if fly_name == "memecoin":
+            rows = [row for row in rows if _snap_chain(row) == chain]
         cand = pw.reference_snapshot(rows, time.time(), int(boot_id))
         ref = cand if cand and _under_brain_dir(Path(cand)) else None
-    state = state_dir / "state.pt"; mt = state.stat().st_mtime if state.exists() and _under_brain_dir(state) else 0.0
-    return _pathways(mode, int(boot_id), r["path"], meta["connectome_file"], mt, ref, int(meta["pop_ranges"]["MBON_APP"][0]), str(state_dir))
+    state_file = _state_filename(fly_name, chain)
+    state = state_dir / state_file
+    mt = state.stat().st_mtime if state.exists() and _under_brain_dir(state) else 0.0
+    return _pathways(mode, int(boot_id), r["path"], meta["connectome_file"], mt, ref, int(meta["pop_ranges"]["MBON_APP"][0]), str(state_dir), state_file)
 
 
 def minute_caption(act: dict | None) -> str | None:
@@ -245,7 +263,7 @@ def brain_hl(params: dict) -> dict:
 @topic("brain.memecoin", every=5)
 def brain_memecoin(params: dict) -> dict:
     """The memecoin fly's 41,756 neurons lit by its newest scored minute, with the learned KC→MBON pathways."""
-    mode = _mode(params); fly = system_state()["fly"]; running = _running(fly)
+    mode = _mode(params); mk = market_param(params); fly = system_state(mk)["fly"]; running = _running(fly)
     try:
         meta = geometry()
     except FileNotFoundError as e:
@@ -253,7 +271,7 @@ def brain_memecoin(params: dict) -> dict:
     d = str(activity_dir()); mins = minutes(d)
     act = activity_at(mins[-1], d) if mins else None
     fields, note = _act_fields(act, meta["n"], meta["connectome_file"])
-    pth = pathways(mode, fly, meta) if running else empty_pathways(mode)
+    pth = pathways(mode, fly, meta, chain=mk.chain) if running else empty_pathways(mode)
     msg = note or (None if mins else ("The fly has not scored a minute yet." if running else "The fly is not running: this is the resting brain."))
     sha = meta["connectome_sha256"]
     return {"version": 1, "geometry": {"url": static_url("geometry.bin", sha), "meta_url": static_url("geometry.json", sha), "sha": sha, "n": meta["n"]},
@@ -349,10 +367,10 @@ def routes(app: FastAPI) -> None:
         if fly not in FLY_SNAP_KIND or index < 0:
             return JSONResponse({"ok": False, "error": "unknown fly or neuron"}, status_code=404)
         try:
-            meta = geometry() if fly == "memecoin" else geometry_full()
+            meta = geometry() if fly in ("memecoin", "hl") else geometry_full()
         except FileNotFoundError:
             return JSONResponse({"ok": False, "error": "brain geometry unavailable"}, status_code=404)
-        n_neurons = int(meta["n"]) if fly == "memecoin" else int(((meta.get("flies") or {}).get(fly) or {}).get("n") or 0)
+        n_neurons = int(meta["n"]) if fly in ("memecoin", "hl") else int(((meta.get("flies") or {}).get(fly) or {}).get("n") or 0)
         if index >= n_neurons:
             return JSONResponse({"ok": False, "error": "unknown fly or neuron"}, status_code=404)
         mins = minutes(str(_dirs(fly)[0]))

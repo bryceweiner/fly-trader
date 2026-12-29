@@ -198,18 +198,6 @@ def format_price_wire(px: float, sz_decimals: int, *, is_spot: bool = False, rou
     return float_to_wire(format_price(px, sz_decimals, is_spot=is_spot, rounding=rounding))
 
 
-def breakeven_days(rt_fee_bps: float, funding_ann: float, entry_basis_bps: float = 0.0,
-                   *, credit_positive_basis: bool = False) -> float:
-    """Days of annualized funding required to recoup round-trip fees (conservative unless credited explicitly)."""
-    if not (math.isfinite(rt_fee_bps) and math.isfinite(funding_ann) and math.isfinite(entry_basis_bps)):
-        return float("inf")
-    if funding_ann <= 1e-6:
-        return float("inf")
-    daily_fund_bps = (funding_ann / 365.0) * 1e4
-    eff_basis = entry_basis_bps if credit_positive_basis else min(0.0, entry_basis_bps)
-    return max(0.0, rt_fee_bps - eff_basis) / daily_fund_bps
-
-
 # ---------------------------------------------------------------- L2 sweep & Slippage-at-Risk helper
 def lob_metrics(bids: list[tuple[float, float]], asks: list[tuple[float, float]],
                 sar_notional_usd: float = 2500.0, levels: int = 5) -> dict[str, float]:
@@ -343,7 +331,7 @@ def probe_schedule_cancel(cum_volume_usd: float) -> tuple[bool, str]:
             f"cumulative volume ${max(0.0, cum_volume_usd if math.isfinite(cum_volume_usd) else 0.0):,.0f} "
             f"< ${SCHEDULE_CANCEL_MIN_VOLUME_USD:,.0f} floor; using local cancel watchdog fallback",
         )
-    return True, f"eligible (cum volume ${cum_volume_usd:,.0f}; cap {SCHEDULE_CANCEL_DAILY_LIMIT}/day)"
+    return True, f"eligible (cum volume ${cum_volume_usd:,.0f}; triggered-cancel cap {SCHEDULE_CANCEL_DAILY_LIMIT}/day)"
 
 
 def select_liquid_universe(

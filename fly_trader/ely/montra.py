@@ -192,6 +192,7 @@ class MontraAdapter:
                     (pid, tok, c0, c1, c0 == tok, DYNAMIC_FEE, config.MONTRA_HOOK.lower(), q, e["block"], e["ts"], e["tx_hash"],
                      grad_from_birth, hook_fee, anti_end))
                 conn.execute(f"INSERT INTO {i_tbl} (mint, wallet, kind) VALUES (%s, %s, 'dev') ON CONFLICT DO NOTHING", (tok, e["creator"]))
+                conn.execute(f"DELETE FROM {s_tbl} WHERE name = %s", (f"montra_reg:{pid}",))
                 n["launches"] += 1; n["pools"] += 1
                 if grad_from_birth:
                     n["graduations"] += 1

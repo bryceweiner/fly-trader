@@ -80,10 +80,13 @@ class HyperSync:
         self.height = 0
         self.last_blocks: dict[int, dict] = {}
 
+    def _pace(self, live: bool = False) -> None:
+        pace(live=live)
+
     def _post(self, body: dict, live: bool = False, tries: int = TRIES) -> dict:
         err = None
         for i in range(tries):
-            pace(live=live)
+            self._pace(live=live)
             t0 = time.monotonic(); status = None; err = None; retry_after = None
             try:
                 r = self.http.post(f"{self.url}/query", json=body,

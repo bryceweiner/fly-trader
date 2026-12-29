@@ -296,4 +296,14 @@ HL_DDL: list[str] = [
         last_nonce bigint NOT NULL,
         updated_at timestamptz NOT NULL DEFAULT now()
     )""",
+    # Durable funding-settlement deduplication ledger (survives restarts without double-counting funding)
+    """CREATE TABLE IF NOT EXISTS hl_fundings (
+        funding_key text PRIMARY KEY,
+        book text NOT NULL,
+        asset text NOT NULL,
+        usdc_delta double precision NOT NULL,
+        funding_ts timestamptz NOT NULL,
+        applied_at timestamptz NOT NULL DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_fundings_book_ts_idx ON hl_fundings (book, funding_ts DESC)",
 ]

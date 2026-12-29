@@ -61,6 +61,9 @@ class _PinnedRpc:
     def call(self, method: str, params: list):
         return self._parent._call_url(self.url, method, params)
 
+    def accounts_with_slots(self, keys: list[Pubkey], commitment: str = "confirmed") -> tuple[list[dict | None], list[int]]:
+        return self._parent._accounts_with_slots(self.call, keys, commitment)
+
     def accounts(self, keys: list[Pubkey], commitment: str = "confirmed") -> list[dict | None]:
         return self._parent._accounts(self.call, keys, commitment)
 
@@ -72,18 +75,15 @@ class _PinnedRpc:
                                                                                            "dataSlice": {"offset": 0, "length": 0}}])["value"]
         return [Pubkey.from_string(a["pubkey"]) for a in v]
 
+    def simulate_with_slot(self, tx_b64: str, addresses: list[Pubkey]) -> tuple[dict, int | None]:
+        return self._parent._simulate_with_slot(self.call, tx_b64, addresses)
+
     def simulate(self, tx_b64: str, addresses: list[Pubkey]) -> dict:
         return self._parent._simulate(self.call, tx_b64, addresses)
 
     def blockhash(self) -> tuple[str, int]:
         v = self.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]
         return v["blockhash"], int(v["lastValidBlockHeight"])
-
-    def block_height(self) -> int:
-        return int(self.call("getBlockHeight", [{"commitment": "confirmed"}]))
-
-    def signature_status(self, sig: str) -> dict | None:
-        return self.call("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])["value"][0]
 
 
 class Rpc:
@@ -103,6 +103,9 @@ class Rpc:
         self._unhealthy_ttl_s = float(unhealthy_ttl_s)
         self._unhealthy_until: dict[str, float] = {}
         self._health_lock = threading.Lock()
+
+    def close(self) -> None:
+        self.http.close()
 
     def candidate_urls(self) -> list[str]:
         """Configured URLs ordered healthy-first; cooled-down URLs follow by earliest expiry so all are still tried if needed."""
@@ -127,7 +130,22 @@ class Rpc:
     def view(self, url: str) -> _PinnedRpc:
         return _PinnedRpc(self, url)
 
+    def _verify_url_genesis(self, url: str) -> None:
+        from .. import config
+        from ..chain.cluster_guard import GENESIS_HASHES, RpcGenesisUnreachable, verify_rpc_genesis
+        cluster = config.SOLANA_CLUSTER
+        if cluster not in GENESIS_HASHES:
+            return
+        try:
+            verify_rpc_genesis(url, cluster, rpc=self.view(url))
+        except RpcGenesisUnreachable as e:
+            if isinstance(e.cause, RpcError):
+                raise e.cause from None
+            raise
+
     def _call_url(self, url: str, method: str, params: list):
+        if method != "getGenesisHash":
+            self._verify_url_genesis(url)
         try:
             r = self.http.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         except httpx.HTTPError as e:
@@ -177,13 +195,34 @@ class Rpc:
         raise last_exc
 
     @staticmethod
-    def _accounts(call_fn, keys: list[Pubkey], commitment: str = "confirmed") -> list[dict | None]:
+    def _parse_account(a: dict | None) -> dict | None:
+        if a is None:
+            return None
+        return {
+            "lamports": a["lamports"],
+            "owner": Pubkey.from_string(a["owner"]),
+            "data": base64.b64decode(a["data"][0]),
+        }
+
+    @staticmethod
+    def _accounts_with_slots(call_fn, keys: list[Pubkey], commitment: str = "confirmed") -> tuple[list[dict | None], list[int]]:
         out: list[dict | None] = []
+        slots: list[int] = []
         for i in range(0, len(keys), 100):
-            v = call_fn("getMultipleAccounts", [[str(k) for k in keys[i:i + 100]], {"encoding": "base64", "commitment": commitment}])["value"]
-            out += [None if a is None else {"lamports": a["lamports"], "owner": Pubkey.from_string(a["owner"]), "data": base64.b64decode(a["data"][0])}
-                    for a in v]
+            res = call_fn("getMultipleAccounts", [[str(k) for k in keys[i:i + 100]], {"encoding": "base64", "commitment": commitment}])
+            ctx_slot = (res.get("context") or {}).get("slot") if isinstance(res, dict) else None
+            if ctx_slot is not None:
+                slots.append(int(ctx_slot))
+            out += [Rpc._parse_account(a) for a in res["value"]]
+        return out, slots
+
+    @staticmethod
+    def _accounts(call_fn, keys: list[Pubkey], commitment: str = "confirmed") -> list[dict | None]:
+        out, _ = Rpc._accounts_with_slots(call_fn, keys, commitment)
         return out
+
+    def accounts_with_slots(self, keys: list[Pubkey], commitment: str = "confirmed") -> tuple[list[dict | None], list[int]]:
+        return self._accounts_with_slots(self.call, keys, commitment)
 
     def accounts(self, keys: list[Pubkey], commitment: str = "confirmed") -> list[dict | None]:
         return self._accounts(self.call, keys, commitment)
@@ -201,23 +240,23 @@ class Rpc:
         return v["blockhash"], int(v["lastValidBlockHeight"])
 
     @staticmethod
+    def _simulate_with_slot(call_fn, tx_b64: str, addresses: list[Pubkey]) -> tuple[dict, int | None]:
+        res = call_fn("simulateTransaction", [tx_b64, {"sigVerify": False, "replaceRecentBlockhash": True, "encoding": "base64",
+                                                       "commitment": "processed",
+                                                       "accounts": {"encoding": "base64", "addresses": [str(a) for a in addresses]}}])
+        ctx_slot = (res.get("context") or {}).get("slot") if isinstance(res, dict) else None
+        return res["value"], (int(ctx_slot) if ctx_slot is not None else None)
+
+    @staticmethod
     def _simulate(call_fn, tx_b64: str, addresses: list[Pubkey]) -> dict:
-        return call_fn("simulateTransaction", [tx_b64, {"sigVerify": False, "replaceRecentBlockhash": True, "encoding": "base64",
-                                                        "commitment": "processed",
-                                                        "accounts": {"encoding": "base64", "addresses": [str(a) for a in addresses]}}])["value"]
+        val, _ = Rpc._simulate_with_slot(call_fn, tx_b64, addresses)
+        return val
+
+    def simulate_with_slot(self, tx_b64: str, addresses: list[Pubkey]) -> tuple[dict, int | None]:
+        return self._simulate_with_slot(self.call, tx_b64, addresses)
 
     def simulate(self, tx_b64: str, addresses: list[Pubkey]) -> dict:
         return self._simulate(self.call, tx_b64, addresses)
-
-    def blockhash(self) -> tuple[str, int]:
-        v = self.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]
-        return v["blockhash"], int(v["lastValidBlockHeight"])
-
-    def block_height(self) -> int:
-        return int(self.call("getBlockHeight", [{"commitment": "confirmed"}]))
-
-    def signature_status(self, sig: str) -> dict | None:
-        return self.call("getSignatureStatuses", [[sig], {"searchTransactionHistory": True}])["value"][0]
 
     def usd_prices(self, mints: list[str]) -> dict[str, float]:
         try:

@@ -20,19 +20,18 @@ import json
 import logging
 import sys
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
 
 HERE = Path(__file__).resolve().parent; REPO = HERE.parents[1]
-sys.path.insert(0, str(REPO)); sys.path.insert(0, str(HERE))
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 OUT = REPO / "logs" / "strategy_study"
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", handlers=[logging.FileHandler(OUT / "study.log"), logging.StreamHandler(sys.stdout)])
 log = logging.getLogger("study")
-
-import guard  # noqa: E402
-guard.start(str(OUT / "guard.log"))
 
 from fly_trader.train import progress  # noqa: E402
 _last = [None]
@@ -43,7 +42,6 @@ def _stage(stage, *a, **k):                       # the console's training card 
         _last[0] = stage; log.info("stage: %s", stage)
 
 
-progress.update = _stage
 from fly_trader import markets  # noqa: E402
 from fly_trader.agent.selector_session import deployed  # noqa: E402
 from fly_trader.db.connection import transaction  # noqa: E402
@@ -93,7 +91,32 @@ def load_ds() -> tuple[decisions.DecisionSet, str]:
     return ds, ds_chain
 
 
+def _compare_selector_holdout(ds: decisions.DecisionSet, od: np.ndarray, uni: np.ndarray, holdout_days: list[date], m,
+                              chain_arg: str) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Score the compared selector ``m`` on strictly post-training (1-day purged) in-universe holdout rows."""
+    trained_cut = date.fromisoformat(m.trained_through) + timedelta(days=1)
+    rows_all, holds_all = [], []
+    for d in holdout_days:
+        if d <= trained_cut:
+            continue
+        rows = np.flatnonzero((od == d.toordinal()) & uni)
+        if not len(rows):
+            continue
+        out = m.decide(np.asarray(ds.X[rows]), ds.cols, ds.ts[rows], chain=chain_arg)
+        sc = np.asarray(out["score"], float); thr = np.broadcast_to(np.asarray(out["threshold"], float), sc.shape)
+        p = np.asarray(out["allow"], bool) & np.isfinite(sc) & (sc >= thr)
+        hold = np.asarray(out["hold_s"], float) if np.ndim(out["hold_s"]) else np.full(len(rows), float(out["hold_s"]))
+        rows_all.append(rows[p]); holds_all.append(hold[p])
+    return rows_all, holds_all
+
+
 def main() -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s",
+                        handlers=[logging.FileHandler(OUT / "study.log"), logging.StreamHandler(sys.stdout)])
+    import guard
+    guard.start(str(OUT / "guard.log"))
+    progress.update = _stage
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--chain", default=None, choices=sorted(markets.MARKETS))
     ap.add_argument("--holds", default="240"); ap.add_argument("--compare", type=int, default=None)
@@ -153,16 +176,7 @@ def main() -> None:
             sid = (deployed(conn, chain_arg) or {}).get("id")
     m = selector.load_snapshot(int(sid))
     res = {"chain": chain_arg, "snapshot": int(sid), "trained_through": m.trained_through}
-    rows_all, holds_all = [], []
-    for d in holdout_days:
-        if str(d) <= m.trained_through:
-            continue
-        rows = np.flatnonzero(od == d.toordinal())
-        out = m.decide(np.asarray(ds.X[rows]), ds.cols, float(ds.ts[rows[0]]), chain=chain_arg)
-        sc = np.asarray(out["score"], float); thr = np.broadcast_to(np.asarray(out["threshold"], float), sc.shape)
-        p = np.asarray(out["allow"], bool) & np.isfinite(sc) & (sc >= thr)
-        hold = np.asarray(out["hold_s"], float) if np.ndim(out["hold_s"]) else np.full(len(rows), float(out["hold_s"]))
-        rows_all.append(rows[p]); holds_all.append(hold[p])
+    rows_all, holds_all = _compare_selector_holdout(ds, od, uni, holdout_days, m, chain_arg)
     if rows_all:
         rows = np.concatenate(rows_all); hold_full = np.zeros(len(ds.y)); hold_full[rows] = np.concatenate(holds_all)
         t = taken_idx(ds.ts, ds.mint, hold_full, np.sort(rows))

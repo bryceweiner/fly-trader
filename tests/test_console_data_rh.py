@@ -96,7 +96,7 @@ RH_TOPICS = ("rh.indexer", "rh.index_activity", "rh.assets", "rh.verdict", "rh.w
 
 def test_rh_page_is_a_memecoin_page():
     nav = LAYOUT.read_text()
-    memecoins = nav[nav.index("label: 'Memecoins'"):nav.index("label: 'Prediction markets'")]
+    memecoins = nav[nav.index("label: 'Memecoins'"):nav.index("label: 'Spot'")]
     assert "to: '/rh'" in memecoins
 
 
@@ -145,6 +145,14 @@ def test_rh_wallet_panel(console, monkeypatch):
     with transaction() as c:
         c.execute("INSERT INTO rh_wallet_marks (ts, native_wei, consistent) VALUES ('2100-01-01', 1500000000000000000, false)")
         c.execute("INSERT INTO wealth_marks (beat_id, book, ts, wealth, n_open) VALUES (-424242, 'live_rh', '2100-01-01', 2.25, 3)")
+        pids = [
+            c.execute(
+                "INSERT INTO positions (book, mint, qty, cost_sol, status, opened_at) "
+                "VALUES ('live_rh', %s, 1, 0.1, 'open', now()) RETURNING id",
+                (f"0xrhopen{i}",),
+            ).fetchone()["id"]
+            for i in range(3)
+        ]
         lot = c.execute("INSERT INTO rh_base_lots (asset, qty_raw, basis_eth, source) VALUES ('0xfeed', %s, 0.5, 'entry_leg') RETURNING id", (qty,)).fetchone()["id"]
     try:
         d = console.topic("rh.wallet").json()
@@ -152,6 +160,7 @@ def test_rh_wallet_panel(console, monkeypatch):
         with transaction() as c:
             c.execute("DELETE FROM rh_wallet_marks WHERE ts = '2100-01-01'")
             c.execute("DELETE FROM wealth_marks WHERE beat_id = -424242")
+            c.execute("DELETE FROM positions WHERE id = ANY(%s)", (pids,))
             c.execute("DELETE FROM rh_base_lots WHERE id = %s", (lot,))
     assert d["address"] == "0x" + "ab" * 20 and d["address_url"] == f"https://robinhoodchain.blockscout.com/address/0x{'ab' * 20}"
     assert d["reconciled"] and d["native_eth"] == 1.5 and d["consistent"] is False and d["marked_at"].startswith("2100-01-01")

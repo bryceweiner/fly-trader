@@ -40,9 +40,11 @@ def open_positions(conn, book: str) -> list[dict]:
     the minute end a paper position opens at): a live position's hold runs from it, not from its fill 10–20 s later.
     ``take_profit_x``: the entry decision's take-profit line, a multiple of the entry price (None: held its hold), which a
     live position shares with its paper entry (agent/paper_trading.take_profit_x)."""
+    from ..markets import MARKETS, for_book
+
     rows = conn.execute(
-        """SELECT p.*, COALESCE(t.decimals, CASE WHEN p.chain = 'rh' THEN 18 END) AS decimals, t.graduated_at,
-                  COALESCE(wp.program_label, CASE WHEN p.chain = 'rh' THEN 'Pons v4' END) AS program_label,
+        """SELECT p.*, COALESCE(t.decimals, CASE WHEN p.chain IN ('rh', 'ely') THEN 18 END) AS decimals, t.graduated_at,
+                  COALESCE(wp.program_label, CASE WHEN p.chain = 'rh' THEN 'Pons v4' WHEN p.chain = 'ely' THEN 'Montra v4' END) AS program_label,
                   COALESCE(p.hold_s, (d.detail->>'hold_s')::float) AS hold_s, COALESCE(p.strategy, d.detail->>'strategy') AS strategy,
                   d.ts AS decision_ts, (d.detail->>'take_profit_x')::float AS take_profit_x,
                   (d.detail->>'stop_loss_frac')::float AS stop_loss_frac
@@ -52,7 +54,22 @@ def open_positions(conn, book: str) -> list[dict]:
            WHERE p.book = %s AND p.status = 'open' ORDER BY p.opened_at""",
         (book,),
     ).fetchall()
-    return [dict(r) for r in rows]
+    book_market = for_book(book)
+    out = []
+    for r in rows:
+        d = dict(r)
+        if d.get("decimals") is None or d.get("program_label") is None:
+            ch = d.get("chain") or book_market.chain
+            if ch == "sol" and book_market.chain != "sol":
+                ch = book_market.chain
+            spec = MARKETS.get(ch)
+            if spec is not None and spec.chain != "sol":
+                if d.get("decimals") is None:
+                    d["decimals"] = 18
+                if d.get("program_label") is None:
+                    d["program_label"] = spec.program_label
+        out.append(d)
+    return out
 
 
 def paper_cash(conn, book: str) -> float:
@@ -151,17 +168,31 @@ def deposits_held(conn, book: str) -> float:
 def book_account_close(conn, book: str, mint: str, lamports: int, closed: bool = True) -> tuple[float, int | None]:
     """A close of the mint's token account moved ``lamports`` into the wallet (its rent less its share of the fee; only
     the fee, < 0, when it failed and ``closed`` is False): the deposit the buy that opened it booked apart comes back
-    (``refund_deposits``) and the rest -- the fee, or the whole rent of an account opened before deposits were booked
-    apart -- is the realized P&L of the mint's latest closed position, whose sale emptied it. Returns (SOL credited, that
-    position); no position when the book never held the mint (an account opened for the wallet by someone else)."""
+    (``refund_deposits``) and the rest -- the fee, or the whole rent of a legacy account opened before deposits were
+    booked apart (``deposit_sol IS NULL``) -- is the realized P&L of the mint's latest closed position, whose sale
+    emptied it. Returns ``(SOL credited to a position, position_id)``; ``(0.0, None)`` when no position should be
+    credited (the book never held the mint, or the mint's closed position already had its deposit tracked/refunded,
+    such as an intermediate hop ATA)."""
     lamports = int(_require_finite("lamports", lamports))
-    rest = lamports / config.LAMPORTS_PER_SOL - (refund_deposits(conn, book, mint) if closed else 0.0)
-    r = conn.execute("SELECT id FROM positions WHERE book = %s AND mint = %s AND status = 'closed' ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 1",
-                     (book, mint)).fetchone()
+    refunded = refund_deposits(conn, book, mint) if closed else 0.0
+    rest = lamports / config.LAMPORTS_PER_SOL - refunded
+    r = conn.execute(
+        "SELECT id, deposit_sol, deposit_refunded FROM positions "
+        "WHERE book = %s AND mint = %s AND status = 'closed' "
+        "ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 1",
+        (book, mint),
+    ).fetchone()
     if r is None:
-        return rest, None
-    credit(conn, int(r["id"]), rest)
-    return rest, int(r["id"])
+        return 0.0, None
+    pid = int(r["id"])
+    if closed and refunded == 0.0:
+        if r["deposit_sol"] is not None or r["deposit_refunded"]:
+            return 0.0, None
+        conn.execute("UPDATE positions SET deposit_refunded = true WHERE id = %s", (pid,))
+    elif closed and refunded > 0.0 and not r["deposit_refunded"]:
+        conn.execute("UPDATE positions SET deposit_refunded = true WHERE id = %s", (pid,))
+    credit(conn, pid, rest)
+    return rest, pid
 
 
 def realize_partial(conn, *, position_id: int, qty_raw: int, cost_part: float, proceeds_sol: float, fees_sol: float,

@@ -1,5 +1,5 @@
 """The Kalshi paper books' shared arithmetic (agent/paper_trading.py for prediction markets): cash and bankroll from the
-capital cap, position sizing from the fly's certainty bands and a walk of the order book (vendored ``fill_budget``), the
+capital cap, position sizing from the fly's certainty bands and a walk of the order book (``kalshi/fees.fill_budget``), the
 taker arm's entries, settlement of positions when their market resolves, marks and wealth per minute (``wealth_marks``,
 in USD), and the book's own drawdown halt. Every entry, block and settlement is a ``decisions`` row (``mint`` = ticker,
 ``pool`` = side, ``size_sol`` = dollars).
@@ -16,8 +16,7 @@ from datetime import datetime, timezone
 
 from .. import config
 from ..agent import rails, sizing
-from .vendor.book_sizing import BookLevel, OrderBook, fill_budget
-from .vendor.kalshi_client import effective_price_cents, kalshi_fee_rate_cents
+from .fees import BookLevel, OrderBook, effective_price_cents, fill_budget, kalshi_fee_rate_cents
 
 log = logging.getLogger(__name__)
 BOOKS = {"taker": "paper_kalshi_taker", "maker": "paper_kalshi_maker"}
@@ -323,7 +322,10 @@ def settle(
                 )
             if is_full:
                 conn.execute(
-                    "UPDATE kalshi_positions SET status = 'settled', closed_at = %s, result = %s, payout_cents = %s, realized_cents = %s, exit_decision_id = %s WHERE id = %s",
+                    "UPDATE kalshi_positions SET status = 'settled', closed_at = %s, result = %s, "
+                    "payout_cents = COALESCE(payout_cents, 0) + %s, "
+                    "realized_cents = COALESCE(realized_cents, 0) + %s, "
+                    "exit_decision_id = %s WHERE id = %s",
                     (ts, res, payout, realized, did, int(p["id"])),
                 )
             else:

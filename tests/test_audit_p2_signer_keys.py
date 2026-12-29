@@ -330,13 +330,19 @@ def test_crypto01_quoted_out_enforced_all_6_discriminators(variant):
     with pytest.raises(PolicyError, match="quoted_out"):
         _signer(rpc).sign_swap(tx_zero, str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
 
-    # Boundary: sim_out=1_000_000, slip_bps=300 -> floor=970_000; 969_999 fails, 970_000 passes
-    tx_below = _swap_tx_for_variant(variant, quoted_out=969_999, slip_bps=300)
+    # Boundary (HIGH-01, no double-compounding): sim_out=1_000_000, cap_slip=500 -> min_sim_floor=950_000.
+    # With slip_bps=300, onchain_min=(quoted_out*9700)//10_000: 970_000 (onchain_min=940_900) and 979_381 (949_999) fail;
+    # 979_382 (onchain_min=950_000 >= 950_000 and >= min_out=900_000) passes.
+    tx_compounded = _swap_tx_for_variant(variant, quoted_out=970_000, slip_bps=300)
     with pytest.raises(PolicyError, match="quoted_out"):
-        _signer(rpc).sign_swap(tx_below, str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
+        _signer(rpc, max_slippage_bps=500).sign_swap(tx_compounded, str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
 
-    tx_ok = _swap_tx_for_variant(variant, quoted_out=970_000, slip_bps=300)
-    out = _signer(rpc).sign_swap(tx_ok, str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
+    tx_below = _swap_tx_for_variant(variant, quoted_out=979_381, slip_bps=300)
+    with pytest.raises(PolicyError, match="quoted_out"):
+        _signer(rpc, max_slippage_bps=500).sign_swap(tx_below, str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
+
+    tx_ok = _swap_tx_for_variant(variant, quoted_out=979_382, slip_bps=300)
+    out = _signer(rpc, max_slippage_bps=500).sign_swap(tx_ok, str(NATIVE_MINT), str(MEME), 50_000_000, 900_000)
     assert out["signature"] and out["simulated"]["token"] == 1_000_000
 
 

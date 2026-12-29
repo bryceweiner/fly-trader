@@ -38,10 +38,12 @@ def signer_index(tx, pubkey) -> int:
     tx = _as_tx(tx)
     msg = tx.message
     keys = list(msg.account_keys)
+    n_req = msg.header.num_required_signatures
+    if not (1 <= n_req <= len(keys)):
+        raise NotASigner(f"invalid num_required_signatures={n_req} for {len(keys)} static account key(s)")
     if pubkey not in keys:
         raise NotASigner(f"{pubkey} is not among the transaction's static account keys")
     idx = keys.index(pubkey)
-    n_req = msg.header.num_required_signatures
     if idx >= n_req:
         raise NotASigner(f"{pubkey} is account {idx} but only the first {n_req} account(s) sign")
     return idx
@@ -54,6 +56,8 @@ def sign_transaction_b64(tx_b64: str, keypair) -> tuple[str, int]:
     idx = signer_index(tx, keypair.pubkey())
     n_req = msg.header.num_required_signatures
     sigs = list(tx.signatures)
+    if len(sigs) > n_req:
+        raise NotASigner(f"transaction has {len(sigs)} signature(s), expected at most {n_req}")
     if len(sigs) < n_req:
         sigs.extend([Signature.default()] * (n_req - len(sigs)))
     sigs[idx] = keypair.sign_message(to_bytes_versioned(msg))

@@ -25,7 +25,7 @@ from ..db.connection import transaction
 from ..execution import ledger
 from ..execution.broker_paper import PaperBroker
 from ..train.decisions import X_COLS
-from . import handover, live_first, paper_trading
+from . import handover, live_first, live_mirror, paper_trading
 
 log = logging.getLogger(__name__)
 BOOK, KIND = "paper_selector", "selector"
@@ -162,35 +162,47 @@ class SelectorBook:
         record_event("info", "selector", "selector session started", {"run_id": self.run_id, "snapshot": self.snapshot_id, "threshold": self.model.threshold, "horizon_min": self.model.horizon_min})
         log.info("selector session: snapshot %d threshold %.4f horizon %d min", self.snapshot_id, self.model.threshold, self.model.horizon_min)
 
-    def maybe_reload(self) -> bool:
-        """Switch to a newer model for this chain without a restart (the paper book and open positions carry on): its pin,
-        else the newest that may go to work on it (``deployed``). While a snapshot is pinned (``pin_key``: this chain's,
-        else the shared one) the book stays on it, so a forward test measures one model instead of a blend of every
-        retrain that lands during it; a NEW pin (a release, ``fly-trader pin-selector``) switches to it."""
+    def prepare_reload(self) -> dict | None:
+        """Background-thread phase of reloading: queries deployed snapshot, loads and verifies model from disk,
+        and checks columns and chain deployability WITHOUT mutating ``self``."""
         with transaction() as conn:
             pin = chain_pin(conn, self.chain)
             r = deployed(conn, self.chain)
         if not r or r["id"] == self.snapshot_id:
-            return False
+            return None
         m = _load_selector_verified(r)
         try:
             idx = _columns(m)
         except RuntimeError as e:
             log.error("model #%d: %s; keeping #%s", r["id"], e, self.snapshot_id)
-            return False
+            return None
         ok, why = chain_deployable(m, self.chain, pinned=(pin is not None))
         if not ok:
             log.error("model #%d may not trade %s (%s); keeping #%s", r["id"], self.market.name, why, self.snapshot_id)
+            return None
+        return {"id": r["id"], "model": m, "idx": idx}
+
+    def apply_reload(self, prepared: dict | None) -> bool:
+        """Main-thread tick-boundary phase of reloading: atomically swaps the prepared model under ``_swap_lock``."""
+        if not prepared or prepared["id"] == self.snapshot_id:
             return False
+        m, idx, new_id = prepared["model"], prepared["idx"], prepared["id"]
         with self._swap_lock:
             old = self.snapshot_id
-            self.model, self.idx, self.snapshot_id, self.horizon_s = m, idx, r["id"], m.horizon_min * 60
+            self.model, self.idx, self.snapshot_id, self.horizon_s = m, idx, new_id, m.horizon_min * 60
         with transaction() as conn:
             conn.execute("UPDATE runs SET brain_snapshot_id = %s, config = %s WHERE run_id = %s",
-                         (r["id"], json.dumps({"threshold": m.threshold, "horizon_min": m.horizon_min, "book": self.BOOK, "chain": self.chain}, default=str), self.run_id))
-        record_event("info", "selector", f"switched to model #{r['id']}", {"from": old, "to": r["id"], "threshold": m.threshold, "chain": self.chain})
-        log.info("switched from model #%s to #%d (threshold %.4f)", old, r["id"], m.threshold)
+                         (new_id, json.dumps({"threshold": m.threshold, "horizon_min": m.horizon_min, "book": self.BOOK, "chain": self.chain}, default=str), self.run_id))
+        record_event("info", "selector", f"switched to model #{new_id}", {"from": old, "to": new_id, "threshold": m.threshold, "chain": self.chain})
+        log.info("switched from model #%s to #%d (threshold %.4f)", old, new_id, m.threshold)
         return True
+
+    def maybe_reload(self) -> bool:
+        """Switch to a newer model for this chain without a restart (the paper book and open positions carry on): its pin,
+        else the newest that may go to work on it (``deployed``). While a snapshot is pinned (``pin_key``: this chain's,
+        else the shared one) the book stays on it, so a forward test measures one model instead of a blend of every
+        retrain that lands during it; a NEW pin (a release, ``fly-trader pin-selector``) switches to it."""
+        return self.apply_reload(self.prepare_reload())
 
     def on_bars(self, t_start: float, bars: dict) -> None:
         pass
@@ -231,17 +243,24 @@ class SelectorBook:
         return None
 
     def _go_live(self, ctx, beat_id: int, entries: list, rebuy: dict) -> dict:
-        """The wallet's orders of this minute, in their own savepoint: an RPC timeout must not roll back the paper plan."""
+        """The wallet's orders of this minute, in their own savepoint: an RPC timeout must not roll back the paper plan.
+        Wrapped in a nested ``defer_submits_scope()`` so any rolled-back savepoint discards buffered live submits."""
+        outer = live_mirror.has_deferred_scope()
         try:
-            with ctx.conn.transaction():
-                why = live_first.signing_refused(self.chain)
-                if why:
-                    return {"stage": f"live gated: {why}"}
-                mirror = live_first.mirror(self.chain, self.horizon_s)
-                if self.chain != "sol":
-                    return mirror.minute(ctx, run_id=self.run_id, beat_id=beat_id, entries=entries, rebuy=rebuy)
-                return mirror.minute(ctx, run_id=self.run_id, beat_id=beat_id, entries=entries, rebuy=rebuy,
-                                     line=self.model.threshold, table=getattr(self.model, "sizing", None))
+            with live_mirror.defer_submits_scope() as sub_deferred:
+                with ctx.conn.transaction():
+                    why = live_first.signing_refused(self.chain)
+                    if why:
+                        return {"stage": f"live gated: {why}"}
+                    mirror = live_first.mirror(self.chain, self.horizon_s)
+                    if self.chain != "sol":
+                        res = mirror.minute(ctx, run_id=self.run_id, beat_id=beat_id, entries=entries, rebuy=rebuy)
+                    else:
+                        res = mirror.minute(ctx, run_id=self.run_id, beat_id=beat_id, entries=entries, rebuy=rebuy,
+                                            line=self.model.threshold, table=getattr(self.model, "sizing", None))
+            if not outer:
+                live_mirror.flush_deferred_scope(sub_deferred)
+            return res
         except Exception as e:
             log.exception("%s: live minute %s failed; the paper minute stands", self.name, ctx.m1.isoformat())
             record_event("error", "fly_live" if self.chain == "sol" else f"{self.chain}_live",

@@ -68,6 +68,17 @@ def _b64(tx: VersionedTransaction) -> str:
     return base64.b64encode(bytes(tx)).decode()
 
 
+def _is_owned_token_account(acc: dict | None, owner: Pubkey) -> bool:
+    if not acc or acc["owner"] not in (TOKEN, TOKEN_2022):
+        return False
+    data = acc["data"]
+    if len(data) < policy.TOKEN_ACCOUNT_SIZE:
+        return False
+    if acc["owner"] == TOKEN_2022 and len(data) > policy.TOKEN_ACCOUNT_SIZE and data[policy.TOKEN_ACCOUNT_SIZE] != policy.T22_ACCOUNT_TYPE_ACCOUNT:
+        return False
+    return policy.token_owner(data) == owner
+
+
 class Signer:
     def __init__(self, trading: Keypair, rpc: Rpc, cfg: SignerConfig, ledger: Ledger | None = None):
         self.trading, self.rpc, self.cfg = trading, rpc, cfg
@@ -86,23 +97,13 @@ class Signer:
             raise PolicyError(f"lookup table {table} not found")
         return list(AddressLookupTable.deserialize(acc["data"]).addresses)
 
-    def _buy_spent_since(self, since: float) -> int:
-        return sum(max(int(r["in_amount"] or 0), int(r["sol_spent"] or 0))
-                   for r in self.ledger.swaps_since(since) if r["direction"] == "buy")
-
     def _snapshot(self, accounts: list[dict | None], addrs: list[Pubkey]) -> policy.Snapshot:
         """The trading wallet's lamports and the token accounts among ``addrs`` that are its own (their authority)."""
         me = self.trading.pubkey()
         tokens = {}
         for a, acc in zip(addrs[1:], accounts[1:]):
-            if not acc or acc["owner"] not in (TOKEN, TOKEN_2022):
-                continue
-            data = acc["data"]
-            if len(data) < policy.TOKEN_ACCOUNT_SIZE:
-                continue
-            if acc["owner"] == TOKEN_2022 and len(data) > policy.TOKEN_ACCOUNT_SIZE and data[policy.TOKEN_ACCOUNT_SIZE] != policy.T22_ACCOUNT_TYPE_ACCOUNT:
-                continue
-            if policy.token_owner(data) == me:
+            if _is_owned_token_account(acc, me):
+                data = acc["data"]
                 tokens[a] = (policy.token_mint(data), policy.token_amount(data), acc["lamports"])
         return policy.Snapshot(lamports=accounts[0]["lamports"] if accounts[0] else 0, tokens=tokens)
 
@@ -145,10 +146,9 @@ class Signer:
                 cur_url = cands[url_idx]
                 active_rpc = self.rpc.view(cur_url) if use_pinning else self.rpc
                 try:
-                    f_mints = _IO.submit(active_rpc.accounts, [in_m, out_m])
-                    f_spl = _IO.submit(active_rpc.token_accounts, me, TOKEN)
-                    f_t22 = _IO.submit(active_rpc.token_accounts, me, TOKEN_2022)
-                    mint_acc = f_mints.result()
+                    mint_acc = active_rpc.accounts([in_m, out_m])
+                    if len(mint_acc) != 2:
+                        raise PolicyError("RPC getMultipleAccounts returned unexpected mint count", code="in_flight")
                     if buy and mint_acc[1] is None:
                         raise PolicyError(f"output mint {out_m} not found")
                     if buy:
@@ -166,36 +166,77 @@ class Signer:
                         in_program=progs[in_m], out_program=progs[out_m],
                         max_slippage_bps=effective_max_slip,
                     )
-                    # Build minimal required account set so simulation runs atomically in a single RPC call
-                    # (payer + bot ATAs + writable owned token accounts + output mint + newly opened vault candidates).
-                    writable_set = set(chk.writable)
-                    bot_owned = f_spl.result() + f_t22.result()
-                    core_addrs: list[Pubkey] = [me]
+                    # Inspect ALL writable accounts directly inside the slot-pinned getMultipleAccounts read
+                    # (no unpinned getTokenAccountsByOwner index calls), classifying owned token accounts on
+                    # both buys and sells plus nonexistent vault candidates on buys.
+                    base_addrs: list[Pubkey] = [me]
                     for a in ([policy.ata(me, m, progs[m]) for m in (in_m, out_m)]
                               + chk.opens
-                              + [a for a in bot_owned if a in writable_set]
+                              + chk.closes
                               + ([out_m] if buy else [])):
-                        if a not in core_addrs:
-                            core_addrs.append(a)
-                    core_set = set(core_addrs)
-                    vault_candidates = [a for a in chk.writable if a not in core_set] if buy else []
-                    all_pre_addrs = core_addrs + vault_candidates
-                    all_pre_accs = active_rpc.accounts(all_pre_addrs)
-                    if len(all_pre_accs) != len(all_pre_addrs):
-                        raise PolicyError("RPC getMultipleAccounts returned unexpected account count", code="in_flight")
-                    pre_by_addr = dict(zip(all_pre_addrs, all_pre_accs))
-                    # Only nonexistent writable accounts can be newly opened fee vaults (rent_opened_for_others).
-                    new_vaults = [a for a in vault_candidates if not (pre_by_addr[a] and pre_by_addr[a]["lamports"])]
-                    sim_addrs = core_addrs + new_vaults
-                    sim_pre_accs = [pre_by_addr[a] for a in sim_addrs]
-                    if len(sim_addrs) <= SIM_MAX_ACCOUNTS:
-                        sim_results = [active_rpc.simulate(tx, sim_addrs)]
-                    else:
-                        log.warning("sign_swap requires %d simulated accounts (>%d); chunking simulation",
-                                    len(sim_addrs), SIM_MAX_ACCOUNTS)
-                        f_sims = [_IO.submit(active_rpc.simulate, tx, sim_addrs[i:i + SIM_MAX_ACCOUNTS])
-                                  for i in range(0, len(sim_addrs), SIM_MAX_ACCOUNTS)]
-                        sim_results = [f.result() for f in f_sims]
+                        if a not in base_addrs:
+                            base_addrs.append(a)
+                    seen_pre = set(base_addrs)
+                    extra_writable: list[Pubkey] = []
+                    for a in chk.writable:
+                        if a not in seen_pre:
+                            seen_pre.add(a)
+                            extra_writable.append(a)
+                    all_pre_addrs = base_addrs + extra_writable
+
+                    has_slot_api = (
+                        callable(getattr(active_rpc, "accounts_with_slots", None))
+                        and callable(getattr(active_rpc, "simulate_with_slot", None))
+                    )
+                    max_slot_attempts = 2 if has_slot_api else 1
+                    for slot_attempt in range(max_slot_attempts):
+                        if has_slot_api:
+                            all_pre_accs, pre_slots = active_rpc.accounts_with_slots(all_pre_addrs)
+                        else:
+                            all_pre_accs = active_rpc.accounts(all_pre_addrs)
+                            pre_slots = []
+                        if len(all_pre_accs) != len(all_pre_addrs):
+                            raise PolicyError("RPC getMultipleAccounts returned unexpected account count", code="in_flight")
+                        pre_by_addr = dict(zip(all_pre_addrs, all_pre_accs))
+                        sim_addrs: list[Pubkey] = list(base_addrs)
+                        for a in extra_writable:
+                            acc = pre_by_addr[a]
+                            if _is_owned_token_account(acc, me):
+                                sim_addrs.append(a)
+                            elif buy and not (acc and acc["lamports"]):
+                                sim_addrs.append(a)
+                        sim_pre_accs = [pre_by_addr[a] for a in sim_addrs]
+                        if len(sim_addrs) <= SIM_MAX_ACCOUNTS:
+                            if has_slot_api:
+                                sim_val, sim_slot = active_rpc.simulate_with_slot(tx, sim_addrs)
+                                sim_results = [sim_val]
+                                sim_slots = [sim_slot] if sim_slot is not None else []
+                            else:
+                                sim_results = [active_rpc.simulate(tx, sim_addrs)]
+                                sim_slots = []
+                        else:
+                            log.warning("sign_swap requires %d simulated accounts (>%d); chunking simulation",
+                                        len(sim_addrs), SIM_MAX_ACCOUNTS)
+                            if has_slot_api:
+                                f_sims = [_IO.submit(active_rpc.simulate_with_slot, tx, sim_addrs[i:i + SIM_MAX_ACCOUNTS])
+                                          for i in range(0, len(sim_addrs), SIM_MAX_ACCOUNTS)]
+                                pairs = [f.result() for f in f_sims]
+                                sim_results = [v for v, _ in pairs]
+                                sim_slots = [s for _, s in pairs if s is not None]
+                            else:
+                                f_sims = [_IO.submit(active_rpc.simulate, tx, sim_addrs[i:i + SIM_MAX_ACCOUNTS])
+                                          for i in range(0, len(sim_addrs), SIM_MAX_ACCOUNTS)]
+                                sim_results = [f.result() for f in f_sims]
+                                sim_slots = []
+                        if has_slot_api and pre_slots and sim_slots and min(sim_slots) < max(pre_slots):
+                            if slot_attempt + 1 < max_slot_attempts:
+                                log.warning("sign_swap slot regression (pre=%s, sim=%s); retrying pre+sim", pre_slots, sim_slots)
+                                continue
+                            raise PolicyError(
+                                f"RPC simulation slot {min(sim_slots)} regressed behind pre-state slot {max(pre_slots)}",
+                                code="in_flight",
+                            )
+                        break
                     if use_pinning and cur_url is not None:
                         self.rpc.mark_healthy(cur_url)
                     break
@@ -213,7 +254,7 @@ class Signer:
                 if sim.get("err") is not None:
                     raise PolicyError(f"the swap fails in simulation: {sim['err']} {(sim.get('logs') or [])[-3:]}", code="in_flight")
                 post_accs += [None if a is None else {"lamports": a["lamports"], "owner": Pubkey.from_string(a["owner"]), "data": base64.b64decode(a["data"][0])}
-                              for a in sim["accounts"]]
+                              for a in (sim.get("accounts") or ())]
             if len(post_accs) != len(sim_addrs):
                 raise PolicyError("RPC simulateTransaction returned unexpected account count", code="in_flight")
             post = self._snapshot(post_accs, sim_addrs)
@@ -247,6 +288,8 @@ class Signer:
                 max_buy_lamports=self.cfg.max_buy_lamports, in_lamports=(in_amount if buy else None),
             )
             sigs = list(vt.signatures)
+            if len(sigs) != vt.message.header.num_required_signatures or not (0 <= chk.signer_index < len(sigs)):
+                raise PolicyError("transaction signature slot count mismatch")
             sigs[chk.signer_index] = self.trading.sign_message(to_bytes_versioned(vt.message))
             signed = VersionedTransaction.populate(vt.message, sigs)
             sig = str(sigs[chk.signer_index])

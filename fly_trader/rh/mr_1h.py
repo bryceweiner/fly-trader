@@ -376,7 +376,8 @@ class HourlyBarState:
             st.cur_c = float(close_px)
             st.cur_vol += max(0.0, float(vol_eth))
             st.cur_rq = float(resq_eth)
-            st.cur_fr = fr_val
+            if fr_val is not None:
+                st.cur_fr = fr_val
             if quote_class is not None:
                 st.cur_qc = quote_class
         return emitted
@@ -595,120 +596,151 @@ def simulate_trades_1m(
     stop_loss_frac: float = 0.0,
     size_sol_eq: float | None = None,
     take_profit_x: float | None = None,
+    take_profit_dip: float | None = None,
     max_positions: int = 0,
     entry_window_s: int = 3600,
+    corpus_end_ts: int | None = None,
 ) -> list[dict]:
     """Causal 1m execution simulator matching ``agent/rh_mr_session.py``:
     - Enters at the first traded 1m bar ``>= sig_end + 60`` within ``entry_window_s`` (and ``< ex_end + 60``).
-    - Checks ``stop_loss_frac`` (1m close ``<= (1 - sl) * en_px``) and optional ``take_profit_x`` (1m close ``>= tp * en_px``)
-      strictly after the entry bar and before ``ex_end + 60``.
-    - Exits on target/timeout at the first 1m bar ``>= ex_end + 60`` (up to ``+7200s``), else the last bar seen before it.
-    - Non-overlapping per ``(strat, mint)`` using the ACTUAL exit timestamp (zero lookahead).
-    - Optional portfolio concurrency cap ``max_positions`` per strategy.
+    - Checks ``stop_loss_frac`` (1m close ``<= (1 - sl) * en_px``) and dip-gated ``take_profit_x`` (armed ONLY when
+      ``en_px <= high_since_grad * (1 - TAKE_PROFIT_DIP)``, matching ``agent/paper_trading.take_profit_x``) strictly
+      after the entry bar and before exit.
+    - Exits causally on target/timeout at the first tradeable 1m bar ``>= ex_end + 60`` (even across >2h mid-corpus
+      illiquid gaps — NEVER backdating to ``i_ex_after - 1``); distinguishes genuine corpus-end mark-to-market
+      (``ex_end + 60 > ts_a[-1]`` near ``corpus_end_ts``) from dead/rugged tokens (``dead_rug``, ``ret = -1.0``).
+    - Enforces per-mint ``busy_ts`` and portfolio ``max_positions`` concurrency in a SINGLE chronological pass per
+      strategy so capacity-dropped signals never phantom-suppress later entries on the same mint.
     """
     sl = float(stop_loss_frac or 0.0)
     if sl < 0.0 or sl >= 1.0 or not math.isfinite(sl):
         raise ValueError(f"invalid stop_loss_frac: {stop_loss_frac}")
     tp = float(take_profit_x) if (take_profit_x is not None and float(take_profit_x) > 0.0) else None
+    tp_dip = float(config.TAKE_PROFIT_DIP) if take_profit_dip is None else float(take_profit_dip)
     sz_sol = float(config.RH_MR_SIZE_SOL_EQ) if size_sol_eq is None else float(size_sol_eq)
     sz_eth = sz_sol * float(config.RH_ETH_PER_SOL)
 
-    trades: list[dict] = []
-    # Phase 1: per-(strat, mint) sequential non-overlapping simulation
-    busy_ts: dict[tuple[str, str], int] = {}
+    cum_high_by_mint: dict[str, np.ndarray] = {}
+    end_ts_corpus = int(corpus_end_ts) if corpus_end_ts is not None else 0
+    for mint, arr in by_mint.items():
+        ts_arr = arr[0]
+        if len(ts_arr) > 0:
+            if corpus_end_ts is None:
+                last_t = int(ts_arr[-1])
+                if last_t > end_ts_corpus:
+                    end_ts_corpus = last_t
+            src_hi = arr[4] if len(arr) >= 5 else arr[1]
+            cum_high_by_mint[mint] = np.maximum.accumulate(np.asarray(src_hi, dtype=np.float64))
+
+    # Resolve causal candidate entry index for each signal, then group per strategy in chronological entry order.
+    by_strat: dict[str, list[tuple[int, str, int, int, dict]]] = {}
+    win_s = max(60, int(entry_window_s))
     for s in sigs:
-        key = (s["strat"], s["mint"])
         arr = by_mint.get(s["mint"])
         if arr is None:
             continue
-        ts_a, c_a, rq_a, fr_a = arr
+        ts_a, c_a, rq_a = arr[0], arr[1], arr[2]
         n = len(ts_a)
-        en_lo = s["sig_end"] + 60
-        if busy_ts.get(key, -1) >= en_lo:
-            continue
+        en_lo = int(s["sig_end"]) + 60
         i_en = int(np.searchsorted(ts_a, en_lo, side="left"))
-        en_hi = min(s["ex_end"] + 60, s["sig_end"] + max(60, int(entry_window_s)) + 60)
+        en_hi = min(int(s["ex_end"]) + 60, int(s["sig_end"]) + win_s + 60)
         if i_en >= n or ts_a[i_en] >= en_hi:
             continue
-        en_ts = int(ts_a[i_en])
         en_px = float(c_a[i_en])
         en_rq = float(rq_a[i_en])
-        en_fr = None if not math.isfinite(fr_a[i_en]) else float(fr_a[i_en])
-        if en_px <= 0.0 or en_rq <= 0.0:
+        if en_px <= 0.0 or en_rq <= 0.0 or not (math.isfinite(en_px) and math.isfinite(en_rq)):
             continue
+        by_strat.setdefault(s["strat"], []).append((int(ts_a[i_en]), s["mint"], int(s["sig_end"]), i_en, s))
 
-        i_ex_after = int(np.searchsorted(ts_a, s["ex_end"] + 60, side="left"))
-        if i_ex_after < n and i_ex_after > i_en and ts_a[i_ex_after] <= s["ex_end"] + 7200:
-            i_base = i_ex_after
-        elif i_ex_after - 1 > i_en:
-            i_base = i_ex_after - 1
-        else:
-            # Zero 1m bars strictly after i_en up to ex_end + 7200 (rugged / dead token):
-            # book a total loss (-100%) instead of a zero-hold scratch at i_en.
-            ex_ts = int(s["ex_end"])
-            busy_ts[key] = ex_ts
+    trades: list[dict] = []
+    for strat, cands in by_strat.items():
+        cands.sort(key=lambda item: (item[0], item[1], item[2]))
+        busy_ts: dict[str, int] = {}
+        active_ends: list[int] = []
+        for en_ts, mint, sig_end, i_en, s in cands:
+            en_lo = sig_end + 60
+            if busy_ts.get(mint, -1) >= en_lo:
+                continue
+            if max_positions > 0:
+                active_ends = [t for t in active_ends if t > en_ts]
+                if len(active_ends) >= max_positions:
+                    continue
+            arr = by_mint[mint]
+            ts_a, c_a, rq_a, fr_a = arr[0], arr[1], arr[2], arr[3]
+            n = len(ts_a)
+            en_px = float(c_a[i_en])
+            en_rq = float(rq_a[i_en])
+            en_fr = None if not math.isfinite(fr_a[i_en]) else float(fr_a[i_en])
+
+            i_ex_after = int(np.searchsorted(ts_a, int(s["ex_end"]) + 60, side="left"))
+            corpus_end_mtm = False
+            if i_ex_after < n and i_ex_after > i_en and (ts_a[i_ex_after] <= int(s["ex_end"]) + 7200 or (i_ex_after - 1) > i_en):
+                # Causal forward exit at the first tradeable bar >= ex_end + 60 (even across >2h mid-corpus gaps;
+                # NEVER backdated to i_ex_after - 1). If zero swaps occurred during the entire hold AND past
+                # ex_end + 7200 (i_ex_after == i_en + 1 and gap > 2h), falls through to dead_rug (-100%).
+                i_base = i_ex_after
+            elif i_ex_after >= n and (n - 1) > i_en and end_ts_corpus < int(s["ex_end"]) + 7200:
+                # Genuine corpus-end mark-to-market: ex_end + 60 lies past the end of the corpus.
+                i_base = n - 1
+                corpus_end_mtm = True
+            else:
+                # Mid-corpus dead/rugged token with no subsequent swap ever following -> total loss (-100%).
+                ex_ts = int(s["ex_end"])
+                busy_ts[mint] = ex_ts
+                if max_positions > 0:
+                    active_ends.append(ex_ts)
+                trades.append({
+                    "strat": strat,
+                    "mint": mint,
+                    "qcls": s["qcls"],
+                    "day": s["day"],
+                    "month": s["month"],
+                    "en_ts": en_ts,
+                    "ex_ts": ex_ts,
+                    "exit_kind": "dead_rug",
+                    "ret": -1.0,
+                    "hold_min": (ex_ts - en_ts) / 60.0,
+                })
+                continue
+
+            exit_idx = i_base
+            exit_kind = s["why"]
+            hi_since_grad = float(cum_high_by_mint[mint][i_en])
+            tp_armed = (tp is not None) and (hi_since_grad > 0.0) and (en_px <= hi_since_grad * (1.0 - tp_dip))
+            sl_end = (i_base + 1) if corpus_end_mtm else i_base
+            if i_en + 1 < sl_end and (sl > 0.0 or tp_armed):
+                sub_c = c_a[i_en + 1:sl_end]
+                sl_i = int(np.flatnonzero(sub_c <= en_px * (1.0 - sl))[0]) if (sl > 0.0 and np.any(sub_c <= en_px * (1.0 - sl))) else None
+                tp_i = int(np.flatnonzero(sub_c >= en_px * tp)[0]) if (tp_armed and np.any(sub_c >= en_px * tp)) else None
+                if sl_i is not None and (tp_i is None or sl_i <= tp_i):
+                    exit_idx = i_en + 1 + sl_i
+                    exit_kind = "stop_loss"
+                elif tp_i is not None:
+                    exit_idx = i_en + 1 + tp_i
+                    exit_kind = "take_profit"
+
+            ex_ts = int(ts_a[exit_idx])
+            ex_px = float(c_a[exit_idx])
+            ex_rq = float(rq_a[exit_idx])
+            ex_fr = None if not math.isfinite(fr_a[exit_idx]) else float(fr_a[exit_idx])
+            ret = net_return_eth(sz_eth, en_px, en_rq, en_fr, ex_px, ex_rq, ex_fr, s["qcls"])
+            busy_ts[mint] = ex_ts
+            if max_positions > 0:
+                active_ends.append(ex_ts)
             trades.append({
-                "strat": s["strat"],
-                "mint": s["mint"],
+                "strat": strat,
+                "mint": mint,
                 "qcls": s["qcls"],
                 "day": s["day"],
                 "month": s["month"],
                 "en_ts": en_ts,
                 "ex_ts": ex_ts,
-                "exit_kind": "dead_rug",
-                "ret": -1.0,
+                "exit_kind": exit_kind,
+                "ret": ret,
                 "hold_min": (ex_ts - en_ts) / 60.0,
             })
-            continue
 
-        exit_idx = i_base
-        exit_kind = s["why"]
-        if i_en + 1 < i_ex_after and (sl > 0.0 or tp is not None):
-            sub_c = c_a[i_en + 1:i_ex_after]
-            sl_i = int(np.flatnonzero(sub_c <= en_px * (1.0 - sl))[0]) if (sl > 0.0 and np.any(sub_c <= en_px * (1.0 - sl))) else None
-            tp_i = int(np.flatnonzero(sub_c >= en_px * tp)[0]) if (tp is not None and np.any(sub_c >= en_px * tp)) else None
-            if sl_i is not None and (tp_i is None or sl_i <= tp_i):
-                exit_idx = i_en + 1 + sl_i
-                exit_kind = "stop_loss"
-            elif tp_i is not None:
-                exit_idx = i_en + 1 + tp_i
-                exit_kind = "take_profit"
-
-        ex_ts = int(ts_a[exit_idx])
-        ex_px = float(c_a[exit_idx])
-        ex_rq = float(rq_a[exit_idx])
-        ex_fr = None if not math.isfinite(fr_a[exit_idx]) else float(fr_a[exit_idx])
-        ret = net_return_eth(sz_eth, en_px, en_rq, en_fr, ex_px, ex_rq, ex_fr, s["qcls"])
-        busy_ts[key] = ex_ts
-        trades.append({
-            "strat": s["strat"],
-            "mint": s["mint"],
-            "qcls": s["qcls"],
-            "day": s["day"],
-            "month": s["month"],
-            "en_ts": en_ts,
-            "ex_ts": ex_ts,
-            "exit_kind": exit_kind,
-            "ret": ret,
-            "hold_min": (ex_ts - en_ts) / 60.0,
-        })
-
-    if max_positions <= 0:
-        return trades
-
-    # Phase 2: portfolio-level concurrency cap per strategy (causal chronological order)
-    capped: list[dict] = []
-    active: dict[str, list[int]] = {}
-    for tr in sorted(trades, key=lambda x: (x["en_ts"], x["mint"])):
-        st = tr["strat"]
-        ends = [t for t in active.get(st, []) if t > tr["en_ts"]]
-        if len(ends) >= max_positions:
-            active[st] = ends
-            continue
-        ends.append(tr["ex_ts"])
-        active[st] = ends
-        capped.append(tr)
-    return capped
+    return trades
 
 
 def summarise_trades(trades: list[dict]) -> dict:
@@ -758,40 +790,6 @@ def summarise_trades(trades: list[dict]) -> dict:
         "by_month": by_month,
         "by_qcls": by_qcls,
     }
-
-
-def check_rh_mr_gate(dev: dict, holdout: dict, *, n_trials: int = 9, min_trades: int = 80,
-                     min_days: int = 20, alpha: float = 0.05, min_dev_pf: float = 1.15,
-                     min_holdout_pf: float = 1.05) -> tuple[bool, str]:
-    """DEPRECATED single-winner-only RH 1h MR promotion gate (use ``check_per_strategy_gate`` for multi-strategy runs).
-
-    Market-native gate (continuous payoff; daily-clustered Student t-test; Bonferroni on selection, single-shot blind
-    holdout). Retained for backwards compatibility only; never borrows Solana's WIN_MIN=0.65 binary-like bar.
-    """
-    adj_alpha = float(alpha) / max(1, int(n_trials))
-    reasons: list[str] = []
-    if dev["n"] < min_trades or dev["days"] < min_days:
-        reasons.append(f"dev sample too small (n={dev['n']}, days={dev['days']})")
-    if dev["clip_bp"] <= 0.0:
-        reasons.append(f"dev clip mean {dev['clip_bp']:+.1f}bp <= 0")
-    if dev["pf"] < min_dev_pf:
-        reasons.append(f"dev PF {dev['pf']:.2f} < {min_dev_pf:.2f}")
-    if dev["p"] is None or dev["p"] > adj_alpha:
-        reasons.append(f"dev p={dev['p']} > Bonferroni alpha={adj_alpha:.4f}")
-    if holdout["n"] < min_trades or holdout["days"] < min_days:
-        reasons.append(f"holdout sample too small (n={holdout['n']}, days={holdout['days']})")
-    if holdout["clip_bp"] <= 0.0:
-        reasons.append(f"holdout clip mean {holdout['clip_bp']:+.1f}bp <= 0")
-    if holdout["pf"] < min_holdout_pf:
-        reasons.append(f"holdout PF {holdout['pf']:.2f} < {min_holdout_pf:.2f}")
-    if holdout["p"] is None or holdout["p"] > alpha:
-        reasons.append(f"holdout p={holdout['p']} > {alpha:.2f}")
-    if reasons:
-        return False, "; ".join(reasons)
-    return True, (
-        f"passed (dev {dev['clip_bp']:+.0f}bp PF={dev['pf']:.2f} p={dev['p']:.4f}; "
-        f"holdout {holdout['clip_bp']:+.0f}bp PF={holdout['pf']:.2f} p={holdout['p']:.4f})"
-    )
 
 
 def check_per_strategy_gate(dev: dict, holdout: dict, *, n_dev_trials: int = 9, n_holdout_strats: int = 3,

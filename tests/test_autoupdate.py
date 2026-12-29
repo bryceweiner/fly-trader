@@ -43,7 +43,8 @@ class FakeFU:
 
     def fetch(self, c, sha):
         assert c["principals"] == ["bryce", "bryce-recovery"] and c["namespace"] == "fly-trader-release"
-        return {"seq": self.seq}, Path(c["root"]), self.raw, "bryce"
+        signers_sha = hashlib.sha256(Path(c["allowed_signers"]).read_bytes()).hexdigest()
+        return {"seq": self.seq, "files": [{"path": "release/allowed_signers", "sha256": signers_sha}]}, Path(c["root"]), self.raw, "bryce"
 
 
 def _recorded(app, monkeypatch, manifest=b"{}", seq=3):
@@ -191,10 +192,10 @@ def test_infra_digest_detects_rebuild_vs_recreate_changes(tmp_path):
     au.write_image_infra_manifest(app, img_file)
     assert au.compare_infra(app, img_file)["changed"] is False
 
-    # Entrypoint only -> recreate
+    # Entrypoint change requires image rebuild (entrypoint.sh lives in image layer, not a volume)
     (app / "docker" / "entrypoint.sh").write_text("changed entrypoint\n")
     cmp_ep = au.compare_infra(app, img_file)
-    assert cmp_ep["changed"] is True and cmp_ep["action"] == "recreate" and cmp_ep["changed_files"] == ["docker/entrypoint.sh"]
+    assert cmp_ep["changed"] is True and cmp_ep["action"] == "rebuild" and cmp_ep["changed_files"] == ["docker/entrypoint.sh"]
 
     # Dockerfile -> rebuild
     (app / "Dockerfile").write_text("FROM python:3.14\n")

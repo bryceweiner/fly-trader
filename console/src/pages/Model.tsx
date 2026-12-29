@@ -424,10 +424,10 @@ function FlyActions({ d, chain, restricted }: { d: FlyData; chain: string; restr
         help={rHelp ?? 'Restore the newest good hourly snapshot at least a day old (or the bootstrap). Does not count toward the automatic re-bootstrap.'}
         confirm={{ title: 'Roll the fly back?', confirmLabel: 'Roll back', danger: true,
           body: 'The fly restores the newest good hourly snapshot at least a day old (or the bootstrap) and loses what it learned since. Does not count toward the automatic re-bootstrap. Applied at the next minute.' }} />
-      <ActionButton label="Re-bootstrap" icon="refresh" name="model.fly_rebootstrap" variant="light" disabled={restricted}
+      <ActionButton label="Re-bootstrap" icon="refresh" name="model.fly_rebootstrap" body={{ chain }} variant="light" disabled={restricted}
         help={rHelp ?? 'The selector retrains and teaches a new fly; it trades at once if it qualifies.'}
         confirm={{ title: 'Re-bootstrap the fly?', confirmLabel: 'Re-bootstrap', body: 'The selector retrains and teaches a new fly; it trades at once if it qualifies. If the Trainer is not running, this also starts it.' }} />
-      <ActionButton label="Reset fly" icon="reset" name="model.fly_reset" variant="danger" disabled={d.runner_alive || restricted}
+      <ActionButton label="Reset fly" icon="reset" name="model.fly_reset" body={{ chain }} variant="danger" disabled={d.runner_alive || restricted}
         help={rHelp ?? (d.runner_alive ? 'Stop the trading engine first.' : undefined)}
         confirm={{ title: 'Reset the plastic fly?', confirmLabel: 'Reset', danger: true,
           body: "Archive and clear the fly's paper book and everything it learned? It restarts from its bootstrap and the race starts over." }} />

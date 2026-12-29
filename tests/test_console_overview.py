@@ -241,6 +241,14 @@ def test_achievements_reports_every_seat_gate(console, monkeypatch, tmp_path):
             "INSERT INTO brain_snapshots (run_id, path, kind, note) VALUES (%s, %s, 'fly_selector', %s) RETURNING id",
             (run_id, str(tmp_path / "missing.pt"), json.dumps(good_meta)),
         ).fetchone()["id"]
+    # Isolate from leftover fly_selector snapshots inserted by prior pytest sessions whose temp files remain on disk.
+    orig_latest = fly_selector.latest_paper_admissible
+
+    def _scoped_latest(conn, chain="sol", _min_id=missing_id):
+        row = orig_latest(conn, chain=chain)
+        return row if (row is not None and int(row["id"]) >= _min_id) else None
+
+    monkeypatch.setattr(fly_selector, "latest_paper_admissible", _scoped_latest)
     try:
         with quiet(), setting("fly_status", {}), setting("handover", None), setting("handover_review", None):
             d0 = _ok(console.topic("overview.achievements", chain="sol"))

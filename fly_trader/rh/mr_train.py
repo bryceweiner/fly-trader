@@ -86,27 +86,36 @@ def train(
         selectable_sls = mr_1h.SL_CANDIDATES
     all_sls = tuple(sorted(set(selectable_sls) | set(mr_1h.SL_DIAGNOSTIC)))
 
+    split_ts = int(datetime.fromisoformat(f"{split_day}T00:00:00+00:00").timestamp())
+    dev_sigs = [s for s in sigs if int(s["sig_end"]) < split_ts]
+    hld_sigs = [s for s in sigs if int(s["sig_end"]) >= split_ts]
+
     candidates: list[dict] = []
     diagnostics: list[dict] = []
     n_trials = len(mr_1h.STRAT_SPECS) * len(selectable_sls)
     for sl in all_sls:
-        tr_all = mr_1h.simulate_trades_1m(
-            by_mint, sigs, stop_loss_frac=sl, size_sol_eq=sz, take_profit_x=tp_opt, max_positions=0,
+        # Strict 24h DEV->holdout embargo: DEV trades must fully exit before split_ts (ex_ts < split_ts),
+        # and holdout simulation starts with fresh per-mint busy_ts and fresh concurrency slots at split_ts.
+        tr_dev = [
+            t for t in mr_1h.simulate_trades_1m(
+                by_mint, dev_sigs, stop_loss_frac=sl, size_sol_eq=sz, take_profit_x=tp_opt, max_positions=0,
+            )
+            if int(t["ex_ts"]) < split_ts
+        ]
+        tr_hld = mr_1h.simulate_trades_1m(
+            by_mint, hld_sigs, stop_loss_frac=sl, size_sol_eq=sz, take_profit_x=tp_opt, max_positions=0,
         )
-        tr_cap = mr_1h.simulate_trades_1m(
-            by_mint, sigs, stop_loss_frac=sl, size_sol_eq=sz, take_profit_x=tp_opt, max_positions=max_pos,
-        ) if max_pos > 0 else tr_all
-        tr_05 = mr_1h.simulate_trades_1m(
-            by_mint, sigs, stop_loss_frac=sl, size_sol_eq=sz * 5.0, take_profit_x=tp_opt, max_positions=0,
+        tr_hld_cap = mr_1h.simulate_trades_1m(
+            by_mint, hld_sigs, stop_loss_frac=sl, size_sol_eq=sz, take_profit_x=tp_opt, max_positions=max_pos,
+        ) if max_pos > 0 else tr_hld
+        tr_hld_05 = mr_1h.simulate_trades_1m(
+            by_mint, hld_sigs, stop_loss_frac=sl, size_sol_eq=sz * 5.0, take_profit_x=tp_opt, max_positions=0,
         )
         for sname in mr_1h.STRAT_SPECS:
-            sub_all = [t for t in tr_all if t["strat"] == sname]
-            sub_cap = [t for t in tr_cap if t["strat"] == sname]
-            sub_05 = [t for t in tr_05 if t["strat"] == sname]
-            dev_s = mr_1h.summarise_trades([t for t in sub_all if t["day"] < split_day])
-            hld_s = mr_1h.summarise_trades([t for t in sub_all if t["day"] >= split_day])
-            cap_hld_s = mr_1h.summarise_trades([t for t in sub_cap if t["day"] >= split_day])
-            s05_hld_s = mr_1h.summarise_trades([t for t in sub_05 if t["day"] >= split_day])
+            dev_s = mr_1h.summarise_trades([t for t in tr_dev if t["strat"] == sname])
+            hld_s = mr_1h.summarise_trades([t for t in tr_hld if t["strat"] == sname])
+            cap_hld_s = mr_1h.summarise_trades([t for t in tr_hld_cap if t["strat"] == sname])
+            s05_hld_s = mr_1h.summarise_trades([t for t in tr_hld_05 if t["strat"] == sname])
             row = {
                 "strategy": sname,
                 "stop_loss_frac": sl,

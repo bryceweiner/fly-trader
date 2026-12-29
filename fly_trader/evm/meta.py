@@ -114,7 +114,7 @@ def write_v4(conn, spec: EvmChainSpec, token: str) -> bool:
 
 def run_once(spec: EvmChainSpec, limit: int = 500) -> dict:
     n_new = n_out = 0
-    t_tbl, m_tbl, mn_tbl = spec.t("tokens"), spec.t("meta"), spec.t("minutes")
+    t_tbl, m_tbl, mn_tbl, p_tbl = spec.t("tokens"), spec.t("meta"), spec.t("minutes"), spec.t("pools")
     with transaction() as conn:
         todo = conn.execute(f"SELECT t.token FROM {t_tbl} t LEFT JOIN {m_tbl} m ON m.mint = t.token "
                             f"WHERE t.status = 'graduated' AND t.graduated_at IS NOT NULL AND m.mint IS NULL "
@@ -126,9 +126,15 @@ def run_once(spec: EvmChainSpec, limit: int = 500) -> dict:
             conn.execute(f"INSERT INTO {m_tbl} ({', '.join(COLS)}) VALUES ({', '.join(['%s'] * len(COLS))}) ON CONFLICT (mint) DO NOTHING",
                          [row.get(k) for k in COLS])
             n_new += 1
-        due = conn.execute(f"SELECT m.mint, m.graduated_at FROM {m_tbl} m WHERE m.own_dd60 IS NULL AND m.source = %s "
-                           f"AND m.graduated_at + interval '61 minutes' <= (SELECT max(ts) FROM {mn_tbl}) LIMIT %s",
-                           (spec.launchpad_kind, limit)).fetchall()
+        due = conn.execute(
+            f"SELECT m.mint, m.graduated_at FROM {m_tbl} m WHERE m.own_dd60 IS NULL AND m.graduated_at IS NOT NULL "
+            f"AND m.graduated_at + interval '61 minutes' <= (SELECT max(ts) FROM {mn_tbl}) "
+            f"AND (m.source = %s OR (m.source = 'v4' AND NOT EXISTS ("
+            f"SELECT 1 FROM {p_tbl} p WHERE p.token = m.mint AND p.indexed AND NOT p.is_launchpad "
+            f"AND p.live_from IS NOT NULL AND coalesce(p.ready_through, p.init_block - 1) < p.live_from - 1))) "
+            f"LIMIT %s",
+            (spec.launchpad_kind, limit),
+        ).fetchall()
         for r in due:
             o = outcomes(conn, spec, r["mint"], r["graduated_at"])
             if o is not None:

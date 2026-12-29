@@ -91,7 +91,7 @@ def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost
     fly_unhealthy = bool(fly_halted and not selector_halted)
     incumbent_yields = bool(fly_leads and (n_fly == 0 or fly_unhealthy))
     beats_ok = (not fly_unhealthy) and n_fly > 0 and (gap > 0 or (gap == 0 and (fly_leads or not beat_selector)))
-    fly_ahead = (not fly_unhealthy) and raced and trades_ok and (gap > 0 or (gap == 0 and not beat_selector))
+    fly_ahead = (not fly_unhealthy) and n_fly > 0 and raced and trades_ok and (gap > 0 or (gap == 0 and not beat_selector))
     if incumbent_yields:
         lead = "selector"
     elif fly_ahead:

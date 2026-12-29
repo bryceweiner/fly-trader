@@ -374,11 +374,13 @@ class Relay:
         now_m = time.monotonic() if now_mono is None else now_mono
         if not self.connected:
             return False
-        if self.last_trade_event_ts > 0.0:
-            return self._elapsed_mono(self.last_trade_event_ts, now_m) < TRADE_STALE_S
-        if self._connected_at > 0.0:
-            return max(0.0, now_m - self._connected_at) < TRADE_STALE_S
-        return True
+        if self.last_trade_event_ts <= 0.0 and self._connected_at <= 0.0:
+            return True
+        age = min(
+            self._elapsed_mono(self.last_trade_event_ts, now_m),
+            self._elapsed_mono(self._connected_at, now_m),
+        )
+        return age < TRADE_STALE_S
 
     def up(self, now_mono: float | None = None) -> bool:
         now_m = time.monotonic() if now_mono is None else now_mono
@@ -487,7 +489,10 @@ class Relay:
                                               ping_interval=20, ping_timeout=20) as ws:
                     log.info("connected to %s", UPSTREAM)
                     now_m = time.monotonic()
-                    self.connected = True; self._connected_at = now_m; backoff = 1.0
+                    with self._lock:
+                        self._connected_at = now_m
+                        self.connected = True
+                    backoff = 1.0
                     while not stop.is_set():
                         try:
                             msg = await asyncio.wait_for(ws.recv(), timeout=TRADE_STALE_S)
@@ -507,7 +512,9 @@ class Relay:
             except Exception as e:
                 log.warning("upstream: %s; reconnecting in %.0fs", str(e)[:200], backoff)
             finally:
-                self.connected = False; self._connected_at = 0.0
+                with self._lock:
+                    self.connected = False
+                    self._connected_at = 0.0
             if not stop.is_set():
                 with self._lock:
                     self.stats["reconnects"] += 1
@@ -569,10 +576,13 @@ class Relay:
             stats = dict(self.stats)
             last_trade = self.last_trade_event_ts
             last_up = self.last_upstream
+            is_up = self.up(now_m)
+            trade_up = self.trade_feed_up(now_m)
+            connected = self.connected
         return {
-            "ok": self.up(now_m),
-            "upstream_connected": self.connected,
-            "trade_feed_up": self.trade_feed_up(now_m),
+            "ok": is_up,
+            "upstream_connected": connected,
+            "trade_feed_up": trade_up,
             "trade_lag_s": round(self._elapsed_mono(last_trade, now_m), 1) if last_trade else None,
             "upstream_lag_s": round(self._elapsed_mono(last_up, now_m), 1) if last_up else None,
             "watermark_lag_s": round(time.time() - wm, 1) if wm else None,

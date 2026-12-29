@@ -53,6 +53,7 @@ log = logging.getLogger(__name__)
 HOLDS_MIN = (10, 20, 30, 45, 60, 90, 120, 180, 240)
 TB_HOLDS = (120, 240)            # Phase 3: path-aware Triple-Barrier (+50%/-30%) holds for ev_tb
 BAG_SEEDS = 3                    # Phase 1: 3-seed GBDT bagging (cuts single-seed tail variance; plain list for skops safety)
+STRAT_VERSION = 2                # walk-forward cache version (2: bagged wf_regress matching final_models; does not retire selectors)
 
 
 @dataclass
@@ -346,6 +347,7 @@ def _cache_path(ds: DecisionSet, cols: list[str], tag: str) -> "Path":
     single = ch[0] if len(ch) == 1 else None
     dv = data_version(single or "sol")
     extra: tuple = (
+        ("strat_v", int(STRAT_VERSION)),
         ("units", dv.get("units")),
         ("meta", dv.get("meta")),
         ("bag_seeds", int(BAG_SEEDS)),
@@ -503,11 +505,11 @@ def wf_regress(ds: DecisionSet, rows: np.ndarray, y: np.ndarray, cols: np.ndarra
             continue
         Xtr = ds.X[np.ix_(tr, cols)]                                  # this block's own copy: scaled in place, freed before the next
         sc = RobustScaler.fit(Xtr, seed=k)
-        m = HistGradientBoostingRegressor(**_gbm_params(), random_state=k); m.fit(sc.transform_into(Xtr), np.clip(y[tr], -1.0, 1.0))
+        m = _fit_bag(sc.transform_into(Xtr), np.clip(y[tr], -1.0, 1.0), seed=k)
         del Xtr
         for i in range(0, len(te), PREDICT_CHUNK):
             ci = te[i:i + PREDICT_CHUNK]
-            out[ci] = m.predict(sc.transform_into(ds.X[np.ix_(ci, cols)]))
+            out[ci] = predict_gbm(m, sc.transform_into(ds.X[np.ix_(ci, cols)]))
         prog.update(f"selector: {label} walk-forward", k + 1, len(blocks), force=True)
     return out
 
@@ -1515,15 +1517,23 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
         meta = None
         if f.meta_cut is not None:
             mr = np.flatnonzero(uni & sp.base_mask(f.name, ds.X, ds.cols, f.high) & trigger_mask(f.name, f.thr, ds.X, ds.cols, sp) & np.isfinite(f.oos) & (f.oos >= 0) & np.isfinite(y) & keep)
-            mc, ms = fit_classifier(np.c_[ds.X[np.ix_(mr, ci)], f.oos[mr]], (y[mr] > 0).astype(np.int8), seed=99)
-            meta = {"model": mc, "scaler": ms, "cut": f.meta_cut}
+            y_meta = (y[mr] > 0).astype(np.int8)
+            if len(mr) >= 20 and np.unique(y_meta).size >= 2:
+                mc, ms = fit_classifier(np.c_[ds.X[np.ix_(mr, ci)], f.oos[mr]], y_meta, seed=99)
+                meta = {"model": mc, "scaler": ms, "cut": f.meta_cut}
+            else:
+                log.warning("final_models(%s): skipping meta-label classifier (n=%d, classes=%d)", f.name, len(mr), int(np.unique(y_meta).size))
         clean = None
         if f.clean is not None:                                       # correctness: P(clean) refit on the clean-gate chains' candidates only
             yc = clean_label(ds, f.hold_min, sp)
             on_c = np.isin(ds.chains(), f.clean["chains"]) if f.clean.get("chains") else np.ones(len(ds.y), bool)
             cr = np.flatnonzero(uni & on_c & sp.base_mask(f.name, ds.X, ds.cols, f.high) & trigger_mask(f.name, f.thr, ds.X, ds.cols, sp) & np.isfinite(yc) & keep)
-            cc, cs = fit_classifier(ds.X[np.ix_(cr, ci)], yc[cr].astype(np.int8), seed=99)
-            clean = {"model": cc, "scaler": cs, **{k: f.clean[k] for k in ("p0", "cut", "table", "chains", "ret", "dd")}}
+            y_clean = yc[cr].astype(np.int8)
+            if len(cr) >= 20 and np.unique(y_clean).size >= 2:
+                cc, cs = fit_classifier(ds.X[np.ix_(cr, ci)], y_clean, seed=99)
+                clean = {"model": cc, "scaler": cs, **{k: f.clean[k] for k in ("p0", "cut", "table", "chains", "ret", "dd")}}
+            else:
+                log.warning("final_models(%s): skipping correctness classifier (n=%d, classes=%d)", f.name, len(cr), int(np.unique(y_clean).size))
         out["strategies"][f.name] = {"gbm": gbm, "scaler": scaler, "cols": list(f.cols), "groups": list(f.groups), "line": f.line, "hold_min": f.hold_min, "thr": dict(f.thr), "high": f.high,
                                      "meta": meta, "hours": list(f.hours), "regimes": list(f.regimes), "sizing": stack.tables.get(f.name) or [],
                                      "clean": clean, "selection": f.selection, "evaluation": f.evaluation}
@@ -1531,8 +1541,11 @@ def final_models(ds: DecisionSet, stack: Stack, exclude_days: list | None = None
         pk, hd, rt, _ = system_pick(ds, stack.fits, np.ones(len(ds.y), bool), uni, stack.combine, stack.tables)
         rows = np.flatnonzero(pk & np.isfinite(rt) & keep); ci = np.asarray([ds.cols.index(x) for x in stack.cols])
         y = np.searchsorted(stack.veto["levels"], rt[rows], side="left").astype(np.int8)
-        vm, vs = fit_classifier(ds.X[np.ix_(rows, ci)], y, seed=99)
-        out["veto"] = {"model": vm, "scaler": vs, "cols": list(stack.cols), "k": stack.veto["level_index"], "cut": stack.veto["cut"], "dump": stack.veto["dump"]}
+        if len(rows) >= 20 and np.unique(y).size >= 2:
+            vm, vs = fit_classifier(ds.X[np.ix_(rows, ci)], y, seed=99)
+            out["veto"] = {"model": vm, "scaler": vs, "cols": list(stack.cols), "k": stack.veto["level_index"], "cut": stack.veto["cut"], "dump": stack.veto["dump"]}
+        else:
+            log.warning("final_models: skipping dump veto classifier (n=%d, classes=%d)", len(rows), int(np.unique(y).size))
     return out
 
 

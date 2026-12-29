@@ -72,7 +72,7 @@ CLOSE_GUARD_S = 5.0           # no wait on a token-account close comes this clos
 RECONCILE_S = 600.0           # every 10 min, mid-minute and non-blocking, compare on-chain wallet vs live ledger
 RECONCILE_SOL_TOL = 0.001     # SOL gap between wallet and latest wealth_mark that triggers a visible reconcile warning
 RECONCILE_KEY = "sol_reconcile"
-INFRA_SELL_STATUSES = frozenset({"sign_refused", "sign_error", "unsent", "execute_error", "ordered"})
+INFRA_SELL_STATUSES = frozenset({"sign_refused", "sign_error", "unsent", "execute_error", "ordered", "quote_degraded"})
 _NON_FAIL_SELL_STATUSES = frozenset({"confirmed", "unknown", "pending", "submitted", "confirming"})
 _INFRA_ORDER_ERR_RE = re.compile(
     r"connecterror|connecttimeout|readtimeout|writetimeout|pooltimeout|"
@@ -414,22 +414,6 @@ class LiveMirror(LiveMirrorBase):
                 lock_ctx.__exit__(None, None, None)
         finally:
             self.worker.busy.release()
-
-    def gap(self, conn) -> dict:
-        """Live vs the active live-seat paper book (``handover.active_paper_book(conn, 'sol')``: ``paper_selector``
-        when selector holds the seat, ``paper_fly`` when fly holds the seat); pauses entries when live trails by more
-        than ``GAP_MAX`` per trade."""
-        active = handover.active_paper_book(conn, self.market.chain)
-        add_kinds = ("fly_add", "selector_add")
-        alert = "entries paused: live trails its paper mirror by {gap:.1f} points per trade over {n} trades"
-        res = live_mirror.gap(conn, book=BOOK, mirror=active, add_kind=add_kinds, circuit=SOL.circuit_id, source="fly_live",
-                              trades=GAP_TRADES, gap_max=GAP_MAX, alert=alert)
-        if res["trades"] == 0 and active != MIRROR:
-            fb = live_mirror.gap(conn, book=BOOK, mirror=MIRROR, add_kind=add_kinds, circuit=SOL.circuit_id, source="fly_live",
-                                 trades=GAP_TRADES, gap_max=GAP_MAX, alert=alert)
-            if fb["trades"] > 0:
-                return fb
-        return res
 
     def sweep(self, conn, snap, inflight: set, m1: datetime) -> int:
         """Sell whatever is left of the last week's dead-bag tokens (forced slippage; the proceeds are booked onto the

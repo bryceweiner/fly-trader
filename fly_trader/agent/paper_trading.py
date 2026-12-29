@@ -346,15 +346,29 @@ class _Minute:
         else:
             self.beat = conn.execute("INSERT INTO beats (run_id, ts, beat_no, n_slots_active, notes) VALUES (%s,%s,%s,%s,%s) RETURNING id",
                                      (run_id, m1, beat_no, n_rows, json.dumps({"minute": m1.isoformat(), "mints_traded": len(ctx.agg), "book": book}))).fetchone()["id"]
-        opens = [] if self.live_only_plan else ledger.open_positions(conn, book)
-        self.exits = [] if self.live_only_plan else plan_exits(ctx, broker, opens, horizon_s)
-        leaving = {int(p["id"]) for p, *_ in self.exits}
-        self.opens = [p for p in opens if int(p["id"]) not in leaving]; self.open_mints = {p["mint"] for p in self.opens}
-        self.open_by_mint = {p["mint"]: p for p in self.opens}
-        self.paid = {p["mint"]: float(p["cost_sol"]) for p in self.opens}; self.rebuy = {}      # a token it keeps: what it paid, this minute's verdict on buying it again
-        self.cash = (for_book(book).capital() if self.live_only_plan else ledger.paper_cash(conn, book) + sum(q for _, _, _, q, _ in self.exits))
-        self.bankroll = self.cash + sum(float(p["cost_sol"]) for p in self.opens)         # wealth at cost: the sizing base (agent/sizing.py)
         self.market = for_book(book)                                                         # the book's market: its circuit, money settings and sizes
+        if self.live_only_plan:
+            self.exits = []
+            self.opens = []
+            live_opens = ledger.open_positions(conn, self.market.live_book)
+            paper_opens = ledger.open_positions(conn, book) if book != self.market.live_book else []
+            self.open_mints = {p["mint"] for p in live_opens} | {p["mint"] for p in paper_opens}
+            self.open_by_mint = {p["mint"]: p for p in live_opens}
+            self.open_by_mint.update({p["mint"]: p for p in paper_opens})
+            self.paid = {p["mint"]: float(p["cost_sol"]) for p in paper_opens}
+            self.paid.update({p["mint"]: float(p["cost_sol"]) for p in live_opens})
+            self.rebuy = {}
+            self.cash = self.market.capital()
+            self.bankroll = self.cash
+        else:
+            opens = ledger.open_positions(conn, book)
+            self.exits = plan_exits(ctx, broker, opens, horizon_s)
+            leaving = {int(p["id"]) for p, *_ in self.exits}
+            self.opens = [p for p in opens if int(p["id"]) not in leaving]; self.open_mints = {p["mint"] for p in self.opens}
+            self.open_by_mint = {p["mint"]: p for p in self.opens}
+            self.paid = {p["mint"]: float(p["cost_sol"]) for p in self.opens}; self.rebuy = {}      # a token it keeps: what it paid, this minute's verdict on buying it again
+            self.cash = ledger.paper_cash(conn, book) + sum(q for _, _, _, q, _ in self.exits)
+            self.bankroll = self.cash + sum(float(p["cost_sol"]) for p in self.opens)         # wealth at cost: the sizing base (agent/sizing.py)
         self.circuit = conn.execute("SELECT kill_switch, entries_paused FROM circuit_state WHERE id = %s", (self.market.circuit_id,)).fetchone()
         self.blocked = next((r for r in (b.check(self) for b in MINUTE_BLOCKS) if r is not None), None)
         self.tp_held = self.crash_held = None        # tokens it took profit on / sold in a crash, not bought again yet (``cool``)
@@ -413,6 +427,8 @@ class _Minute:
         minute is blocked or the caller denies the row: an entry of kind '<kind>_add' into the position, sized as the pick
         with the position's cost against the caps, carrying ``add_to``, ``of_entry`` and ``hold_s`` (the position's new hold,
         from its entry decision's minute). True when it is one; one the caps leave no room for goes on to the blocks."""
+        if self.live_only_plan:
+            return False
         p = self.open_by_mint.get(pk.mint)
         if self.blocked or pk.denied or pk.rot_mult <= 0.0 or not add_due(self.market, p, self.m1, pk.info["price"]):
             return False
@@ -464,6 +480,8 @@ class _Minute:
         When ``live_bypass_rotator`` is set (so live uses its own rotator gate), a pick paused or sized below minimum solely
         by this paper book's rotator still emits a ``live_only`` entry at ``rotator_mult=1.0``."""
         if self.live_only_plan:
+            if pk.mint in self.paid:
+                self.verdict(pk, quote=not (self.blocked or pk.denied))
             return
         m, i = pk.mint, pk.info
         self.conn.execute("INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, rail, reason, detail) VALUES (%s,%s,%s,%s,%s,'blocked',%s,%s,false,%s,%s,%s)",

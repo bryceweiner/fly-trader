@@ -12,11 +12,14 @@ chain/withdraw.py): it takes money out of the fly's reach and never trades, so i
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
 from .. import config
+
+log = logging.getLogger(__name__)
 
 MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
@@ -33,6 +36,14 @@ _GENESIS_LOCK = threading.Lock()
 
 class SigningRefused(RuntimeError):
     """Raised instead of signing when the live gate is not fully open."""
+
+
+class RpcGenesisUnreachable(SigningRefused):
+    """Raised when an RPC endpoint cannot be reached to probe ``getGenesisHash`` (distinct from a mismatch)."""
+
+    def __init__(self, msg: str, *, cause: Exception | None = None):
+        super().__init__(msg)
+        self.cause = cause
 
 
 def clear_genesis_cache() -> None:
@@ -64,26 +75,7 @@ def _iter_url_items(val) -> list[str]:
     return out
 
 
-def _effective_rpc_urls() -> list[str]:
-    """Resolve every configured Solana RPC URL (primary / Helius default, tx, signer, and fallbacks),
-    deduplicated by normalized URL. Fails closed with ``SigningRefused`` (a ``RuntimeError``) if none exist."""
-    candidates: list[str] = []
-    sol_rpc = (getattr(config, "SOLANA_RPC_URL", None) or "").strip()
-    if sol_rpc:
-        candidates.append(sol_rpc)
-    else:
-        helius_key = (getattr(config, "HELIUS_API_KEY", None) or "").strip()
-        if helius_key:
-            candidates.append(f"https://mainnet.helius-rpc.com/?api-key={helius_key}")
-    tx_rpc = (getattr(config, "SOLANA_TX_RPC_URL", None) or "").strip()
-    if tx_rpc:
-        candidates.append(tx_rpc)
-    signer_rpc = (getattr(config, "SIGNER_RPC_URL", None) or "").strip()
-    if signer_rpc:
-        candidates.append(signer_rpc)
-    candidates.extend(_iter_url_items(getattr(config, "SOLANA_RPC_FALLBACK_URLS", ())))
-    candidates.extend(_iter_url_items(getattr(config, "SIGNER_RPC_FALLBACK_URLS", ())))
-
+def _dedupe_urls(candidates: list[str]) -> list[str]:
     seen: set[str] = set()
     urls: list[str] = []
     for u in candidates:
@@ -91,16 +83,58 @@ def _effective_rpc_urls() -> list[str]:
         if norm and norm not in seen:
             seen.add(norm)
             urls.append(u)
-    if not urls:
-        raise SigningRefused("refusing: no Solana RPC URLs configured for genesis hash verification")
     return urls
+
+
+def _effective_rpc_role_groups() -> dict[str, list[str]]:
+    """Group configured Solana RPC URLs by active role: ``read`` (primary + fallbacks), ``tx``, and ``signer`` (+ fallbacks).
+    Fails closed with ``SigningRefused`` if no Solana RPC URL is configured."""
+    sol_rpc = (getattr(config, "SOLANA_RPC_URL", None) or "").strip()
+    primary = sol_rpc
+    if not primary:
+        helius_key = (getattr(config, "HELIUS_API_KEY", None) or "").strip()
+        if helius_key:
+            primary = f"https://mainnet.helius-rpc.com/?api-key={helius_key}"
+    sol_fbs = _iter_url_items(getattr(config, "SOLANA_RPC_FALLBACK_URLS", ()))
+    tx_rpc = (getattr(config, "SOLANA_TX_RPC_URL", None) or "").strip()
+    signer_rpc = (getattr(config, "SIGNER_RPC_URL", None) or "").strip()
+    signer_fbs = _iter_url_items(getattr(config, "SIGNER_RPC_FALLBACK_URLS", ()))
+
+    groups: dict[str, list[str]] = {}
+    read_urls = _dedupe_urls(([primary] if primary else []) + sol_fbs)
+    if read_urls:
+        groups["read"] = read_urls
+    if tx_rpc:
+        tx_urls = _dedupe_urls([tx_rpc])
+        if tx_urls:
+            groups["tx"] = tx_urls
+    if signer_rpc or signer_fbs:
+        signer_primary = signer_rpc or primary
+        effective_signer_fbs = signer_fbs if signer_fbs else sol_fbs
+        signer_urls = _dedupe_urls(([signer_primary] if signer_primary else []) + effective_signer_fbs)
+        if signer_urls:
+            groups["signer"] = signer_urls
+    if not groups:
+        raise SigningRefused("refusing: no Solana RPC URLs configured for genesis hash verification")
+    return groups
+
+
+def _effective_rpc_urls() -> list[str]:
+    """Resolve every configured Solana RPC URL (primary / Helius default, tx, signer, and fallbacks),
+    deduplicated by normalized URL. Fails closed with ``SigningRefused`` (a ``RuntimeError``) if none exist."""
+    groups = _effective_rpc_role_groups()
+    ordered: list[str] = []
+    for role in ("read", "tx", "signer"):
+        ordered.extend(groups.get(role, ()))
+    return _dedupe_urls(ordered)
 
 
 def verify_rpc_genesis(url: str, expected_cluster: str, *, rpc=None) -> str:
     """Verify ``url`` reports the pinned ``getGenesisHash`` for ``expected_cluster`` (TTL-cached per normalized URL).
 
     A passed-in ``rpc`` client is only used when it is not bound to a different URL, so one endpoint can never
-    attest or poison the cache for another URL.
+    attest or poison the cache for another URL. Raises ``SigningRefused`` on a genesis hash mismatch and
+    ``RpcGenesisUnreachable(SigningRefused)`` on transport/probe unavailability.
     """
     want = GENESIS_HASHES.get(expected_cluster)
     if not want:
@@ -118,6 +152,7 @@ def verify_rpc_genesis(url: str, expected_cluster: str, *, rpc=None) -> str:
                 raise SigningRefused(f"refusing: RPC genesis hash {cached_hash!r} does not match {expected_cluster} ({want})")
             return cached_hash
     client = rpc
+    owned_client = False
     if client is not None:
         bound = getattr(client, "_url", None) or getattr(client, "url", None)
         if bound and _normalize_url(str(bound)) != norm_url:
@@ -125,14 +160,28 @@ def verify_rpc_genesis(url: str, expected_cluster: str, *, rpc=None) -> str:
     if client is None:
         from .rpc import HttpSolanaRpc
         client = HttpSolanaRpc(url=url)
+        owned_client = True
     try:
         if hasattr(client, "_post") and getattr(client, "_fallback_urls", ()):
             payload = {"jsonrpc": "2.0", "id": client._next_id(), "method": "getGenesisHash", "params": []}
             got = client._post(payload, "getGenesisHash", None, url=url)
         else:
             got = client.call("getGenesisHash", [])
+    except SigningRefused:
+        raise
     except Exception as e:
-        raise SigningRefused(f"refusing: getGenesisHash failed for {expected_cluster}: {type(e).__name__}") from None
+        raise RpcGenesisUnreachable(
+            f"refusing: getGenesisHash failed for {expected_cluster}: {type(e).__name__}",
+            cause=e,
+        ) from None
+    finally:
+        if owned_client:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    log.debug("failed closing temporary genesis-probe RPC client", exc_info=True)
     if not isinstance(got, str) or got != want:
         raise SigningRefused(f"refusing: RPC genesis hash {got!r} does not match {expected_cluster} ({want})")
     with _GENESIS_LOCK:
@@ -140,20 +189,57 @@ def verify_rpc_genesis(url: str, expected_cluster: str, *, rpc=None) -> str:
     return got
 
 
-def _verify_urls(urls: list[str], cluster: str, *, rpc=None) -> None:
-    if not urls:
+def _verify_role_groups(groups: dict[str, list[str]], cluster: str, *, rpc=None) -> None:
+    """Verify configured RPC URLs per active role.
+
+    - Any URL reporting a genesis hash mismatch ALWAYS fails closed immediately with ``SigningRefused``.
+    - Transport unavailability of an individual URL does not block signing/exits/withdrawals as long as every
+      active role has at least one reachable genesis-verified URL (and unverified URLs are still checked lazily
+      before use in ``HttpSolanaRpc._post`` / ``signer.rpc.Rpc._call_url``).
+    """
+    if not groups:
+        raise SigningRefused("refusing: no Solana RPC URLs configured for genesis hash verification")
+    all_norms = {_normalize_url(u) for urls in groups.values() for u in urls if _normalize_url(u)}
+    if not all_norms:
         raise SigningRefused("refusing: no Solana RPC URLs configured for genesis hash verification")
     rpc_bound = (getattr(rpc, "_url", None) or getattr(rpc, "url", None)) if rpc is not None else None
     rpc_norm = _normalize_url(str(rpc_bound)) if rpc_bound else None
-    for url in urls:
-        norm_u = _normalize_url(url)
-        if rpc is not None and rpc_norm is not None and rpc_norm == norm_u:
-            url_rpc = rpc
-        elif rpc is not None and rpc_norm is None and len(urls) == 1:
-            url_rpc = rpc
-        else:
-            url_rpc = None
-        verify_rpc_genesis(url, cluster, rpc=url_rpc)
+    probed: dict[str, tuple[bool, RpcGenesisUnreachable | None]] = {}
+
+    for role, urls in groups.items():
+        verified = 0
+        last_unreach: RpcGenesisUnreachable | None = None
+        for url in urls:
+            norm_u = _normalize_url(url)
+            if norm_u in probed:
+                ok, err = probed[norm_u]
+            else:
+                if rpc is not None and rpc_norm is not None and rpc_norm == norm_u:
+                    url_rpc = rpc
+                elif rpc is not None and rpc_norm is None and len(all_norms) == 1:
+                    url_rpc = rpc
+                else:
+                    url_rpc = None
+                try:
+                    verify_rpc_genesis(url, cluster, rpc=url_rpc)
+                    ok, err = True, None
+                except RpcGenesisUnreachable as e:
+                    ok, err = False, e
+                probed[norm_u] = (ok, err)
+            if ok:
+                verified += 1
+            else:
+                last_unreach = err
+        if verified == 0:
+            if last_unreach is not None:
+                raise last_unreach
+            raise SigningRefused(f"refusing: no reachable genesis-verified RPC URL for role {role!r}")
+
+
+def _verify_urls(urls: list[str], cluster: str, *, rpc=None) -> None:
+    if not urls:
+        raise SigningRefused("refusing: no Solana RPC URLs configured for genesis hash verification")
+    _verify_role_groups({"default": urls}, cluster, rpc=rpc)
 
 
 def assert_signing_allowed(*, rpc=None) -> None:
@@ -165,7 +251,7 @@ def assert_signing_allowed(*, rpc=None) -> None:
     missing = config.live_prerequisites_missing()
     if missing:
         raise SigningRefused("refusing to sign: live prerequisites missing: " + ", ".join(missing))
-    _verify_urls(_effective_rpc_urls(), cluster, rpc=rpc)
+    _verify_role_groups(_effective_rpc_role_groups(), cluster, rpc=rpc)
 
 
 def signing_allowed() -> bool:
@@ -184,4 +270,4 @@ def assert_withdraw_allowed(dest: str, *, rpc=None) -> None:
         raise SigningRefused(f"refusing to withdraw on cluster {config.SOLANA_CLUSTER!r}: the bot wallet is on mainnet-beta")
     if dest not in config.FUNDING_ADDRESSES:
         raise SigningRefused(f"refusing: {dest} is not one of your FUNDING_ADDRESSES (.env)")
-    _verify_urls(_effective_rpc_urls(), config.SOLANA_CLUSTER, rpc=rpc)
+    _verify_role_groups(_effective_rpc_role_groups(), config.SOLANA_CLUSTER, rpc=rpc)

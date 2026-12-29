@@ -313,10 +313,13 @@ def verify_recent_mined(
     source: str = "evm_live",
     circuit_id: int | None = None,
     flow_table: str | None = None,
+    intent_table: str | None = None,
 ) -> list[dict]:
     """Verify ``block_hash`` of recently ``mined_ok`` txs against canonical block headers until finality."""
     if not hasattr(rpc, "block"):
         return []
+    if intent_table is None and tx_table.endswith("_txs"):
+        intent_table = tx_table[:-4] + "_intents"
     try:
         cur_head, _ = head_block(rpc)
     except EvmRpcError as e:
@@ -350,6 +353,10 @@ def verify_recent_mined(
             continue
         tx_id = int(row["id"])
         tx_hash = row["hash"]
+        iid = int(row["intent_id"]) if row["intent_id"] is not None else None
+        pid_row = int(row["position_id"]) if row["position_id"] is not None else None
+        reconcile_required = False
+        reopened_pid: int | None = None
         try:
             rc = rpc.receipt(tx_hash)
         except EvmRpcError as e:
@@ -365,16 +372,53 @@ def verify_recent_mined(
             new_status = "mined_ok" if ok_new else "reverted"
             conn.execute(
                 f"UPDATE {tx_table} SET status = %s, block = %s, block_hash = %s, gas_used = %s, "
-                "eff_gas_price_wei = %s, fee_wei = %s, updated_at = now() WHERE id = %s",
-                (new_status, new_blk, new_hash, gas_used, price, fee, tx_id),
+                "eff_gas_price_wei = %s, fee_wei = %s, applied_at = CASE WHEN %s THEN applied_at ELSE NULL END, "
+                "updated_at = now() WHERE id = %s",
+                (new_status, new_blk, new_hash, gas_used, price, fee, ok_new, tx_id),
             )
             action = "remined_ok" if ok_new else "reorg_reverted"
             if not ok_new:
+                reconcile_required = True
                 if row["kind"] == "transfer" and flow_table:
                     conn.execute(f"UPDATE {flow_table} SET status = 'failed' WHERE tx_hash = %s", (tx_hash,))
                 if circuit_id is not None:
                     conn.execute("UPDATE circuit_state SET entries_paused = true, updated_at = now() WHERE id = %s", (circuit_id,))
+                if iid is not None and intent_table:
+                    it = conn.execute(
+                        f"SELECT id, kind, state, token, position_id FROM {intent_table} WHERE id = %s",
+                        (iid,),
+                    ).fetchone()
+                    if it is not None:
+                        other_ok = int(conn.execute(
+                            f"SELECT count(*) AS n FROM {tx_table} WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'",
+                            (iid,),
+                        ).fetchone()["n"])
+                        eff_pid = pid_row if pid_row is not None else (int(it["position_id"]) if it["position_id"] is not None else None)
+                        if it["kind"] == "sell" and eff_pid is not None and other_ok == 0:
+                            reopened = conn.execute(
+                                "UPDATE positions SET status = 'open', closed_at = NULL, exit_price = NULL, "
+                                "realized_sol = 0, forced_exit_kind = NULL WHERE id = %s AND status = 'closed' RETURNING id",
+                                (eff_pid,),
+                            ).fetchone()
+                            if reopened is not None:
+                                reopened_pid = int(reopened["id"])
+                            conn.execute(
+                                f"UPDATE {intent_table} SET state = 'failed', "
+                                "error = 'reorg_reverted: sell reverted on canonical chain; position reopened', "
+                                "plan = COALESCE(plan, '{}'::jsonb) || '{\"reorg_reverted\": true}'::jsonb, "
+                                "updated_at = now() WHERE id = %s",
+                                (iid,),
+                            )
+                        else:
+                            conn.execute(
+                                f"UPDATE {intent_table} SET state = CASE WHEN state = 'done' THEN 'aborted' ELSE state END, "
+                                "error = 'reorg_reverted: requires reconciliation', "
+                                "plan = COALESCE(plan, '{}'::jsonb) || '{\"reorg_reverted\": true}'::jsonb, "
+                                "updated_at = now() WHERE id = %s",
+                                (iid,),
+                            )
         else:
+            reconcile_required = True
             conn.execute(
                 f"UPDATE {tx_table} SET status = 'broadcast_unknown', block = NULL, block_hash = NULL, "
                 "gas_used = NULL, eff_gas_price_wei = NULL, fee_wei = NULL, applied_at = NULL, "
@@ -386,12 +430,25 @@ def verify_recent_mined(
                 conn.execute(f"UPDATE {flow_table} SET status = 'pending', block = NULL WHERE tx_hash = %s", (tx_hash,))
             if circuit_id is not None:
                 conn.execute("UPDATE circuit_state SET entries_paused = true, updated_at = now() WHERE id = %s", (circuit_id,))
+            if iid is not None and intent_table:
+                conn.execute(
+                    f"UPDATE {intent_table} SET state = CASE WHEN state = 'done' THEN 'leg1' ELSE state END, "
+                    "error = 'reorged_out: tx dropped from canonical chain', "
+                    "plan = COALESCE(plan, '{}'::jsonb) || '{\"reorged_out\": true}'::jsonb, "
+                    "updated_at = now() WHERE id = %s",
+                    (iid,),
+                )
         info = {
-            "tx_id": tx_id, "hash": tx_hash, "old_block": blk_num,
-            "old_block_hash": stored_hash, "canonical_block_hash": canon_hash, "action": action,
+            "tx_id": tx_id, "hash": tx_hash, "kind": row["kind"],
+            "intent_id": iid, "position_id": pid_row,
+            "old_block": blk_num, "old_block_hash": stored_hash,
+            "canonical_block_hash": canon_hash, "action": action,
+            "reconcile_required": reconcile_required,
         }
+        if reopened_pid is not None:
+            info["position_reopened"] = reopened_pid
         reorgs.append(info)
-        log.error("%s REORG detected for tx %s (block %d): %s", source, tx_hash, blk_num, action)
+        log.error("%s REORG detected for tx %s (block %d, intent=%s, pos=%s): %s", source, tx_hash, blk_num, iid, pid_row, action)
         record_event("error", source, f"reorg detected for mined tx {tx_hash} at block {blk_num}: {action}", info)
     return reorgs
 
@@ -456,14 +513,18 @@ def _mark_tx_replaced(conn, tx_table: str, flow_table: str, tx_id: int, tx_hash:
 
 
 class EvmWallet:
-    def __init__(self, spec: EvmChainSpec, rpc, key: bytes | None = None, address: str | None = None):
+    def __init__(self, spec: EvmChainSpec, rpc, key: bytes | None = None, address: str | None = None, *, guard_mod=None):
         self.spec = spec
         self.rpc = rpc
+        self._signing_refused_cls = getattr(guard_mod, "SigningRefused", guard.SigningRefused)
         if key is None:
-            key, address = guard.check(spec, rpc)
+            key, address = guard_mod.check(rpc) if guard_mod is not None else guard.check(spec, rpc)
         self._key = key
         self.address = (address or "").lower()
         self.lock = wallet_lock(spec.chain, self.address)
+
+    def _receipt_poll_s(self) -> float:
+        return RECEIPT_POLL_S
 
     def balance(self, block: str = "latest") -> int:
         return self.rpc.get_balance(self.address, block)
@@ -499,8 +560,9 @@ class EvmWallet:
     def verify_reorgs(self, conn, *, finality_blocks: int = FINALITY_BLOCKS) -> list[dict]:
         return verify_recent_mined(
             conn, self.rpc, self.spec.t("txs"), self.address,
-            finality_blocks=finality_blocks, source=f"{self.spec.chain}_live",
+            finality_blocks=finality_blocks, source=f"{self.spec.scope}_live",
             circuit_id=self.spec.market.circuit_id, flow_table=self.spec.t("wallet_flows"),
+            intent_table=self.spec.t("intents"),
         )
 
     def _settle_unconfirmed(self, conn) -> None:
@@ -526,7 +588,7 @@ class EvmWallet:
                 elif replaced:
                     _mark_tx_replaced(conn, tbl, flow_tbl, int(row["id"]), row["hash"], row["kind"])
             except EvmRpcError as e:
-                log.warning("%s next_nonce: could not check unconfirmed tx %s: %s", self.spec.chain, row["hash"], e)
+                log.warning("%s next_nonce: could not check unconfirmed tx %s: %s", self.spec.scope, row["hash"], e)
 
     def next_nonce(self, conn) -> int:
         self._settle_unconfirmed(conn)
@@ -556,7 +618,7 @@ class EvmWallet:
         data = _calldata(data); tbl = self.spec.t("txs"); flow_tbl = self.spec.t("wallet_flows")
         with self.lock:
             if kind not in ("transfer", "cancel") and not liquidation and not self.spec.live_enabled():
-                raise guard.SigningRefused(f"{self.spec._live_enabled} is off")
+                raise self._signing_refused_cls(f"{self.spec._live_enabled} is off")
             gas = gas or self.estimate(to, data, value)
             mx, tip = fees or self.fees()
             with transaction() as conn:
@@ -567,7 +629,7 @@ class EvmWallet:
                     circuit_id=self.spec.market.circuit_id,
                     kind=kind,
                     liquidation=liquidation,
-                    signing_refused_cls=guard.SigningRefused,
+                    signing_refused_cls=self._signing_refused_cls,
                 )
                 n = self.next_nonce(conn) if nonce is None else nonce
                 stx = sign(Eip1559Tx(chain_id=self.rpc.chain_id, nonce=n, max_priority_fee_per_gas=tip, max_fee_per_gas=mx, gas=gas,
@@ -595,7 +657,7 @@ class EvmWallet:
                             conn.execute(f"UPDATE {flow_tbl} SET status = 'failed' WHERE tx_hash = %s AND status = 'pending'", (stx.hash,))
                     raise SendFailed(str(e)) from None
                 else:
-                    log.warning("%s send_raw ambiguous error for %s (nonce %d): %s; marking broadcast_unknown", self.spec.chain, stx.hash, n, e)
+                    log.warning("%s send_raw ambiguous error for %s (nonce %d): %s; marking broadcast_unknown", self.spec.scope, stx.hash, n, e)
                     with transaction() as conn:
                         conn.execute(
                             f"UPDATE {tbl} SET status = 'broadcast_unknown', error = %s, updated_at = now() WHERE id = %s AND status = 'signed'",
@@ -613,7 +675,7 @@ class EvmWallet:
             rc, ok_conf = confirmed_receipt(self.rpc, tx_hash, conf)
             if ok_conf and rc is not None:
                 return rc
-            time.sleep(RECEIPT_POLL_S)
+            time.sleep(self._receipt_poll_s())
         return None
 
     def record_receipt(self, conn, tx_id: int, rc: dict) -> dict:

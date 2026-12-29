@@ -17,7 +17,7 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 SECRET_ENV_NAMES = ("HELIUS_API_KEY", "JUPITER_API_KEY", "BOT_PRIVATE_KEY", "KALSHI_API_KEY_ID", "KALSHI_PRIVATE_KEY_PATH",
                     "RELAY_SECRET", "TELEGRAM_BOT_TOKEN", "SIGNER_RPC_URL",
                     "SIGNER_RPC_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS",
-                    "SOLANA_CHECK_RPC_URL", "SOLANA_RPC_URL", "SOLANA_WSS_URL", "SOLANA_TX_RPC_URL",
+                    "SOLANA_RPC_URL", "SOLANA_WSS_URL", "SOLANA_TX_RPC_URL",
                     "HEALTHCHECK_URL", "RH_BOT_PRIVATE_KEY", "RH_RPC_URL", "RH_RPC_URL_LOGS", "RH_RPC_URL_TX",
                     "RH_RPC_URL_BLOCKS", "ENVIO_API_TOKEN", "QUICKNODE_API_KEY",
                     "QUICKNODE_RH_API_KEY", "QUICKNODE_RH_API_URL", "STREAM_RELAY_TOKEN", "ALCHEMY_API_KEY",
@@ -273,13 +273,6 @@ def summary() -> dict:
                 out[k] = str(v)
             elif isinstance(v, dict):
                 out[k] = v
-    if "DATABASE_URL" in out:                      # may carry a password (URL or key=value form); the database name is enough
-        try:
-            from psycopg.conninfo import conninfo_to_dict
-            db = conninfo_to_dict(str(out["DATABASE_URL"])).get("dbname") or "?"
-        except Exception:
-            db = "?"
-        out["DATABASE_URL"] = f"postgresql:///{db}"
     return out
 
 
@@ -588,7 +581,7 @@ KALSHI_MAKER_TTL_H = env_float("KALSHI_MAKER_TTL_H", 6.0)
 KALSHI_MAKER_MAX_RESTING = env_int("KALSHI_MAKER_MAX_RESTING", 40)
 KALSHI_HISTORY_START = env_str("KALSHI_HISTORY_START", "2025-01-01")
 KALSHI_DATASET_DIR = env_str("KALSHI_DATASET_DIR")                        # jon-becker/prediction-market-analysis checkout (data/kalshi/{markets,trades})
-KALSHI_MINUTES_KEEP_DAYS = env_int("KALSHI_MINUTES_KEEP_DAYS", 7)
+KALSHI_MINUTES_KEEP_DAYS = env_int("KALSHI_MINUTES_KEEP_DAYS", 14)
 KALSHI_MARKETS_PER_DAY = env_int("KALSHI_MARKETS_PER_DAY", 150)           # the event sample's target: about this many markets per category per day (kalshi/history.sample_rates);
                                                                            # events are kept by md5(event ticker) < the category's rate, blind to outcome and volume
 KALSHI_DIR = DATA_DIR / "kalshi"

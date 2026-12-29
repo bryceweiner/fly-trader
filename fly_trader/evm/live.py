@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from .. import config
 from ..agent import live_first, rails
-from ..agent.live_mirror import SWEEP_S, LiveMirrorBase
+from ..agent.live_mirror import MARK_WAIT_S, SWEEP_S, LiveMirrorBase
 from ..db.connection import transaction
 from ..execution import ledger
 from . import accounting as A
@@ -19,15 +19,74 @@ from .wallet import EvmWallet, chain_lock
 
 log = logging.getLogger(__name__)
 RECONCILE_S = 600.0
+RECOVER_S = 30.0
 SWEEP_GIVE_UP = 3
 
 
 def pool_of(conn, spec: EvmChainSpec, pool_id: str | None) -> dict | None:
     if not pool_id:
         return None
-    r = conn.execute(f"SELECT pool_id, token, currency0, currency1, fee, tick_spacing, hooks, quote_asset FROM {spec.t('pools')} WHERE pool_id = %s",
-                     (pool_id,)).fetchone()
+    r = conn.execute(
+        f"SELECT pool_id, token, currency0, currency1, fee, tick_spacing, hooks, quote_asset FROM {spec.t('pools')} WHERE pool_id = %s",
+        (pool_id,),
+    ).fetchone()
     return dict(r) if r else None
+
+
+def unsettled_buy_mints(conn, spec: EvmChainSpec, mints: list[str], m1: datetime) -> set[str]:
+    """Mints in ``mints`` that currently have an open buy intent or unsettled buy tx on ``spec``."""
+    _ = m1
+    if not mints:
+        return set()
+    mints_lo = sorted({m.lower() for m in mints if m})
+    if not mints_lo:
+        return set()
+    i_tbl = spec.t("intents")
+    t_tbl = spec.t("txs")
+    book = spec.market.live_book
+    out = {
+        str(r["token"]).lower()
+        for r in conn.execute(
+            f"SELECT DISTINCT lower(token) AS token FROM {i_tbl} "
+            "WHERE book = %s AND kind = 'buy' AND state NOT IN ('done', 'failed', 'aborted') "
+            "AND lower(token) = ANY(%s)",
+            (book, mints_lo),
+        ).fetchall()
+        if r.get("token")
+    }
+    out |= {
+        str(r["token"]).lower()
+        for r in conn.execute(
+            f"SELECT DISTINCT lower(i.token) AS token FROM {t_tbl} t "
+            f"JOIN {i_tbl} i ON i.id = t.intent_id "
+            "WHERE i.book = %s AND i.kind = 'buy' AND t.applied_at IS NULL "
+            "AND t.status IN ('signed', 'sent', 'broadcast_unknown') AND lower(i.token) = ANY(%s)",
+            (book, mints_lo),
+        ).fetchall()
+        if r.get("token")
+    }
+    return out
+
+
+def has_unsettled_db(spec: EvmChainSpec, wallet_addr: str | None) -> bool:
+    """True when Postgres holds any unsettled tx or non-terminal intent for ``spec``."""
+    t_tbl = spec.t("txs")
+    i_tbl = spec.t("intents")
+    book = spec.market.live_book
+    with transaction() as conn:
+        if wallet_addr:
+            r_tx = conn.execute(
+                f"SELECT 1 FROM {t_tbl} WHERE lower(from_addr) = %s AND applied_at IS NULL "
+                "AND status IN ('signed', 'sent', 'broadcast_unknown') LIMIT 1",
+                (wallet_addr.lower(),),
+            ).fetchone()
+            if r_tx is not None:
+                return True
+        r_it = conn.execute(
+            f"SELECT 1 FROM {i_tbl} WHERE book = %s AND state NOT IN ('done', 'failed', 'aborted') LIMIT 1",
+            (book,),
+        ).fetchone()
+        return r_it is not None
 
 
 class EvmLiveMirror(LiveMirrorBase):
@@ -38,15 +97,16 @@ class EvmLiveMirror(LiveMirrorBase):
         self.book = spec.market.live_book
         self.mirror_book = spec.market.fly_book
         self.market = spec.market
-        self.SOURCE = f"{spec.chain}_live"
+        self.SOURCE = f"{spec.scope}_live"
         self.WALLET = f"wallet_{spec.u}"
-        self.LOG_NAME = f"live {spec.chain}"
+        self.LOG_NAME = f"live {spec.scope}"
         self.ORDER = "intent"
         self.WHAT = f"live {spec.market.name}"
         if executor is None:
             executor = EvmExecutor(spec, EvmWallet(spec, EvmChainRpc(spec)))
         self.ex = executor
         self.last_reconcile = 0.0
+        self.last_recover = -math.inf
         self.last_reconciled: dict | None = None
         super().__init__(horizon_s)
 
@@ -74,8 +134,26 @@ class EvmLiveMirror(LiveMirrorBase):
         native = live_first.take_balance(self, ctx.m1_epoch) / A.WEI
         setattr(self, self.WALLET, native)
         committed = self.ex.committed_wei() / A.WEI
-        cost = sum(float(p["cost_sol"] or 0.0) for p in opens)
-        return native + cost, max(0.0, native - committed)
+        return native + self._at_cost(opens, m1), max(0.0, native - committed)
+
+    def _liquidate(self, conn) -> bool:
+        return rails.load_circuit(conn, self.market.circuit_id).kill_switch and config.KILL_SWITCH_LIQUIDATE
+
+    def _route(self, conn, e: dict) -> tuple:
+        pool = pool_of(conn, self.spec, (e.get("info") or {}).get("pool"))
+        return pool, ((pool or {}).get("quote_asset") or ZERO).lower()
+
+    def _base_stale(self, conn, route) -> bool:
+        return A.base_mark(conn, self.spec, route[1])[1]
+
+    def _stale_why(self, route) -> str:
+        return f"no fresh {self.market.unit} mark of its quote {route[1]}"
+
+    def _v4_refused(self, e: dict) -> bool:
+        return (e.get("info") or {}).get("source") == "v4" and not self.spec.v4_wallet()
+
+    def _unsettled_buy_mints(self, conn, mints: list[str], m1: datetime) -> set[str]:
+        return unsettled_buy_mints(conn, self.spec, mints, m1)
 
     def _can_buy(self, conn, mint: str, m1: datetime) -> str | None:
         m = conn.execute(f"SELECT source, quote_asset FROM {self.spec.t('meta')} WHERE mint = %s", (mint.lower(),)).fetchone()
@@ -104,14 +182,90 @@ class EvmLiveMirror(LiveMirrorBase):
                           slippage_bps=slip, max_slippage_bps=max(slip, config.SLIPPAGE_FORCED_BPS),
                           pool=p, decision_id=decision_id, position_id=int(pos["id"]), strategy=pos.get("strategy"), forced_kind=forced_kind)
 
-    def _mark(self, conn, now: datetime) -> dict:
-        nat = self.wallet.balance()
-        wm = A.wealth(conn, self.spec, nat)
-        conn.execute("INSERT INTO wealth_marks (ts, book, cash_sol, positions_sol, wealth_sol, n_open) VALUES (%s,%s,%s,%s,%s,%s)",
-                     (now, self.book, wm["native"], wm["positions"], wm["wealth"],
-                      int(conn.execute("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (self.book,)).fetchone()["n"])))
-        rails.check_drawdown(conn, wm["wealth"], self.market.circuit_id, self.market.kill_drawdown())
-        return wm
+    def _buy(self, e: dict, size: float, route, retry: int = 0) -> bool:
+        pool, quote = route
+        return self._submit_order(EvmRequest(
+            kind="buy", token=e["mint"].lower(), quote_asset=quote, amount_in=int(size * A.WEI),
+            slippage_bps=config.SLIPPAGE_ENTRY_BPS, max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS,
+            pool=pool, decision_id=e["decision_id"], hold_s=e.get("hold_s"),
+            strategy=e.get("strategy"), decimals=int((e.get("info") or {}).get("decimals") or 18),
+            ref_price=e.get("ref_price"), retry=retry, add=e.get("of_entry") is not None,
+        ))
+
+    def _sell(self, conn, p: dict, did: int | None, slip: float, forced_kind: str | None = None) -> bool:
+        pool = pool_of(conn, self.spec, p.get("pool"))
+        return self._submit_order(EvmRequest(
+            kind="sell", token=p["mint"].lower(), quote_asset=(p.get("quote_asset") or (pool or {}).get("quote_asset") or ZERO),
+            amount_in=int(p["qty"]), slippage_bps=slip, max_slippage_bps=max(slip, config.SLIPPAGE_FORCED_BPS),
+            pool=pool, decision_id=did, position_id=int(p["id"]), strategy=p.get("strategy"),
+            forced_kind=forced_kind, decimals=int(p.get("decimals") or 18),
+        ))
+
+    def _targeted(self, conn, e: dict) -> None:
+        conn.execute("UPDATE decisions SET book_targets = array_append(COALESCE(book_targets, '{}'), %s) WHERE id = %s",
+                     (self.book, e["decision_id"]))
+
+    def minute(self, ctx, *, run_id: str, beat_id: int, entries: list, rebuy: dict | None = None) -> dict:
+        return self._minute(ctx, run_id=run_id, beat_id=beat_id, entries=entries, rebuy=rebuy, line=0.0, table=None)
+
+    def after(self, conn, ctx, *, run_id: str, beat_id: int) -> dict:
+        return {**super().after(conn, ctx, run_id=run_id, beat_id=beat_id), "reconcile": self.last_reconciled}
+
+    def _maybe_recover(self, now: float) -> None:
+        if now - self.last_recover < RECOVER_S or not hasattr(self.ex, "recover"):
+            return
+        need = bool(self.ex.pending())
+        if not need:
+            try:
+                need = has_unsettled_db(self.spec, getattr(self.wallet, "address", None))
+            except Exception:
+                log.debug("%s unsettled DB check failed", self.LOG_NAME, exc_info=True)
+                return
+        self.last_recover = now
+        if not need:
+            return
+        try:
+            self.ex.recover()
+        except Exception:
+            log.warning("%s periodic recover failed", self.LOG_NAME, exc_info=True)
+
+    def idle(self) -> None:
+        now = time.time()
+        self._maybe_recover(now)
+        self._mark_when_idle(now)
+        if not live_first.mid_minute(now) or self.ex.pending():
+            return
+        if now - self.last_sweep >= SWEEP_S:
+            self.last_sweep = now
+            with transaction() as conn:
+                self.sweep(conn, datetime.now(timezone.utc))
+        elif now - self.last_reconcile >= RECONCILE_S and self.wallet.lock.acquire(blocking=False):
+            try:
+                with chain_lock(self.spec.scope):
+                    self.last_reconcile = now
+                    with transaction() as conn:
+                        self.last_reconciled = A.reconcile(conn, self.spec, self.wallet)
+            except Exception as e:
+                log.warning("%s reconcile failed: %s", self.spec.scope, str(e)[:160])
+            finally:
+                self.wallet.lock.release()
+
+    def _wealth(self, conn, ctx) -> dict | None:
+        w = self._mark(conn, ctx, 0)
+        return None if w is None else {**w, "value": w["positions"] + w["lots"]}
+
+    def _mark(self, conn, ctx, reserved: int = 0) -> dict | None:
+        if not self.wallet.lock.acquire(timeout=MARK_WAIT_S):
+            return None
+        try:
+            try:
+                native = self.wallet.balance()
+            except Exception as e:
+                log.warning("%s mark skipped: wallet balance read failed: %s", self.LOG_NAME, type(e).__name__)
+                return None
+            return A.wealth(conn, self.spec, native, reserved, ctx.prices, lambda m: ctx.resqs.get(m) or ctx.last_resq(m), ctx.fee)
+        finally:
+            self.wallet.lock.release()
 
     def sweep(self, conn, m1: datetime) -> int:
         """Sell recent dead-bag tokens and open base lots; skip lots whose base mark is missing or non-finite."""
@@ -166,12 +320,15 @@ class EvmLiveMirror(LiveMirrorBase):
         if not self.wallet.lock.acquire(blocking=False):
             return
         try:
-            with chain_lock(self.spec.chain):
+            with chain_lock(self.spec.scope):
                 self.last_reconcile = time.monotonic()
                 try:
                     with transaction() as conn:
                         self.last_reconciled = A.reconcile(conn, self.spec, self.wallet)
                 except Exception as e:
-                    log.warning("%s reconcile failed: %s", self.spec.chain, str(e)[:160])
+                    log.warning("%s reconcile failed: %s", self.spec.scope, str(e)[:160])
         finally:
             self.wallet.lock.release()
+
+    def stop(self) -> None:
+        self.ex.stop()

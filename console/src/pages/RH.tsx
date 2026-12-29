@@ -29,14 +29,21 @@ type Status = { mode: string; behind_blocks: number; head: number | null; index_
 type IndexerData = Off | { enabled: true; updated_at?: string | null; status: Status | null }
 type Hour = { hour: string; swaps: number; minutes: number; launches: number }
 type ActivityIdx = Off | { enabled: true; counts: Record<string, number>; hours: Hour[] }
-type AssetRow = { asset: string; address: string; class: string; eth_per_unit: number | null; native: boolean; marked_at: string | null; entries: string }
-type AssetsData = Off | { enabled: true; rows: AssetRow[] }
+type AssetRow = { asset: string; address: string; class: string; native_per_unit?: number | null; eth_per_unit?: number | null; hype_per_unit?: number | null; native: boolean; marked_at: string | null; entries: string }
+type AssetsData = Off | { enabled: true; unit?: string; rows: AssetRow[] }
 type ChainVerdict = { chain: string; name: string; passed: boolean; evaluated: boolean; n: number; mean: number | null; reason: string | null }
-type VerdictData = Off | { enabled: true; chains: ChainVerdict[]; replay_at: string | null; handover: { at: string | number | null } | null; live_money: boolean }
-type LotRow = { asset: string; symbol: string | null; qty_raw: string; basis_eth: number; source: string; position_id: number | null; opened_at: string }
+type RaceRules = {
+  window_days: number; min_race_days: number; min_trades: number; tie_band: number; tie_band_pp: number
+  beat_selector: boolean; review_hours: number; metric: string; summary: string
+}
+type VerdictData = Off | {
+  enabled: true; unit?: string; chains: ChainVerdict[]; replay_at: string | null; handover: { at: string | number | null } | null; live_money: boolean
+  race_rules?: RaceRules
+}
+type LotRow = { asset: string; symbol: string | null; qty_raw: string; basis_native?: number; basis_eth?: number; basis_hype?: number; source: string; position_id: number | null; opened_at: string }
 type WalletData = Off | {
-  enabled: true; book: string; address: string | null; address_url: string | null; reconciled: boolean; marked_at: string | null
-  native_eth: number | null; wealth: number | null; n_open: number; consistent: boolean; lots: LotRow[]; spark: number[]
+  enabled: true; unit?: string; book: string; address: string | null; address_url: string | null; reconciled: boolean; marked_at: string | null
+  native_balance?: number | null; native_eth?: number | null; native_hype?: number | null; wealth: number | null; n_open: number; consistent: boolean; lots: LotRow[]; spark: number[]
 }
 const VIEWS = ['Intents', 'Transactions', 'Legs'] as const
 type View = (typeof VIEWS)[number]
@@ -133,7 +140,9 @@ function Verdict({ cfg }: { cfg: ChainCfg }) {
                 {d.live_money ? ` It trades the ${cfg.unit} wallet.` : ` Live trading waits for ${cfg.envLive}, the key, the pinned address and a funded wallet.`}
               </Callout>
             ) : (
-              <Callout kind="info" icon="bx-chair">The {cfg.short} fly takes the seat when its realized P&amp;L over 14 days is at least the {cfg.short} selector's, with at least 30 trades.</Callout>
+              <Callout kind="info" icon="bx-chair">
+                {d.race_rules?.summary ?? `The ${cfg.short} fly takes the seat once it clears the handover race gates on return per ${cfg.unit} staked.`}
+              </Callout>
             )}
           </>
         )}
@@ -148,7 +157,9 @@ function Assets({ cfg }: { cfg: ChainCfg }) {
   const cols: Col<AssetRow>[] = [
     { key: 'asset', label: 'asset', render: (r) => <span title={r.address}><strong>{r.asset}</strong></span> },
     { key: 'class', label: 'class' },
-    { key: 'eth_per_unit', label: `${cfg.unit} per unit`, num: true, render: (r) => sig(r.eth_per_unit, 6) },
+    { key: 'native_per_unit', label: `${cfg.unit} per unit`, num: true,
+      value: (r) => r.native_per_unit ?? r.eth_per_unit ?? r.hype_per_unit ?? null,
+      render: (r) => sig(r.native_per_unit ?? r.eth_per_unit ?? r.hype_per_unit ?? null, 6) },
     { key: 'marked', label: 'marked', value: (r) => r.marked_at, render: (r) => (r.native ? 'native' : r.marked_at ? ago(r.marked_at, now) : 'never') },
     { key: 'entries', label: 'entries', render: (r) => <Pill color={r.entries === 'open' ? 'green' : 'orange'}>{r.entries}</Pill> },
   ]
@@ -177,7 +188,9 @@ function lotCols(unit: string): Col<LotRow>[] {
   return [
     { key: 'asset', label: 'asset', render: (r) => (r.symbol ? <span title={r.asset}>{r.symbol}</span> : <Addr v={r.asset} />) },
     { key: 'qty_raw', label: 'qty_raw', num: true },
-    { key: 'basis_eth', label: `basis_${unit.toLowerCase()}`, num: true, render: (r) => num(r.basis_eth, 6) },
+    { key: 'basis_native', label: `basis_${unit.toLowerCase()}`, num: true,
+      value: (r) => r.basis_native ?? r.basis_eth ?? r.basis_hype ?? null,
+      render: (r) => num(r.basis_native ?? r.basis_eth ?? r.basis_hype ?? null, 6) },
     { key: 'source', label: 'source', render: (r) => <Pill color="violet">{r.source}</Pill> },
     { key: 'position_id', label: 'position_id', num: true },
     { key: 'opened_at', label: 'opened_at', render: (r) => dt(r.opened_at, true) },
@@ -195,7 +208,7 @@ function Wallet({ cfg, s }: { cfg: ChainCfg; s: TopicState<WalletData> }) {
             {(() => { const href = safeHref(d.address_url); return href && <div className="caption"><a href={href} target="_blank" rel="noreferrer">On the explorer <Icon name="external" /></a></div> })()}
             <div className="mt-3">
               <Metrics min={150}>
-                <Metric compact label={`Native ${cfg.unit}`} value={amount(d.native_eth, cfg.unit, 6)} icon="wallet"
+                <Metric compact label={`Native ${cfg.unit}`} value={amount(d.native_balance ?? d.native_eth ?? d.native_hype ?? null, cfg.unit, 6)} icon="wallet"
                   help={d.reconciled ? `at the last reconciliation, ${ago(d.marked_at, now)}` : 'not reconciled yet'} />
                 <Metric compact label="Live wealth" value={amount(d.wealth, cfg.unit, 6)} icon="wealth" spark={d.spark.length > 1 ? d.spark : null} />
                 <Metric compact label="Open positions" value={int(d.n_open)} icon="open" />
@@ -231,7 +244,9 @@ function Activity({ cfg }: { cfg: ChainCfg }) {
       { key: 'nonce', label: 'nonce', num: true },
       { key: 'status', label: 'status', render: (r) => pill(r.status) },
       { key: 'gas_used', label: 'gas_used', num: true, render: (r) => int(r.gas_used as number | null) },
-      { key: 'fee_eth', label: `fee_${u}`, num: true, render: (r) => sig(r.fee_eth as number | null, 6) },
+      { key: 'fee_native', label: `fee_${u}`, num: true,
+        value: (r) => r.fee_native ?? r.fee_eth ?? r.fee_hype ?? null,
+        render: (r) => sig((r.fee_native ?? r.fee_eth ?? r.fee_hype ?? null) as number | null, 6) },
       { key: 'router', label: 'router', render: (r) => <Addr v={r.router} /> },
       { key: 'hash', label: 'hash', render: (r) => txLink(d.tx_url, r.hash) },
     ]
@@ -242,8 +257,12 @@ function Activity({ cfg }: { cfg: ChainCfg }) {
       { key: 'asset_out', label: 'asset_out', render: (r) => <Addr v={r.asset_out} /> },
       { key: 'amount_in', label: 'amount_in', num: true },
       { key: 'amount_out', label: 'amount_out', num: true },
-      { key: 'eth_in', label: `${u}_in`, num: true, render: (r) => num(r.eth_in as number | null, 6) },
-      { key: 'eth_out', label: `${u}_out`, num: true, render: (r) => num(r.eth_out as number | null, 6) },
+      { key: 'native_in', label: `${u}_in`, num: true,
+        value: (r) => r.native_in ?? r.eth_in ?? r.hype_in ?? null,
+        render: (r) => num((r.native_in ?? r.eth_in ?? r.hype_in ?? null) as number | null, 6) },
+      { key: 'native_out', label: `${u}_out`, num: true,
+        value: (r) => r.native_out ?? r.eth_out ?? r.hype_out ?? null,
+        render: (r) => num((r.native_out ?? r.eth_out ?? r.hype_out ?? null) as number | null, 6) },
       { key: 'verified_by', label: 'verified_by', render: (r) => <Pill color={r.verified_by === 'model' ? 'orange' : 'green'}>{String(r.verified_by)}</Pill> },
     ]
     return [

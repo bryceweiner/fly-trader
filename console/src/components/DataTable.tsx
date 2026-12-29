@@ -42,6 +42,11 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
   const [filter, setFilter] = useState('')
   const [size, setSize] = useStored<number>(`dt:${filename}:size`, pageSize ?? 10)
   const [page, setPage] = useState(0)
+  const [prevFile, setPrevFile] = useState(filename)
+  if (prevFile !== filename) {
+    setPrevFile(filename)
+    if (page !== 0) setPage(0)
+  }
   const val = (c: Col<R>, r: R) => (c.value ? c.value(r) : r[c.key])
   const shown = useMemo(() => {
     let out = rows

@@ -37,6 +37,7 @@ def _fetch_fresh_account_snapshot(wallet: str, api_url: str, *, timeout: float =
                     acct.positions[cn] = {
                         "szi": szi,
                         "entry_px": _f(pos.get("entryPx"), 0.0),
+                        "position_value": abs(_f(pos.get("positionValue"), 0.0)),
                         "liq_px": _f(pos.get("liquidationPx")),
                         "margin_used": _f(pos.get("marginUsed"), 0.0),
                         "unrealized_pnl": _f(pos.get("unrealizedPnl"), 0.0),
@@ -88,15 +89,29 @@ def reconcile_live_account(
 
     with transaction() as conn:
         open_pos = conn.execute(
-            "SELECT id, asset, side, qty FROM hl_positions WHERE book = %s AND status = 'open'",
+            "SELECT id, asset, side, qty, notional_usd, mark_px, entry_px FROM hl_positions WHERE book = %s AND status = 'open'",
             (book,),
         ).fetchall()
         ledger_qty: dict[str, float] = {}
         row_counts: dict[str, int] = {}
+        ledger_gross_usd = 0.0
+        state_assets = state.assets if (state is not None and isinstance(state.assets, dict)) else {}
         for r in open_pos:
             a = r["asset"].upper()
+            q = abs(float(r["qty"]))
             ledger_qty[a] = ledger_qty.get(a, 0.0) + int(r["side"]) * float(r["qty"])
             row_counts[a] = row_counts.get(a, 0) + 1
+            spec = state_assets.get(a)
+            if spec is not None and math.isfinite(spec.mark_px) and spec.mark_px > 0:
+                ledger_gross_usd += q * float(spec.mark_px)
+            else:
+                raw_ntl = r.get("notional_usd")
+                if raw_ntl is not None and math.isfinite(float(raw_ntl)) and float(raw_ntl) > 0:
+                    ledger_gross_usd += abs(float(raw_ntl))
+                else:
+                    px_ref = _f(r.get("mark_px"), _f(r.get("entry_px"), 0.0))
+                    if math.isfinite(px_ref) and px_ref > 0:
+                        ledger_gross_usd += q * px_ref
         duplicate_assets = sorted(a for a, cnt in row_counts.items() if cnt > 1)
 
         eq_row = conn.execute(
@@ -114,6 +129,27 @@ def reconcile_live_account(
         }
 
         exch_qty = {a.upper(): float(p["szi"]) for a, p in acct.positions.items() if abs(float(p["szi"])) > 1e-12}
+        exch_pos_gross_usd = 0.0
+        for a, p in acct.positions.items():
+            szi = abs(float(p.get("szi") or 0.0))
+            if szi <= 1e-12:
+                continue
+            pv = _f(p.get("position_value"), 0.0)
+            if math.isfinite(pv) and pv > 0:
+                exch_pos_gross_usd += abs(pv)
+            else:
+                spec = state_assets.get(a.upper())
+                px_ref = (
+                    float(spec.mark_px)
+                    if (spec is not None and math.isfinite(spec.mark_px) and spec.mark_px > 0)
+                    else _f(p.get("entry_px"), 0.0)
+                )
+                if math.isfinite(px_ref) and px_ref > 0:
+                    exch_pos_gross_usd += szi * px_ref
+        exch_tot_ntl = abs(_f(getattr(acct, "total_ntl_usd", 0.0), 0.0))
+        gross_notional_usd = max(ledger_gross_usd, exch_pos_gross_usd, exch_tot_ntl)
+        eff_tol = max(float(equity_tol_usd), 0.002 * gross_notional_usd)
+
         pos_drift: dict[str, dict] = {}
         for a in sorted(set(ledger_qty) | set(exch_qty)):
             lq = ledger_qty.get(a, 0.0)
@@ -135,7 +171,7 @@ def reconcile_live_account(
             and (not pos_drift)
             and (not duplicate_assets)
             and (orphan_orders == 0)
-            and (abs(eq_gap) <= equity_tol_usd)
+            and (abs(eq_gap) <= eff_tol)
         )
 
         conn.execute(
@@ -147,17 +183,28 @@ def reconcile_live_account(
                 acct.equity_usd if math.isfinite(acct.equity_usd) else None,
                 ledger_eq if math.isfinite(ledger_eq) else None, orphan_orders,
                 json.dumps(pos_drift),
-                json.dumps({"open_orders": len(acct.open_orders), "duplicate_assets": duplicate_assets, "fetched_fresh": bool(state is None or fetch_fresh)}),
+                json.dumps({
+                    "open_orders": len(acct.open_orders),
+                    "duplicate_assets": duplicate_assets,
+                    "fetched_fresh": bool(state is None or fetch_fresh),
+                    "gross_notional_usd": round(gross_notional_usd, 2),
+                    "eff_equity_tol_usd": round(eff_tol, 4),
+                }),
             ),
         )
         if not ok and pause_on_drift:
-            msg = f"HL reconcile drift: gap=${eq_gap:+.2f}, pos_drift={list(pos_drift)}, dup={duplicate_assets}, orphans={orphan_orders}"
+            msg = (
+                f"HL reconcile drift: gap=${eq_gap:+.2f} (tol=${eff_tol:.2f}), "
+                f"pos_drift={list(pos_drift)}, dup={duplicate_assets}, orphans={orphan_orders}"
+            )
             log.error(msg)
             rails.pause_entries(conn, msg, circuit_id=rails.HYPERLIQUID_CIRCUIT)
     return {
         "ok": ok,
         "skipped": False,
         "equity_gap_usd": round(eq_gap, 4) if math.isfinite(eq_gap) else None,
+        "eff_equity_tol_usd": round(eff_tol, 4),
+        "gross_notional_usd": round(gross_notional_usd, 2),
         "exchange_equity_usd": round(acct.equity_usd, 4) if math.isfinite(acct.equity_usd) else None,
         "ledger_equity_usd": round(ledger_eq, 4) if math.isfinite(ledger_eq) else None,
         "pos_drift": pos_drift,

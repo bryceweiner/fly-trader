@@ -24,6 +24,7 @@ from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
 from .. import config
+from ..logging_setup import scrub
 from .rpc import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID
 
 SYSTEM_PROGRAM_ID = Pubkey.from_string("11111111111111111111111111111111")
@@ -49,11 +50,18 @@ def _build_noop_tx_b64(wallet: str, extra_addrs: list[str] = ()) -> str:
 
 
 def _rpc_call(client: httpx.Client, url: str, method: str, params: list[Any]) -> Any:
-    r = client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-    r.raise_for_status()
-    body = r.json()
+    try:
+        r = client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        r.raise_for_status()
+        body = r.json()
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"{method}: {type(e).__name__}: {scrub(str(e))}") from None
+    except ValueError:
+        raise RuntimeError(f"{method}: non-JSON response") from None
+    if not isinstance(body, dict):
+        raise RuntimeError(f"{method}: unexpected response shape {type(body).__name__}")
     if body.get("error"):
-        raise RuntimeError(f"{method}: {body['error']}")
+        raise RuntimeError(f"{method}: {scrub(str(body['error']))}")
     return body.get("result")
 
 

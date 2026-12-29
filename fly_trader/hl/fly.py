@@ -443,6 +443,7 @@ def compute_directional_labels(
         pnl_frac = -in_cost
         end_gi = min(n_t - 1, ent_gi + mh)
         closed_gi = -1
+        censored = False
 
         for gi in range(ent_gi, end_gi + 1):
             if not b["valid_np"][gi, j]:
@@ -481,14 +482,15 @@ def compute_directional_labels(
                     stop_px = min(stop_px, min(tc))
                 inv = bool(tdi_up[gi, j] or tdi_hu[gi, j] or ha_col[gi, j] > 0 or ch_up[gi, j] or bo_up[gi, j] or st_up[gi, j])
             if inv or gi == end_gi:
+                censored = (not inv) and (gi == n_t - 1) and ((gi - ent_gi) < mh)
                 pnl_frac += rem * (s * (cl - entry_px) / entry_px - out_taker)
                 rem = 0.0
                 closed_gi = gi
                 break
 
         if closed_gi >= 0:
-            # Mark open-window end labels only when the bar actually completed (never leave partial horizon bias if end of archive)
-            if closed_gi == n_t - 1 and (closed_gi - ent_gi) < mh and rem > 0:
+            # Skip right-censored labels truncated by end of archive before full horizon or real exit
+            if censored:
                 continue
             r_net[i] = float(pnl_frac)
             r_norm[i] = float(np.clip((pnl_frac / sl_frac) / R_LABEL_SCALE, -1.0, 1.0))
@@ -775,10 +777,10 @@ class HLFlyModel:
         if len(xs) == 0:
             z = np.zeros(0, dtype=np.float32)
             return {"net_score": z, "sweet_score": z, "bitter_score": z, "sweet_raw": z, "bitter_raw": z}
-        y, u, k, _ = self.parts_and_h(xs, xb, xc, D=D, batch=batch)
+        y, u, k, _ = self.parts_and_h(xs, xb, xc, D=None, batch=batch)
         ci = torch.as_tensor(ch_idx, dtype=torch.long, device=y.device)
         y_sel = y[torch.arange(len(ci), device=y.device), ci]
-        d = self.net.decompose_scores(y_sel, u, k, ci, D=None)  # D already propagated end-to-end above
+        d = self.net.decompose_scores(y_sel, u, k, ci, D=D, use_running_stats=True)
         return {kk: vv.float().cpu().numpy() for kk, vv in d.items()}
 
     def predict_live_decisions(
@@ -833,12 +835,12 @@ class HLFlyModel:
         if xs_l:
             xs_a, xb_a, xc_a, ch_a = np.stack(xs_l), np.stack(xb_l), np.stack(xc_l), np.asarray(ch_l, dtype=np.int64)
             tp_a = np.asarray(tp_l, dtype=np.float32)
-            _y_unused, u, k, h = self.parts_and_h(xs_a, xb_a, xc_a, D=D)
+            _y_unused, u, k, h = self.parts_and_h(xs_a, xb_a, xc_a, D=None)
             with torch.no_grad():
                 ci = torch.as_tensor(ch_a, dtype=torch.long, device=u.device)
-                # Teacher-gated residual score: y_dn = teacher_prior * SCALE (matches PlasticBank verbatim!)
+                # Teacher-gated residual score: y_dn = teacher_prior * SCALE (matches PlasticBank & fly_replay verbatim!)
                 y_sel = torch.as_tensor(tp_a * self.net.scale, dtype=torch.float32, device=u.device)
-                sc = self.net.decompose_scores(y_sel, u, k, ci, D=None)
+                sc = self.net.decompose_scores(y_sel, u, k, ci, D=D, use_running_stats=True)
                 net_np = sc["net_score"].float().cpu().numpy()
                 sw_np = sc["sweet_score"].float().cpu().numpy()
                 bt_np = sc["bitter_score"].float().cpu().numpy()
@@ -876,6 +878,10 @@ class HLFlyModel:
 
             for asset, cands in by_asset.items():
                 gos = [x for x in cands if x["go"]]
+                l_c = next((x for x in cands if x["side"] == 1), None)
+                s_c = next((x for x in cands if x["side"] == -1), None)
+                aoc_l = bool(l_c["fd"]["aoc_ok"]) if l_c else False
+                aoc_s = bool(s_c["fd"]["aoc_ok"]) if s_c else False
                 if len(gos) == 2:
                     best = max(cands, key=lambda x: x["net_score"])
                     fd = best["fd"]
@@ -887,17 +893,16 @@ class HLFlyModel:
                         "blocked_by": ["conflicting_directions(GO_LONG&GO_SHORT)"], "entry_reasons": [],
                         "stop_px": fd["stop_px"], "tp1_px": fd["tp1_px"], "tp2_px": fd["tp2_px"],
                         "atr7": fd["atr7"], "sl_frac": fd["sl_frac"], "aoc_ok": False,
-                        "long_exit_reasons": next(x["fd"]["exit_reasons"] for x in cands if x["side"] == 1),
-                        "short_exit_reasons": next(x["fd"]["exit_reasons"] for x in cands if x["side"] == -1),
-                        "trail_long": next(x["fd"]["trail_px"] for x in cands if x["side"] == 1),
-                        "trail_short": next(x["fd"]["trail_px"] for x in cands if x["side"] == -1),
+                        "aoc_long": aoc_l, "aoc_short": aoc_s,
+                        "long_exit_reasons": l_c["fd"]["exit_reasons"] if l_c else [],
+                        "short_exit_reasons": s_c["fd"]["exit_reasons"] if s_c else [],
+                        "trail_long": l_c["fd"]["trail_px"] if l_c else fd["stop_px"],
+                        "trail_short": s_c["fd"]["trail_px"] if s_c else fd["stop_px"],
                     }
                     continue
                 chosen = gos[0] if gos else max(cands, key=lambda x: x["net_score"])
                 fd = chosen["fd"]
                 dec = ("GO_LONG" if chosen["side"] > 0 else "GO_SHORT") if chosen["go"] else "NO_GO"
-                l_c = next((x for x in cands if x["side"] == 1), None)
-                s_c = next((x for x in cands if x["side"] == -1), None)
                 out[asset] = {
                     "decision": dec, "side": int(chosen["side"]) if chosen["go"] else 0,
                     "cand_side": int(chosen["side"]),
@@ -909,6 +914,7 @@ class HLFlyModel:
                     "entry_reasons": [f"sweet={chosen['sweet_score']:.2f}>bitter={chosen['bitter_score']:.2f}", f"net={chosen['net_score']:+.3f}>={chosen['threshold']:+.3f}", fd["channel"]] if chosen["go"] else [],
                     "stop_px": fd["stop_px"], "tp1_px": fd["tp1_px"], "tp2_px": fd["tp2_px"],
                     "atr7": fd["atr7"], "sl_frac": fd["sl_frac"], "aoc_ok": bool(fd["aoc_ok"]),
+                    "aoc_long": aoc_l, "aoc_short": aoc_s,
                     "long_exit_reasons": l_c["fd"]["exit_reasons"] if l_c else [],
                     "short_exit_reasons": s_c["fd"]["exit_reasons"] if s_c else [],
                     "trail_long": l_c["fd"]["trail_px"] if l_c else fd["stop_px"],
