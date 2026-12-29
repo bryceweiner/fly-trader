@@ -19,7 +19,7 @@ from .connection import connect, database_name, database_url
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 17          # 17: persistent ata_closes, circuit_state.kill_kind & id=5 seed, processes.create_time; 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
+SCHEMA_VERSION = 18          # 18: processes.pgid, kalshi cloid uniq & ws cursors, finite CHECK constraints, api_calls endpoint scrub; 17: persistent ata_closes, circuit_state.kill_kind & id=5 seed, processes.create_time; 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
 _LOCK_KEY = 0x666C795F6D6967  # "fly_mig"
 # Applying the DDL takes ACCESS EXCLUSIVE on the tables it touches (Postgres takes it for ALTER TABLE ... ADD COLUMN IF NOT
 # EXISTS even when the column exists) and holds it to the end of the transaction, while live workers write those tables.
@@ -409,6 +409,34 @@ MIGRATIONS: dict[int, list[str]] = {
          "ALTER TABLE circuit_state ADD COLUMN IF NOT EXISTS kill_kind text",
          "INSERT INTO circuit_state (id) VALUES (5) ON CONFLICT DO NOTHING",
          "ALTER TABLE processes ADD COLUMN IF NOT EXISTS create_time double precision"],
+    # 18: processes.pgid, kalshi client_order_id uniqueness & ws cursors, finite accounting CHECK constraints, endpoint scrub
+    18: ["ALTER TABLE processes ADD COLUMN IF NOT EXISTS pgid int",
+         "CREATE UNIQUE INDEX IF NOT EXISTS kalshi_orders_book_cloid_uniq ON kalshi_orders (book, client_order_id) WHERE client_order_id IS NOT NULL",
+         """CREATE TABLE IF NOT EXISTS kalshi_ws_cursors (
+             channel text PRIMARY KEY,
+             last_seq bigint,
+             last_fill_ts timestamptz,
+             updated_at timestamptz NOT NULL DEFAULT now())""",
+         "ALTER TABLE positions DROP CONSTRAINT IF EXISTS positions_finite_vals_check",
+         """ALTER TABLE positions ADD CONSTRAINT positions_finite_vals_check CHECK (
+             (cost_sol <> 'NaN'::double precision AND cost_sol <> 'Infinity'::double precision AND cost_sol <> '-Infinity'::double precision)
+             AND (realized_sol IS NULL OR (realized_sol <> 'NaN'::double precision AND realized_sol <> 'Infinity'::double precision AND realized_sol <> '-Infinity'::double precision))
+             AND (entry_price IS NULL OR (entry_price <> 'NaN'::double precision AND entry_price <> 'Infinity'::double precision AND entry_price <> '-Infinity'::double precision))
+             AND (exit_price IS NULL OR (exit_price <> 'NaN'::double precision AND exit_price <> 'Infinity'::double precision AND exit_price <> '-Infinity'::double precision))
+         ) NOT VALID""",
+         "ALTER TABLE wealth_marks DROP CONSTRAINT IF EXISTS wealth_marks_finite_vals_check",
+         """ALTER TABLE wealth_marks ADD CONSTRAINT wealth_marks_finite_vals_check CHECK (
+             (sol_free IS NULL OR (sol_free <> 'NaN'::double precision AND sol_free <> 'Infinity'::double precision AND sol_free <> '-Infinity'::double precision))
+             AND (wealth IS NULL OR (wealth <> 'NaN'::double precision AND wealth <> 'Infinity'::double precision AND wealth <> '-Infinity'::double precision))
+             AND (peak IS NULL OR (peak <> 'NaN'::double precision AND peak <> 'Infinity'::double precision AND peak <> '-Infinity'::double precision))
+         ) NOT VALID""",
+         "ALTER TABLE circuit_state DROP CONSTRAINT IF EXISTS circuit_state_finite_peak_check",
+         """ALTER TABLE circuit_state ADD CONSTRAINT circuit_state_finite_peak_check CHECK (
+             peak_wealth IS NULL OR (peak_wealth <> 'NaN'::double precision AND peak_wealth <> 'Infinity'::double precision AND peak_wealth <> '-Infinity'::double precision)
+         ) NOT VALID""",
+         """UPDATE api_calls
+            SET endpoint = regexp_replace(endpoint, '([?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key|sig)=)[^&]+', '\\1<redacted>', 'gi')
+            WHERE endpoint ~* '[?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key|sig)='"""],
 }
 
 

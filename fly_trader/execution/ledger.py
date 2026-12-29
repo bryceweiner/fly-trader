@@ -11,11 +11,28 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timezone
 
 from .. import config
 
 log = logging.getLogger(__name__)
+
+
+def _require_finite(name: str, value, *, positive: bool = False, non_negative: bool = False) -> float:
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        f = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if positive and f <= 0.0:
+        raise ValueError(f"{name} must be positive, got {f!r}")
+    if non_negative and f < 0.0:
+        raise ValueError(f"{name} must be non-negative, got {f!r}")
+    return f
 
 
 def open_positions(conn, book: str) -> list[dict]:
@@ -54,6 +71,8 @@ def record_fill(conn, *, order_id: int | None, book: str, mint: str, side: str, 
                 sol_delta_lamports: int, price_sol: float, fee_lamports: int, verified_by: str,
                 signature: str | None = None, slot: int | None = None, ts: datetime | None = None,
                 pre: dict | None = None, post: dict | None = None) -> int:
+    if price_sol is not None:
+        price_sol = _require_finite("price_sol", price_sol, non_negative=True)
     row = conn.execute(
         """INSERT INTO fills (order_id, book, ts, signature, slot, mint, side, token_delta, sol_delta_lamports,
              price_sol, fee_lamports, verified_by, pre_snapshot, post_snapshot)
@@ -76,13 +95,29 @@ def open_position(conn, *, book: str, mint: str, pool: str | None, qty_raw: int,
     """``deposit_sol``: what the buy put into the mint's token account (its rent, a first live buy), kept apart from
     ``cost_sol``: the account's close returns it (``refund_deposits``). ``add_hold_s``: a re-pick's add to the open
     position (agent/paper_trading.plan_minute): its new hold, counted from the position's entry decision as before."""
+    if isinstance(qty_raw, bool) or not isinstance(qty_raw, (int, float)) or not math.isfinite(float(qty_raw)):
+        raise ValueError(f"qty_raw must be a finite integer, got {qty_raw!r}")
+    qty_raw = int(qty_raw)
+    if qty_raw < 0:
+        raise ValueError(f"qty_raw must be non-negative, got {qty_raw!r}")
+    cost_sol = _require_finite("cost_sol", cost_sol, positive=qty_raw > 0, non_negative=True)
+    entry_price = _require_finite("entry_price", entry_price, positive=qty_raw > 0, non_negative=True)
+    fees_sol = _require_finite("fees_sol", fees_sol, non_negative=True)
+    deposit_sol = _require_finite("deposit_sol", deposit_sol, non_negative=True)
+    if hold_s is not None:
+        hold_s = _require_finite("hold_s", hold_s, positive=True)
+    if add_hold_s is not None:
+        add_hold_s = _require_finite("add_hold_s", add_hold_s, positive=True)
     ts = ts or datetime.now(timezone.utc)
     existing = conn.execute("SELECT id, qty, cost_sol, entry_price FROM positions WHERE book=%s AND mint=%s AND status='open'",
                             (book, mint)).fetchone()
     if existing:  # add to an open position: average the entry
         q0, c0 = int(existing["qty"]), float(existing["cost_sol"])
         q1, c1 = q0 + qty_raw, c0 + cost_sol
-        p1 = (float(existing["entry_price"] or entry_price) * q0 + entry_price * qty_raw) / max(q1, 1)
+        p0 = float(existing["entry_price"]) if existing["entry_price"] is not None and math.isfinite(float(existing["entry_price"])) else entry_price
+        p1 = (p0 * q0 + entry_price * qty_raw) / max(q1, 1)
+        _require_finite("averaged cost_sol", c1, non_negative=True)
+        _require_finite("averaged entry_price", p1, non_negative=True)
         conn.execute("UPDATE positions SET qty=%s, cost_sol=%s, entry_price=%s, fees_sol=fees_sol+%s, last_mark_price=%s, last_mark_ts=%s, "
                      "deposit_sol = NULLIF(COALESCE(deposit_sol, 0) + %s, 0), hold_s = COALESCE(%s, hold_s) WHERE id=%s",
                      (q1, c1, p1, fees_sol, entry_price, ts, deposit_sol, add_hold_s, existing["id"]))
@@ -119,6 +154,7 @@ def book_account_close(conn, book: str, mint: str, lamports: int, closed: bool =
     (``refund_deposits``) and the rest -- the fee, or the whole rent of an account opened before deposits were booked
     apart -- is the realized P&L of the mint's latest closed position, whose sale emptied it. Returns (SOL credited, that
     position); no position when the book never held the mint (an account opened for the wallet by someone else)."""
+    lamports = int(_require_finite("lamports", lamports))
     rest = lamports / config.LAMPORTS_PER_SOL - (refund_deposits(conn, book, mint) if closed else 0.0)
     r = conn.execute("SELECT id FROM positions WHERE book = %s AND mint = %s AND status = 'closed' ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 1",
                      (book, mint)).fetchone()
@@ -132,8 +168,17 @@ def realize_partial(conn, *, position_id: int, qty_raw: int, cost_part: float, p
                     price: float, ts: datetime | None = None) -> float | None:
     """Shrink an open position by qty_raw / cost_part and book proceeds − cost_part into realized_sol.
     Returns this sale's realized P&L, or None when the position is no longer open (nothing booked)."""
+    if isinstance(qty_raw, bool) or not isinstance(qty_raw, (int, float)) or not math.isfinite(float(qty_raw)):
+        raise ValueError(f"qty_raw must be a finite integer, got {qty_raw!r}")
+    qty_raw = int(qty_raw)
+    if qty_raw <= 0:
+        raise ValueError(f"qty_raw must be positive, got {qty_raw!r}")
+    cost_part = _require_finite("cost_part", cost_part, non_negative=True)
+    proceeds_sol = _require_finite("proceeds_sol", proceeds_sol)
+    fees_sol = _require_finite("fees_sol", fees_sol, non_negative=True)
+    price = _require_finite("price", price, non_negative=True)
     ts = ts or datetime.now(timezone.utc)
-    realized = proceeds_sol - cost_part
+    realized = _require_finite("realized", proceeds_sol - cost_part)
     r = conn.execute(
         """UPDATE positions SET qty = qty - %s, cost_sol = cost_sol - %s, realized_sol = COALESCE(realized_sol, 0) + %s,
              fees_sol = fees_sol + %s, last_mark_price=%s, last_mark_ts=%s WHERE id=%s AND status='open' RETURNING id""",
@@ -145,6 +190,9 @@ def close_position(conn, *, position_id: int, exit_price: float, proceeds_sol: f
                    decision_id: int | None, forced_kind: str | None, ts: datetime | None = None) -> float | None:
     """Close an open position; realized_sol accumulates (earlier partial sales + proceeds − remaining cost).
     Returns this sale's realized P&L, or None when the position was not open (already closed: nothing booked)."""
+    exit_price = _require_finite("exit_price", exit_price, non_negative=True)
+    proceeds_sol = _require_finite("proceeds_sol", proceeds_sol)
+    fees_sol = _require_finite("fees_sol", fees_sol, non_negative=True)
     ts = ts or datetime.now(timezone.utc)
     r = conn.execute(
         """UPDATE positions SET status='closed', closed_at=%s, exit_decision_id=%s, exit_price=%s,
@@ -155,12 +203,13 @@ def close_position(conn, *, position_id: int, exit_price: float, proceeds_sol: f
     if r is None:
         log.warning("close_position: position %s is not open; nothing booked", position_id)
         return None
-    return float(r["realized"])
+    return _require_finite("realized", r["realized"])
 
 
 def credit(conn, position_id: int, sol: float) -> None:
     """Book ``sol`` that reached the wallet after a position closed (its token account's rent refunded, a dead-bag's tokens
     swept) onto that position's realized P&L."""
+    sol = _require_finite("sol", sol)
     conn.execute("UPDATE positions SET realized_sol = COALESCE(realized_sol, 0) + %s WHERE id = %s", (sol, position_id))
 
 
@@ -169,6 +218,9 @@ def record_dead_bag_sweep(conn, *, position_id: int, exit_price: float, proceeds
     """Book a dead-bag sweep's proceeds onto ``position_id``. When ``full`` is True (sold the held balance), finalize
     ``exit_price``, ``closed_at`` and ``forced_exit_kind='dead_bag_sweep'`` so it no longer reports as an unsold -100%
     write-off while keeping ``realized_sol`` exact (``fees_sol`` is informational; Solana balance deltas include fees)."""
+    exit_price = _require_finite("exit_price", exit_price, non_negative=True)
+    proceeds_sol = _require_finite("proceeds_sol", proceeds_sol)
+    fees_sol = _require_finite("fees_sol", fees_sol, non_negative=True)
     ts = ts or datetime.now(timezone.utc)
     if full:
         conn.execute(
@@ -198,19 +250,62 @@ def last_dead_bag(conn, book: str, mint: str) -> int | None:
 def mark_positions(conn, book: str, prices: dict[str, float], last_swaps: dict[str, float], ts: datetime,
                    dt_s: float = 0.0) -> None:
     """Mark to the last price; track the peak; accrue satiety = Σ max(unrealized return, 0) × dt while in profit."""
+    dt_s = float(dt_s) if dt_s is not None and math.isfinite(float(dt_s)) and float(dt_s) >= 0.0 else 0.0
     rows = conn.execute("SELECT id, mint, peak_price, entry_price, satiety FROM positions WHERE book=%s AND status='open'", (book,)).fetchall()
     for r in rows:
-        p = prices.get(r["mint"])
-        if p is None:
+        raw_p = prices.get(r["mint"])
+        if raw_p is None:
             continue
-        peak = max(float(r["peak_price"] or 0.0), p)
+        try:
+            p = float(raw_p)
+        except (TypeError, ValueError):
+            log.warning("mark_positions(%s): ignoring non-numeric price %r for %s", book, raw_p, r["mint"])
+            continue
+        if not math.isfinite(p) or p <= 0.0:
+            log.warning("mark_positions(%s): ignoring invalid price %r for %s", book, raw_p, r["mint"])
+            continue
+        raw_peak = float(r["peak_price"] or 0.0)
+        peak = max(raw_peak if math.isfinite(raw_peak) else 0.0, p)
         entry = float(r["entry_price"] or 0.0)
-        u = (p / entry - 1.0) if entry > 0 else 0.0
-        sat = float(r["satiety"] or 0.0) + max(u, 0.0) * dt_s
+        u = (p / entry - 1.0) if (math.isfinite(entry) and entry > 0.0) else 0.0
+        raw_sat = float(r["satiety"] or 0.0)
+        sat = (raw_sat if math.isfinite(raw_sat) else 0.0) + max(u, 0.0) * dt_s
         ls = last_swaps.get(r["mint"])
+        ls_dt = datetime.fromtimestamp(ls, tz=timezone.utc) if (ls is not None and math.isfinite(float(ls))) else None
         conn.execute("UPDATE positions SET last_mark_price=%s, last_mark_ts=%s, peak_price=%s, satiety=%s, "
                      "last_swap_ts=COALESCE(%s, last_swap_ts) WHERE id=%s",
-                     (p, ts, peak, sat, datetime.fromtimestamp(ls, tz=timezone.utc) if ls else None, r["id"]))
+                     (p, ts, peak, sat, ls_dt, r["id"]))
+
+
+def record_wealth_mark(conn, *, beat_id: int, book: str, ts: datetime, sol_free: float, positions_value: float,
+                       exit_cost: float, wealth: float, peak: float, drawdown: float, exposure: float, n_open: int,
+                       upsert: bool = False) -> None:
+    """Persist a ``wealth_marks`` row with strict finite validation on every numeric column."""
+    sol_free = _require_finite("sol_free", sol_free)
+    positions_value = _require_finite("positions_value", positions_value)
+    exit_cost = _require_finite("exit_cost", exit_cost, non_negative=True)
+    wealth = _require_finite("wealth", wealth)
+    peak = _require_finite("peak", peak)
+    drawdown = _require_finite("drawdown", drawdown)
+    exposure = _require_finite("exposure", exposure, non_negative=True)
+    if isinstance(n_open, bool) or not isinstance(n_open, (int, float)) or not math.isfinite(float(n_open)) or int(n_open) < 0:
+        raise ValueError(f"n_open must be a non-negative integer, got {n_open!r}")
+    n_open = int(n_open)
+    if upsert:
+        conn.execute(
+            "INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (beat_id, book) DO UPDATE SET sol_free = EXCLUDED.sol_free, positions_value = EXCLUDED.positions_value, "
+            "exit_cost = EXCLUDED.exit_cost, wealth = EXCLUDED.wealth, peak = EXCLUDED.peak, drawdown = EXCLUDED.drawdown, "
+            "exposure = EXCLUDED.exposure, n_open = EXCLUDED.n_open",
+            (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open),
+        )
 
 
 def verify_fills() -> None:

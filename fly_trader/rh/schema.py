@@ -181,4 +181,14 @@ RH_DDL: list[str] = [
     "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS whale_buy_eth double precision",
     "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS whale_sell_eth double precision",
     "ALTER TABLE rh_minutes ADD COLUMN IF NOT EXISTS skill_sell real[]",
+    # ---- consensus / transport-ambiguous tx status, parent-hash continuity, and pending withdrawal tracking
+    "ALTER TABLE rh_txs DROP CONSTRAINT IF EXISTS rh_txs_status_check",
+    "ALTER TABLE rh_txs ADD CONSTRAINT rh_txs_status_check CHECK (status IN ('signed', 'sent', 'broadcast_unknown', 'mined_ok', 'reverted', 'dropped', 'replaced'))",
+    """CREATE TABLE IF NOT EXISTS rh_block_hashes (
+        block bigint PRIMARY KEY, hash text NOT NULL, parent_hash text NOT NULL, ts timestamptz NOT NULL DEFAULT now())""",
+    "ALTER TABLE rh_wallet_flows ADD COLUMN IF NOT EXISTS tx_hash text",
+    "ALTER TABLE rh_wallet_flows ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'confirmed'",
+    "ALTER TABLE rh_wallet_flows DROP CONSTRAINT IF EXISTS rh_wallet_flows_status_check",
+    "ALTER TABLE rh_wallet_flows ADD CONSTRAINT rh_wallet_flows_status_check CHECK (status IN ('pending', 'confirmed', 'failed'))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS rh_wallet_flows_tx_hash_uniq ON rh_wallet_flows (tx_hash) WHERE tx_hash IS NOT NULL",
 ]

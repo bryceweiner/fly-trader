@@ -6,7 +6,7 @@ services:
     image: postgres:17
     environment:
       POSTGRES_USER: fly
-      POSTGRES_PASSWORD: fly
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fly}
       POSTGRES_DB: fly_trader
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -25,7 +25,7 @@ services:
     # every key (BOT_PRIVATE_KEY, and RH_BOT_PRIVATE_KEY for Robinhood Chain live) comes from .env at run time, never the image
     env_file: .env
     environment:
-      DATABASE_URL: postgresql://fly:fly@db:5432/fly_trader
+      DATABASE_URL: postgresql://fly:${POSTGRES_PASSWORD:-fly}@db:5432/fly_trader
       DATA_DIR: /app/data
       LOG_DIR: /app/logs
       DEVICE: auto          # the CPU in this image; an NVIDIA GPU with docker-compose.cuda.yml, an AMD one with docker-compose.rocm.yml

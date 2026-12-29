@@ -8,6 +8,7 @@ import re
 import socket
 import time
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("stream_relay_relay", ROOT / "stream_relay" / "relay.py")
 relay = importlib.util.module_from_spec(spec); spec.loader.exec_module(relay)
 WSOL = relay.WSOL
-M = 1_800_000_000
+M = (int(time.time()) // 60 - 5) * 60
 
 
 def test_the_relay_keeps_every_field_the_aggregator_reads():
@@ -251,8 +252,12 @@ def test_the_tap_stops_at_its_daily_cap_and_counts_what_it_drops(tmp_path):
 
 
 def test_the_tap_deletes_day_files_past_its_keep(tmp_path):
-    for d in ("2026-11-01", "2026-11-10", "2026-11-17"):
+    today = datetime.now(timezone.utc)
+    old = (today - timedelta(days=17)).strftime("%Y-%m-%d")
+    mid = (today - timedelta(days=8)).strftime("%Y-%m-%d")
+    recent = (today - timedelta(days=1)).strftime("%Y-%m-%d")
+    for d in (old, mid, recent):
         (tmp_path / f"transfers-{d}.jsonl.gz").write_bytes(b"")
     (tmp_path / "other.txt").write_bytes(b"")
-    relay.TransferTap(str(tmp_path), start=False, keep_days=14).prune("2026-11-18")
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["other.txt", "transfers-2026-11-10.jsonl.gz", "transfers-2026-11-17.jsonl.gz"]
+    relay.TransferTap(str(tmp_path), start=False, keep_days=14).prune()
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(["other.txt", f"transfers-{mid}.jsonl.gz", f"transfers-{recent}.jsonl.gz"])

@@ -64,7 +64,13 @@ def test_broker_live_uses_tx_deposit_and_records_snapshot_drift(db_conn, monkeyp
 
     class _Jup:
         def order(self, *_a, **_kw):
-            return {"requestId": "r1", "transaction": "AA==", "lastValidBlockHeight": 100, "otherAmountThreshold": "1"}
+            return {
+                "requestId": "r1",
+                "transaction": "AA==",
+                "lastValidBlockHeight": 100,
+                "outAmount": "73671843166",
+                "otherAmountThreshold": "72935124735",
+            }
 
         def execute(self, *_a, **_kw):
             return {"status": "Success", "signature": "sig1", "code": 0, "slot": 42, "totalInputAmount": "119643072"}

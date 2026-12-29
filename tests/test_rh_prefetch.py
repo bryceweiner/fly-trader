@@ -108,7 +108,12 @@ def test_the_price_scan_reads_from_memory(monkeypatch):
                      ("0x" + "c1" * 20, "0x" + "c1" * 20))
         sels = prefetch.selections(conn)
     try:
-        logs = [_log(plain["emitter"], [prices.SWAP_V3], 100), _log(mgr["emitter"], ["0xswapsig", pid], 101), _log(mgr["emitter"], ["0xswapsig", "0x" + "ee" * 32], 102)]
+        swap_data = "0x" + ("0" * 64) * 2 + f"{2 ** 96:064x}" + ("0" * 64) * 3
+        logs = [
+            _log(plain["emitter"], [prices.SWAP_V3], 100, data=swap_data),
+            _log(mgr["emitter"], [prices.V4_SWAP_TOPIC0, pid], 101, data=swap_data),
+            _log(mgr["emitter"], [prices.V4_SWAP_TOPIC0, "0x" + "ee" * 32], 102, data=swap_data),
+        ]
         rpc = FakeRpc(hs=object())
         pre = prefetch.Prefetch(rpc, 90, 110, logs, {}, sels, "hypersync")
         got = prices.fetch_pool_logs(pre, {prices._hop_key(plain): plain, prices._hop_key(mgr): mgr}, 95, 110)
@@ -203,8 +208,8 @@ def test_hypersync_all_blocks_populates_block_hashes_for_prefetch():
 
 
 def test_stream_one_pass_skips_index_when_prefetch_at_archive_tip(monkeypatch):
-    """When HyperSync archive_height == cursor (pre.hi < rng[0]), one_pass must skip index.run_once (no wasted reorg_check RPCs)
-    and clear any prior transient error in rh_stream_status."""
+    """When HyperSync archive_height == cursor (pre.hi < rng[0]), one_pass must call index.run_once with
+    max_ranges=0 (zero range indexing; reorg check only) and clear any prior transient error in rh_stream_status."""
     index_calls = []
     status_writes = []
 
@@ -235,7 +240,7 @@ def test_stream_one_pass_skips_index_when_prefetch_at_archive_tip(monkeypatch):
                      "ON CONFLICT (name) DO UPDATE SET block = 195, range_blocks = 500", (index.CURSOR,))
     try:
         out = stream.one_pass(StubRpc())
-        assert index_calls == []
+        assert len(index_calls) == 1 and index_calls[0][1] == {"max_ranges": 0, "head": 200 - config.RH_CONFIRMATIONS}
         assert out["index_through"] == 195 and out["behind_blocks"] == 5
         assert status_writes and status_writes[-1]["error"] is None
     finally:

@@ -14,8 +14,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .. import config, markets
 from ..db.apilog import record_event
@@ -33,6 +36,30 @@ WARMUP_HOURS = 72
 
 class NoMrModel(RuntimeError):
     """No current ``rh_mr_1h`` snapshot exists."""
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    """Atomically write JSON to ``path`` using a unique temp file + fsync + os.replace (never a static ``.tmp``)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=f".{path.name}.", suffix=".tmp",
+            dir=str(path.parent), delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                log.debug("rh_mr: failed to clean up temp file %s", tmp_path, exc_info=True)
 
 
 class RhMrBook:
@@ -420,6 +447,21 @@ class RhMrBook:
             except Exception:
                 log.exception("rh_spot: live entry submission failed on %s", m1.isoformat())
 
+        # Wire live_rh_spot bar-close bookkeeping (dead-bag write-offs + Circuit 6 gap pause) in its own savepoint.
+        live_after: dict | None = None
+        if m_live is not None:
+            try:
+                with conn.transaction():
+                    live_after = m_live.after(conn, ctx, run_id=self.run_id, beat_id=beat_id)
+            except Exception as e:
+                log.exception("rh_spot: live bookkeeping failed on %s", m1.isoformat())
+                record_event(
+                    "error", "rh_spot_live",
+                    f"RH Spot live bookkeeping failed: {type(e).__name__}: {str(e)[:160]}",
+                    {"minute": m1.isoformat()},
+                )
+                live_after = {"bookkeeping": f"failed: {type(e).__name__}"}
+
         # 4. Mark positions & wealth
         ledger.mark_positions(conn, BOOK, ctx.prices, {}, m1)
         opens_now = ledger.open_positions(conn, BOOK)
@@ -450,4 +492,7 @@ class RhMrBook:
         rails.check_book_drawdown(conn, BOOK, wealth, peak, drawdown=float(config.RH_SPOT_KILL_SWITCH_DRAWDOWN), unit=self.market.unit)
         keep_mints = open_mints | {p["mint"] for p in ledger.open_positions(conn, LIVE_BOOK)}
         self.hourly.evict_idle(ts_s - 4 * 86400, keep_mints)
-        return {"entered": n_enter, "exited": n_exit, "open": len(opens_now), "wealth": wealth, "deployable": self.deployable}
+        res = {"entered": n_enter, "exited": n_exit, "open": len(opens_now), "wealth": wealth, "deployable": self.deployable}
+        if live_after is not None:
+            res["live_after"] = live_after
+        return res

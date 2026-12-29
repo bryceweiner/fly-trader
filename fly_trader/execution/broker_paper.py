@@ -31,6 +31,20 @@ class PaperFill:
     reason: str = ""
 
 
+def finite_pos(val) -> float | None:
+    """Return ``float(val)`` iff finite and strictly positive, else None (never lets ``bool(NaN) == True`` pass)."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
+_valid_price = finite_pos
+
+
 class PaperBroker:
     def __init__(self, book: str):
         from ..markets import MARKETS
@@ -43,17 +57,35 @@ class PaperBroker:
                   program_label: str | None, pool_fee: float | None = None, quote_class: str | None = None) -> PaperFill:
         """What ``buy`` would fill, written nowhere (``position_id`` None): the book plans its entries with it before live
         money goes out, then books them (live money first, CLAUDE.md)."""
-        if size_sol is None or not math.isfinite(float(size_sol)) or float(size_sol) <= 0:
+        sz = finite_pos(size_sol)
+        if sz is None:
             return PaperFill(False, None, None, 0.0, 0.0, 0, 0.0, "invalid size")
-        if price is None or not math.isfinite(float(price)) or float(price) <= 0:
+        px = finite_pos(price)
+        if px is None:
             return PaperFill(False, None, None, 0.0, 0.0, 0, 0.0, "no price")
-        if res_quote_sol is None or not math.isfinite(float(res_quote_sol)) or float(res_quote_sol) <= 0:
-            return PaperFill(False, None, None, float(price), 0.0, 0, 0.0, "no liquidity estimate")
-        if mcap_sol is not None and not math.isfinite(float(mcap_sol)):
-            return PaperFill(False, None, None, float(price), 0.0, 0, 0.0, "invalid mcap")
-        if decimals is None or int(decimals) < 0:
-            return PaperFill(False, None, None, float(price), 0.0, 0, 0.0, "invalid decimals")
-        size_sol = float(size_sol); price = float(price); res_quote_sol = float(res_quote_sol); dec = int(decimals)
+        rq = finite_pos(res_quote_sol)
+        if rq is None:
+            return PaperFill(False, None, None, px, 0.0, 0, 0.0, "no liquidity estimate")
+        if mcap_sol is not None:
+            if isinstance(mcap_sol, bool):
+                return PaperFill(False, None, None, px, 0.0, 0, 0.0, "invalid mcap")
+            try:
+                mc = float(mcap_sol)
+            except (TypeError, ValueError):
+                return PaperFill(False, None, None, px, 0.0, 0, 0.0, "invalid mcap")
+            if not math.isfinite(mc):
+                return PaperFill(False, None, None, px, 0.0, 0, 0.0, "invalid mcap")
+            mcap_sol = mc
+        if decimals is None or isinstance(decimals, bool):
+            return PaperFill(False, None, None, px, 0.0, 0, 0.0, "invalid decimals")
+        try:
+            dec_f = float(decimals)
+            dec = int(decimals)
+        except (TypeError, ValueError):
+            return PaperFill(False, None, None, px, 0.0, 0, 0.0, "invalid decimals")
+        if not math.isfinite(dec_f) or dec < 0:
+            return PaperFill(False, None, None, px, 0.0, 0, 0.0, "invalid decimals")
+        size_sol, price, res_quote_sol = sz, px, rq
         fee_frac = fee_fraction(size_sol, mcap_sol, pool_fee, program_label, quote_class=quote_class)
         impact = impact_fraction(size_sol, res_quote_sol, program_label)
         if not (math.isfinite(fee_frac) and math.isfinite(impact)):
@@ -94,43 +126,107 @@ class PaperBroker:
     @staticmethod
     def quote_sell(*, position: dict, price: float | None, res_quote_sol: float | None, mcap_sol: float | None, program_label: str | None,
                    pool_fee: float | None = None, quote_class: str | None = None) -> float:
-        """What a full ``sell`` of ``position`` would bring, written nowhere: the book plans with it before live money goes out."""
-        price = price or float(position.get("last_mark_price") or position.get("entry_price") or 0.0)
+        """What a full ``sell`` of ``position`` would bring, written nowhere: the book plans with it before live money goes out.
+        Rejects NaN/Inf/non-positive prices cleanly so ``bool(NaN) == True`` never bypasses the fallback."""
+        px = _valid_price(price)
+        if px is None:
+            px = _valid_price(position.get("last_mark_price"))
+        if px is None:
+            px = _valid_price(position.get("entry_price"))
+        if px is None:
+            return 0.0
+        try:
+            qty = int(position["qty"])
+        except (KeyError, TypeError, ValueError):
+            return 0.0
+        if qty <= 0:
+            return 0.0
         d = position.get("decimals")
         dec = 6 if d is None else int(d)
-        gross = int(position["qty"]) / (10 ** dec) * price
-        return gross * (1.0 - exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class))
+        if dec < 0:
+            return 0.0
+        gross = qty / (10 ** dec) * px
+        if not math.isfinite(gross) or gross <= 0.0:
+            return 0.0
+        c = exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class)
+        if not math.isfinite(c):
+            return 0.0
+        proceeds = gross * (1.0 - min(1.0, max(0.0, c)))
+        return proceeds if math.isfinite(proceeds) and proceeds >= 0.0 else 0.0
 
     def sell(self, conn, *, position: dict, decision_id: int | None, price: float | None, res_quote_sol: float | None,
              mcap_sol: float | None, program_label: str | None, forced_kind: str | None, pool_fee: float | None = None,
              quote_class: str | None = None, ts: datetime | None = None, fraction: float = 1.0) -> PaperFill:
         ts = ts or datetime.now(timezone.utc)
-        price = price or float(position.get("last_mark_price") or position.get("entry_price") or 0.0)
-        fraction = float(min(1.0, max(0.0, fraction)))
-        qty_raw = int(int(position["qty"]) * fraction) if fraction < 0.999 else int(position["qty"])
+        pid = int(position["id"])
+        if price is not None:
+            if isinstance(price, bool):
+                return PaperFill(False, pid, None, 0.0, 0.0, 0, 0.0, "invalid price")
+            try:
+                pf = float(price)
+            except (TypeError, ValueError):
+                return PaperFill(False, pid, None, 0.0, 0.0, 0, 0.0, "invalid price")
+            if not math.isfinite(pf):
+                return PaperFill(False, pid, None, 0.0, 0.0, 0, 0.0, "non-finite price")
+            px = pf if pf > 0.0 else None
+        else:
+            px = None
+        if px is None:
+            px = _valid_price(position.get("last_mark_price"))
+        if px is None:
+            px = _valid_price(position.get("entry_price"))
+        if px is None:
+            return PaperFill(False, pid, None, 0.0, 0.0, 0, 0.0, "invalid price")
+        try:
+            frac = float(fraction)
+        except (TypeError, ValueError):
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "invalid fraction")
+        if not math.isfinite(frac) or frac <= 0.0:
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "invalid fraction")
+        frac = min(1.0, frac)
+        qty_total = int(position["qty"])
+        if qty_total <= 0:
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "zero quantity")
+        qty_raw = int(qty_total * frac) if frac < 0.999 else qty_total
+        if qty_raw <= 0:
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "zero quantity")
         d = position.get("decimals")
         decimals = 6 if d is None else int(d)
-        gross = qty_raw / (10 ** decimals) * price
+        if decimals < 0:
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "invalid decimals")
+        gross = qty_raw / (10 ** decimals) * px
+        if not math.isfinite(gross) or gross <= 0.0:
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "non-finite gross")
         c = exit_cost_fraction(gross, res_quote_sol, mcap_sol, program_label, pool_fee, quote_class=quote_class)
+        ff = fee_fraction(gross, mcap_sol, pool_fee, program_label, quote_class=quote_class)
+        if not (math.isfinite(c) and math.isfinite(ff)):
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "non-finite cost")
+        c = min(1.0, max(0.0, c))
         proceeds = gross * (1.0 - c)
-        fee_sol = gross * fee_fraction(gross, mcap_sol, pool_fee, program_label, quote_class=quote_class)
-        if fraction < 0.999:   # partial: shrink the position, realise the sold part
-            realized = ledger.realize_partial(conn, position_id=int(position["id"]), qty_raw=qty_raw,
-                                              cost_part=float(position["cost_sol"]) * fraction, proceeds_sol=proceeds,
-                                              fees_sol=fee_sol, price=price, ts=ts)
+        fee_sol = max(0.0, gross * ff)
+        eff_exit_price = px * (1.0 - c)
+        if not (math.isfinite(proceeds) and math.isfinite(fee_sol) and math.isfinite(eff_exit_price)):
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "non-finite proceeds")
+        if frac < 0.999:   # partial: shrink the position, realise the sold part
+            cost_part = float(position["cost_sol"]) * frac
+            if not math.isfinite(cost_part) or cost_part < 0.0:
+                return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "non-finite cost_part")
+            realized = ledger.realize_partial(conn, position_id=pid, qty_raw=qty_raw,
+                                              cost_part=cost_part, proceeds_sol=proceeds,
+                                              fees_sol=fee_sol, price=px, ts=ts)
             if realized is None:
-                return PaperFill(False, int(position["id"]), None, price, 0.0, 0, 0.0, "position not open")
+                return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "position not open")
             fid = ledger.record_fill(conn, order_id=None, book=self.book, mint=position["mint"], side="sell", token_delta=-qty_raw,
-                                     sol_delta_lamports=int(proceeds * config.LAMPORTS_PER_SOL), price_sol=price * (1.0 - c),
+                                     sol_delta_lamports=int(proceeds * config.LAMPORTS_PER_SOL), price_sol=eff_exit_price,
                                      fee_lamports=int(fee_sol * config.LAMPORTS_PER_SOL), verified_by="model", ts=ts)
-            return PaperFill(True, int(position["id"]), fid, price * (1.0 - c), proceeds, -qty_raw, fee_sol, reason=f"partial {fraction:.2f} realized {realized:+.5f} SOL")
-        realized = ledger.close_position(conn, position_id=int(position["id"]), exit_price=price * (1.0 - c),
+            return PaperFill(True, pid, fid, eff_exit_price, proceeds, -qty_raw, fee_sol, reason=f"partial {frac:.2f} realized {realized:+.5f} SOL")
+        realized = ledger.close_position(conn, position_id=pid, exit_price=eff_exit_price,
                                          proceeds_sol=proceeds, fees_sol=fee_sol, decision_id=decision_id,
                                          forced_kind=forced_kind, ts=ts)
         if realized is None:
-            return PaperFill(False, int(position["id"]), None, price, 0.0, 0, 0.0, "position not open")
+            return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "position not open")
         fid = ledger.record_fill(conn, order_id=None, book=self.book, mint=position["mint"], side="sell", token_delta=-qty_raw,
-                                 sol_delta_lamports=int(proceeds * config.LAMPORTS_PER_SOL), price_sol=price * (1.0 - c),
+                                 sol_delta_lamports=int(proceeds * config.LAMPORTS_PER_SOL), price_sol=eff_exit_price,
                                  fee_lamports=int(fee_sol * config.LAMPORTS_PER_SOL), verified_by="model", ts=ts)
-        return PaperFill(True, int(position["id"]), fid, price * (1.0 - c), proceeds, -qty_raw, fee_sol,
+        return PaperFill(True, pid, fid, eff_exit_price, proceeds, -qty_raw, fee_sol,
                          reason=f"realized {realized:+.5f} SOL")

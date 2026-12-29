@@ -27,12 +27,12 @@ class Observer:
 
     def _rows(self) -> dict[str, dict]:
         from ..db.queries import q
-        import psutil
-        rows = q("SELECT DISTINCT ON (name) name, pid, started_at, stopped_at, exit_code, cmd FROM processes "
+        from ..ops import procs
+        rows = q("SELECT DISTINCT ON (name) name, pid, create_time, started_at, stopped_at, exit_code, cmd FROM processes "
                  "WHERE cmd[1] = 'thread' ORDER BY name, started_at DESC")
         out = {}
         for r in rows:
-            alive = r["stopped_at"] is None and psutil.pid_exists(int(r["pid"]))
+            alive = r["stopped_at"] is None and procs.pid_matches(int(r["pid"]), r.get("create_time"))
             out[r["name"]] = {**r, "alive": alive}
         return out
 
@@ -50,10 +50,10 @@ class Observer:
     def external(self) -> dict[str, dict]:
         """CLI-started worker processes, read only (procs.alive would also reconcile, i.e. write, the rows)."""
         from ..db.queries import q
-        from ..ops.procs import _is_ours
+        from ..ops import procs
         out = {}
         for r in q("SELECT * FROM processes WHERE stopped_at IS NULL AND cmd[1] <> 'thread' ORDER BY started_at"):
-            if _is_ours(r["pid"], r["name"]):
+            if procs._is_ours(r["pid"], r["name"], expected_cmd=r.get("cmd"), expected_create_time=r.get("create_time")):
                 out[r["name"]] = r
         return out
 

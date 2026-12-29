@@ -22,6 +22,37 @@ def _cache_for(rpc) -> dict | None:
     return c
 
 
+def evict_from(block_num: int, rpc=None) -> int:
+    """Purge all cached header timestamps and minute-start boundaries at or after ``block_num`` (called on reorg)."""
+    cut = int(block_num)
+    targets: list[dict] = []
+    if rpc is not None:
+        seen_urls: set[str] = set()
+        raw = getattr(rpc, "_rpc", None)
+        for obj in (rpc, raw, getattr(rpc, "blocks", None), getattr(raw, "blocks", None) if raw is not None else None):
+            url = getattr(obj, "url", None)
+            if url and url in _CACHE and url not in seen_urls:
+                seen_urls.add(url)
+                targets.append(_CACHE[url])
+    if not targets:
+        targets = list(_CACHE.values())
+    removed = 0
+    for c in targets:
+        hdr = c.get("hdr")
+        if isinstance(hdr, dict):
+            stale_h = [b for b in hdr if b >= cut]
+            for b in stale_h:
+                del hdr[b]
+            removed += len(stale_h)
+        starts = c.get("starts")
+        if isinstance(starts, dict):
+            stale_s = [m for m, b in starts.items() if b >= cut]
+            for m in stale_s:
+                del starts[m]
+            removed += len(stale_s)
+    return removed
+
+
 def _fetch(rpc, blocks: list[int], cache: dict[int, int]) -> None:
     need = [b for b in sorted(set(blocks)) if b not in cache]
     src = getattr(rpc, "blocks", rpc)

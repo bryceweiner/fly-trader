@@ -42,7 +42,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 import numpy as np
@@ -59,7 +59,7 @@ from ..train.decisions import MIN_RESQ_SOL, MIN_VOL_15M_SOL, X_COLS, normalize_c
 from ..train.flow import BreadthWindow, FlowWindow, MarketWindow, is_pump_farm
 from ..train.mature import MASKED
 from ..train.selector import creator_heavy, in_universe
-from . import live_first, regime
+from . import live_first, live_mirror, regime, runner
 
 log = logging.getLogger(__name__)
 WARMUP_MIN = 1440            # training warms each day on the previous day's candles
@@ -77,7 +77,8 @@ META_TTL_S = 600
 MODEL_CHECK_S = 600          # how often books reload newer models and new books are admitted
 POLL_S = 0.25                # how often the loop looks for a minute its stream has written (a stream's publish wakes it at once)
 _LIVE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="runner-live")   # every chain's live phase at once
-_RELOAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="runner-reload")  # background model reload checks
+_RELOAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="runner-reload")  # background model reload checks (read-only prepare; never mutates live books)
+_BOOKS_SWAP_LOCK = threading.Lock()  # guards atomic book-list / model reference swaps at tick boundary
 
 
 class MintState:
@@ -118,13 +119,14 @@ class Minute:
     engine: "MinuteEngine"
     market: object = None     # fly_trader/markets.MarketSpec of these rows (None: Solana)
     lag_s: float = 0.0        # how long after its end the minute is traded (a lagging stream): past ENTRY_MAX_LAG_S, no entries
+    _created_mono: float = field(default_factory=time.monotonic)
 
     @property
     def t_start(self) -> float:
         return self.m1_epoch - 60.0
 
     def current_lag_s(self) -> float:
-        return time.time() - self.m1_epoch
+        return self.lag_s + max(0.0, time.monotonic() - self._created_mono)
 
     def last_resq(self, mint: str) -> float | None:
         return self.engine._last_resq(self.conn, mint)
@@ -164,7 +166,8 @@ class MinuteEngine:
         self.trade_lag_s = float(self.evm.trade_lag_s()) if self.evm else 0.0
         self.books = list(books or []); self.live = live
         self.states: dict[str, MintState] = {}
-        self.meta_cache: dict[str, dict] = {}; self.last_sweep = time.time(); self.last_minute: float | None = None
+        self.meta_cache: dict[str, dict] = {}; self.last_sweep = time.monotonic(); self.last_minute: float | None = None
+        self._wall_clock = live_first.MonotonicUtcClock()
         self._prefetched_tokens: dict[str, int] = {}
         self._prefetched_first_resq: dict[str, float] = {}
         self.market = MarketWindow()                 # mkt_vol_1h over every traded mint (as mature._market_windows)
@@ -195,7 +198,7 @@ class MinuteEngine:
         """Batch-fetch expired/missing metadata, token decimals, and Solana first_resq once per minute."""
         if not mints:
             return
-        now = time.time()
+        now = time.monotonic()
         need_meta = [m for m in mints if (h := self.meta_cache.get(m)) is None or now - h["at"] > META_TTL_S]
         if need_meta:
             if self.evm is not None:
@@ -234,12 +237,13 @@ class MinuteEngine:
         """``corpus_meta`` row (graduation time + creation/creator features), cached for 10 minutes: rows appear at
         graduation and the archive rebuild later replaces stream values, so the cache is refreshed."""
         hit = self.meta_cache.get(mint)
-        if hit is None or time.time() - hit["at"] > META_TTL_S:
+        now_mono = time.monotonic()
+        if hit is None or now_mono - hit["at"] > META_TTL_S:
             if self.evm is not None:
                 r = conn.execute(f"SELECT graduated_at, supply, quote_class, source, {', '.join(META_COLS)} FROM {self.evm.t('meta')} WHERE mint = %s", (mint,)).fetchone()
             else:
                 r = conn.execute("SELECT graduated_at, supply, " + sol_select(META_COLS) + " FROM corpus_meta WHERE mint = %s", (mint,)).fetchone()
-            hit = self.meta_cache[mint] = {"row": dict(r) if r else None, "at": time.time()}
+            hit = self.meta_cache[mint] = {"row": dict(r) if r else None, "at": now_mono}
         return hit["row"]
 
     def _state(self, conn, mint: str, pool: str | None, program_label: str | None) -> MintState:
@@ -521,9 +525,10 @@ class MinuteEngine:
         return n
 
     def _sweep(self, now_s: float, held: set[str]) -> None:
-        if now_s - self.last_sweep < 3600:
+        mono = time.monotonic()
+        if mono - self.last_sweep < 3600:
             return
-        self.last_sweep = now_s
+        self.last_sweep = mono
         idle = [m for m, s in self.states.items() if m not in held and (s.st.last_ts is None or s.st.last_ts < now_s - IDLE_EVICT_S)]
         for m in idle:
             self.states.pop(m, None); self.meta_cache.pop(m, None)
@@ -534,7 +539,7 @@ class MinuteEngine:
         """The wallet's take-profit sales on this minute's closes (agent/live_first.chain_take_profits), the moment the
         minute is read: before its features, the fly's scores and any paper work. Not on a minute traded longer than
         ``ENTRY_MAX_LAG_S`` after its end: its close is old (its paper books take no profit on it either)."""
-        if time.time() - m1_epoch > config.ENTRY_MAX_LAG_S:
+        if self._wall_clock.now() - m1_epoch > config.ENTRY_MAX_LAG_S:
             return
         try:
             closes = {m: float(a["close"]) for m, a in agg.items()}
@@ -560,33 +565,43 @@ class MinuteEngine:
 
     def live_phase(self, m1_epoch: float, trade: bool = True) -> tuple[Minute, dict]:
         """The minute's features, then the minute of every book that trades live money (``LIVE``: the fly scores, its
-        paper book plans, the wallet's orders go out), committed at once: no other book's work and, through ``main``, no
-        other chain's paper work runs before these orders (live money first, CLAUDE.md). The wallet's take-profit sales
-        go out before the features, the moment the minute's closes are read (``_take_profits``)."""
+        paper book plans, pre-trade decisions commit to Postgres FIRST, and only AFTER commit are live wallet orders
+        dispatched — zero uncommitted Postgres transaction held during live swaps). The wallet's take-profit sales go
+        out before the features, the moment the minute's closes are read (``_take_profits``)."""
         m1 = datetime.fromtimestamp(m1_epoch, timezone.utc); m0 = datetime.fromtimestamp(m1_epoch - 60, timezone.utc)
         out: dict = {"minute": m1.isoformat()}
         live_books = [b for b in self.my_books() if getattr(b, "LIVE", False)]
         if trade and live_books:
             live_first.prefetch(self.spec.chain, self.live, m1_epoch)      # the wallet's balance, read beside the features and scores
+        # Step 1: read candle aggregates & check spot exposure in a short read transaction, closed BEFORE protective exits
         with transaction() as conn:
             agg = self._aggregate(conn, m0, m1)
             spot_mirror = self.spec.chain == "rh" and live_first.mirror_of("rh_spot") is not None and (config.RH_SPOT_ENABLED or live_first.has_open_rh_spot(conn))
-            if trade and (live_books or live_first.mirror_of(self.spec.chain) is not None or spot_mirror):
-                self._take_profits(agg, m1_epoch, live_books, conn=conn)            # the wallet's sales on these closes first: they need nothing else
+        if trade and (live_books or live_first.mirror_of(self.spec.chain) is not None or spot_mirror):
+            self._take_profits(agg, m1_epoch, live_books)            # the wallet's sales on these closes first: commits & dispatches cleanly
+        # Step 2: compute feature matrix in a short read transaction (closed BEFORE live book commit/dispatch)
+        with transaction() as conn:
             X, infos, mints, bars = self._minute_rows(conn, agg, m1_epoch)
-            ctx = Minute(conn=conn, m0=m0, m1=m1, m1_epoch=m1_epoch, agg=agg, X=X, infos=infos, mints=mints, bars=bars,
-                         prices={m: float(a["close"]) for m, a in agg.items()}, resqs={m: a["resq"] for m, a in agg.items()},
-                         fees={m: a.get("fee_rate") for m, a in agg.items()}, fresh=trade and self.stream_fresh(m1_epoch - 60), trade=trade, engine=self,
-                         market=self.spec, lag_s=time.time() - m1_epoch)
-            out.update(mints_traded=len(agg), eligible=len(mints))
-            for b in live_books:
-                try:
-                    with conn.transaction():                            # a savepoint per book
+        fresh = trade and self.stream_fresh(m1_epoch - 60)
+        wall_now = self._wall_clock.now()
+        ctx = Minute(conn=None, m0=m0, m1=m1, m1_epoch=m1_epoch, agg=agg, X=X, infos=infos, mints=mints, bars=bars,
+                     prices={m: float(a["close"]) for m, a in agg.items()}, resqs={m: a["resq"] for m, a in agg.items()},
+                     fees={m: a.get("fee_rate") for m, a in agg.items()}, fresh=fresh, trade=trade, engine=self,
+                     market=self.spec, lag_s=wall_now - m1_epoch)
+        out.update(mints_traded=len(agg), eligible=len(mints))
+        # Step 3: each live book plans & commits its pre-trade decision rows in its own transaction; live swap
+        # submissions are buffered and dispatched ONLY AFTER Postgres commits!
+        for b in live_books:
+            try:
+                with live_mirror.defer_submits_scope() as deferred:
+                    with transaction() as bconn:
+                        bctx = replace(ctx, conn=bconn)
                         b.on_bars(m1_epoch - 60.0, bars)
-                        out[b.name] = b.on_minute(ctx)
-                except Exception:
-                    log.exception("%s: live minute %s failed", b.name, m1.isoformat())
-                    record_event("error", b.name, f"live minute failed: {m1.isoformat()}")
+                        out[b.name] = b.on_minute(bctx)
+                live_mirror.flush_deferred_scope(deferred)
+            except Exception:
+                log.exception("%s: live minute %s failed", b.name, m1.isoformat())
+                record_event("error", b.name, f"live minute failed: {m1.isoformat()}")
         return ctx, out
 
     def paper_phase(self, ctx: Minute, out: dict) -> dict:
@@ -622,10 +637,13 @@ class MinuteEngine:
             # takes effect atomically before the next minute's live_phase.
             sync_live_owners(self.books, conn=conn)
         removed = [b for b in self.my_books() if b.done]
-        for b in removed:
-            b.finish(); self.books.remove(b)
         if removed:
-            sync_live_owners(self.books)
+            with _BOOKS_SWAP_LOCK:
+                for b in removed:
+                    b.finish()
+                    if b in self.books:
+                        self.books.remove(b)
+                sync_live_owners(self.books)
         return out
 
     def run_minute(self, m1_epoch: float, trade: bool = True) -> dict:
@@ -761,7 +779,37 @@ def _live(engine, minute: int, trade: bool):
         return None
 
 
-def run_ready(engines: list, m1: float) -> list:
+def _prepare_reloads(snapshot: list) -> list[tuple[object, object, bool]]:
+    """Run on ``_RELOAD_POOL``: NEVER mutate live book objects directly from the worker thread.
+    Books implementing ``prepare_reload`` / ``apply_reload`` build immutable reload payloads in the background;
+    other books are deferred to atomic main-thread ``maybe_reload()`` at the tick boundary."""
+    out: list[tuple[object, object, bool]] = []
+    for b in snapshot:
+        if hasattr(b, "prepare_reload") and hasattr(b, "apply_reload"):
+            try:
+                out.append((b, b.prepare_reload(), True))
+            except Exception:
+                log.exception("%s: background model reload prepare failed", getattr(b, "name", b))
+        else:
+            out.append((b, None, False))
+    return out
+
+
+def _apply_reloads(prepared_list: list[tuple[object, object, bool]]) -> None:
+    """Apply prepared reloads atomically on the main loop thread at tick boundary."""
+    with _BOOKS_SWAP_LOCK:
+        for b, prepared, has_two_phase in prepared_list:
+            try:
+                if has_two_phase:
+                    if prepared is not None:
+                        b.apply_reload(prepared)
+                else:
+                    b.maybe_reload()
+            except Exception:
+                log.exception("%s: model reload apply failed", getattr(b, "name", b))
+
+
+def run_ready(engines: list, m1: float, *, utc_clock: live_first.MonotonicUtcClock | None = None) -> list:
     """Every chain's minutes its stream has written up to wall-clock minute ``m1``:
     1. Stage and run newest live-eligible minutes for ALL up-to-date chains via ``_LIVE_POOL`` FIRST so a lagging
        chain's catch-up never delays live entries on an up-to-date chain.
@@ -821,7 +869,8 @@ def run_ready(engines: list, m1: float) -> list:
             except Exception:
                 log.exception("%s minute %s failed", engine.spec.chain, minute); record_event("error", "engine", f"{engine.spec.chain} minute failed: {minute}")
         ran.append((engine, minute, st))
-        stage(math.floor(time.time() / 60) * 60)        # a minute written meanwhile: its live phase before the next paper phase
+        now_s = utc_clock.now() if utc_clock is not None else time.time()
+        stage(math.floor(now_s / 60) * 60)        # a minute written meanwhile: its live phase before the next paper phase
     return ran
 
 
@@ -838,7 +887,8 @@ def main(stop_event: threading.Event | None = None, live: bool = False, check_lo
     if (config.RH_ENABLED and config.RH_SPOT_ENABLED) or live_first.has_open_rh_spot():
         if "rh_spot" not in clock_chains:
             clock_chains.append("rh_spot")
-    clock = live_first.LiveClock(books, clock_chains, live, stop_event).start()
+    clock = live_first.LiveClock(books, clock_chains, live, stop_event, check_lock=check_lock).start()
+    utc_clock = live_first.MonotonicUtcClock()
     try:
         while not (stop_event is not None and stop_event.is_set()):
             books += admit_books(lead, live)
@@ -848,59 +898,59 @@ def main(stop_event: threading.Event | None = None, live: bool = False, check_lo
             (stop_event or threading.Event()).wait(MODEL_CHECK_S)
         else:
             return
-        m_start = math.floor(time.time() / 60) * 60
+        m_start = math.floor(utc_clock.now() / 60) * 60
         for e in engines:
             e.warm_up(m_start); e.last_minute = m_start - 60
-        last_check = time.time(); n_min = 0
-        last_release, last_stamp_check = release_stamp(), 0.0
+        last_check = time.monotonic(); n_min = 0
+        last_release, last_stamp_check = release_stamp(), -math.inf
         reload_fut = None
         db_backoff_s = 2.0
 
-        def _reload_books(snapshot: list) -> None:
-            for b in snapshot:
-                try:
-                    b.maybe_reload()
-                except Exception:
-                    log.exception("%s: model reload check failed", b.name)
-
         while not (stop_event is not None and stop_event.is_set()):
-            now = time.time(); m1 = math.floor(now / 60) * 60
-            if now - last_stamp_check >= 15.0 and live_first.mid_minute(now):
-                last_stamp_check, stamp = now, release_stamp()
+            wall_now = utc_clock.now(); m1 = math.floor(wall_now / 60) * 60
+            mono_now = time.monotonic()
+            if mono_now - last_stamp_check >= 15.0 and live_first.mid_minute(wall_now):
+                last_stamp_check, stamp = mono_now, release_stamp()
                 if stamp != last_release:              # a release was applied (ops/release.py): reload at once
-                    last_release, last_check = stamp, 0.0
+                    last_release, last_check = stamp, -math.inf
             try:
+                # Verify Postgres advisory lock ownership strictly BEFORE running any live or paper tick!
+                if check_lock is not None:
+                    check_lock()
                 if reload_fut is not None and reload_fut.done():
                     try:
-                        reload_fut.result()
+                        prepared_list = reload_fut.result()
                     except Exception:
-                        log.exception("background model reload failed")
+                        log.exception("background model reload prepare failed")
+                        prepared_list = []
                     reload_fut = None
-                    sync_live_owners(books)
-                    try:
-                        books += admit_books(lead, live)
-                    except Exception:
-                        log.exception("book admission failed")
-                if reload_fut is None and now - last_check >= MODEL_CHECK_S and live_first.mid_minute(now):   # load models on background thread so live boundaries never stall
-                    last_check = now
-                    reload_fut = _RELOAD_POOL.submit(_reload_books, list(books))
+                    _apply_reloads(prepared_list)
+                    with _BOOKS_SWAP_LOCK:
+                        sync_live_owners(books)
+                        try:
+                            books += admit_books(lead, live)
+                        except Exception:
+                            log.exception("book admission failed")
+                if reload_fut is None and mono_now - last_check >= MODEL_CHECK_S and live_first.mid_minute(wall_now):   # read-only prepare on background thread; atomic swap on main thread
+                    last_check = mono_now
+                    reload_fut = _RELOAD_POOL.submit(_prepare_reloads, list(books))
                 pub_seq = live_first.published_seq()
-                ran = run_ready(engines, m1)
+                if "utc_clock" in getattr(getattr(run_ready, "__code__", None), "co_varnames", ()):
+                    ran = run_ready(engines, m1, utc_clock=utc_clock)
+                else:
+                    ran = run_ready(engines, m1)
                 if db_backoff_s > 2.0:
-                    if check_lock is not None:
-                        check_lock()
                     log.info("database connection recovered; trading engine loop resumed")
                     db_backoff_s = 2.0
+            except runner.RunnerLockLost as e:
+                log.critical("runner advisory lock lost; exiting trading engine immediately: %s", e)
+                record_event("error", "runner", f"runner advisory lock lost; aborting cleanly: {e}")
+                return
             except psycopg.OperationalError as e:
                 log.warning("transient database error in trading engine (%s: %s); retrying in %.1fs",
                             type(e).__name__, e, db_backoff_s)
                 (stop_event or threading.Event()).wait(db_backoff_s)
                 db_backoff_s = min(db_backoff_s * 2.0, 15.0)
-                if check_lock is not None:
-                    try:
-                        check_lock()
-                    except psycopg.OperationalError:
-                        pass
                 continue
             for engine, minute, st in ran:
                 n_min += 1

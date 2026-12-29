@@ -63,6 +63,9 @@ RH_REPLAY_TRAIN_DAYS = 28    # days of its own a second chain's rows give the te
 #   September's volume; its RH picks dried up as the market grew and the matched fly line followed)
 
 
+slot_key = fly_selector.slot_key
+
+
 @dataclass
 class Slots:
     """Per-chain lines (branch rh-memecoins): one line per (strategy, chain) slot, slot = strategy + NS × chain index.
@@ -82,8 +85,7 @@ class Slots:
         return self.chains[slot // self.NS]
 
     def name(self, names: list[str], slot: int) -> str:
-        c = self.chain(slot); n = names[self.strategy(slot)]
-        return n if c == "sol" else f"{n}@{c}"
+        return slot_key(names[self.strategy(slot)], self.chain(slot))
 
 
 def _slots_of(slots: "Slots | None", NS: int) -> list[tuple[int, int, np.ndarray | None]]:
@@ -251,9 +253,11 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     C = bank0.C
     scores = np.full((C, NS, n), np.nan, np.float32)
     NSL = slots.n if slots else NS
-    slot_line = lambda sl: fly.line_for(names[sl % NS], chains[sl // NS]) if slots else fly.lines[names[sl]]
-    slot_size = lambda sl: list(fly.sizing_for(names[sl % NS], chains[sl // NS]) if slots else fly.sizings[names[sl]])
-    slot_name = lambda sl: slots.name(names, sl) if slots else names[sl]
+    ch0 = chains[0]
+    slot_chain = lambda sl: chains[sl // NS] if slots else ch0
+    slot_line = lambda sl: fly.line_for(names[sl % NS], slot_chain(sl))
+    slot_size = lambda sl: list(fly.sizing_for(names[sl % NS], slot_chain(sl)))
+    slot_name = lambda sl: slot_key(names[sl % NS], slot_chain(sl))
     lines = np.array([[slot_line(sl) for sl in range(NSL)]] * C, dtype=np.float64); sizings = [[slot_size(sl) for sl in range(NSL)] for _ in range(C)]
     line_log: dict = {}; size_log: dict = {slot_name(sl): [(-math.inf, slot_size(sl))] for sl in range(NSL)}
     allowed = None
@@ -325,7 +329,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                 if day_done is not None and _day_start(now) > day_done:
                     day_done = _day_start(now)
                     _recalibrate(ds, order, ts_o, scores, lines, sizings, now, lags, holds_min, line_log, size_log=size_log, names=names, allowed=allowed,
-                                 slots=slots)
+                                 slots=slots, chain=ch0)
                 if next_gov is not None and now >= next_gov:
                     next_gov = now + HOUR_S
                     _governance(ds, order, ts_o, scores, lines, line_log, banks, now, lags, holds_min, gov_counts, slots=slots, gate=gate)
@@ -376,8 +380,9 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
             prog.update("fly replay: learning from the market", int(b), n, day=str(datetime.fromtimestamp(float(ts_o[b - 1]), timezone.utc).date()),
                         updates=n_updates, pending=sum(len(p) for p in pendings.values()), drift=dr, eta_s=(n - b) * (time.time() - t0) / max(b, 1))
         g = g1
+    do_dump = save_verdict if dump_trades is None else bool(dump_trades)
     return _verdict(ds, order, ts_o, live_from, scores, line_log, configs, banks, gov_counts, boot, S, save_verdict, time.time() - t0, fly, names, holds_min, lines, learn,
-                    size_log=size_log if (save_verdict if dump_trades is None else dump_trades) else None, slots=slots, only_chains=only_chains, teacher_gate=gate,
+                    size_log=size_log, dump_trades=do_dump, slots=slots, only_chains=only_chains, teacher_gate=gate,
                     fill_info=fill_info)
 
 
@@ -426,13 +431,14 @@ def _line_at(line_log: dict, key, ts: np.ndarray, default: float) -> np.ndarray:
 
 
 def _recalibrate(ds, order, ts_o, scores, lines, sizings, now, lags, holds_min, line_log, size_log: dict | None = None, names=None,
-                 allowed: np.ndarray | None = None, slots: Slots | None = None) -> None:
+                 allowed: np.ndarray | None = None, slots: Slots | None = None, chain: str | None = None) -> None:
     """One line and sizing per strategy, calibrated on the frozen fly's scores and shared by every configuration.
 
     Until 2026-09-22 each configuration calibrated its own. With the plastic and frozen weights no more than 5 % apart,
     the frozen arm still took 4,216 selection-half trades to the chosen arm's 2,609: the arms traded different slices
     because of their lines, so "plastic beats frozen" measured line calibration, not plasticity. A shared line leaves
     the weights as the only difference between arms, which is the question the replay exists to answer."""
+    default_ch = chain or (str(ds.chains()[order[0]]) if (hasattr(ds, "chains") and len(order)) else "sol")
     for sl, s_, ci in _slots_of(slots, len(lags)):
         lag, H = lags[s_], holds_min[s_]
         a, b = _window(ts_o, now, lag, fly_calibrate.WINDOW_DAYS * DAY_S)
@@ -453,7 +459,8 @@ def _recalibrate(ds, order, ts_o, scores, lines, sizings, now, lags, holds_min, 
             lines[c, sl] = cal.line; sizings[c][sl] = cal.sizing
             line_log[key].append((now, float(cal.line)))
         if size_log is not None and names is not None:       # shared by every configuration, like the line
-            size_log.setdefault(slots.name(names, sl) if slots else names[s_], []).append((now, list(cal.sizing)))
+            ch_sl = slots.chain(sl) if slots is not None else default_ch
+            size_log.setdefault(slot_key(names[s_], ch_sl), []).append((now, list(cal.sizing)))
 
 
 def _governance(ds, order, ts_o, scores, lines, line_log, bank, now, lags, holds_min, counts, slots: Slots | None = None,
@@ -554,7 +561,7 @@ def _book(ds, order, ts_o, scores, line_log, choice: list[int] | dict[str, list[
             if use_kelly:
                 kv = np.full(N, -np.inf)
                 for i in np.flatnonzero(ok):
-                    skey = names[s_] if row_chain[i] == "sol" else f"{names[s_]}@{row_chain[i]}"
+                    skey = slot_key(names[s_], row_chain[i])
                     tab = _table_at(size_log.get(skey, []), float(ds.ts[i]))
                     kv[i] = float(((sizing.band_for(tab, float(raw_m[i])) or {}).get("kelly")) or 0.0) + 1e-9 * float(raw_m[i])
                 m = kv
@@ -601,7 +608,7 @@ def _dump_trades(ds, order, ts_o, scores, line_log, size_log, choice, boot_lines
             tix[k] = len(tables); tables.append(tab)
         return tix[k]
     sel = set(sel_days)
-    key = lambda i: names[int(who[i])] if row_chain[i] == "sol" else f"{names[int(who[i])]}@{row_chain[i]}"
+    key = lambda i: slot_key(names[int(who[i])], row_chain[i])
     trades = [{"ts": float(ds.ts[i]), "mint": str(ds.mint[i]), "strategy": names[int(who[i])], "chain": str(row_chain[i]), "margin": float(margin[i]),
                "hold_s": float(hold[i]), "ret": float(ret[i]), "resq": float(resq[k]), "half": "selection" if ds.day[i] in sel else "evaluation",
                "table": tab_id(_table_at(size_log.get(key(i), []), float(ds.ts[i])))} for k, i in enumerate(tr)]
@@ -634,20 +641,20 @@ def merge_chains(row, out: dict, only_chains: tuple) -> dict:
 
 def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_counts, boot, S, save_verdict, secs, fly, names, holds_min, lines, learn=None,
              size_log: dict | None = None, slots: Slots | None = None, only_chains: tuple | None = None, teacher_gate: np.ndarray | None = None,
-             fill_info: dict | None = None) -> dict:
+             fill_info: dict | None = None, dump_trades: bool | None = None) -> dict:
     from .strategies import RANDOM_REMOVAL_CAP
     days_r = sorted(set(ds.day[order[live_from:]].tolist()))
     sel_days, ev_days = days_r[: len(days_r) // 2], days_r[len(days_r) // 2:]
     day_o = ds.day[order]
     live_pos = np.arange(len(order)) >= live_from
     sel_pos = live_pos & np.isin(day_o, sel_days); ev_pos = live_pos & np.isin(day_o, ev_days)
-    boot_lines = [fly.lines[k] for k in names]
+    row_chain = ds.chains()
+    ch_o = row_chain[order]
+    chains = list(slots.chains) if slots is not None else [str(ch_o[0]) if len(ch_o) else (str(row_chain[0]) if len(row_chain) else "sol")]
+    boot_lines = [fly.line_for(k, chains[0]) for k in names]
     NS = len(names)
     boot_slot = [fly.line_for(names[sl % NS], slots.chains[sl // NS]) for sl in range(slots.n)] if slots else None
     slot_def = lambda s_: [boot_slot[s_ + NS * ci] for ci in range(len(slots.chains))] if slots else None
-    row_chain = ds.chains()
-    ch_o = row_chain[order]
-    chains = list(slots.chains) if slots is not None else [str(row_chain[0]) if len(row_chain) else "sol"]
 
     def _gov_for(ch_filter: str | None, c: int, s_: int):
         if ch_filter is not None and (ch_filter, c, s_) in gov_counts:
@@ -812,7 +819,8 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
             out["reason"] = cv0["reason"]
             out["per_strategy"] = cv0["per_strategy"]
 
-    if size_log is not None and any_eligible:
+    do_dump = (size_log is not None) if dump_trades is None else (bool(dump_trades) and size_log is not None)
+    if do_dump and any_eligible:
         try:
             eff_arg = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
             out["trades_file"] = _dump_trades(ds, order, ts_o, scores, line_log, size_log, eff_arg, boot_lines, holds_min, names, live_pos, day_o, sel_days,

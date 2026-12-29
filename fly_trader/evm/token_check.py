@@ -1,10 +1,14 @@
 """Plain Uniswap v4 ERC-20 contract safety checks (shared core across EVM chains and Robinhood Chain)."""
 from __future__ import annotations
 
+import logging
 import re
 
+from .. import config
 from ..chain.evm import EvmRpcError
 from . import abi, templates
+
+log = logging.getLogger(__name__)
 
 POWERS: dict[str, tuple[str, ...]] = {
     "mint": ("mint(address,uint256)", "mint(uint256)", "mintTo(address,uint256)", "grantMintRole(address)", "grantMintAndBurnRoles(address)",
@@ -32,8 +36,10 @@ TAX_SEL = {abi.selector(s).hex() for s in TAXES}
 ROLE_SEL = {abi.selector(s).hex() for s in ROLES}
 ADMIN_SEL = {abi.selector(s).hex() for s in ADMINS}
 OWNER_SEL = abi.selector("owner()").hex()
+ADMIN_GETTER_SEL = abi.selector("admin()").hex()
 IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
 BEACON_SLOT = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50"
+ADMIN_SLOT = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103"  # EIP-1967 admin slot
 CLONE_PREFIXES = ("363d3d373d3d3d363d73", "365f5f375f5f365f73", "3d3d3d3d363d3d37363d73")
 DEAD = {0, 0xdead, int("000000000000000000000000000000000000dEaD", 16)}
 MAJORS = {"ETH", "WETH", "USDG", "USDC", "USDT", "U", "USD", "DAI", "PYUSD", "USDE", "CBBTC", "WBTC", "HBTC", "BTC", "TBTC", "WSTETH", "STETH", "WEETH",
@@ -41,8 +47,13 @@ MAJORS = {"ETH", "WETH", "USDG", "USDC", "USDT", "U", "USD", "DAI", "PYUSD", "US
           "LIT", "RAM", "UP", "PONS"}
 STOCK_NAME = re.compile(r"robinhood token|tokeni[sz]ed|xstock|ondo|wrapped|bridged|\bstock\b", re.I)
 TRANSFER_FROM = abi.selector("transferFrom(address,address,uint256)").hex()
+TRANSFER_SEL = abi.selector("transfer(address,uint256)").hex()
+APPROVE_SEL = abi.selector("approve(address,uint256)").hex()
+BALANCE_OF_SEL = abi.selector("balanceOf(address)").hex()
 DEAD_ADDR = "000000000000000000000000000000000000dead"
+PROBE_BUYER = "0x11111111111111111111111111111111111111fe"
 MAX_CLONE_DEPTH = 2
+MAX_TOKEN_TAX_BPS = config.env_int("MAX_TOKEN_TAX_BPS", 500, min_val=0, max_val=10_000)
 
 
 def _code_bytes(code_hex: str) -> bytes:
@@ -136,18 +147,317 @@ def _str(v) -> str | None:
         return None
 
 
-def creator_can_move(rpc, token: str, creator: str, holder: str) -> bool:
-    data = "0x" + TRANSFER_FROM + "0" * 24 + holder.lower()[2:] + "0" * 24 + DEAD_ADDR + format(1, "064x")
+def _is_slot_over(err: Exception) -> bool:
+    return type(err).__name__ == "SlotOver"
+
+
+def _is_valid_live_addr(v) -> bool:
+    if not isinstance(v, str) or not v.startswith("0x") or len(v) != 42:
+        return False
     try:
-        out = rpc.call("eth_call", [{"from": creator.lower(), "to": token.lower(), "data": data}, "latest"])
-    except EvmRpcError as e:
-        if "revert" in str(e).lower() or e.code == 3:
-            return False
-        raise
-    return isinstance(out, str) and (out in ("0x", "") or int(out, 16) != 0)
+        return int(v, 16) not in DEAD
+    except ValueError:
+        return False
 
 
-def check(rpc, token: str, *, extra_majors: tuple[str, ...] = (), templates_mod=None) -> dict:
+def _extract_word_addr(v) -> tuple[str | None, bool]:
+    """Extract a 20-byte address from a 32-byte ABI/storage word. Returns ``(addr_or_none, malformed)``."""
+    if v in ("0x", ""):
+        return None, False
+    if not _is_hex_word(v):
+        return None, True
+    if int(v[2:26], 16) != 0:
+        return None, True
+    addr = "0x" + v[-40:].lower()
+    return (addr if int(addr, 16) not in DEAD else None), False
+
+
+def _erc20_bool_ok(out) -> bool:
+    if not isinstance(out, str):
+        return False
+    if out in ("0x", ""):
+        return True
+    try:
+        return int(out, 16) != 0
+    except ValueError:
+        return False
+
+
+def _read_contract_actors(rpc, token: str) -> tuple[list[str], bool]:
+    """Inspect ``owner()``, ``admin()``, EIP-1967 ``ADMIN_SLOT``, and EIP-1967 ``IMPL_SLOT`` (plus its admin/owner).
+    Returns ``(actors, rpc_error)`` where ``rpc_error=True`` signals callers to fail closed."""
+    actors: list[str] = []
+    seen: set[str] = set()
+
+    def _add(addr: str | None) -> None:
+        if addr and addr not in seen:
+            seen.add(addr)
+            actors.append(addr)
+
+    def _probe_target(target: str, *, follow_impl: bool) -> bool:
+        for sel_hex, label in ((OWNER_SEL, "owner()"), (ADMIN_GETTER_SEL, "admin()")):
+            try:
+                raw = rpc.call("eth_call", [{"to": target, "data": "0x" + sel_hex}, "latest"])
+            except Exception as e:
+                if _is_slot_over(e):
+                    raise
+                if _is_revert(e):
+                    continue
+                log.warning("token_check %s read failed for %s: %s (failing closed)", label, target, str(e)[:160])
+                return True
+            addr, bad = _extract_word_addr(raw)
+            if bad:
+                log.warning("token_check %s returned malformed word for %s (failing closed)", label, target)
+                return True
+            _add(addr)
+
+        try:
+            raw_admin = rpc.call("eth_getStorageAt", [target, ADMIN_SLOT, "latest"])
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            log.warning("token_check EIP-1967 ADMIN_SLOT read failed for %s: %s (failing closed)", target, str(e)[:160])
+            return True
+        adm_addr, adm_bad = _extract_word_addr(raw_admin)
+        if adm_bad:
+            log.warning("token_check EIP-1967 ADMIN_SLOT malformed for %s (failing closed)", target)
+            return True
+        _add(adm_addr)
+
+        if follow_impl:
+            try:
+                raw_impl = rpc.call("eth_getStorageAt", [target, IMPL_SLOT, "latest"])
+            except Exception as e:
+                if _is_slot_over(e):
+                    raise
+                log.warning("token_check EIP-1967 IMPL_SLOT read failed for %s: %s (failing closed)", target, str(e)[:160])
+                return True
+            impl_addr, impl_bad = _extract_word_addr(raw_impl)
+            if impl_bad:
+                log.warning("token_check EIP-1967 IMPL_SLOT malformed for %s (failing closed)", target)
+                return True
+            if impl_addr and impl_addr != target:
+                if _probe_target(impl_addr, follow_impl=False):
+                    return True
+        return False
+
+    err = _probe_target(token.lower(), follow_impl=True)
+    return actors, err
+
+
+def creator_can_move(rpc, token: str, creator: str | None, holder: str, *, deployer: str | None = None,
+                     owner: str | None = None, deploy_tx: str | None = None,
+                     extra_actors: tuple[str, ...] | list[str] = ()) -> bool:
+    """Return True (UNSAFE) if the creator, actual contract deployer, ``owner()``, ``admin()``, or EIP-1967
+    proxy/implementation admin can call ``transferFrom(holder, DEAD, 1)`` without approval — OR on any RPC error
+    (fail CLOSED; ``SlotOver`` still propagates so mid-minute slots yield without marking unsafe/ok)."""
+    if rpc is None or not hasattr(rpc, "call"):
+        log.warning("creator_can_move: missing RPC for %s; failing closed", token)
+        return True
+    t = token.lower()
+    h = holder.lower()
+    if creator is None and deployer is None and deploy_tx is None:
+        log.warning("creator_can_move: unknown creator/deployer for %s; failing closed", t)
+        return True
+
+    actors: list[str] = []
+    seen: set[str] = set()
+
+    def _add(a: str | None) -> None:
+        if _is_valid_live_addr(a):
+            al = a.lower()
+            if al not in seen:
+                seen.add(al)
+                actors.append(al)
+
+    _add(creator)
+    _add(deployer)
+    _add(owner)
+    for a in extra_actors or ():
+        _add(a)
+
+    if deploy_tx:
+        try:
+            dtx = rpc.tx_by_hash(deploy_tx) if hasattr(rpc, "tx_by_hash") else rpc.call("eth_getTransactionByHash", [deploy_tx])
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            log.warning("creator_can_move: deploy_tx %s lookup failed for %s: %s (failing closed)", deploy_tx, t, str(e)[:160])
+            return True
+        dep_from = (dtx or {}).get("from") if isinstance(dtx, dict) else None
+        if not _is_valid_live_addr(dep_from):
+            log.warning("creator_can_move: deploy_tx %s missing valid sender for %s (failing closed)", deploy_tx, t)
+            return True
+        _add(dep_from)
+
+    discovered, rpc_err = _read_contract_actors(rpc, t)
+    if rpc_err:
+        return True
+    for a in discovered:
+        _add(a)
+
+    if not actors:
+        log.warning("creator_can_move: zero verifiable privileged actors for %s; failing closed", t)
+        return True
+
+    data = "0x" + TRANSFER_FROM + "0" * 24 + h[2:] + "0" * 24 + DEAD_ADDR + format(1, "064x")
+    for actor in actors:
+        try:
+            out = rpc.call("eth_call", [{"from": actor, "to": t, "data": data}, "latest"])
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            if _is_revert(e):
+                continue
+            log.warning("creator_can_move: RPC error probing actor=%s token=%s: %s (failing closed)", actor, t, str(e)[:160])
+            return True
+        if not isinstance(out, str):
+            log.warning("creator_can_move: unexpected response type %s for actor=%s token=%s (failing closed)", type(out).__name__, actor, t)
+            return True
+        if out in ("0x", ""):
+            return True
+        try:
+            if int(out, 16) != 0:
+                return True
+        except ValueError:
+            log.warning("creator_can_move: non-hex response for actor=%s token=%s (failing closed)", actor, t)
+            return True
+    return False
+
+
+def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quoter: str | None = None,
+                        quote_asset: str | None = None, holder: str | None = None, seller: str | None = None,
+                        sell_target: str | None = None, amount_in: int = 10 ** 15,
+                        max_tax_bps: int | None = None) -> dict:
+    """Dynamic ``eth_call`` honeypot & transfer-tax check:
+    1. When ``pool_key``, ``quoter``, and ``quote_asset`` are provided: simulates buy -> sell via V4Quoter and flags
+       revert-on-buy, revert-on-sell, zero output, or round-trip tax above ``MAX_TOKEN_TAX_BPS``.
+    2. Simulates ERC-20 ``approve()`` from a non-exempt buyer and (when ``holder`` has balance > 0) ``transfer()``
+       buy & sell feasibility, flagging revert-on-sell or failed transfers.
+    Returns ``skipped=True`` when ``rpc`` is absent or does not expose ``call()`` (keeps pure static tests working).
+    """
+    if rpc is None or not hasattr(rpc, "call"):
+        return {"ok": True, "skipped": True, "reason": "no rpc for simulation", "revert_on_buy": False, "revert_on_sell": False, "tax_bps": None}
+
+    limit_bps = MAX_TOKEN_TAX_BPS if max_tax_bps is None else int(max_tax_bps)
+    t = token.lower()
+    target = (sell_target or holder or ("0x" + DEAD_ADDR)).lower()
+    tax_bps: float | None = None
+    buy_out: int | None = None
+    sell_out: int | None = None
+
+    # 1. V4 Quoter buy -> sell round-trip simulation
+    if pool_key is not None and quoter and quote_asset is not None:
+        from . import univ4
+        q_addr = quoter.lower()
+        buy_cd = "0x" + univ4.quote_calldata(pool_key, quote_asset, amount_in).hex()
+        try:
+            raw_buy = rpc.call("eth_call", [{"to": q_addr, "data": buy_cd}, "latest"])
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            is_rev = _is_revert(e)
+            return {"ok": False, "skipped": False, "reason": f"honeypot: buy quote {'reverted' if is_rev else 'failed'} ({str(e)[:120]})",
+                    "revert_on_buy": is_rev, "revert_on_sell": False, "tax_bps": None}
+        try:
+            buy_out, _ = abi.decode(["uint256", "uint256"], bytes.fromhex(raw_buy[2:]))
+        except Exception as e:
+            return {"ok": False, "skipped": False, "reason": f"honeypot: malformed buy quote ({str(e)[:100]})",
+                    "revert_on_buy": False, "revert_on_sell": False, "tax_bps": None}
+        if buy_out <= 0:
+            return {"ok": False, "skipped": False, "reason": "honeypot: zero buy quote output",
+                    "revert_on_buy": True, "revert_on_sell": False, "tax_bps": None}
+
+        sell_cd = "0x" + univ4.quote_calldata(pool_key, t, buy_out).hex()
+        try:
+            raw_sell = rpc.call("eth_call", [{"to": q_addr, "data": sell_cd}, "latest"])
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            is_rev = _is_revert(e)
+            return {"ok": False, "skipped": False, "reason": f"honeypot: sell quote {'reverted' if is_rev else 'failed'} ({str(e)[:120]})",
+                    "revert_on_buy": False, "revert_on_sell": True, "tax_bps": None}
+        try:
+            sell_out, _ = abi.decode(["uint256", "uint256"], bytes.fromhex(raw_sell[2:]))
+        except Exception as e:
+            return {"ok": False, "skipped": False, "reason": f"honeypot: malformed sell quote ({str(e)[:100]})",
+                    "revert_on_buy": False, "revert_on_sell": True, "tax_bps": None}
+        if sell_out <= 0:
+            return {"ok": False, "skipped": False, "reason": "honeypot: zero sell quote output",
+                    "revert_on_buy": False, "revert_on_sell": True, "tax_bps": None}
+
+        rt_loss_bps = max(0.0, (1.0 - (sell_out / float(amount_in))) * 10_000.0)
+        lp_fee_raw = int(pool_key[2])
+        lp_rt_bps = (2.0 * (lp_fee_raw / 100.0)) if lp_fee_raw < 0x800000 else 0.0
+        tax_bps = round(max(0.0, rt_loss_bps - lp_rt_bps), 2)
+        if tax_bps > limit_bps:
+            return {"ok": False, "skipped": False,
+                    "reason": f"excessive transfer tax ({tax_bps:.0f} bps > {limit_bps} bps)",
+                    "revert_on_buy": False, "revert_on_sell": False, "tax_bps": tax_bps,
+                    "buy_out": buy_out, "sell_out": sell_out}
+
+    # 2. ERC-20 approve() feasibility check from a non-exempt probe buyer
+    approve_cd = "0x" + APPROVE_SEL + "0" * 24 + target[2:] + format(amount_in, "064x")
+    try:
+        app_out = rpc.call("eth_call", [{"from": PROBE_BUYER, "to": t, "data": approve_cd}, "latest"])
+    except Exception as e:
+        if _is_slot_over(e):
+            raise
+        return {"ok": False, "skipped": False, "reason": f"honeypot: approve {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+    if not _erc20_bool_ok(app_out):
+        return {"ok": False, "skipped": False, "reason": "honeypot: approve returned false",
+                "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+
+    # 3. Direct ERC-20 transfer() buy & sell simulation when holder or seller is supplied
+    if holder:
+        h_addr = holder.lower()
+        bal_cd = "0x" + BALANCE_OF_SEL + "0" * 24 + h_addr[2:]
+        try:
+            bal_raw = rpc.call("eth_call", [{"to": t, "data": bal_cd}, "latest"])
+            bal = int(bal_raw, 16) if isinstance(bal_raw, str) and bal_raw.startswith("0x") and len(bal_raw) > 2 else 0
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            return {"ok": False, "skipped": False, "reason": f"honeypot: balanceOf read failed ({str(e)[:120]})",
+                    "revert_on_buy": False, "revert_on_sell": False, "tax_bps": tax_bps}
+        if bal > 0:
+            xfer_amt = min(int(amount_in), max(1, bal // 100))
+            buy_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + PROBE_BUYER[2:] + format(xfer_amt, "064x")
+            try:
+                bx_out = rpc.call("eth_call", [{"from": h_addr, "to": t, "data": buy_x_cd}, "latest"])
+            except Exception as e:
+                if _is_slot_over(e):
+                    raise
+                return {"ok": False, "skipped": False, "reason": f"honeypot: buy transfer {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                        "revert_on_buy": True, "revert_on_sell": False, "tax_bps": tax_bps}
+            if not _erc20_bool_ok(bx_out):
+                return {"ok": False, "skipped": False, "reason": "honeypot: buy transfer returned false",
+                        "revert_on_buy": True, "revert_on_sell": False, "tax_bps": tax_bps}
+
+            sell_from = seller.lower() if seller else h_addr
+            sell_dest = h_addr if seller else (sell_target.lower() if sell_target and sell_target.lower() != h_addr else ("0x" + DEAD_ADDR))
+            sell_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + sell_dest[2:] + format(xfer_amt, "064x")
+            try:
+                sx_out = rpc.call("eth_call", [{"from": sell_from, "to": t, "data": sell_x_cd}, "latest"])
+            except Exception as e:
+                if _is_slot_over(e):
+                    raise
+                return {"ok": False, "skipped": False, "reason": f"honeypot: sell transfer {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                        "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+            if not _erc20_bool_ok(sx_out):
+                return {"ok": False, "skipped": False, "reason": "honeypot: sell transfer returned false",
+                        "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+
+    return {"ok": True, "skipped": False, "reason": "round-trip simulation passed",
+            "revert_on_buy": False, "revert_on_sell": False, "tax_bps": tax_bps,
+            "buy_out": buy_out, "sell_out": sell_out}
+
+
+def check(rpc, token: str, *, extra_majors: tuple[str, ...] = (), templates_mod=None,
+          pool_key: tuple | None = None, quoter: str | None = None, quote_asset: str | None = None,
+          holder: str | None = None, seller: str | None = None, sell_target: str | None = None,
+          max_tax_bps: int | None = None, simulate: bool = True) -> dict:
     tpl_mod = templates if templates_mod is None else templates_mod
     t = token.lower()
     call = lambda sig: ("eth_call", [{"to": t, "data": "0x" + abi.selector(sig).hex()}, "latest"])
@@ -208,7 +518,21 @@ def check(rpc, token: str, *, extra_majors: tuple[str, ...] = (), templates_mod=
                                      extra_majors=extra_majors, known_template=tpl_known, delegatecall=dc)
     if nested_too_deep:
         accepted = False; reason = "nested minimal proxy exceeds depth 2"
-    return {"ok": accepted, "reason": reason, "powers": powers, "decimals": dec, "symbol": sym, "name": nm, "supply_raw": supply, "impl": impl,
-            "owner": owner, "owner_live": owner_live, "upgradeable": upgradeable, "delegatecall": dc, "taxes": bool(sels & TAX_SEL),
-            "roles": bool(sels & ROLE_SEL), "admins": bool(sels & ADMIN_SEL),
-            "code_len": (len(body) - 2) // 2, "n_selectors": len(sels), "template": tpl}
+
+    sim = None
+    if accepted and simulate and hasattr(rpc, "call") and (pool_key is not None or holder is not None or seller is not None):
+        sim = simulate_round_trip(
+            rpc, t, pool_key=pool_key, quoter=quoter, quote_asset=quote_asset,
+            holder=holder, seller=seller, sell_target=sell_target, max_tax_bps=max_tax_bps,
+        )
+        if not sim["ok"]:
+            accepted = False
+            reason = sim["reason"]
+
+    out = {"ok": accepted, "reason": reason, "powers": powers, "decimals": dec, "symbol": sym, "name": nm, "supply_raw": supply, "impl": impl,
+           "owner": owner, "owner_live": owner_live, "upgradeable": upgradeable, "delegatecall": dc, "taxes": bool(sels & TAX_SEL),
+           "roles": bool(sels & ROLE_SEL), "admins": bool(sels & ADMIN_SEL),
+           "code_len": (len(body) - 2) // 2, "n_selectors": len(sels), "template": tpl}
+    if sim is not None:
+        out["simulation"] = sim
+    return out

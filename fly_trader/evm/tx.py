@@ -44,31 +44,82 @@ def _len_prefix(n: int, offset: int) -> bytes:
     return bytes([offset + 55 + len(ln)]) + ln
 
 
+MAX_RLP_DEPTH = 64
+
+
 def rlp_decode(data: bytes):
-    item, rest = _rlp_item(data)
-    if rest:
+    """Strict Ethereum Yellow-Paper canonical RLP decoder."""
+    buf = bytes(data)
+    if not buf:
+        raise ValueError("empty RLP")
+    item, end = _rlp_decode_at(buf, 0, 0)
+    if end != len(buf):
         raise ValueError("trailing RLP bytes")
     return item
 
 
-def _rlp_item(d: bytes):
-    if not d:
-        raise ValueError("empty RLP")
-    p = d[0]
+def _rlp_decode_at(buf: bytes, i: int, depth: int):
+    if depth > MAX_RLP_DEPTH:
+        raise ValueError("RLP nesting too deep")
+    n_buf = len(buf)
+    if i >= n_buf:
+        raise ValueError("truncated RLP")
+    p = buf[i]
     if p < 0x80:
-        return d[:1], d[1:]
+        return buf[i:i + 1], i + 1
     if p < 0xB8:
-        n = p - 0x80; return d[1:1 + n], d[1 + n:]
+        n = p - 0x80
+        start = i + 1
+        end = start + n
+        if end > n_buf:
+            raise ValueError("truncated RLP string")
+        if n == 1 and buf[start] < 0x80:
+            raise ValueError("non-canonical single-byte RLP string")
+        return buf[start:end], end
     if p < 0xC0:
-        ll = p - 0xB7; n = int.from_bytes(d[1:1 + ll], "big"); return d[1 + ll:1 + ll + n], d[1 + ll + n:]
+        ll = p - 0xB7
+        len_start = i + 1
+        len_end = len_start + ll
+        if len_end > n_buf:
+            raise ValueError("truncated RLP string length")
+        if buf[len_start] == 0:
+            raise ValueError("non-canonical RLP string length (leading zero)")
+        n = int.from_bytes(buf[len_start:len_end], "big")
+        if n < 56:
+            raise ValueError("non-canonical RLP string length (< 56)")
+        end = len_end + n
+        if end > n_buf:
+            raise ValueError("truncated RLP string")
+        return buf[len_end:end], end
     if p < 0xF8:
-        n = p - 0xC0; body, rest = d[1:1 + n], d[1 + n:]
+        n = p - 0xC0
+        start = i + 1
+        end = start + n
+        if end > n_buf:
+            raise ValueError("truncated RLP list")
     else:
-        ll = p - 0xF7; n = int.from_bytes(d[1:1 + ll], "big"); body, rest = d[1 + ll:1 + ll + n], d[1 + ll + n:]
+        ll = p - 0xF7
+        len_start = i + 1
+        len_end = len_start + ll
+        if len_end > n_buf:
+            raise ValueError("truncated RLP list length")
+        if buf[len_start] == 0:
+            raise ValueError("non-canonical RLP list length (leading zero)")
+        n = int.from_bytes(buf[len_start:len_end], "big")
+        if n < 56:
+            raise ValueError("non-canonical RLP list length (< 56)")
+        start = len_end
+        end = start + n
+        if end > n_buf:
+            raise ValueError("truncated RLP list")
     out = []
-    while body:
-        x, body = _rlp_item(body); out.append(x)
-    return out, rest
+    cur = start
+    while cur < end:
+        x, cur = _rlp_decode_at(buf, cur, depth + 1)
+        out.append(x)
+    if cur != end:
+        raise ValueError("RLP list element overrun")
+    return out, end
 
 
 # ---------------------------------------------------------------- EIP-1559
@@ -145,8 +196,17 @@ def _validate_sig(y_parity: int, r: int, s: int) -> None:
         raise ValueError("signature s out of low-s range")
 
 
+def _dec_uint(b) -> int:
+    if not isinstance(b, (bytes, bytearray)):
+        raise ValueError("expected bytes RLP field")
+    if b and b[0] == 0:
+        raise ValueError("non-canonical RLP integer (leading zero)")
+    return int.from_bytes(b, "big")
+
+
 def decode_raw(raw: bytes) -> SignedTx:
-    """Parse a signed type-2 transaction (the inverse of ``sign``)."""
+    """Parse a signed type-2 transaction (the inverse of ``sign``), enforcing canonical RLP."""
+    raw = bytes(raw)
     if not raw or raw[0] != 0x02:
         raise ValueError("not a type-2 transaction")
     f = rlp_decode(raw[1:])
@@ -154,14 +214,31 @@ def decode_raw(raw: bytes) -> SignedTx:
         raise ValueError("a type-2 transaction has 12 fields")
     if not isinstance(f[5], (bytes, bytearray)) or len(f[5]) not in (0, 20):
         raise ValueError(f"invalid recipient length: {len(f[5]) if isinstance(f[5], (bytes, bytearray)) else type(f[5]).__name__}")
+    if not isinstance(f[7], (bytes, bytearray)):
+        raise ValueError("invalid tx data field")
     if not isinstance(f[8], list):
         raise ValueError("invalid access_list")
-    i = lambda b: int.from_bytes(b, "big") if isinstance(b, (bytes, bytearray)) else (_ for _ in ()).throw(ValueError("expected bytes RLP field"))
-    al = [("0x" + a.hex(), ["0x" + k.hex() for k in keys]) for a, keys in f[8]]
-    to_addr = "0x" + f[5].hex() if f[5] else ""
-    tx = Eip1559Tx(chain_id=i(f[0]), nonce=i(f[1]), max_priority_fee_per_gas=i(f[2]), max_fee_per_gas=i(f[3]), gas=i(f[4]),
-                   to=to_addr, value=i(f[6]), data=bytes(f[7]), access_list=al)
-    y_parity, r, s = i(f[9]), i(f[10]), i(f[11])
+    al = []
+    for entry in f[8]:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("invalid access_list entry")
+        a, keys = entry
+        if not isinstance(a, (bytes, bytearray)) or len(a) != 20 or not isinstance(keys, list):
+            raise ValueError("invalid access_list address or keys")
+        k_hex = []
+        for k in keys:
+            if not isinstance(k, (bytes, bytearray)) or len(k) != 32:
+                raise ValueError("invalid access_list storage key")
+            k_hex.append("0x" + bytes(k).hex())
+        al.append(("0x" + bytes(a).hex(), k_hex))
+    to_addr = "0x" + bytes(f[5]).hex() if f[5] else ""
+    tx = Eip1559Tx(
+        chain_id=_dec_uint(f[0]), nonce=_dec_uint(f[1]),
+        max_priority_fee_per_gas=_dec_uint(f[2]), max_fee_per_gas=_dec_uint(f[3]),
+        gas=_dec_uint(f[4]), to=to_addr, value=_dec_uint(f[6]),
+        data=bytes(f[7]), access_list=al,
+    )
+    y_parity, r, s = _dec_uint(f[9]), _dec_uint(f[10]), _dec_uint(f[11])
     _validate_sig(y_parity, r, s)
     return SignedTx(tx, y_parity, r, s, raw)
 

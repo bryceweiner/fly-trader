@@ -7,6 +7,7 @@ files never pass through a world-readable window, never follow symlinks, survive
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import tempfile
@@ -97,7 +98,33 @@ def atomic_write_secret(path: Path | str, content: str | bytes, *, mode: int = 0
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, target)
+        try:
+            os.replace(tmp, target)
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise
+            # Single-file Docker bind mounts (e.g. ./.env:/app/.env) reject rename(2) with EBUSY.
+            # Fall back to an O_NOFOLLOW in-place overwrite (caller holds file_lock) with mode 0o600 + fsync.
+            if target.is_symlink():
+                raise OSError(f"refusing to overwrite symlink: {target}") from e
+            open_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            tfd = os.open(target, open_flags, mode)
+            try:
+                if os.name == "posix":
+                    os.fchmod(tfd, mode)
+                os.ftruncate(tfd, 0)
+                os.lseek(tfd, 0, os.SEEK_SET)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(tfd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write during EBUSY fallback")
+                    written += n
+                os.fsync(tfd)
+            finally:
+                os.close(tfd)
+            tmp.unlink(missing_ok=True)
         if os.name == "posix":
             os.chmod(target, mode)
         if fsync_dir:

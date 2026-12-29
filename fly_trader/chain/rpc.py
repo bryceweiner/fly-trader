@@ -294,17 +294,17 @@ class HttpSolanaRpc:
             return [None] * len(sigs)
         return value
 
-    def get_transaction(self, sig: str, encoding: str = "jsonParsed") -> dict | None:
+    def get_transaction(self, sig: str, encoding: str = "jsonParsed", commitment: str = COMMITMENT) -> dict | None:
         return self.call("getTransaction", [sig, {"encoding": encoding, "maxSupportedTransactionVersion": 0,
-                                                  "commitment": COMMITMENT}])
+                                                  "commitment": commitment}])
 
     def get_latest_blockhash(self) -> dict:
         """``{"blockhash": str, "last_valid_block_height": int}``."""
         v = self.call("getLatestBlockhash", [{"commitment": COMMITMENT}])["value"]
         return {"blockhash": v["blockhash"], "last_valid_block_height": int(v["lastValidBlockHeight"])}
 
-    def get_block_height(self) -> int:
-        return int(self.call("getBlockHeight", [{"commitment": COMMITMENT}]))
+    def get_block_height(self, commitment: str = COMMITMENT) -> int:
+        return int(self.call("getBlockHeight", [{"commitment": commitment}]))
 
     def get_account_info(self, pubkey) -> dict | None:
         res = self.call("getAccountInfo", [str(pubkey), {"encoding": "jsonParsed", "commitment": COMMITMENT}])

@@ -1,7 +1,9 @@
 """Wallet flow parity: the same trades through the archive (mature.aggregate_day, DuckDB) and the live stream
 (pumpstream.Aggregator → pump_minutes) give identical per-minute wallet columns — buyers, wash round trips, the top
 seller, insider selling and skill-bucket buying — and FlowWindow derives the model inputs from them."""
+import time
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -43,7 +45,8 @@ def world(tmp_path, monkeypatch):
         conn.execute("DELETE FROM mature_days WHERE day = %s", (date(2026, 9, 3),))
 
 
-def _live(tmp_path):
+def _live(tmp_path, monkeypatch):
+    monkeypatch.setattr(pumpstream, "time", SimpleNamespace(time=lambda: T0.timestamp() + 120.0, monotonic=time.monotonic))
     agg = pumpstream.Aggregator()
     for s, trader, side, sol in LEGS:
         agg.ingest({"action": "buy" if side == 1 else "sell", "pool": "pump-amm", "mint": MINT, "timestamp": int((T0.timestamp() + s) * 1000), "quoteMint": WSOL,
@@ -54,10 +57,10 @@ def _live(tmp_path):
         return {r["ts"]: r for r in conn.execute("SELECT * FROM pump_minutes WHERE mint = %s ORDER BY ts", (MINT,)).fetchall()}
 
 
-def test_archive_and_live_wallet_columns_match(world):
+def test_archive_and_live_wallet_columns_match(world, monkeypatch):
     assert mature.aggregate_day(date(2026, 9, 3)) > 0
     arch = {r["ts"]: r for r in pq.read_table(world / "mature" / "2026-09-03.parquet").to_pylist() if r["mint"] == MINT}
-    live = _live(world)
+    live = _live(world, monkeypatch)
     assert set(arch) == set(live) and len(arch) == 2
     for ts in arch:
         a, l = arch[ts], live[ts]

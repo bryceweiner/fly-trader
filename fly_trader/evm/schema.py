@@ -134,4 +134,13 @@ def ddl_for(spec: EvmChainSpec) -> list[str]:
         f"CREATE INDEX IF NOT EXISTS {p}v4_tokens_status_idx ON {p}v4_tokens (status)",
         "ALTER TABLE circuit_state DROP CONSTRAINT IF EXISTS circuit_state_id_check",
         f"INSERT INTO circuit_state (id) VALUES ({int(cid)}) ON CONFLICT DO NOTHING",
+        f"ALTER TABLE {p}txs DROP CONSTRAINT IF EXISTS {p}txs_status_check",
+        f"ALTER TABLE {p}txs ADD CONSTRAINT {p}txs_status_check CHECK (status IN ('signed', 'sent', 'broadcast_unknown', 'mined_ok', 'reverted', 'dropped', 'replaced'))",
+        f"""CREATE TABLE IF NOT EXISTS {p}block_hashes (
+            block bigint PRIMARY KEY, hash text NOT NULL, parent_hash text NOT NULL, ts timestamptz NOT NULL DEFAULT now())""",
+        f"ALTER TABLE {p}wallet_flows ADD COLUMN IF NOT EXISTS tx_hash text",
+        f"ALTER TABLE {p}wallet_flows ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'confirmed'",
+        f"ALTER TABLE {p}wallet_flows DROP CONSTRAINT IF EXISTS {p}wallet_flows_status_check",
+        f"ALTER TABLE {p}wallet_flows ADD CONSTRAINT {p}wallet_flows_status_check CHECK (status IN ('pending', 'confirmed', 'failed'))",
+        f"CREATE UNIQUE INDEX IF NOT EXISTS {p}wallet_flows_tx_hash_uniq ON {p}wallet_flows (tx_hash) WHERE tx_hash IS NOT NULL",
     ]

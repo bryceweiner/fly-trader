@@ -12,11 +12,14 @@ deployable on this code's definitions, so a models-only release can never outrun
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
+import os
 import re
-import shutil
+import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -40,12 +43,138 @@ def _safe_release_filename(name: object) -> str:
     return name
 
 
-def _sha256(p: Path) -> str:
+def _open_nofollow_ro(p: Path, label: str = "file") -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise ReleaseError(f"{label} must not be a symlink: {p}") from e
+        raise ReleaseError(f"cannot open {label} {p}: {e}") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReleaseError(f"{label} must be a regular file: {p}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _reject_symlinks_under(base: Path, target: Path, label: str) -> None:
+    """Reject if ``base`` itself or any component from ``base`` down to ``target`` is a symlink."""
+    if base.is_symlink():
+        raise ReleaseError(f"{label} root must not be a symlink: {base}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError as e:
+        raise ReleaseError(f"{label} escapes base directory: {target}") from e
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ReleaseError(f"{label} must not contain symlink component: {cur}")
+
+
+def _sha256(p: Path, label: str = "file") -> str:
     h = hashlib.sha256()
-    with open(p, "rb") as f:
+    fd = _open_nofollow_ro(p, label=label)
+    with os.fdopen(fd, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _atomic_copy_nofollow(src: Path, dst: Path, *, src_base: Path, dst_base: Path, label: str) -> None:
+    """Copy regular file ``src`` -> ``dst`` refusing any symlink component and committing atomically via ``os.replace``."""
+    _safe_release_filename(src.name)
+    _safe_release_filename(dst.name)
+    _reject_symlinks_under(src_base, src, f"{label} source")
+    _reject_symlinks_under(dst_base, dst, f"{label} destination")
+    if not src.resolve().is_relative_to(src_base.resolve()):
+        raise ReleaseError(f"{label} source escapes {src_base}: {src.name!r}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _reject_symlinks_under(dst_base, dst, f"{label} destination")
+    if not dst.parent.resolve().is_relative_to(dst_base.resolve()):
+        raise ReleaseError(f"{label} destination escapes {dst_base}: {dst.name!r}")
+
+    src_fd = _open_nofollow_ro(src, label=f"{label} source")
+    tmp_name: str | None = None
+    try:
+        src_st = os.fstat(src_fd)
+        mode = (stat.S_IMODE(src_st.st_mode) & 0o666) or 0o644
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".part", dir=str(dst.parent))
+        try:
+            with os.fdopen(src_fd, "rb") as sf:
+                src_fd = -1
+                with os.fdopen(tmp_fd, "wb") as tf:
+                    tmp_fd = -1
+                    while True:
+                        chunk = sf.read(1 << 20)
+                        if not chunk:
+                            break
+                        tf.write(chunk)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+        finally:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+        os.chmod(tmp_name, mode)
+        if dst.is_symlink():
+            raise ReleaseError(f"{label} destination must not be a symlink: {dst}")
+        os.replace(tmp_name, dst)
+        tmp_name = None
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+        if tmp_name is not None and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def stage_directory_files(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    src_root: Path | None = None,
+    dst_root: Path | None = None,
+    label: str,
+    skip_names: set[str] | None = None,
+    skip_existing_suffixes: set[str] | None = None,
+    skip_unchanged: bool = False,
+) -> list[Path]:
+    """Safely stage every file from ``src_dir`` into ``dst_dir`` with symlink rejection and atomic ``os.replace``."""
+    s_root = src_root if src_root is not None else src_dir
+    d_root = dst_root if dst_root is not None else dst_dir
+    _reject_symlinks_under(s_root, src_dir, f"{label} source")
+    _reject_symlinks_under(d_root, dst_dir, f"{label} destination")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    _reject_symlinks_under(d_root, dst_dir, f"{label} destination")
+    if not src_dir.exists():
+        return []
+    if not src_dir.is_dir():
+        raise ReleaseError(f"{label} source is not a directory: {src_dir}")
+    written: list[Path] = []
+    for f in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        if f.is_symlink():
+            raise ReleaseError(f"{label} source must not be a symlink: {f.name!r}")
+        if not f.is_file():
+            continue
+        fname = _safe_release_filename(f.name)
+        if skip_names and fname in skip_names:
+            continue
+        dst = dst_dir / fname
+        if dst.is_symlink():
+            raise ReleaseError(f"{label} destination must not be a symlink: {fname!r}")
+        if skip_existing_suffixes and f.suffix in skip_existing_suffixes and dst.exists():
+            continue
+        if skip_unchanged and dst.exists() and _sha256(dst, label=f"{label} destination") == _sha256(f, label=f"{label} source"):
+            continue
+        _atomic_copy_nofollow(f, dst, src_base=s_root, dst_base=d_root, label=label)
+        written.append(dst)
+    return written
 
 
 def _set(conn, key: str, value) -> None:
@@ -92,9 +221,14 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
         seed.setdefault("seq", man.get("seq")); seed.setdefault("git_commit", man.get("git_commit"))
     models = rel / "models"
     brain = config.BRAIN_DIR
-    # 0. nothing in models/ may run code when loaded: a model release installs without a human step
+    _reject_symlinks_under(rel, models, "release models")
+    if brain.is_symlink():
+        raise ReleaseError(f"brain directory must not be a symlink: {brain}")
+    # 0. nothing in models/ may be a symlink or run code when loaded: a model release installs without a human step
     from ..train import model_io
     for f in sorted(models.rglob("*")):
+        if f.is_symlink():
+            raise ReleaseError(f"release model entry must not be a symlink: {f}")
         if f.is_file():
             try:
                 model_io.check_file(f)
@@ -105,6 +239,8 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
     for snap in seed["snapshots"]:
         sub = "policies" if snap["kind"] == "fly_selector" else "selectors"
         fname = _safe_release_filename(snap.get("file"))
+        _reject_symlinks_under(models, models / sub, f"snapshot {sub} source")
+        _reject_symlinks_under(brain, brain / sub, f"snapshot {sub} destination")
         models_sub = (models / sub).resolve()
         brain_sub = (brain / sub).resolve()
         src_raw = models / sub / fname
@@ -113,7 +249,7 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
         src = src_raw.resolve()
         if not src.is_relative_to(models_sub):
             raise ReleaseError(f"snapshot source escapes {sub}/: {fname!r}")
-        if _sha256(src) != snap["sha256"]:
+        if _sha256(src_raw, label="snapshot source") != snap["sha256"]:
             raise ReleaseError(f"{src.name}: sha256 does not match the release seed")
         dst_raw = brain / sub / fname
         if dst_raw.is_symlink():
@@ -121,20 +257,30 @@ def apply_release(release_dir: Path, bootstrap: bool = False) -> dict:
         dst = dst_raw.resolve()
         if not dst.is_relative_to(brain_sub):
             raise ReleaseError(f"snapshot destination escapes {sub}/: {fname!r}")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if not dst.exists() or _sha256(dst) != snap["sha256"]:
-            shutil.copy2(src, dst.with_suffix(dst.suffix + ".part")); dst.with_suffix(dst.suffix + ".part").replace(dst)
+        dst_raw.parent.mkdir(parents=True, exist_ok=True)
+        if not dst_raw.exists() or _sha256(dst_raw, label="snapshot destination") != snap["sha256"]:
+            _atomic_copy_nofollow(src_raw, dst_raw, src_base=models / sub, dst_base=brain / sub, label="snapshot")
         placed[snap["sha256"]] = dst
-    cdir = brain / "connectome"; cdir.mkdir(parents=True, exist_ok=True)
-    for f in (models / "connectome").glob("*"):
-        if not (cdir / f.name).exists() or _sha256(cdir / f.name) != _sha256(f):
-            shutil.copy2(f, cdir / f.name)
+    cdir = brain / "connectome"
+    stage_directory_files(
+        models / "connectome",
+        cdir,
+        src_root=models,
+        dst_root=brain,
+        label="connectome",
+        skip_unchanged=True,
+    )
     from ..train.mature import SKILL_DIR
-    SKILL_DIR.mkdir(parents=True, exist_ok=True)
-    for f in (models / "wallet_skill").glob("*"):
-        if f.name == "TABLE" or (f.suffix == ".parquet" and (SKILL_DIR / f.name).exists()):
-            continue
-        shutil.copy2(f, SKILL_DIR / f.name)
+    skill_root = config.DATA_DIR if SKILL_DIR.is_relative_to(config.DATA_DIR) else SKILL_DIR
+    stage_directory_files(
+        models / "wallet_skill",
+        SKILL_DIR,
+        src_root=models,
+        dst_root=skill_root,
+        label="wallet_skill",
+        skip_names={"TABLE"},
+        skip_existing_suffixes={".parquet"},
+    )
     # 2. rows (imported only now: the definitions version reads the skill config just placed)
     from ..agent import handover
     from ..train import fly_selector, selector

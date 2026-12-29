@@ -278,7 +278,7 @@ def booked_native_since(conn, spec: EvmChainSpec, since: datetime) -> int:
     ).fetchone()["g"]
     flows = conn.execute(
         f"SELECT COALESCE(sum(CASE WHEN direction = 'in' THEN wei ELSE -wei END), 0) AS f FROM {spec.t('wallet_flows')} "
-        "WHERE ts > %s AND kind <> 'unknown_outbound' AND kind <> 'unexplained_in'",
+        "WHERE ts > %s AND kind <> 'unknown_outbound' AND kind <> 'unexplained_in' AND status <> 'failed'",
         (since,),
     ).fetchone()["f"]
     return int(legs) - int(gas) + int(flows)

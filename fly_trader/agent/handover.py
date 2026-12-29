@@ -67,11 +67,14 @@ def daily_pnl(conn, books: list[str], since: datetime) -> list[dict]:
 
 def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost: float, n_fly: int,
              sel_pnl: float, sel_cost: float, n_sel: int, fly_leads: bool, *,
-             days: int, min_race_days: float, min_trades: int, beat_selector: bool, tie: float = SEAT_TIE) -> dict:
+             days: int, min_race_days: float, min_trades: int, beat_selector: bool, tie: float = SEAT_TIE,
+             fly_halted: bool = False, selector_halted: bool = False) -> dict:
     """Evaluate every seat-eligibility gate and the review outcome using one canonical rule.
 
     A challenger needs ``gap > 0`` (or ``gap == 0`` when ``beat_selector`` is False) to take the seat; an incumbent
-    retains the seat on a tie (``gap == 0``), so ``beats_ok`` reflects retention when ``fly_leads`` is True."""
+    retains the seat on a tie (``gap == 0``), EXCEPT when the incumbent fly closed zero trades in the evaluation window
+    (``n_fly == 0``) or is drawdown-halted while the selector is healthy (``fly_halted and not selector_halted``), in
+    which case it yields the live seat unconditionally back to ``'selector'`` regardless of ``SEAT_TIE``."""
     min_race = max(0.0, float(min_race_days))
     fly_ret = fly_pnl / fly_cost if fly_cost > 0 else 0.0
     sel_ret = sel_pnl / sel_cost if sel_cost > 0 else 0.0
@@ -85,9 +88,18 @@ def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost
         raced_days = max(0.0, elapsed / 86400.0)
         raced = elapsed >= min_race * 86400.0
     trades_ok = n_fly >= min_trades
-    beats_ok = n_fly > 0 and (gap > 0 or (gap == 0 and (fly_leads or not beat_selector)))
-    fly_ahead = raced and trades_ok and (gap > 0 or (gap == 0 and not beat_selector))
-    lead = "fly" if fly_ahead else "selector" if gap < 0 else ("fly" if fly_leads else "selector")
+    fly_unhealthy = bool(fly_halted and not selector_halted)
+    incumbent_yields = bool(fly_leads and (n_fly == 0 or fly_unhealthy))
+    beats_ok = (not fly_unhealthy) and n_fly > 0 and (gap > 0 or (gap == 0 and (fly_leads or not beat_selector)))
+    fly_ahead = (not fly_unhealthy) and raced and trades_ok and (gap > 0 or (gap == 0 and not beat_selector))
+    if incumbent_yields:
+        lead = "selector"
+    elif fly_ahead:
+        lead = "fly"
+    elif gap < 0:
+        lead = "selector"
+    else:
+        lead = "fly" if (fly_leads and not fly_unhealthy) else "selector"
     return {
         "fly_ret": fly_ret,
         "sel_ret": sel_ret,
@@ -99,6 +111,8 @@ def evaluate(now: float, race_started_at: float | None, fly_pnl: float, fly_cost
         "trades_ok": trades_ok,
         "beats_ok": beats_ok,
         "fly_ahead": fly_ahead,
+        "fly_halted": bool(fly_halted),
+        "selector_halted": bool(selector_halted),
         "lead": lead,
         "changed": (lead == "fly") != fly_leads,
         "days": days,
@@ -111,6 +125,7 @@ def race_context(conn, mk, fly: dict, *, now: float, include_live: bool = False)
     """Single canonical race snapshot shared by ``overview.race`` and ``overview.achievements``."""
     from datetime import timezone
     from .. import config
+    from . import rails
     rs_raw = fly.get("race_started_at")
     race_started_at = float(rs_raw) if rs_raw is not None else None
     review = last_review(conn, mk.chain)
@@ -122,9 +137,12 @@ def race_context(conn, mk, fly: dict, *, now: float, include_live: bool = False)
     books = [mk.selector_book, mk.fly_book] + ([mk.live_book] if include_live else [])
     tally = {b: tally_book(conn, b, since) for b in books}
     fb, sb = tally[mk.fly_book], tally[mk.selector_book]
+    fly_halted = rails.book_halted(conn, mk.fly_book)
+    selector_halted = rails.book_halted(conn, mk.selector_book)
     ev = evaluate(now, race_started_at, fb["pnl"], fb["cost"], fb["n"], sb["pnl"], sb["cost"], sb["n"], fly_leads,
                   days=days, min_race_days=min_race_days, min_trades=config.HANDOVER_MIN_TRADES,
-                  beat_selector=config.HANDOVER_BEAT_SELECTOR, tie=SEAT_TIE)
+                  beat_selector=config.HANDOVER_BEAT_SELECTOR, tie=SEAT_TIE,
+                  fly_halted=fly_halted, selector_halted=selector_halted)
     return {
         "race_started_at": race_started_at,
         "review": review,
@@ -163,6 +181,14 @@ def _put(conn, key: str, detail: dict) -> None:
 
 def state(conn, chain: str | None = "sol") -> dict | None:
     return _get(conn, _key(chain))
+
+
+def active_paper_book(conn, chain: str | None = "sol") -> str:
+    """The paper book currently holding the live seat on ``chain``: the fly's paper book when a handover record
+    is active (``state(conn, chain) is not None``), else the chain's selector paper book."""
+    from ..markets import for_chain
+    mk = for_chain(chain)
+    return mk.fly_book if state(conn, mk.chain) is not None else mk.selector_book
 
 
 def clear(conn, chain: str | None = "sol") -> None:

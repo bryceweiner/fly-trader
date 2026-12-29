@@ -14,6 +14,7 @@ queued ones: exits are retried next minute, entries by the mirror (agent/fly_liv
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -174,33 +175,73 @@ class ExecutionWorker:
         with self.lock:
             self.emptied.update(mints)
 
+    def _unbooked_recent_signatures(self, rpc, since_epoch: float) -> list[str] | None:
+        """Scan ``get_signatures_for_address(bot_pubkey, limit=50)`` for any on-chain transaction at or after
+        ``since_epoch`` (or with missing ``blockTime``) that is not already recorded in ``orders``, ``fills``,
+        ``ata_closes``, or ``wallet_events``. Returns ``None`` only when the broker/RPC test stub exposes neither
+        ``pubkey`` nor ``get_signatures_for_address``; raises on real RPC/signer failures so callers fail closed."""
+        scan_fn = getattr(rpc, "get_signatures_for_address", None)
+        if scan_fn is None:
+            return None
+        if not hasattr(self.broker, "pubkey"):
+            return None
+        bot_pubkey = self.broker.pubkey
+        if not bot_pubkey:
+            return None
+        from . import broker_live
+        if broker_live._accepts_kw(scan_fn, "commitment"):
+            recent = scan_fn(bot_pubkey, limit=50, commitment="confirmed") or []
+        else:
+            recent = scan_fn(bot_pubkey, limit=50) or []
+        cand_sigs: list[str] = []
+        for item in recent:
+            if not isinstance(item, dict) or not item.get("signature"):
+                continue
+            bt = item.get("blockTime")
+            if bt is None or float(bt) >= since_epoch:
+                cand_sigs.append(str(item["signature"]))
+        if not cand_sigs:
+            return []
+        with transaction() as c:
+            booked = set()
+            for sql in (
+                "SELECT signature FROM orders WHERE signature = ANY(%s)",
+                "SELECT signature FROM fills WHERE signature = ANY(%s)",
+                "SELECT signature FROM ata_closes WHERE signature = ANY(%s)",
+                "SELECT detail->>'signature' AS signature FROM wallet_events WHERE detail->>'signature' = ANY(%s)",
+            ):
+                for row in c.execute(sql, (cand_sigs,)).fetchall():
+                    if row.get("signature"):
+                        booked.add(str(row["signature"]))
+        return [s for s in cand_sigs if s not in booked]
+
     def reconcile_startup(self, conn=None) -> dict:
-        """Resolve any unsettled live Solana orders (``ordered``, ``executed``, ``execute_error``) on-chain before
-        accepting entries, and settle any pending ``ata_closes`` rows. Fails closed (pauses entries) on ambiguity or
-        RPC failure."""
+        """Resolve any unsettled live Solana orders (``created``, ``ordered``, ``submitted``, ``confirming``,
+        ``executed``, ``execute_error``) on-chain before accepting entries, and settle any pending ``ata_closes`` rows.
+        Uses ``searchTransactionHistory=True`` and finalized expiry verification. Before marking any ``signature IS NULL``
+        order ``'unsent'``, scans ``getSignaturesForAddress(bot_pubkey, limit=50)`` for unbooked recent transactions.
+        Fails closed (pauses entries) on ambiguity or RPC failure."""
         summary = {"checked": 0, "confirmed": 0, "failed": 0, "expired": 0, "unresolved": 0, "paused": False}
         rpc = getattr(self.broker, "rpc", None)
         if rpc is None:
             return summary
+        from . import broker_live
         try:
-            from . import broker_live
             broker_live.settle_closes(rpc)
         except Exception:
             log.warning("startup settle_closes failed", exc_info=True)
+        query = (
+            "SELECT id, decision_id, ts, side, input_mint, output_mint, amount_in, signature, "
+            "last_valid_block_height, status, execute_request FROM orders "
+            "WHERE book = 'live' AND status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "ORDER BY id"
+        )
         try:
             if conn is None:
                 with transaction() as c:
-                    rows = c.execute(
-                        "SELECT id, decision_id, side, input_mint, output_mint, amount_in, signature, "
-                        "last_valid_block_height, status, execute_request FROM orders "
-                        "WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error') ORDER BY id"
-                    ).fetchall()
+                    rows = c.execute(query).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT id, decision_id, side, input_mint, output_mint, amount_in, signature, "
-                    "last_valid_block_height, status, execute_request FROM orders "
-                    "WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error') ORDER BY id"
-                ).fetchall()
+                rows = conn.execute(query).fetchall()
         except Exception:
             log.exception("reconcile_startup: could not read unsettled orders")
             return summary
@@ -211,7 +252,30 @@ class ExecutionWorker:
             oid = int(r["id"]); sig = r.get("signature"); lvbh = r.get("last_valid_block_height")
             mint = r["output_mint"] if r["side"] == "buy" else r["input_mint"]
             if not sig:
-                if r["status"] == "ordered" and r.get("execute_request") is None:
+                if r["status"] in ("created", "ordered") and r.get("execute_request") is None:
+                    order_ts = r["ts"].timestamp() if r.get("ts") is not None else 0.0
+                    try:
+                        unbooked = self._unbooked_recent_signatures(rpc, order_ts - 10.0)
+                    except Exception as e:
+                        log.exception("reconcile_startup: signature scan failed for unsigned order #%s", oid)
+                        summary["unresolved"] += 1
+                        summary["paused"] = True
+                        with transaction() as c:
+                            rails.pause_entries(c, f"startup reconcile: unsigned order #{oid} scan failed ({type(e).__name__})")
+                            c.execute("INSERT INTO circuit_events (kind, detail) VALUES ('startup_reconcile_pause', %s)",
+                                      (Jsonb({"order_id": oid, "mint": mint, "side": r["side"], "why": "address_scan_failed", "error": type(e).__name__}),))
+                        continue
+                    if unbooked:
+                        log.error("reconcile_startup: refusing to mark order #%s unsent; found %d unbooked recent tx(s): %s",
+                                  oid, len(unbooked), [s[:12] for s in unbooked[:5]])
+                        summary["unresolved"] += 1
+                        summary["paused"] = True
+                        with transaction() as c:
+                            rails.pause_entries(c, f"startup reconcile: order #{oid} has {len(unbooked)} unbooked recent wallet tx(s)")
+                            c.execute("INSERT INTO circuit_events (kind, detail) VALUES ('startup_reconcile_pause', %s)",
+                                      (Jsonb({"order_id": oid, "mint": mint, "side": r["side"], "why": "unbooked_recent_tx",
+                                              "unbooked_signatures": unbooked[:10]}),))
+                        continue
                     with transaction() as c:
                         c.execute("UPDATE orders SET status = 'unsent', error = COALESCE(error, 'never sent before restart') WHERE id = %s", (oid,))
                     summary["failed"] += 1
@@ -224,12 +288,22 @@ class ExecutionWorker:
                                   (Jsonb({"order_id": oid, "mint": mint, "side": r["side"], "why": "missing signature"}),))
                 continue
             try:
-                st = (rpc.get_signature_statuses([sig]) or [None])[0]
+                st = broker_live._get_signature_statuses(rpc, [sig], search_history=True)[0]
+                resolved_status: str | None = None
                 if st and st.get("err") is not None:
+                    resolved_status = "failed_on_chain"
+                elif st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+                    resolved_status = "confirmed"
+                elif not st and lvbh is not None:
+                    v_status, v_st = broker_live._verify_expired(rpc, sig, int(lvbh))
+                    if v_status in ("confirmed", "failed_on_chain", "expired"):
+                        resolved_status, st = v_status, v_st
+
+                if resolved_status == "failed_on_chain":
                     with transaction() as c:
                         c.execute("UPDATE orders SET status = 'failed_on_chain' WHERE id = %s", (oid,))
                     summary["failed"] += 1
-                elif st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+                elif resolved_status == "confirmed":
                     with transaction() as c:
                         has_fill = c.execute("SELECT verified_by FROM fills WHERE order_id = %s ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
                         if has_fill and has_fill["verified_by"] in ("balance_delta", "balance_delta_despite_failed"):
@@ -241,7 +315,7 @@ class ExecutionWorker:
                                       (Jsonb({"order_id": oid, "signature": sig, "mint": mint, "side": r["side"], "why": "missing verified fill"}),))
                             summary["unresolved"] += 1
                             summary["paused"] = True
-                elif not st and lvbh is not None and rpc.get_block_height() > int(lvbh):
+                elif resolved_status == "expired":
                     with transaction() as c:
                         c.execute("UPDATE orders SET status = 'expired' WHERE id = %s", (oid,))
                     summary["expired"] += 1
@@ -329,6 +403,7 @@ class ExecutionWorker:
 
     def _execute(self, req: ExecRequest) -> ExecResult:
         req_started_at = datetime.now(timezone.utc)
+        sell_ref_price: float | None = None
         try:
             # Step 1: short read-only pre-flight DB check (released BEFORE external HTTP / confirmation waits)
             with transaction() as conn:
@@ -349,24 +424,48 @@ class ExecutionWorker:
                                f"{this_sol:.4f} > {config.MAX_DAILY_NOTIONAL_SOL:.4f} SOL")
                         record_event("warning", "worker", msg, {"mint": req.mint, "decision_id": req.decision_id})
                         return ExecResult(req, False, error=msg, retryable=False)
+                if req.side == "sell" and req.forced_kind != "dead_bag_sweep":
+                    if req.ref_price is not None and math.isfinite(float(req.ref_price)) and float(req.ref_price) > 0:
+                        sell_ref_price = float(req.ref_price)
+                    else:
+                        prow = (
+                            conn.execute("SELECT last_mark_price, entry_price FROM positions WHERE id = %s", (req.position_id,)).fetchone()
+                            if req.position_id is not None else
+                            conn.execute("SELECT last_mark_price, entry_price FROM positions WHERE book = 'live' AND mint = %s AND status = 'open' LIMIT 1", (req.mint,)).fetchone()
+                        )
+                        if prow:
+                            for col in ("last_mark_price", "entry_price"):
+                                v = prow.get(col)
+                                if v is not None and math.isfinite(float(v)) and float(v) > 0:
+                                    sell_ref_price = float(v)
+                                    break
 
             # Step 2: execute swap with NO DB transaction held across RPC/HTTP/confirmation waits
             fr = self.broker.swap(None, decision_id=req.decision_id, book="live", side=req.side, mint=req.mint,
                                   amount_in=req.amount_in, slippage_bps=req.slippage_bps,
                                   max_slippage_bps=req.max_slippage_bps, step_bps=config.SLIPPAGE_STEP_BPS,
-                                  ref_price=req.ref_price if req.side == "buy" else None, decimals=req.decimals)
+                                  ref_price=req.ref_price if req.side == "buy" else sell_ref_price,
+                                  decimals=req.decimals, forced_kind=req.forced_kind)
             if not fr.ok:
                 if self._counts(req) and fr.status != "price_ran":     # the market ran away from the decision: no execution failed
                     with transaction() as conn:
                         rails.record_failure(conn, fr.error or fr.status or "swap failed")
                 return ExecResult(req, False, error=fr.error or fr.status, retryable=req.side == "buy" and fr.fill_id is None)
 
-            # Step 3: commit fills + positions + notional_ledger + circuit success atomically in ONE DB transaction.
+            # Step 3: commit fills + positions + notional_ledger + circuit success atomically in ONE DB transaction,
+            # guarded by a short per-mint pg_try_advisory_xact_lock so concurrent processes cannot double-book.
             # If booking a confirmed on-chain swap fails, pause entries immediately via a separate connection!
             ts = datetime.now(timezone.utc)
             fee_sol = max(int(fr.fee_lamports or 0), 0) / config.LAMPORTS_PER_SOL
+            from .broker_live import live_order_xact_key
+            xkey = live_order_xact_key("live", req.mint)
             try:
                 with transaction() as conn:
+                    deadline = time.monotonic() + 2.0
+                    while not conn.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (xkey,)).fetchone()["ok"]:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(f"could not acquire live booking xact lock for {req.mint}")
+                        time.sleep(0.02)
                     fill_id = fr.fill_id
                     pending_fill = getattr(fr, "pending_fill", None)
                     if pending_fill is not None:

@@ -49,6 +49,11 @@ def test_blocks_past_the_archive_height_come_from_the_rpc(monkeypatch):
     rpc = H.HyperRpc(hs, url="https://rpc.test", chain_id=4663)
     asked = []
     monkeypatch.setattr(H.RhRpc, "get_logs_multi", lambda self, a, lo, hi, t=None: asked.append((lo, hi)) or [])
+    monkeypatch.setattr(
+        rpc, "block",
+        lambda n, full=False: {"number": hex(n), "hash": "0xbb", "parentHash": "0xaa"} if n == 1000
+        else {"number": hex(n), "hash": "0xcc", "parentHash": "0xbb"},
+    )
     logs = rpc.get_logs_multi(["0xaa"], 900, 1100)
     assert asked == [(1001, 1100)] and max(int(g["blockNumber"], 16) for g in logs) <= 1000
     assert not any(r == "/height" for r in seen_paths)                           # no /height call on the hot path

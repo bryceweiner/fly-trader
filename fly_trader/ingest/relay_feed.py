@@ -53,15 +53,17 @@ class RelayFeed:
         self.stats = Counter()
 
     def up(self, now: float | None = None) -> bool:
-        now = time.time() if now is None else now
-        return self.connected and self.upstream_up and now - self.last_msg < STALE_S
+        if not (self.connected and self.upstream_up) or self.last_msg <= 0.0:
+            return False
+        now_m = time.monotonic() if (now is None or now >= 1_000_000_000.0) else now
+        return now_m - self.last_msg < STALE_S
 
     def on_message(self, m: dict) -> None:
         if not isinstance(m, dict):
             self.stats["bad_msgs"] += 1
             log.warning("stream relay: ignoring non-dict message (%s)", type(m).__name__)
             return
-        self.last_msg = time.time()
+        self.last_msg = time.monotonic()
         if "gap" in m:                                      # the relay's ring no longer holds what this client missed
             g = m["gap"]
             if not isinstance(g, (list, tuple)) or len(g) != 2:
@@ -145,7 +147,9 @@ class RelayFeed:
 
     def status(self) -> dict:
         return {**{k: int(v) for k, v in self.stats.items()}, "up": self.up(), "connected": self.connected, "upstream_up": self.upstream_up,
-                "next_seq": self.next_seq, "watermark": self.wm, "lag_s": round(time.time() - self.wm, 2) if self.wm else None}
+                "next_seq": self.next_seq, "watermark": self.wm,
+                "msg_age_s": round(time.monotonic() - self.last_msg, 2) if self.last_msg > 0.0 else None,
+                "lag_s": round(time.time() - self.wm, 2) if self.wm else None}
 
 
 def check(seconds: float = 30.0) -> dict:
@@ -156,8 +160,8 @@ def check(seconds: float = 30.0) -> dict:
     feed = RelayFeed(lambda evs, src: kinds.update((e.get("pool"), e.get("action")) for e in evs))
 
     async def go():
-        stop = asyncio.Event(); task = asyncio.create_task(feed.run(stop)); t0 = time.time()
-        while time.time() - t0 < seconds:
+        stop = asyncio.Event(); task = asyncio.create_task(feed.run(stop)); t0 = time.monotonic()
+        while time.monotonic() - t0 < seconds:
             await asyncio.sleep(1.0)
             if feed.wm:
                 lags.append(time.time() - feed.wm)

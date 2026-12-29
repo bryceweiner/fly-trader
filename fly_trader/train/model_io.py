@@ -12,6 +12,7 @@ releases install without a human step (ops/release.py). So every model the engin
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import io
@@ -23,6 +24,7 @@ from pathlib import Path
 TRUSTED_SELECTOR_TYPES = [
     "fly_trader.train.scaling.RobustScaler",
     "fly_trader.train.selector.SelectorModel",
+    "fly_trader.kalshi.selector.KalshiSelectorModel",
     "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
 ]
 # what a release's models/ may hold (connectome .npz loads with allow_pickle=False, wallet skill is parquet, geometry
@@ -59,42 +61,139 @@ def _fsync_file(path: Path) -> None:
         os.close(fd)
 
 
-def _verify_containment(p: Path, allow_root: Path | None) -> Path:
-    if p.is_symlink():
-        raise UnsafeModel(f"{p.name}: refusing to load symlink")
+def _extract_rel_parts(p: Path, allow_root: Path) -> tuple[Path, tuple[str, ...]]:
+    """Lexically verify ``p`` is contained within ``allow_root`` WITHOUT resolving any component below ``allow_root``.
+
+    Handles OS root-level aliases (e.g. macOS ``/tmp -> /private/tmp``) above ``allow_root`` while leaving every
+    component below ``allow_root`` completely unresolved so the ``O_NOFOLLOW`` ``dir_fd`` walk can reject intermediate
+    and leaf symlinks atomically.
+    """
+    raw_str = str(p)
+    if not raw_str or "\x00" in raw_str:
+        raise UnsafeModel(f"{p!r}: invalid model path")
+    raw_root = Path(allow_root)
+    root_res = raw_root.resolve(strict=False)
+    raw_root_abs = Path(os.path.abspath(str(raw_root)))
+    p_in = p if p.is_absolute() else (Path.cwd() / p)
+
+    rel: Path | None = None
+    if p_in.is_relative_to(root_res):
+        rel = p_in.relative_to(root_res)
+    elif p_in.is_relative_to(raw_root_abs):
+        rel = p_in.relative_to(raw_root_abs)
+    elif (
+        os.name == "posix"
+        and len(p_in.parts) >= 2
+        and p_in.parts[0] == "/"
+        and p_in.parts[1] in ("tmp", "var", "etc")
+        and Path("/", p_in.parts[1]).is_symlink()
+    ):
+        p_alias = Path(Path("/", p_in.parts[1]).resolve(strict=False), *p_in.parts[2:])
+        if p_alias.is_relative_to(root_res):
+            rel = p_alias.relative_to(root_res)
+
+    if rel is None:
+        raise UnsafeModel(f"{p}: escapes allowed root {root_res}")
+    if ".." in rel.parts:
+        raise UnsafeModel(f"{p}: parent traversal escapes allowed root {root_res}")
+    parts = tuple(part for part in rel.parts if part not in ("", "."))
+    if not parts:
+        raise UnsafeModel(f"{p}: model path is a directory, not a regular file")
+    return root_res, parts
+
+
+def _open_contained_fd(p: Path, allow_root: Path | None) -> tuple[int, Path]:
+    """Open ``p`` strictly via a step-by-step ``O_NOFOLLOW`` ``dir_fd`` walk from ``allow_root`` (zero TOCTOU).
+
+    Rejects ANY symlink component — intermediate directory OR leaf — and enforces regular-file ``S_ISREG`` on the
+    opened descriptor.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     if allow_root is None:
-        return p.resolve(strict=True)
-    root = Path(allow_root).resolve(strict=False)
+        if p.is_symlink():
+            raise UnsafeModel(f"{p.name}: refusing to load symlink")
+        try:
+            fd = os.open(p, os.O_RDONLY | nofollow)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise UnsafeModel(f"{p.name}: refusing to load symlink") from e
+            if e.errno == errno.ENOENT:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(p)) from e
+            raise UnsafeModel(f"{p.name}: cannot safely open model file: {e}") from e
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise UnsafeModel(f"{p.name}: model path is not a regular file")
+        except Exception:
+            os.close(fd)
+            raise
+        return fd, p.resolve(strict=False)
+
+    root_res, parts = _extract_rel_parts(p, Path(allow_root))
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
-        resolved = p.resolve(strict=True)
+        dfd = os.open(root_res, dir_flags)
     except FileNotFoundError:
         raise
-    if not resolved.is_relative_to(root):
-        raise UnsafeModel(f"{p}: escapes allowed root {root}")
-    # Reject any symlink component strictly below allow_root (handles OS aliases like /tmp -> /private/tmp above root).
-    parent_res = p.parent.resolve(strict=True)
-    if parent_res.is_relative_to(root):
-        rel = parent_res.relative_to(root)
-        cur = root
-        for part in rel.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise UnsafeModel(f"{cur}: symlink inside allowed root {root} is forbidden")
-    return resolved
-
-
-def _read_verified_bytes(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None) -> tuple[Path, bytes]:
-    p = Path(path)
-    target = _verify_containment(p, allow_root)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(target, flags)
     except OSError as e:
-        raise UnsafeModel(f"{p.name}: cannot safely open model file: {e}") from e
+        raise UnsafeModel(f"{root_res}: cannot open allowed root directory: {e}") from e
+
+    cur = root_res
+    try:
+        for part in parts[:-1]:
+            cur = cur / part
+            try:
+                next_dfd = os.open(part, os.O_RDONLY | nofollow, dir_fd=dfd)
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    raise UnsafeModel(f"{cur}: symlink inside allowed root {root_res} is forbidden") from e
+                if e.errno == errno.ENOENT:
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(cur)) from e
+                raise UnsafeModel(f"{cur}: cannot safely traverse directory under {root_res}: {e}") from e
+            os.close(dfd)
+            dfd = next_dfd
+            st_d = os.fstat(dfd)
+            if not stat.S_ISDIR(st_d.st_mode):
+                raise UnsafeModel(f"{cur}: intermediate path component is not a directory")
+
+        leaf = parts[-1]
+        cur = cur / leaf
+        try:
+            fd = os.open(leaf, os.O_RDONLY | nofollow, dir_fd=dfd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise UnsafeModel(f"{p.name}: refusing to load symlink") from e
+            if e.errno == errno.ENOENT:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(cur)) from e
+            raise UnsafeModel(f"{p.name}: cannot safely open model file: {e}") from e
+    finally:
+        os.close(dfd)
+
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise UnsafeModel(f"{p.name}: model path is not a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd, cur
+
+
+def _verify_containment(p: Path, allow_root: Path | None) -> Path:
+    fd, target = _open_contained_fd(Path(p), allow_root)
+    os.close(fd)
+    return target
+
+
+def _read_verified_bytes_and_sha(
+    path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    allow_root: Path | str | None = None,
+) -> tuple[Path, bytes, str]:
+    p = Path(path)
+    fd, target = _open_contained_fd(p, Path(allow_root) if allow_root is not None else None)
+    try:
         chunks: list[bytes] = []
         while True:
             buf = os.read(fd, 1 << 20)
@@ -104,13 +203,52 @@ def _read_verified_bytes(path: str | Path, *, expected_sha256: str | None = None
         data = b"".join(chunks)
     finally:
         os.close(fd)
+    actual = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None:
         exp = expected_sha256.strip().lower() if isinstance(expected_sha256, str) else ""
         if len(exp) != 64 or any(ch not in "0123456789abcdef" for ch in exp):
             raise UnsafeModel(f"{p.name}: invalid expected_sha256")
-        actual = hashlib.sha256(data).hexdigest()
         if not hmac.compare_digest(actual, exp):
             raise UnsafeModel(f"{p.name}: sha256 mismatch (expected {exp[:12]}..., got {actual[:12]}...)")
+    return target, data, actual
+
+
+def load_verified_bytes(
+    path: str | Path,
+    *,
+    allow_root: Path | str,
+    expected_sha256: str | None = None,
+) -> tuple[bytes, str]:
+    """Open ``path`` exclusively via step-by-step ``O_NOFOLLOW`` ``dir_fd`` traversal under ``allow_root``, read raw
+    bytes directly from the open fd (zero TOCTOU), verify ``expected_sha256`` if provided, and return ``(raw_bytes, sha256)``."""
+    if allow_root is None:
+        raise UnsafeModel("load_verified_bytes requires an explicit allow_root")
+    _, data, actual = _read_verified_bytes_and_sha(path, expected_sha256=expected_sha256, allow_root=allow_root)
+    return data, actual
+
+
+def load_npz_bytes(raw: bytes, *, name: str = "<npz>") -> dict:
+    """Safely load every array in a ``.npz`` archive strictly from ``raw`` with ``allow_pickle=False``."""
+    import numpy as np
+    try:
+        with np.load(io.BytesIO(raw), allow_pickle=False) as z:
+            if not hasattr(z, "files"):
+                raise UnsafeModel(f"{name}: expected .npz archive, got non-archive numpy payload")
+            out = {}
+            for k in z.files:
+                arr = z[k]
+                if arr.dtype == object or arr.dtype.hasobject:
+                    raise UnsafeModel(f"{name}: .npz member {k!r} contains disallowed object/pickle dtype")
+                out[k] = arr
+            return out
+    except UnsafeModel:
+        raise
+    except Exception as e:
+        raise UnsafeModel(f"{name}: .npz archive failed safe allow_pickle=False load: {e}") from e
+
+
+def _read_verified_bytes(path: str | Path, *, expected_sha256: str | None = None, allow_root: Path | None = None) -> tuple[Path, bytes]:
+    target, data, _ = _read_verified_bytes_and_sha(path, expected_sha256=expected_sha256, allow_root=allow_root)
     return target, data
 
 
@@ -191,6 +329,9 @@ def check_file(path: str | Path, *, expected_sha256: str | None = None, allow_ro
         untrusted = set(sio.get_untrusted_types(data=data)) - set(TRUSTED_SELECTOR_TYPES)
         if untrusted:
             raise UnsafeModel(f"{p.name} holds untrusted types {sorted(untrusted)}")
+    elif p.suffix == ".npz":
+        _, data = _read_verified_bytes(p, expected_sha256=expected_sha256, allow_root=allow_root)
+        load_npz_bytes(data, name=p.name)
     elif expected_sha256 is not None or allow_root is not None:
         _read_verified_bytes(p, expected_sha256=expected_sha256, allow_root=allow_root)
 

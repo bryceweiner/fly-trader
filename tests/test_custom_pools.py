@@ -1,4 +1,5 @@
 """Directly created (custom) PumpSwap pools are excluded from the universe: live stream, training aggregates, archive backfill."""
+import time
 from datetime import date, datetime, timezone
 
 import pyarrow as pa
@@ -24,7 +25,7 @@ def _create_pool(mint, ts_ms, pool_id, by="custom"):
 
 
 def test_stream_drops_custom_pool_legs(db_conn):
-    agg = pumpstream.Aggregator(); m = 1_800_000_000
+    agg = pumpstream.Aggregator(); m = (int(time.time()) // 60 - 5) * 60
     agg.ingest(_leg("Apump", (m + 1) * 1000, 1.0, "MIGRATED"))                      # a migrated pool (no createPool here): kept
     agg.ingest(_create_pool("Bpump", (m + 2) * 1000, "CUSTOM_T1"))
     agg.ingest(_create_pool("Cpump", (m + 2) * 1000, "CUSTOM_T2", by=None))       # missing poolCreatedBy counts as custom
@@ -48,7 +49,7 @@ def test_stream_loads_blocked_set(db_conn):
     try:
         agg = pumpstream.Aggregator(); pumpstream._load_blocked(agg)
         assert "LOAD_T1" in agg.blocked and "LOAD_T2" not in agg.blocked     # a mint that is not pump.fun's never reaches the pool check
-        agg.ingest(_leg("Lpump", 1_800_000_001_000, 1.0, "LOAD_T1"))
+        agg.ingest(_leg("Lpump", int(time.time() * 1000), 1.0, "LOAD_T1"))
         assert agg.stats["dropped_custom_pool"] == 1 and not agg.minutes
     finally:
         db_conn.execute("DELETE FROM pump_pools WHERE pool_id LIKE 'LOAD_T%'"); db_conn.commit()
@@ -100,7 +101,7 @@ def test_archive_backfill_idempotent(db_conn, tmp_path, monkeypatch):
 def test_stream_keeps_pumpfun_graduates_without_the_suffix(monkeypatch):
     """A pump.fun graduate whose mint lacks the "pump" suffix is a universe coin once its migration is seen; any other
     mint without the suffix is not."""
-    agg = pumpstream.Aggregator(); m = 1_800_000_000
+    agg = pumpstream.Aggregator(); m = (int(time.time()) // 60 - 5) * 60
     monkeypatch.setattr(agg, "write_creates", lambda: 0); monkeypatch.setattr(agg, "_graduation", lambda e: None)
     agg.ingest({"action": "migrate", "pool": "pump-amm", "mint": "GradNoSuffix", "timestamp": (m + 1) * 1000, "poolId": "GRAD_POOL", "signature": "g1"})
     assert agg.pumpfun("GradNoSuffix") and agg.pumpfun("Apump") and not agg.pumpfun("OtherNoSuffix")
@@ -116,7 +117,7 @@ def test_stream_loads_graduates_without_the_suffix(db_conn):
     try:
         agg = pumpstream.Aggregator(); pumpstream._load_blocked(agg)
         assert "GradLoadNoSuffix" in agg.grads and "LOAD_G1" in agg.blocked    # its custom pools are blocked like any universe coin's
-        agg.ingest(_leg("GradLoadNoSuffix", 1_800_000_001_000, 1.0, "LOAD_G1"))
+        agg.ingest(_leg("GradLoadNoSuffix", int(time.time() * 1000), 1.0, "LOAD_G1"))
         assert agg.stats["dropped_custom_pool"] == 1 and not agg.minutes
     finally:
         db_conn.execute("DELETE FROM pump_pools WHERE pool_id = 'LOAD_G1'"); db_conn.execute("DELETE FROM corpus_meta WHERE mint = 'GradLoadNoSuffix'")

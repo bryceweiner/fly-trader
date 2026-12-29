@@ -52,7 +52,15 @@ from .fly import (
 )
 from .recorder import load_max_history_panel
 from .risk import blended_covariance, portfolio_risk_metrics
-from .rules_engine import BE_FEE_BUFFER, TF_META, _pivot_ohlcv, compute_rules_bundle, replay_rules_slice, resample_panel_ohlcv
+from .rules_engine import (
+    BE_FEE_BUFFER,
+    TF_META,
+    _pivot_ohlcv,
+    compute_rules_bundle,
+    hansen_spa,
+    replay_rules_slice,
+    resample_panel_ohlcv,
+)
 from .validation import (
     ReplayResult,
     compute_pbo,
@@ -928,12 +936,23 @@ def run_hl_fly_replay(
     th_win, bm_win = best_cfg["theta_exec"], best_cfg["bitter_max"]
     th_f0, bm_f0 = cfg_eval_table[0]["theta_exec"], cfg_eval_table[0]["bitter_max"]
 
-    # Out-of-sample DEV evaluation (eval half) + frozen comparison
-    r_ev, d_ev = _run_slice_eval(best_ci, eval_pos, sel_end, blind_start, th_win, bm_win)
+    # Out-of-sample DEV evaluation (eval half) across ALL M = len(PLASTIC_CONFIGS) candidates so Hansen SPA,
+    # Romano-Wolf FWER, effective trial count, and PBO are computed strictly on complete OOS returns (NEVER sel_reps!).
+    eval_reps: list[ReplayResult] = []
+    eval_diags: list[dict] = []
+    for c_i in range(len(PLASTIC_CONFIGS)):
+        r_c, d_c = _run_slice_eval(
+            c_i, eval_pos, sel_end, blind_start,
+            cfg_eval_table[c_i]["theta_exec"], cfg_eval_table[c_i]["bitter_max"],
+        )
+        eval_reps.append(r_c)
+        eval_diags.append(d_c)
+
+    r_ev, d_ev = eval_reps[best_ci], eval_diags[best_ci]
     r_ev_tk, _ = _run_slice_eval(best_ci, eval_pos, sel_end, blind_start, th_win, bm_win, maker_opt=False)
     r_ev_2x1, _ = _run_slice_eval(best_ci, eval_pos, sel_end, blind_start, th_win, bm_win, fric_m=2.0, lat_b=1)
     r_ev_2x2, _ = _run_slice_eval(best_ci, eval_pos, sel_end, blind_start, th_win, bm_win, fric_m=2.0, lat_b=2)
-    r_ev_frz, _ = _run_slice_eval(0, eval_pos, sel_end, blind_start, th_f0, bm_f0)
+    r_ev_frz = eval_reps[0]
 
     # Fallback to frozen if plastic did not beat frozen OOS on eval half! (Record attempted plastic metrics transparently.)
     plastic_attempted = None
@@ -951,7 +970,7 @@ def run_hl_fly_replay(
         fallback_to_frozen = True
         best_ci = 0
         th_win, bm_win = th_f0, bm_f0
-        r_ev, d_ev = _run_slice_eval(0, eval_pos, sel_end, blind_start, th_f0, bm_f0)
+        r_ev, d_ev = eval_reps[0], eval_diags[0]
         r_ev_tk = _run_slice_eval(0, eval_pos, sel_end, blind_start, th_f0, bm_f0, maker_opt=False)[0]
         r_ev_2x1 = _run_slice_eval(0, eval_pos, sel_end, blind_start, th_f0, bm_f0, fric_m=2.0, lat_b=1)[0]
         r_ev_2x2 = _run_slice_eval(0, eval_pos, sel_end, blind_start, th_f0, bm_f0, fric_m=2.0, lat_b=2)[0]
@@ -967,28 +986,30 @@ def run_hl_fly_replay(
     r_b_bl, _ = replay_rules_slice(b, blind_start, n_t, playbooks=("squeeze_reclaim_trend",), use_aoc=use_aoc, use_maker=use_maker)
     r_ab_bl, _ = replay_rules_slice(b, blind_start, n_t, playbooks=("squeeze_reclaim_trend", "tms_apb_tdi"), use_aoc=use_aoc, use_maker=use_maker)
 
-    # Statistical gates (market-native continuous-perp gates, NEVER relaxed!)
+    # Statistical gates (market-native continuous-perp gates, NEVER relaxed!) strictly on OOS eval_reps (T_oos, M_all)
     d_ev_rets = np.asarray(r_ev.daily_returns, dtype=np.float64)
-    min_d = min(len(x.daily_returns) for x in sel_reps) if sel_reps else 0
-    if min_d >= 30 and len(sel_reps) >= 2:
-        R_mat = np.column_stack([np.asarray(x.daily_returns[:min_d], dtype=np.float64) for x in sel_reps])
-        neff = effective_trial_count(R_mat)
-        spa_p = float(hansen_spa_pvalue(R_mat))
-        rw_surv = romano_wolf_stepdown(R_mat)
-        splits = purged_cpcv_splits(np.arange(min_d, dtype=float), np.arange(min_d, dtype=float) + 2.0, n_groups=6, n_test_groups=2, embargo_s=2.0)
+    total_evaluated = len(PLASTIC_CONFIGS)
+    min_d_oos = min(len(x.daily_returns) for x in eval_reps) if eval_reps else 0
+    if min_d_oos >= 30 and len(eval_reps) >= 2:
+        R_oos = np.column_stack([np.asarray(x.daily_returns[:min_d_oos], dtype=np.float64) for x in eval_reps])
+        assert R_oos.shape[1] >= total_evaluated, f"OOS candidate matrix width {R_oos.shape[1]} < {total_evaluated}"
+        neff = effective_trial_count(R_oos)
+        spa_p = float(hansen_spa(R_oos, total_evaluated_candidates=total_evaluated))
+        rw_surv = romano_wolf_stepdown(R_oos)
+        splits = purged_cpcv_splits(np.arange(min_d_oos, dtype=float), np.arange(min_d_oos, dtype=float) + 2.0, n_groups=6, n_test_groups=2, embargo_s=2.0)
         if splits:
-            is_m = np.zeros((len(splits), len(sel_reps)))
-            oos_m = np.zeros((len(splits), len(sel_reps)))
+            is_m = np.zeros((len(splits), len(eval_reps)))
+            oos_m = np.zeros((len(splits), len(eval_reps)))
             for si, (tr_s, va_s) in enumerate(splits):
-                for j in range(len(sel_reps)):
-                    xt, xv = R_mat[tr_s, j], R_mat[va_s, j]
+                for j in range(len(eval_reps)):
+                    xt, xv = R_oos[tr_s, j], R_oos[va_s, j]
                     is_m[si, j] = float(xt.mean()) / max(float(xt.std()), 1e-9) * math.sqrt(365.0)
                     oos_m[si, j] = float(xv.mean()) / max(float(xv.std()), 1e-9) * math.sqrt(365.0)
             pbo_val = float(compute_pbo(is_m, oos_m)["pbo"])
         else:
             pbo_val = 0.5
     else:
-        neff, spa_p, rw_surv, pbo_val = float(len(PLASTIC_CONFIGS)), 1.0, [], 0.5
+        neff, spa_p, rw_surv, pbo_val = float(total_evaluated), 1.0, [], 0.5
 
     sr = psr_dsr(d_ev_rets, n_eff=neff)
     nw_t, nw_p = newey_west_tstat(d_ev_rets)
@@ -1008,6 +1029,7 @@ def run_hl_fly_replay(
     if pbo_val >= 0.50: fails.append(f"PBO {pbo_val:.2f} >= 0.50")
     if r_bl.net_pnl_usd <= 0: fails.append(f"blind {holdout_days}d PnL ${r_bl.net_pnl_usd:.2f} <= 0")
     if r_bl_2x1.net_pnl_usd <= 0: fails.append(f"blind {holdout_days}d 2x-fee (1-bar) PnL ${r_bl_2x1.net_pnl_usd:.2f} <= 0")
+    if d_ev["conservation_err_usd"] >= 1e-6: fails.append(f"conservation_err ${d_ev['conservation_err_usd']:.2e} >= 1e-6")
 
     deployable = len(fails) == 0
     reason = f"passed all {HL_FLY_FAMILY} [{timeframe}] dev + blind gates" if deployable else "; ".join(fails)
@@ -1135,12 +1157,12 @@ def run_hl_fly_replay(
                     (HL_FLY_FAMILY, str(boot_path), sha, HL_FLY_DATA_VERSION, HL_FLY_GATE_FINGERPRINT, bool(deployable), reason, json.dumps(verdict, default=str)),
                 ).fetchone()
                 hl_model_id = int(row["id"])
-            for c_i, r_s in enumerate(sel_reps):
+            for c_i, r_o in enumerate(eval_reps):
                 al, hl = PLASTIC_CONFIGS[c_i]
                 record_trial(
                     conn, family=f"{HL_FLY_FAMILY}_{timeframe}_cfg{c_i}",
                     params={"timeframe": timeframe, "alpha": al, "half_life_days": hl if math.isfinite(hl) else None, "theta_exec": cfg_eval_table[c_i]["theta_exec"], "bitter_max": cfg_eval_table[c_i]["bitter_max"]},
-                    res=r_s, psr=sr["psr"], dsr=sr["dsr"], pbo=pbo_val, spa_p=spa_p,
+                    res=r_o, psr=sr["psr"], dsr=sr["dsr"], pbo=pbo_val, spa_p=spa_p,
                     boot_ci_lo=boot_lo, double_fric_bps=0.0, neff=neff,
                     promoted=(c_i == best_ci and deployable),
                     reason=reason if c_i == best_ci else f"evaluated in {HL_FLY_FAMILY} [{timeframe}] plastic grid",

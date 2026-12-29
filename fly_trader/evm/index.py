@@ -16,6 +16,15 @@ from .spec import EvmChainSpec
 log = logging.getLogger(__name__)
 MAX_REORG_LOOKBACK = 128
 MAX_TIP_HASHES = 64
+BLOCK_HASHES_KEEP = 10_000
+
+
+class DeepReorgError(RuntimeError):
+    """Raised when a reorg exceeds MAX_REORG_LOOKBACK and no verified common ancestor is found."""
+
+
+class ForkMismatchError(RuntimeError):
+    """Raised when HyperSync/Prefetch diverges from canonical RPC or canonical RPC lags behind HyperSync."""
 
 IDS_PER_REQUEST = 200
 TOKENS_PER_REQUEST = 200
@@ -144,8 +153,27 @@ def _not_trader(spec: EvmChainSpec) -> set[str]:
 def traders_from_transfers(transfers: list[dict], swaps: list[dict], tokens: dict[str, str], spec: EvmChainSpec) -> dict[tuple, str]:
     skip = _not_trader(spec); net: dict[tuple, dict[str, int]] = {}
     for t in transfers:
-        tok = t["address"].lower(); tx = t["transactionHash"]
-        a, b = "0x" + t["topics"][1][-40:].lower(), "0x" + t["topics"][2][-40:].lower(); v = int(t["data"], 16)
+        if not isinstance(t, dict):
+            log.warning("traders_from_transfers: skipping non-dict Transfer log")
+            continue
+        topics = t.get("topics")
+        data = t.get("data")
+        addr = t.get("address")
+        tx = t.get("transactionHash")
+        if (not isinstance(addr, str) or not addr or not tx
+                or not isinstance(topics, (list, tuple)) or len(topics) < 3
+                or not isinstance(topics[1], str) or not isinstance(topics[2], str)
+                or len(topics[1]) < 40 or len(topics[2]) < 40
+                or not isinstance(data, str) or not data.startswith("0x") or len(data) < 4):
+            log.warning("traders_from_transfers: skipping malformed Transfer log tx=%s addr=%s", tx, addr)
+            continue
+        try:
+            v = int(data, 16)
+        except ValueError:
+            log.warning("traders_from_transfers: skipping non-hex Transfer data tx=%s addr=%s", tx, addr)
+            continue
+        tok = addr.lower()
+        a, b = "0x" + topics[1][-40:].lower(), "0x" + topics[2][-40:].lower()
         d = net.setdefault((tx, tok), {})
         d[a] = d.get(a, 0) - v; d[b] = d.get(b, 0) + v
     out = {}
@@ -324,14 +352,50 @@ def _prune_tip_hashes(th: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in th.items() if k in keep}
 
 
-def _block_header(rpc, n: int) -> dict | None:
-    """Block header ``n`` carrying ``hash``/``parentHash``. Serves from ``Prefetch._blocks`` in memory when present
-    (zero RPC calls); never returns a timestamp-only Prefetch stub lacking ``hash``."""
-    cached = getattr(rpc, "_blocks", None)
-    if isinstance(cached, dict) and n in cached:
-        hb = cached[n]
-        if isinstance(hb, dict) and hb.get("hash"):
-            return hb
+def _invalidate_prefetch(rpc) -> bool:
+    """Invalidate any buffered Prefetch wrapper so orphaned/divergent logs are never consumed."""
+    if rpc is None:
+        return False
+    inv = getattr(rpc, "invalidate", None)
+    if callable(inv):
+        inv()
+        return True
+    if hasattr(rpc, "_blocks") and hasattr(rpc, "logs") and hasattr(rpc, "sels"):
+        rpc.logs = []
+        if hasattr(rpc, "times"):
+            rpc.times = {}
+        rpc._blocks = {}
+        rpc.sels = []
+        if hasattr(rpc, "lo") and hasattr(rpc, "hi"):
+            rpc.hi = rpc.lo - 1
+        rpc.invalidated = True
+        return True
+    return False
+
+
+def _cap_prefetch(rpc, max_block: int) -> bool:
+    """Cap a buffered Prefetch wrapper strictly to ``<= max_block`` (canonical RPC tip)."""
+    if rpc is None:
+        return False
+    cap_fn = getattr(rpc, "cap_to", None)
+    if callable(cap_fn):
+        cap_fn(max_block)
+        return True
+    if hasattr(rpc, "_blocks") and hasattr(rpc, "logs") and hasattr(rpc, "hi"):
+        cap = int(max_block)
+        if cap < rpc.hi:
+            rpc.hi = cap
+            rpc.logs = [g for g in rpc.logs if int(g["blockNumber"], 16) <= cap]
+            if hasattr(rpc, "times") and isinstance(rpc.times, dict):
+                rpc.times = {b: t for b, t in rpc.times.items() if b <= cap}
+            if isinstance(rpc._blocks, dict):
+                rpc._blocks = {b: h for b, h in rpc._blocks.items() if b <= cap}
+        return True
+    return False
+
+
+def _canonical_block_header(rpc, n: int) -> dict | None:
+    """Block header ``n`` directly from canonical RPC (never from Prefetch._blocks)."""
     raw_rpc = getattr(rpc, "_rpc", rpc)
     blk_src = getattr(raw_rpc, "blocks", None)
     if blk_src is not None and blk_src is not raw_rpc:
@@ -339,17 +403,126 @@ def _block_header(rpc, n: int) -> dict | None:
             hb = blk_src.block(n)
             if isinstance(hb, dict) and hb.get("hash"):
                 return hb
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("canonical blocks endpoint failed for block %d (%s); falling back to primary rpc", n, str(e)[:120])
     return raw_rpc.block(n)
 
 
+def _canonical_tip(rpc) -> int | None:
+    """Canonical RPC block height (bypassing Prefetch), or None only if mock RPC lacks ``block_number``."""
+    raw_rpc = getattr(rpc, "_rpc", rpc)
+    blk_src = getattr(raw_rpc, "blocks", None)
+    if blk_src is not None and blk_src is not raw_rpc and callable(getattr(blk_src, "block_number", None)):
+        try:
+            return int(blk_src.block_number())
+        except Exception as e:
+            log.warning("canonical blocks endpoint block_number() failed (%s); falling back to primary rpc", str(e)[:120])
+    bn = getattr(raw_rpc, "block_number", None)
+    if callable(bn):
+        return int(bn())
+    return None
+
+
+def _block_header(rpc, n: int) -> dict | None:
+    """Block header ``n`` carrying ``hash``/``parentHash``. Serves from ``Prefetch._blocks`` in memory when present
+    and not invalidated (zero RPC calls); never returns a timestamp-only Prefetch stub lacking ``hash``."""
+    if not getattr(rpc, "invalidated", False):
+        cached = getattr(rpc, "_blocks", None)
+        if isinstance(cached, dict) and n in cached:
+            hb = cached[n]
+            if isinstance(hb, dict) and hb.get("hash"):
+                return hb
+    return _canonical_block_header(rpc, n)
+
+
+def record_block_hashes(conn, rpc, bh_tbl: str, lo: int, hi: int, detail: dict | None = None) -> None:
+    """Verify parent-hash continuity for blocks ``lo..hi`` and persist ``(block, hash, parent_hash)`` into ``bh_tbl``."""
+    if hi < lo or not bh_tbl:
+        return
+    headers: dict[int, dict] = {}
+    if not getattr(rpc, "invalidated", False):
+        cached = getattr(rpc, "_blocks", None)
+        if isinstance(cached, dict):
+            for b, hb in cached.items():
+                if lo <= b <= hi and isinstance(hb, dict) and hb.get("hash"):
+                    headers[int(b)] = hb
+    for b in sorted({lo, hi}):
+        if b not in headers:
+            try:
+                hb = _block_header(rpc, b)
+            except Exception as e:
+                log.warning("record_block_hashes: header read failed at block %d: %s", b, str(e)[:160])
+                hb = None
+            if isinstance(hb, dict) and hb.get("hash"):
+                headers[b] = hb
+    if not headers:
+        return
+    # Verify continuity against stored block hash at lo - 1
+    prev_hash = None
+    if lo > 0:
+        r = conn.execute(f"SELECT hash FROM {bh_tbl} WHERE block = %s", (lo - 1,)).fetchone()
+        if r and r["hash"]:
+            prev_hash = str(r["hash"]).lower()
+        elif isinstance(detail, dict):
+            th = detail.get("tip_hashes") or {}
+            if str(lo - 1) in th:
+                prev_hash = str(th[str(lo - 1)]).lower()
+            elif detail.get("tip_block") == lo - 1 and detail.get("tip_hash"):
+                prev_hash = str(detail["tip_hash"]).lower()
+    if prev_hash is not None and lo in headers:
+        ph = headers[lo].get("parentHash")
+        if isinstance(ph, str) and ph and ph.lower() != prev_hash:
+            _invalidate_prefetch(rpc)
+            raise ForkMismatchError(
+                f"parentHash discontinuity at block {lo}: got {ph.lower()}, expected stored hash {prev_hash} of block {lo - 1}"
+            )
+    # Verify continuity across consecutive headers inside lo..hi
+    sorted_bs = sorted(headers)
+    for b in sorted_bs:
+        if (b - 1) in headers:
+            ph = headers[b].get("parentHash")
+            prev_h = headers[b - 1].get("hash")
+            if isinstance(ph, str) and ph and isinstance(prev_h, str) and prev_h and ph.lower() != prev_h.lower():
+                _invalidate_prefetch(rpc)
+                raise ForkMismatchError(
+                    f"parentHash discontinuity inside batch at block {b}: got {ph.lower()}, expected {prev_h.lower()}"
+                )
+    rows = [
+        (b, str(headers[b]["hash"]).lower(), str(headers[b].get("parentHash") or "").lower())
+        for b in sorted_bs
+        if headers[b].get("hash") and headers[b].get("parentHash")
+    ]
+    if rows:
+        conn.cursor().executemany(
+            f"INSERT INTO {bh_tbl} (block, hash, parent_hash) VALUES (%s, %s, %s) "
+            "ON CONFLICT (block) DO UPDATE SET hash = EXCLUDED.hash, parent_hash = EXCLUDED.parent_hash, ts = now()",
+            rows,
+        )
+        if hi > BLOCK_HASHES_KEEP:
+            conn.execute(f"DELETE FROM {bh_tbl} WHERE block < %s", (hi - BLOCK_HASHES_KEEP,))
+
+
 def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minutes_tbl: str, minutes_cursor: str,
-                at: int, detail: dict | None, chain: str) -> tuple[int, dict] | None:
-    """Verify rolling ``block_hash`` / ``parentHash`` continuity at ``at``. On mismatch, delete rows after the
-    common ancestor and rewind the minutes cursor so affected ranges re-index cleanly."""
+                at: int, detail: dict | None, chain: str,
+                block_hashes_tbl: str | None = None, pools_tbl: str | None = None,
+                tokens_tbl: str | None = None, insiders_tbl: str | None = None,
+                base_prices_tbl: str | None = None) -> tuple[int, dict] | None:
+    """Verify rolling ``block_hash`` / ``parentHash`` continuity at ``at`` against canonical RPC and ``{p}block_hashes``.
+
+    Never returns ``None`` ("no reorg") when canonical RPC lags behind HyperSync/Prefetch or diverges on a fork.
+    On confirmed reorg: immediately invalidates Prefetch, evicts ``blocktime._CACHE`` entries >= R, rolls back all
+    affected tables (swaps, liquidity, block_hashes, pools, tokens, minutes, base_prices, price:* cursors) cleanly from
+    canonical blocks < R. Raises ``DeepReorgError`` on reorgs exceeding ``MAX_REORG_LOOKBACK`` instead of sealing orphans.
+    """
     if at < 0:
         return None
+    prefix = scan_tbl[:-4] if scan_tbl.endswith("scan") else ""
+    bh_tbl = block_hashes_tbl or (f"{prefix}block_hashes" if prefix else None)
+    p_tbl = pools_tbl or (f"{prefix}pools" if prefix else None)
+    t_tbl = tokens_tbl or (f"{prefix}tokens" if prefix else None)
+    i_tbl = insiders_tbl or (f"{prefix}insiders" if prefix else None)
+    bp_tbl = base_prices_tbl or (f"{prefix}base_prices" if prefix else None)
+
     det = dict(detail or {})
     tip_hashes: dict[str, str] = {str(k): str(v).lower() for k, v in (det.get("tip_hashes") or {}).items()}
     tip_hash = det.get("tip_hash")
@@ -360,68 +533,316 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
     elif tip_hashes and str(at) not in tip_hashes:
         # Legacy cursor row where block advanced past tip_hash (e.g. timestamp-only Prefetch stub): never false-reorg.
         return None
+    if (not isinstance(tip_hash, str) or not tip_hash) and bh_tbl:
+        r = conn.execute(f"SELECT hash FROM {bh_tbl} WHERE block = %s", (at,)).fetchone()
+        if r and r["hash"]:
+            tip_hash = str(r["hash"]).lower()
     if not isinstance(tip_hash, str) or not tip_hash:
         return None
     tip_lo = tip_hash.lower()
 
-    cached = getattr(rpc, "_blocks", None)
-    if isinstance(cached, dict) and (at + 1) in cached:
-        blk_next = cached[at + 1]
-        ph = blk_next.get("parentHash") if isinstance(blk_next, dict) else None
-        if isinstance(ph, str) and ph:
-            if ph.lower() == tip_lo:
-                return None
-            # Confirm against canonical RPC before rewinding in case HyperSync lagged or diverged momentarily.
-            blk_at = _block_header(rpc, at)
-            if blk_at and blk_at.get("hash") and str(blk_at["hash"]).lower() == tip_lo:
-                rpc_next = _block_header(getattr(rpc, "_rpc", rpc), at + 1)
-                if not rpc_next or not rpc_next.get("parentHash") or str(rpc_next["parentHash"]).lower() == tip_lo:
+    # Verify stored parent-hash continuity between at - 1 and at in {p}block_hashes
+    internal_break = False
+    if bh_tbl and at > 0:
+        bh_rows = {
+            int(r["block"]): (str(r["hash"]).lower(), str(r["parent_hash"]).lower())
+            for r in conn.execute(f"SELECT block, hash, parent_hash FROM {bh_tbl} WHERE block IN (%s, %s)", (at - 1, at)).fetchall()
+        }
+        if at in bh_rows and (at - 1) in bh_rows and bh_rows[at][1] != bh_rows[at - 1][0]:
+            log.warning("%s stored block_hashes parent_hash break at block %d", chain, at)
+            internal_break = True
+
+    cached = None if getattr(rpc, "invalidated", False) else getattr(rpc, "_blocks", None)
+    has_cached = isinstance(cached, dict) and bool(cached)
+    need_rollback = False
+
+    if has_cached:
+        # Verify internal parentHash continuity across every consecutive block in Prefetch._blocks
+        sorted_cb = sorted(cached)
+        for b in sorted_cb:
+            if (b - 1) in cached:
+                cur_ph = cached[b].get("parentHash") if isinstance(cached[b], dict) else None
+                prev_h = cached[b - 1].get("hash") if isinstance(cached[b - 1], dict) else None
+                if isinstance(cur_ph, str) and cur_ph and isinstance(prev_h, str) and prev_h and cur_ph.lower() != prev_h.lower():
+                    _invalidate_prefetch(rpc)
+                    raise ForkMismatchError(f"{chain}: Prefetch internal parentHash break at block {b}")
+
+        hs_tip = max(sorted_cb)
+        rpc_tip = _canonical_tip(rpc)
+        if rpc_tip is not None and rpc_tip < hs_tip:
+            # Canonical RPC lags behind HyperSync: NEVER return None ("no reorg")!
+            if rpc_tip >= at:
+                blk_at = _canonical_block_header(rpc, at)
+                if isinstance(blk_at, dict) and blk_at.get("hash") and str(blk_at["hash"]).lower() != tip_lo:
+                    need_rollback = True
+                else:
+                    _invalidate_prefetch(rpc)
+                    raise ForkMismatchError(
+                        f"{chain}: canonical RPC tip ({rpc_tip}) lags HyperSync ({hs_tip}); refusing unconfirmed blocks"
+                    )
+            else:
+                _invalidate_prefetch(rpc)
+                raise ForkMismatchError(
+                    f"{chain}: canonical RPC tip ({rpc_tip}) lags behind cursor ({at}) and HyperSync ({hs_tip})"
+                )
+
+    if not need_rollback:
+        if has_cached and (at + 1) in cached and not internal_break:
+            blk_next = cached[at + 1]
+            ph = blk_next.get("parentHash") if isinstance(blk_next, dict) else None
+            if isinstance(ph, str) and ph:
+                if ph.lower() == tip_lo:
+                    rpc_tip = _canonical_tip(rpc)
+                    if rpc_tip is not None:
+                        hs_tip = max(cached)
+                        hs_hdr = cached.get(hs_tip)
+                        hs_hash = str(hs_hdr["hash"]).lower() if isinstance(hs_hdr, dict) and hs_hdr.get("hash") else None
+                        if hs_hash is not None:
+                            canon_tip_blk = _canonical_block_header(rpc, hs_tip)
+                            if not isinstance(canon_tip_blk, dict) or not canon_tip_blk.get("hash"):
+                                _invalidate_prefetch(rpc)
+                                raise ForkMismatchError(f"{chain}: canonical RPC missing block {hs_tip}")
+                            if str(canon_tip_blk["hash"]).lower() != hs_hash:
+                                blk_at = _canonical_block_header(rpc, at)
+                                if not isinstance(blk_at, dict) or not blk_at.get("hash") or str(blk_at["hash"]).lower() != tip_lo:
+                                    need_rollback = True
+                                else:
+                                    _invalidate_prefetch(rpc)
+                                    raise ForkMismatchError(
+                                        f"{chain}: Prefetch tip {hs_tip} hash {hs_hash} != canonical {str(canon_tip_blk['hash']).lower()}"
+                                    )
+                    if not need_rollback:
+                        return None
+                else:
+                    # Prefetch's block at + 1 does NOT link to tip_lo: always confirm against canonical RPC!
+                    blk_at = _canonical_block_header(rpc, at)
+                    if not isinstance(blk_at, dict) or not blk_at.get("hash"):
+                        _invalidate_prefetch(rpc)
+                        raise ForkMismatchError(
+                            f"{chain}: canonical RPC missing block {at} while Prefetch parentHash mismatches {tip_lo}"
+                        )
+                    if str(blk_at["hash"]).lower() != tip_lo:
+                        need_rollback = True
+                    else:
+                        # Canonical RPC still agrees with tip_lo at `at`, yet Prefetch's `at + 1` builds on another fork
+                        # (whether RPC lags at `at` or disagrees with HyperSync). NEVER return None!
+                        _invalidate_prefetch(rpc)
+                        raise ForkMismatchError(
+                            f"{chain}: Prefetch block {at + 1} parentHash {ph.lower()} != canonical tip {tip_lo}"
+                        )
+            else:
+                blk_at = _canonical_block_header(rpc, at)
+                if not isinstance(blk_at, dict) or not blk_at.get("hash"):
+                    _invalidate_prefetch(rpc)
+                    raise ForkMismatchError(f"{chain}: canonical RPC missing block {at}")
+                if str(blk_at["hash"]).lower() == tip_lo:
                     return None
+                need_rollback = True
         else:
-            blk_at = _block_header(rpc, at)
-            if not blk_at or not blk_at.get("hash") or str(blk_at["hash"]).lower() == tip_lo:
-                return None
-    else:
-        blk_at = _block_header(rpc, at)
-        if not blk_at or not blk_at.get("hash"):
-            return None
-        blk_next = _block_header(rpc, at + 1)
-        at_ok = str(blk_at["hash"]).lower() == tip_lo
-        next_ok = (not blk_next or not blk_next.get("parentHash") or str(blk_next["parentHash"]).lower() == tip_lo)
-        if at_ok and next_ok:
-            return None
+            blk_at = _canonical_block_header(rpc, at)
+            if not isinstance(blk_at, dict) or not blk_at.get("hash"):
+                _invalidate_prefetch(rpc)
+                raise ForkMismatchError(f"{chain}: canonical RPC missing tip block {at}")
+            at_ok = str(blk_at["hash"]).lower() == tip_lo
+            if at_ok and not internal_break:
+                blk_next = _canonical_block_header(rpc, at + 1)
+                if isinstance(blk_next, dict) and blk_next.get("parentHash") and str(blk_next["parentHash"]).lower() != tip_lo:
+                    need_rollback = True
+                else:
+                    return None
+            else:
+                need_rollback = True
+
+    # ---- Confirmed reorg: invalidate buffered Prefetch immediately before any rollback work
+    _invalidate_prefetch(rpc)
 
     tip_hashes[str(at)] = tip_lo
-    fork_block = max(-1, at - MAX_REORG_LOOKBACK - 1)
-    for b in range(at, max(-1, at - MAX_REORG_LOOKBACK - 1), -1):
-        known = tip_hashes.get(str(b))
+    lo_search = max(0, at - MAX_REORG_LOOKBACK)
+    bh_map: dict[int, str] = {}
+    if bh_tbl:
+        for r in conn.execute(f"SELECT block, hash FROM {bh_tbl} WHERE block >= %s AND block <= %s", (lo_search, at)).fetchall():
+            bh_map[int(r["block"])] = str(r["hash"]).lower()
+
+    fork_block: int | None = None
+    for b in range(at, lo_search - 1, -1):
+        known = tip_hashes.get(str(b)) or bh_map.get(b)
         if not known:
             r = conn.execute(f"SELECT block_hash FROM {swaps_tbl} WHERE block = %s AND block_hash IS NOT NULL LIMIT 1", (b,)).fetchone()
             known = r["block_hash"].lower() if r and r["block_hash"] else None
         if not known:
             continue
-        cb = _block_header(rpc, b)
-        if cb and cb.get("hash") and str(cb["hash"]).lower() == known:
+        cb = _canonical_block_header(rpc, b)
+        if isinstance(cb, dict) and cb.get("hash") and str(cb["hash"]).lower() == known:
             fork_block = b
             break
+
+    if fork_block is None:
+        msg = f"{chain} deep reorg (> {MAX_REORG_LOOKBACK} blocks) detected at block {at}: no verified common ancestor within lookback; halting indexer"
+        log.critical(msg)
+        record_event("critical", f"{chain}_index", msg, {"at": at, "max_lookback": MAX_REORG_LOOKBACK, "tip_hash": tip_lo})
+        raise DeepReorgError(msg)
+
+    reorg_from = fork_block + 1
+    # Purge stale in-memory blocktime caches at or after the reorg block R = fork_block + 1
+    blocktime.evict_from(reorg_from, rpc)
+    if chain == "rh":
+        from ..rh import blocktime as rh_blocktime
+        rh_blocktime.evict_from(reorg_from, rpc)
+
+    fb = _canonical_block_header(rpc, fork_block) if fork_block >= 0 else None
+
+    # Compute minute rewind watermark BEFORE deleting orphaned rows (covers 0-swap blocks via canonical fork_block ts!)
+    ts_cands: list[int] = []
     min_ts_row = conn.execute(f"SELECT min(ts) AS t FROM {swaps_tbl} WHERE block > %s", (fork_block,)).fetchone()
+    if min_ts_row and min_ts_row["t"] is not None:
+        ts_cands.append(int(min_ts_row["t"].timestamp()))
+    min_lq_row = conn.execute(f"SELECT min(ts) AS t FROM {liq_tbl} WHERE block > %s", (fork_block,)).fetchone()
+    if min_lq_row and min_lq_row["t"] is not None:
+        ts_cands.append(int(min_lq_row["t"].timestamp()))
+    if isinstance(fb, dict) and fb.get("timestamp"):
+        try:
+            ts_cands.append(int(fb["timestamp"], 16))
+        except ValueError:
+            pass
+    if not ts_cands:
+        max_canon = conn.execute(f"SELECT max(ts) AS t FROM {swaps_tbl} WHERE block <= %s", (fork_block,)).fetchone()
+        if max_canon and max_canon["t"] is not None:
+            ts_cands.append(int(max_canon["t"].timestamp()))
+    rewind_m = (min(ts_cands) // 60) * 60 if ts_cands else None
+
+    # Identify pools mutated at block > fork_block before deleting swaps
+    affected_pids: set[str] = {
+        r["pool_id"] for r in conn.execute(f"SELECT DISTINCT pool_id FROM {swaps_tbl} WHERE block > %s", (fork_block,)).fetchall()
+    }
+    if p_tbl:
+        affected_pids.update(
+            r["pool_id"] for r in conn.execute(f"SELECT pool_id FROM {p_tbl} WHERE updated_block > %s", (fork_block,)).fetchall()
+        )
+
     n_sw = conn.execute(f"DELETE FROM {swaps_tbl} WHERE block > %s", (fork_block,)).rowcount
     n_lq = conn.execute(f"DELETE FROM {liq_tbl} WHERE block > %s", (fork_block,)).rowcount
-    if min_ts_row and min_ts_row["t"] is not None:
-        rewind_m = int(min_ts_row["t"].timestamp() // 60) * 60
+    if bh_tbl:
+        conn.execute(f"DELETE FROM {bh_tbl} WHERE block > %s", (fork_block,))
+    if chain == "rh":
+        conn.execute("DELETE FROM rh_curve_trades WHERE block > %s", (fork_block,))
+
+    # Reset/recompute affected pools (updated_block, fee_obs, sqrt_price_x96, liquidity, tick, hook_fee) from canonical blocks <= fork_block
+    deleted_pids: list[str] = []
+    if p_tbl:
+        deleted_pids = [
+            r["pool_id"]
+            for r in conn.execute(f"DELETE FROM {p_tbl} WHERE init_block > %s RETURNING pool_id", (fork_block,)).fetchall()
+        ]
+        affected_pids.difference_update(deleted_pids)
+        is_rh = (chain == "rh")
+        fee_filter = (
+            "hook_fee_raw IS NOT NULL AND fee_frac IS NOT NULL"
+            if is_rh
+            else "hook_fee_raw IS NOT NULL AND NOT is_anti_snipe AND fee_frac IS NOT NULL"
+        )
+        for pid in sorted(affected_pids):
+            last_sw = conn.execute(
+                f"SELECT block, sqrt_price_x96, liquidity, tick FROM {swaps_tbl} "
+                "WHERE pool_id = %s AND block <= %s ORDER BY block DESC, log_index DESC LIMIT 1",
+                (pid, fork_block),
+            ).fetchone()
+            canon_obs = int(conn.execute(
+                f"SELECT count(*) AS n FROM {swaps_tbl} WHERE pool_id = %s AND block <= %s AND {fee_filter}",
+                (pid, fork_block),
+            ).fetchone()["n"])
+            if last_sw is not None:
+                conn.execute(
+                    f"UPDATE {p_tbl} SET sqrt_price_x96 = %s, liquidity = %s, tick = %s, updated_block = %s, fee_obs = %s WHERE pool_id = %s",
+                    (last_sw["sqrt_price_x96"], last_sw["liquidity"], last_sw["tick"], last_sw["block"], canon_obs, pid),
+                )
+                if canon_obs >= FEE_OBS:
+                    if is_rh:
+                        from ..rh.index import FEE_FRAC as RH_FEE_FRAC
+                        conn.execute(
+                            f"UPDATE {p_tbl} SET hook_fee = (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY {RH_FEE_FRAC}) "
+                            f"FROM {swaps_tbl} WHERE pool_id = %s AND block <= %s AND {fee_filter}), hook_fee_v = 2 "
+                            "WHERE pool_id = %s AND is_pons",
+                            (pid, fork_block, pid),
+                        )
+                    else:
+                        conn.execute(
+                            f"UPDATE {p_tbl} SET hook_fee = (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY fee_frac) "
+                            f"FROM {swaps_tbl} WHERE pool_id = %s AND block <= %s AND {fee_filter}), hook_fee_v = 2 "
+                            "WHERE pool_id = %s AND is_launchpad",
+                            (pid, fork_block, pid),
+                        )
+                elif is_rh:
+                    conn.execute(f"UPDATE {p_tbl} SET hook_fee = NULL, hook_fee_v = NULL WHERE pool_id = %s AND is_pons", (pid,))
+            else:
+                conn.execute(
+                    f"UPDATE {p_tbl} SET updated_block = CASE WHEN init_block IS NOT NULL AND init_block <= %s THEN init_block ELSE NULL END, "
+                    "liquidity = NULL, fee_obs = 0 WHERE pool_id = %s",
+                    (fork_block, pid),
+                )
+                if is_rh:
+                    conn.execute(f"UPDATE {p_tbl} SET hook_fee = NULL, hook_fee_v = NULL WHERE pool_id = %s AND is_pons", (pid,))
+
+    # Reset/delete orphaned tokens (launch_block > fork_block, grad_block > fork_block, dev_quote_in_raw)
+    if t_tbl:
+        orphan_toks = [r["token"] for r in conn.execute(f"SELECT token FROM {t_tbl} WHERE launch_block > %s", (fork_block,)).fetchall()]
+        if orphan_toks and i_tbl:
+            conn.execute(f"DELETE FROM {i_tbl} WHERE mint = ANY(%s)", (orphan_toks,))
+        if orphan_toks:
+            conn.execute(f"DELETE FROM {t_tbl} WHERE launch_block > %s", (fork_block,))
+        conn.execute(
+            f"UPDATE {t_tbl} SET status = 'curve', graduated_at = NULL, grad_block = NULL, pool_id = NULL, "
+            "grad_position_id = NULL, grad_quote_raw = NULL, grad_token_raw = NULL, "
+            "curve_until = CASE WHEN curve_until > %s THEN NULL ELSE curve_until END, updated_at = now() "
+            "WHERE grad_block > %s",
+            (fork_block, fork_block),
+        )
+        if deleted_pids:
+            conn.execute(
+                f"UPDATE {t_tbl} SET pool_id = NULL, status = CASE WHEN grad_block IS NULL OR grad_block > %s THEN 'curve' ELSE status END, "
+                "updated_at = now() WHERE pool_id = ANY(%s)",
+                (fork_block, deleted_pids),
+            )
+        conn.execute(
+            f"UPDATE {t_tbl} SET curve_through = %s, curve_indexed = false, updated_at = now() WHERE curve_through > %s",
+            (fork_block, fork_block),
+        )
+
+    # Rewind minutes (including 0-swap minutes), base_prices, and price:* cursors
+    if rewind_m is not None:
         conn.execute(f"DELETE FROM {minutes_tbl} WHERE ts >= to_timestamp(%s)", (rewind_m,))
         ms = conn.execute(f"SELECT detail FROM {scan_tbl} WHERE name = %s", (minutes_cursor,)).fetchone()
         cur_through = int(((ms["detail"] or {}) if ms else {}).get("through") or 0)
         if cur_through > rewind_m:
             conn.execute(f"UPDATE {scan_tbl} SET detail = %s::jsonb, updated_at = now() WHERE name = %s",
                          (json.dumps({"through": rewind_m}), minutes_cursor))
+        if bp_tbl:
+            conn.execute(f"DELETE FROM {bp_tbl} WHERE ts >= to_timestamp(%s)", (rewind_m,))
+
+    for pr in conn.execute(f"SELECT name, detail FROM {scan_tbl} WHERE name LIKE 'price:%%' AND block > %s", (fork_block,)).fetchall():
+        pdet = dict(pr["detail"] or {})
+        pstate = dict(pdet.get("state") or {})
+        for k in list(pstate):
+            if k.startswith("pending:"):
+                pstate.pop(k, None)
+            elif rewind_m is not None and isinstance(pstate[k], (list, tuple)) and len(pstate[k]) >= 1:
+                try:
+                    if float(pstate[k][0]) >= rewind_m:
+                        pstate.pop(k, None)
+                except (TypeError, ValueError):
+                    pstate.pop(k, None)
+            elif rewind_m is None:
+                pstate.pop(k, None)
+        pdet["state"] = pstate
+        conn.execute(
+            f"UPDATE {scan_tbl} SET block = %s, detail = %s::jsonb, updated_at = now() WHERE name = %s",
+            (fork_block, json.dumps(pdet), pr["name"]),
+        )
+
     kept = {k: v for k, v in tip_hashes.items() if int(k) <= fork_block}
     new_tip = None
-    if fork_block >= 0:
-        fb = _block_header(rpc, fork_block)
-        if fb and fb.get("hash"):
-            new_tip = str(fb["hash"]).lower()
-            kept[str(fork_block)] = new_tip
+    if fork_block >= 0 and isinstance(fb, dict) and fb.get("hash"):
+        new_tip = str(fb["hash"]).lower()
+        kept[str(fork_block)] = new_tip
     det["tip_hash"] = new_tip
     if new_tip is not None:
         det["tip_block"] = int(fork_block)
@@ -458,9 +879,16 @@ def _record_tip(rpc, hi: int, detail: dict | None) -> dict:
 def run_once(spec: EvmChainSpec, rpc: EvmChainRpc | None = None, *, head_margin: int | None = None, max_ranges: int = 1, head: int | None = None) -> dict:
     rpc = rpc or logs_rpc(spec)
     margin = spec.confirmations() if head_margin is None else head_margin
-    head = rpc.block_number() - margin if head is None else head
+    rpc_tip = _canonical_tip(rpc)
+    if head is None:
+        head = (rpc_tip if rpc_tip is not None else rpc.block_number()) - margin
+    elif rpc_tip is not None and head > rpc_tip:
+        # Cap ingestion strictly to min(hs_tip, rpc_tip): never advance tip_hash past RPC-confirmed blocks
+        head = rpc_tip
+        _cap_prefetch(rpc, head)
     total: dict = {}; done = 0
     s_tbl = spec.t("scan")
+    bh_tbl = spec.t("block_hashes")
     with transaction() as conn:
         at, rng = scan.cursor(conn, spec, spec.cursor_name, -1)
         det_r = conn.execute(f"SELECT detail FROM {s_tbl} WHERE name = %s", (spec.cursor_name,)).fetchone()
@@ -471,14 +899,19 @@ def run_once(spec: EvmChainSpec, rpc: EvmChainRpc | None = None, *, head_margin:
         with transaction() as conn:
             scan.set_cursor(conn, spec, spec.cursor_name, sb - 1, rng, detail); at = sb - 1
     else:
+        # Run reorg_check unconditionally (even when next_range is None) to catch same-height reorgs!
         with transaction() as conn:
             reorg = reorg_check(conn, rpc, scan_tbl=s_tbl, swaps_tbl=spec.t("swaps"), liq_tbl=spec.t("liquidity"),
                                 minutes_tbl=spec.t("minutes"), minutes_cursor=f"{spec.chain}_minutes",
-                                at=at, detail=detail, chain=spec.chain)
+                                at=at, detail=detail, chain=spec.chain, block_hashes_tbl=bh_tbl,
+                                pools_tbl=spec.t("pools"), tokens_tbl=spec.t("tokens"),
+                                insiders_tbl=spec.t("insiders"), base_prices_tbl=spec.t("base_prices"))
             if reorg is not None:
                 at, detail = reorg
-                scan.set_cursor(conn, spec, spec.cursor_name, at, scan.shrink(rng), detail)
                 rng = scan.shrink(rng)
+                scan.set_cursor(conn, spec, spec.cursor_name, at, rng, detail)
+                if getattr(rpc, "invalidated", False):
+                    return {"through": at, "head": head, "ranges": 0, "counts": {}, "reorg": True}
     for _ in range(max_ranges):
         r = scan.next_range(at, rng, head)
         if r is None:
@@ -487,12 +920,15 @@ def run_once(spec: EvmChainSpec, rpc: EvmChainRpc | None = None, *, head_margin:
         try:
             with transaction() as conn:
                 c = step(conn, rpc, spec, lo, hi)
+                record_block_hashes(conn, rpc, bh_tbl, lo, hi, detail)
                 rng = scan.grow(rng); at = hi
                 detail = _record_tip(rpc, hi, detail)
                 scan.set_cursor(conn, spec, spec.cursor_name, at, rng, detail)
             for k, v in c.items():
                 total[k] = total.get(k, 0) + v
             done += 1
+        except (DeepReorgError, ForkMismatchError):
+            raise
         except Exception as e:
             rng = scan.shrink(rng) if not scan.is_rate_limit(e) else rng
             with transaction() as conn:

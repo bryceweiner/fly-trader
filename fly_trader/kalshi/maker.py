@@ -27,8 +27,26 @@ log = logging.getLogger(__name__)
 BOOK = P.BOOKS["maker"]
 
 
+def quotes_cross(bid_cents: float, ask_cents: float) -> bool:
+    """True when ``bid_cents >= ask_cents`` or either bound is non-finite (violates strict ``bid_cents < ask_cents``)."""
+    if not (math.isfinite(bid_cents) and math.isfinite(ask_cents)):
+        return True
+    return float(bid_cents) >= float(ask_cents)
+
+
+def opposing_quotes_cross(yes_price_cents: float, no_price_cents: float) -> bool:
+    """On Kalshi's unified YES/NO book, a NO bid at ``no_price_cents`` is an effective YES ask at
+    ``100 - no_price_cents``. Strict non-crossing requires ``yes_price_cents < 100 - no_price_cents``."""
+    return quotes_cross(yes_price_cents, 100.0 - float(no_price_cents))
+
+
 def rest_price(side_bid: float, side_ask: float) -> int:
-    return int(maker_rest(side_bid, side_ask))
+    if quotes_cross(side_bid, side_ask) or not (1.0 <= float(side_bid) < float(side_ask) <= 99.0):
+        raise ValueError(f"invalid or crossed quote for maker rest_price: bid={side_bid!r}, ask={side_ask!r}")
+    r = int(maker_rest(side_bid, side_ask))
+    if not (1 <= r < float(side_ask) <= 99):
+        raise ValueError(f"maker rest price {r}c violates strict bid_cents < ask_cents ({side_ask}c)")
+    return r
 
 
 def resting(conn, book: str = BOOK) -> list[dict]:
@@ -45,25 +63,38 @@ def plan(conn, **kw) -> dict:
 
 
 def book_plan(conn, d: dict) -> dict:
-    """Books ``d`` (``decide_plan``): its cancelled orders leave 'resting', its posts rest. After the live mirror has
-    mirrored them (live money first, CLAUDE.md)."""
+    """Books ``d`` (``decide_plan``): its cancelled orders leave 'resting' BEFORE any new post is inserted,
+    enforcing the strict non-crossing invariant against opposing resting quotes."""
     for c in d["cancels"]:
-        _set_status(conn, c["order_row"], "canceled", "no longer picked")
+        _set_status(conn, c["order_row"], "canceled", c.get("reason") or "no longer picked")
     for p in d["posted"]:
+        row_vals = p.pop("row")
+        book_p, tk_p, side_p, px_p = row_vals[0], row_vals[2], row_vals[3], float(row_vals[4])
+        opp_side = "no" if side_p == "yes" else "yes"
+        # Defensive invariant: ensure no opposing resting quote in this book crosses or matches this post.
+        for opp in conn.execute(
+            "SELECT id, price_cents FROM kalshi_orders WHERE book = %s AND ticker = %s AND side = %s AND status = 'resting'",
+            (book_p, tk_p, opp_side),
+        ).fetchall():
+            yes_p, no_p = (px_p, float(opp["price_cents"])) if side_p == "yes" else (float(opp["price_cents"]), px_p)
+            if opposing_quotes_cross(yes_p, no_p):
+                _set_status(conn, int(opp["id"]), "canceled", "opposing quote self-cross prevention")
         p["order_row"] = int(conn.execute("INSERT INTO kalshi_orders (book, decision_id, ticker, side, action, price_cents, count, tif, post_only, expiration_ts, status, fill_count, "
                                           "remaining, fair_cents, margin_cents, strategy, request) VALUES (%s,%s,%s,%s,'buy',%s,%s,'good_till_canceled',true,%s,'resting',0,%s,%s,%s,%s,%s) "
-                                          "RETURNING id", p.pop("row")).fetchone()["id"])
+                                          "RETURNING id", row_vals).fetchone()["id"])
     return d
 
 
 def decide_plan(conn, *, book: str, run_id: str, beat_id: int, ts: datetime, now: float, picks: list[dict], quotes: dict, metas: dict, maker_fee: dict | None = None) -> dict:
     """One minute of the maker arm, decided but not booked: every cancel, post and blocked pick is a ``decisions`` row;
-    ``cancels`` (the resting orders no longer picked) and ``posted`` are what the live mirror mirrors before
-    ``book_plan`` writes them. ``picks``: [{ticker, side, p, edge, line, table, strategy}] with edge ≥ line (the maker
-    strategies'); ``quotes``: ticker → (yes_bid, yes_ask, ...); ``metas``: ticker → MarketMeta (close_ts, maker_fee)."""
+    ``cancels`` (the resting orders no longer picked, plus any opposing-side resting quote that would cross/match a new
+    post) and ``posted`` are what the live mirror mirrors before ``book_plan`` writes them. ``picks``:
+    [{ticker, side, p, edge, line, table, strategy}] with edge ≥ line (the maker strategies'); ``quotes``: ticker →
+    (yes_bid, yes_ask, ...); ``metas``: ticker → MarketMeta (close_ts, maker_fee)."""
     have = resting(conn, book); by_key = {(o["ticker"], o["side"]): o for o in have}
     opens = P.open_positions(conn, book); held = {(p["ticker"], p["side"]) for p in opens}; held_markets = {p["ticker"] for p in opens}
     cash = P.cash_cents(conn, book); deployed = P.open_cost_cents(conn, book) + P.resting_cents(conn, book); bankroll = cash + deployed
+    floor = float(config.KALSHI_CASH_FLOOR_USD) * 100.0
     blocked = P.blocked_reason(conn, book)
     wanted: dict[tuple, dict] = {}
     for pk in picks:
@@ -73,32 +104,79 @@ def decide_plan(conn, *, book: str, run_id: str, beat_id: int, ts: datetime, now
         if meta.close_ts - now <= config.KALSHI_MAKER_QUIET_MIN * 60.0:
             continue
         bid, ask = P.side_quote(quotes, pk["ticker"], pk["side"])
-        if not (math.isfinite(bid) and math.isfinite(ask)) or not (1 <= bid < ask <= 99):
+        if quotes_cross(bid, ask) or not (1 <= bid < ask <= 99):
+            P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=pk["ticker"], side=pk["side"], kind="blocked", edge=float(pk["edge"]), usd=0.0,
+                       reason=f"maker quote violates bid_cents < ask_cents (bid={bid}, ask={ask})", rail="self_cross",
+                       detail={"edge": float(pk["edge"]), "line": pk["line"], "bid": bid, "ask": ask}, book=book)
             continue
-        wanted[key] = {**pk, "rest": rest_price(bid, ask), "bid": bid, "ask": ask, "close_ts": meta.close_ts, "maker_fee": bool(meta.maker_fee)}
+        r_px = rest_price(bid, ask)
+        wanted[key] = {**pk, "rest": r_px, "bid": bid, "ask": ask, "close_ts": meta.close_ts, "maker_fee": bool(meta.maker_fee)}
+
+    # Same-minute opposing-side non-crossing invariant: never post both YES and NO quotes that cross or match.
+    for tk in sorted({k[0] for k in wanted}):
+        wy = wanted.get((tk, "yes")); wn = wanted.get((tk, "no"))
+        if wy is not None and wn is not None and opposing_quotes_cross(wy["rest"], wn["rest"]):
+            # Keep the side with higher edge (tie-break: existing resting order, else YES).
+            y_score = (float(wy["edge"]), (tk, "yes") in by_key, 1)
+            n_score = (float(wn["edge"]), (tk, "no") in by_key, 0)
+            drop_side = "no" if y_score >= n_score else "yes"
+            dropped = wanted.pop((tk, drop_side))
+            P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=tk, side=drop_side, kind="blocked", edge=float(dropped["edge"]), usd=0.0,
+                       reason=f"opposing quote self-cross prevented (yes={wy['rest']}c, no={wn['rest']}c)", rail="self_cross",
+                       detail={"yes_rest": wy["rest"], "no_rest": wn["rest"], "kept_side": "yes" if drop_side == "no" else "no"}, book=book)
+
     posted, cancels, replaced = [], [], 0
+    canceled_keys: set[tuple] = set()
     # cancellations: no longer picked (a picked order keeps its price: see the module docstring)
     for key, o in by_key.items():
         if wanted.get(key) is None:
-            cancels.append({"order_row": int(o["id"]), "decision_id": o.get("decision_id"), "ticker": o["ticker"], "side": o["side"]})
+            canceled_keys.add(key)
+            cancels.append({"order_row": int(o["id"]), "decision_id": o.get("decision_id"), "ticker": o["ticker"], "side": o["side"], "reason": "no longer picked"})
             P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=o["ticker"], side=o["side"], kind="kalshi_maker_cancel", edge=None, usd=float(o["price_cents"]) * float(o["count"]) / 100.0,
                        reason="no longer picked", detail={"order": int(o["id"]), "price_cents": o["price_cents"]}, book=book)
-    n_rest = sum(1 for o in by_key.values() if o is not None)
+
+    n_rest = len(by_key) - len(canceled_keys)
     for key, w in wanted.items():
-        if by_key.get(key) is not None:
+        if by_key.get(key) is not None and key not in canceled_keys:
             continue                                                    # still resting at the right price
         tk, side = key; edge = float(w["edge"])
         if blocked:
             P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=tk, side=side, kind="blocked", edge=edge, usd=0.0, reason="maker pick not posted", rail=blocked,
                        detail={"edge": edge, "line": w["line"], "strategy": w.get("strategy")}, book=book)
             continue
+        # If an opposing resting quote exists and would cross/match this new quote, schedule its cancel BEFORE posting.
+        opp_key = (tk, "no" if side == "yes" else "yes")
+        opp_order = by_key.get(opp_key)
+        opp_canceled_now = False
+        if opp_order is not None and opp_key not in canceled_keys:
+            yes_p, no_p = (w["rest"], float(opp_order["price_cents"])) if side == "yes" else (float(opp_order["price_cents"]), w["rest"])
+            if opposing_quotes_cross(yes_p, no_p):
+                canceled_keys.add(opp_key)
+                opp_canceled_now = True
+                cancels.append({
+                    "order_row": int(opp_order["id"]),
+                    "decision_id": opp_order.get("decision_id"),
+                    "ticker": opp_order["ticker"],
+                    "side": opp_order["side"],
+                    "reason": "opposing quote self-cross prevention",
+                })
+                P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=opp_order["ticker"], side=opp_order["side"], kind="kalshi_maker_cancel", edge=None,
+                           usd=float(opp_order["price_cents"]) * float(opp_order["count"]) / 100.0,
+                           reason="opposing quote self-cross prevention",
+                           detail={"order": int(opp_order["id"]), "price_cents": opp_order["price_cents"], "new_side": side, "new_price_cents": w["rest"]}, book=book)
+                n_rest -= 1
+                released = float(opp_order["price_cents"]) * float(opp_order["count"])
+                cash += released
+                deployed = max(0.0, deployed - released)
         if n_rest >= config.KALSHI_MAKER_MAX_RESTING:
             P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=tk, side=side, kind="blocked", edge=edge, usd=0.0, reason="maker pick not posted", rail="max resting",
                        detail={"edge": edge, "line": w["line"], "resting": n_rest}, book=book)
             continue
         size, why = P.budget_cents(edge, w["line"], w.get("table"), bankroll, cash, deployed)
         rest = w["rest"]; fee1 = P.maker_fee_cents(rest, tk, w["maker_fee"]); eff = rest + fee1
-        count = math.floor(size / eff) if size > 0 else 0
+        room_cash = max(0.0, cash - floor)
+        max_by_cash = math.floor(room_cash / eff) if eff > 0 else 0
+        count = min(math.floor(size / eff) if size > 0 else 0, max_by_cash)
         if count < 1 or count * (100.0 - eff) < config.KALSHI_MIN_PAYOUT_CENTS:
             P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=tk, side=side, kind="blocked", edge=edge, usd=size / 100.0,
                        reason=why if size <= 0 else f"{count} contracts at {rest}c pay too little", rail="sizing", detail={"edge": edge, "line": w["line"], "budget_cents": size}, book=book)
@@ -107,10 +185,10 @@ def decide_plan(conn, *, book: str, run_id: str, beat_id: int, ts: datetime, now
         did = P.decision(conn, beat_id=beat_id, run_id=run_id, ts=ts, ticker=tk, side=side, kind="kalshi_maker_post", edge=edge, usd=count * rest / 100.0,
                          reason=f"{w.get('strategy') or 'ev'}: maker edge {edge:.3f} ≥ {w['line']:.3f}; {why}; {count} × {rest}c resting (bid {w['bid']:.0f}c, ask {w['ask']:.0f}c)",
                          detail={"edge": edge, "line": w["line"], "strategy": w.get("strategy"), "p": w.get("p"), "count": count, "rest_cents": rest, "fee_cents_each": fee1,
-                                 "expiration_ts": exp_ts}, book=book)
+                                 "expiration_ts": exp_ts, "canceled_opposing": opp_canceled_now}, book=book)
         row = (book, did, tk, side, rest, float(count), datetime.fromtimestamp(exp_ts, timezone.utc), float(count), float(w.get("p") or 0.0) * 100.0, float(w["ask"]) - rest,
                w.get("strategy"), json.dumps({"p": w.get("p"), "edge": edge, "line": w["line"], "bid": w["bid"], "ask": w["ask"]}, default=str))
-        n_rest += 1; deployed += count * rest; cash -= count * rest
+        n_rest += 1; deployed += count * eff; cash -= count * eff
         posted.append({"order_row": None, "decision_id": did, "ticker": tk, "side": side, "price_cents": rest, "count": count, "expiration_ts": exp_ts, "p": w.get("p"), "edge": edge,
                        "line": w["line"], "strategy": w.get("strategy"), "maker_fee": w["maker_fee"], "row": row})
     return {"posted": posted, "cancels": cancels, "canceled": len(cancels), "replaced": replaced, "resting": n_rest, "blocked": blocked}

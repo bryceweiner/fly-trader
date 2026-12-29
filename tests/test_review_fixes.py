@@ -1,4 +1,5 @@
 """Pins for the second review: shared creator history, discovery audit handling, parquet writer restore, config redaction."""
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -32,13 +33,16 @@ def test_nul_bytes_never_reach_postgres_text():
     from fly_trader.train.corpus_meta import _pg
     assert _pg("a\x00b") == "ab" and _pg(np.float64("nan")) is None and _pg(np.int64(3)) == 3
     agg = pumpstream.Aggregator()
-    agg.ingest({"action": "create", "pool": "pump", "mint": "Npump", "timestamp": 1, "txSigner": "c", "name": "x\x00y", "symbol": "S\x00", "uri": None, "signature": "s"})
-    assert agg.creates["Npump"]["name"] == "xy" and agg.creates["Npump"]["symbol"] == "S"
+    mint = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkpump"
+    agg.ingest({"action": "create", "pool": "pump", "mint": mint, "timestamp": int(time.time() * 1000),
+                "txSigner": "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi", "name": "x\x00y", "symbol": "S\x00",
+                "uri": "https://ex\x00.io", "signature": "s"})
+    assert agg.creates[mint]["name"] == "xy" and agg.creates[mint]["symbol"] == "S" and agg.creates[mint]["uri"] == "https://ex.io"
 
 
 def test_stream_trader_falls_back_to_signer_like_the_archive():
     from fly_trader.ingest import pumpstream
-    agg = pumpstream.Aggregator(); m = 1_800_000_000
+    agg = pumpstream.Aggregator(); m = (int(time.time()) // 60 - 5) * 60
     agg.ingest({"action": "buy", "pool": "pump-amm", "mint": "Tpump", "timestamp": (m + 1) * 1000, "price": 1.0, "quoteMint": pumpstream.WSOL, "quoteInPool": 80.0,
                 "txSigner": "signer1", "breakdown": [{"action": "buy", "quoteAmount": 1.0}], "poolId": "P1"})
     assert agg.row(m, "Tpump").traders == {"signer1"}

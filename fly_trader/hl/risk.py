@@ -98,30 +98,100 @@ def portfolio_risk_metrics(
     return gross, net_b, float(z_99 * port_sd_daily)
 
 
-def _project_beta_cap(w: np.ndarray, b: np.ndarray, max_abs_beta: float, max_asset_frac: float) -> np.ndarray:
-    """Enforce ``|w . b| <= max_abs_beta`` AND ``|w_i| <= max_asset_frac`` jointly (re-checks after clipping)."""
-    out = np.clip(w.astype(np.float64, copy=True), -max_asset_frac, max_asset_frac)
-    if not math.isfinite(max_abs_beta) or max_abs_beta < 0:
-        return np.zeros_like(out)
-    n = len(out)
-    for _ in range(n + 4):
-        net_b = float(np.dot(out, b))
-        if abs(net_b) <= max_abs_beta + 1e-12:
-            return out
+def neutralize_portfolio_betas(
+    weights: np.ndarray,
+    betas: np.ndarray | None,
+    max_abs_beta: float = 0.35,
+    max_asset_w: float = 0.25,
+    max_gross_lev: float = 1.50,
+    *,
+    max_asset_frac: float | None = None,
+    max_iters: int = 64,
+) -> np.ndarray:
+    """Project portfolio weights onto ``{|w_i| <= max_asset_w, sum(|w_i|) <= max_gross_lev, |w @ betas| <= max_abs_beta}``.
+
+    Sanitizes all non-finite inputs upfront (fixing ``np.nan_to_num(w, nan=0.0)`` mapping ``+inf`` to ``1.797e308``)
+    and iterates joint box / gross-leverage / beta-slab projection so post-clip renormalization NEVER violates
+    ``max_abs_beta``. Asserts all three invariants at return and falls back to all-zeros if infeasible.
+    """
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if w_arr.ndim != 1:
+        return np.zeros_like(w_arr, dtype=np.float64)
+    n = w_arr.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    cap_w = float(max_asset_w if max_asset_frac is None else max_asset_frac)
+    if not (
+        math.isfinite(cap_w) and cap_w >= 0.0
+        and math.isfinite(max_gross_lev) and max_gross_lev >= 0.0
+        and math.isfinite(max_abs_beta) and max_abs_beta >= 0.0
+    ):
+        return np.zeros(n, dtype=np.float64)
+
+    # Sanitize non-finite inputs upfront (never map inf -> 1.797e308!)
+    w = np.where(np.isfinite(w_arr), w_arr, 0.0).astype(np.float64, copy=True)
+    if betas is None:
+        b = np.zeros(n, dtype=np.float64)
+    else:
+        b_arr = np.asarray(betas, dtype=np.float64)
+        if b_arr.shape != (n,):
+            return np.zeros(n, dtype=np.float64)
+        b = np.where(np.isfinite(b_arr), b_arr, 0.0).astype(np.float64, copy=False)
+
+    if cap_w == 0.0 or max_gross_lev == 0.0:
+        return np.zeros(n, dtype=np.float64)
+
+    tol = 1e-9
+    iters = max(16, int(max_iters), 4 * n)
+    w = np.clip(w, -cap_w, cap_w)
+    for _ in range(iters):
+        w = np.clip(w, -cap_w, cap_w)
+        gross = float(np.sum(np.abs(w)))
+        if gross > max_gross_lev + tol and gross > 1e-12:
+            w = w * (max_gross_lev / gross)
+        net_b = float(np.dot(w, b))
+        if abs(net_b) <= max_abs_beta + tol:
+            break
         excess = math.copysign(abs(net_b) - max_abs_beta, net_b)
-        # Identify coordinates with headroom to move in direction -sign(excess) * b_i
         step_dir = -excess * b
-        free = ((step_dir > 0) & (out < max_asset_frac - 1e-12)) | ((step_dir < 0) & (out > -max_asset_frac + 1e-12))
+        free = ((step_dir > 0.0) & (w < cap_w - 1e-12)) | ((step_dir < 0.0) & (w > -cap_w + 1e-12))
         b_free = b[free]
         denom = float(np.dot(b_free, b_free))
-        if denom <= 1e-12:
+        if denom > 1e-12:
+            w[free] = np.clip(w[free] - (excess / denom) * b_free, -cap_w, cap_w)
+        else:
+            w = w * (max_abs_beta / abs(net_b))
             break
-        out[free] = np.clip(out[free] - (excess / denom) * b_free, -max_asset_frac, max_asset_frac)
-    # Final scalar fallback guarantees exact beta neutrality if box constraints saturated
-    net_b = float(np.dot(out, b))
-    if abs(net_b) > max_abs_beta + 1e-12:
-        out = out * (max_abs_beta / abs(net_b))
-    return out
+
+    # Final exact scalar shrinks (scaling by alpha in [0, 1] preserves box, L1 gross, and beta slab simultaneously)
+    if not np.all(np.isfinite(w)):
+        return np.zeros(n, dtype=np.float64)
+    w = np.clip(w, -cap_w, cap_w)
+    gross = float(np.sum(np.abs(w)))
+    if gross > max_gross_lev and gross > 1e-12:
+        w = w * (max_gross_lev / gross)
+    net_b = float(np.dot(w, b))
+    if abs(net_b) > max_abs_beta and abs(net_b) > 1e-12:
+        w = w * (max_abs_beta / abs(net_b))
+
+    # Hard post-condition invariant verification (fallback to all-zeros if infeasible / violated)
+    if (
+        not np.all(np.isfinite(w))
+        or float(np.max(np.abs(w))) > cap_w + 1e-6
+        or float(np.sum(np.abs(w))) > max_gross_lev + 1e-6
+        or abs(float(np.dot(w, b))) > max_abs_beta + 1e-6
+    ):
+        return np.zeros(n, dtype=np.float64)
+    return w
+
+
+def _project_beta_cap(w: np.ndarray, b: np.ndarray, max_abs_beta: float, max_asset_frac: float) -> np.ndarray:
+    """Backward-compatible wrapper enforcing joint box + beta projection via ``neutralize_portfolio_betas``."""
+    n = len(w)
+    return neutralize_portfolio_betas(
+        w, b, max_abs_beta=max_abs_beta, max_asset_w=max_asset_frac,
+        max_gross_lev=max(float(n) * max(float(max_asset_frac), 0.0), 1.0),
+    )
 
 
 def fractional_kelly_weights(
@@ -142,7 +212,8 @@ def fractional_kelly_weights(
     ``mu_net`` and ``cov`` MUST share the same return horizon (``horizon_days`` converts ``cov`` to daily units
     so ``cvar_99_limit`` is always enforced as a true daily 99% Expected Shortfall limit).
     """
-    mu = np.nan_to_num(np.asarray(mu_net, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    mu_arr = np.asarray(mu_net, dtype=np.float64)
+    mu = np.where(np.isfinite(mu_arr), mu_arr, 0.0)
     S_raw = np.asarray(cov, dtype=np.float64)
     n = len(mu)
     if (
@@ -156,26 +227,22 @@ def fractional_kelly_weights(
         or np.all(np.abs(mu) <= 1e-12)
     ):
         return np.zeros(n, dtype=np.float64)
-    S = np.nan_to_num(S_raw, nan=0.0, posinf=0.0, neginf=0.0)
+    S = np.where(np.isfinite(S_raw), S_raw, 0.0)
     lam = float(np.clip(kelly_frac, 0.05, 0.50))
     try:
         raw = lam * np.linalg.solve(S, mu)
     except np.linalg.LinAlgError:
         raw = lam * (np.linalg.pinv(S) @ mu)
     raw = np.where(np.isfinite(raw), raw, 0.0)
-    w = np.clip(raw, -max_asset_frac, max_asset_frac)
 
-    # Neutralize excess net market beta and re-verify after box clipping
+    # Jointly project onto {|w_i| <= max_asset_frac, sum(|w_i|) <= max_gross_lev, |w @ betas| <= max_abs_beta}
     b_clean: np.ndarray | None = None
     if betas is not None and len(betas) == n:
         b_raw = np.asarray(betas, dtype=np.float64)
-        b_clean = np.where(np.isfinite(b_raw), b_raw, 1.0)
-        w = _project_beta_cap(w, b_clean, max_abs_beta, max_asset_frac)
-
-    # Gross leverage cap (scalar shrink preserves both max_asset_frac and max_abs_beta)
-    gross = float(np.sum(np.abs(w)))
-    if gross > max_gross_lev and gross > 1e-12:
-        w *= max_gross_lev / gross
+        b_clean = np.where(np.isfinite(b_raw), b_raw, 0.0)
+    w = neutralize_portfolio_betas(
+        raw, b_clean, max_abs_beta=max_abs_beta, max_asset_w=max_asset_frac, max_gross_lev=max_gross_lev,
+    )
 
     # Daily portfolio CVaR99 cap (scalar shrink preserves all prior caps)
     cov_daily = S / max(float(horizon_days), 1e-6)
@@ -187,7 +254,7 @@ def fractional_kelly_weights(
         net_b = float(np.dot(w, b_clean))
         if abs(net_b) > max_abs_beta + 1e-12:
             w *= max_abs_beta / abs(net_b)
-    return np.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.where(np.isfinite(w), w, 0.0)
 
 
 # ---------------------------------------------------------------- Position-level Hard Risk Vetoes
@@ -213,8 +280,12 @@ def check_order_risk(
     kill_tier: int = 0,
     max_asset_frac: float = 0.25,
     cur_weight: float | None = None,
+    reduce_only: bool = False,
 ) -> RiskVeto:
-    """Sole veto gate before order submission: bans martingale/averaging down, enforces liq buffer & daily loss stop."""
+    """Sole veto gate before order submission: bans martingale/averaging down, enforces signed liq buffer & daily loss stop.
+
+    Explicitly allows ``reduce_only`` / risk-reducing exits across ALL kill tiers including Tier 3.
+    """
     for nm, val in (
         ("target_weight", target_weight),
         ("cur_signed_qty", cur_signed_qty),
@@ -245,7 +316,22 @@ def check_order_risk(
     maf = float(max_asset_frac)
 
     # Strictly same-sign toward zero: flips across zero are NOT reducing!
-    if abs(csq) <= 1e-12:
+    if reduce_only:
+        is_reducing = True
+        # Ensure reduce_only target weight can never flip or increase exposure
+        if cur_weight is not None:
+            cw = float(cur_weight)
+            if csq > 0:
+                w = min(max(0.0, w), max(0.0, cw))
+            elif csq < 0:
+                w = max(min(0.0, w), min(0.0, cw))
+            else:
+                w = 0.0
+        elif csq > 0 and w < 0.0:
+            w = 0.0
+        elif csq < 0 and w > 0.0:
+            w = 0.0
+    elif abs(csq) <= 1e-12:
         is_reducing = abs(w) < 1e-9
     elif abs(w) < 1e-9:
         is_reducing = True
@@ -258,29 +344,36 @@ def check_order_risk(
     else:
         is_reducing = False
 
+    # Reduce-only / risk-reducing orders are explicitly allowed across ALL kill tiers including Tier 3!
+    if is_reducing:
+        w = float(np.clip(w, -maf, maf))
+        return RiskVeto(True, w, "reduce_only allowed")
+
     if kill_tier >= 3:
-        return RiskVeto(False, 0.0, "Tier-3 hard kill active")
-    if kill_tier >= 2 and not is_reducing:
+        return RiskVeto(False, 0.0, "Tier-3 hard kill active (reduceOnly allowed)")
+    if kill_tier >= 2:
         return RiskVeto(False, 0.0, "Tier-2 pause active (reduceOnly allowed)")
-    if dpnl <= -dll and not is_reducing:
+    if dpnl <= -dll:
         return RiskVeto(False, 0.0, f"daily loss limit hit ({dpnl * 100:.2f}% <= -{dll * 100:.2f}%)")
-    if kill_tier == 1 and not is_reducing:
+    if kill_tier == 1:
         w *= 0.5
     w = float(np.clip(w, -maf, maf))
 
     # Ban martingale / averaging down into losing positions
-    if not is_reducing and abs(csq) > 1e-12 and ep > 0 and mp > 0:
+    if abs(csq) > 1e-12 and ep > 0 and mp > 0:
         same_dir = (csq > 0 and w > 0) or (csq < 0 and w < 0)
         unreal = (1.0 if csq > 0 else -1.0) * (mp - ep) / ep
         if same_dir and unreal < -0.002:
             return RiskVeto(False, 0.0, f"no martingale: {asset} currently at {unreal * 100:.2f}% unrealized")
 
-    # Enforce mark-to-liquidation buffer > k_liq * sigma_jump on open/increasing positions
-    if not is_reducing and liq_px is not None and float(liq_px) > 0 and mp > 0:
-        dist = abs(mp - float(liq_px)) / mp
+    # Enforce SIGNED mark-to-liquidation buffer > k_liq * sigma_jump on open/increasing positions
+    if liq_px is not None and float(liq_px) > 0 and mp > 0:
+        lp = float(liq_px)
+        side = 1 if w > 0 else (-1 if w < 0 else (1 if csq > 0 else -1))
+        dist = ((mp - lp) / mp) if side > 0 else ((lp - mp) / mp)
         need = float(k_liq) * max(sj, 0.01)
-        if dist < need:
-            return RiskVeto(False, 0.0, f"liq buffer {dist * 100:.1f}% < required {need * 100:.1f}%")
+        if dist <= need:
+            return RiskVeto(False, 0.0, f"liq buffer {dist * 100:.1f}% <= required {need * 100:.1f}%")
 
     return RiskVeto(True, w, "ok")
 

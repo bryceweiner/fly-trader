@@ -15,7 +15,9 @@ ROLE_SEL = _core.ROLE_SEL
 ADMIN_SEL = _core.ADMIN_SEL
 OWNER_SEL = _core.OWNER_SEL
 IMPL_SLOT = _core.IMPL_SLOT
+ADMIN_SLOT = _core.ADMIN_SLOT
 BEACON_SLOT = _core.BEACON_SLOT
+MAX_TOKEN_TAX_BPS = _core.MAX_TOKEN_TAX_BPS
 CLONE_PREFIXES = _core.CLONE_PREFIXES
 DEAD = _core.DEAD
 MAJORS = _core.MAJORS
@@ -28,6 +30,7 @@ has_delegatecall = _core.has_delegatecall
 clone_target = _core.clone_target
 judge = _core.judge
 creator_can_move = _core.creator_can_move
+simulate_round_trip = _core.simulate_round_trip
 _word_address = _core._word_address
 _str = _core._str
 

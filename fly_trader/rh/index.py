@@ -25,6 +25,7 @@ import logging
 
 from .. import config
 from ..db.connection import transaction
+from ..evm.index import DeepReorgError, ForkMismatchError
 from . import abi, blocktime, pons, scan, v4
 from .rpc import RhRpc, logs_rpc
 
@@ -121,8 +122,27 @@ def traders_from_transfers(transfers: list[dict], swaps: list[dict], tokens: dic
     excluding the pool manager, routers and the hook. ``tokens``: pool id → memecoin."""
     skip = _not_trader(); net: dict[tuple, dict[str, int]] = {}
     for t in transfers:
-        tok = t["address"].lower(); tx = t["transactionHash"]
-        a, b = "0x" + t["topics"][1][-40:].lower(), "0x" + t["topics"][2][-40:].lower(); v = int(t["data"], 16)
+        if not isinstance(t, dict):
+            log.warning("traders_from_transfers: skipping non-dict Transfer log")
+            continue
+        topics = t.get("topics")
+        data = t.get("data")
+        addr = t.get("address")
+        tx = t.get("transactionHash")
+        if (not isinstance(addr, str) or not addr or not tx
+                or not isinstance(topics, (list, tuple)) or len(topics) < 3
+                or not isinstance(topics[1], str) or not isinstance(topics[2], str)
+                or len(topics[1]) < 40 or len(topics[2]) < 40
+                or not isinstance(data, str) or not data.startswith("0x") or len(data) < 4):
+            log.warning("traders_from_transfers: skipping malformed Transfer log tx=%s addr=%s", tx, addr)
+            continue
+        try:
+            v = int(data, 16)
+        except ValueError:
+            log.warning("traders_from_transfers: skipping non-hex Transfer data tx=%s addr=%s", tx, addr)
+            continue
+        tok = addr.lower()
+        a, b = "0x" + topics[1][-40:].lower(), "0x" + topics[2][-40:].lower()
         d = net.setdefault((tx, tok), {})
         d[a] = d.get(a, 0) - v; d[b] = d.get(b, 0) + v
     out = {}
@@ -333,10 +353,24 @@ def run_once(rpc: RhRpc | None = None, *, head_margin: int | None = None, max_ra
     """Advance the cursor by up to ``max_ranges`` ranges, each ending at most ``head − head_margin`` (RH_CONFIRMATIONS);
     ``head``: the last block to index, already settled (a live pass's fetched range, rh/prefetch.py).
     Returns {through, head, ranges, counts}."""
-    from ..evm.index import _record_tip, reorg_check
+    from ..evm.index import (
+        DeepReorgError,
+        ForkMismatchError,
+        _canonical_tip,
+        _cap_prefetch,
+        _record_tip,
+        record_block_hashes,
+        reorg_check,
+    )
     rpc = rpc or logs_rpc()
     margin = config.RH_CONFIRMATIONS if head_margin is None else head_margin
-    head = rpc.block_number() - margin if head is None else head
+    rpc_tip = _canonical_tip(rpc)
+    if head is None:
+        head = (rpc_tip if rpc_tip is not None else rpc.block_number()) - margin
+    elif rpc_tip is not None and head > rpc_tip:
+        # Cap ingestion strictly to min(hs_tip, rpc_tip): never advance tip_hash past RPC-confirmed blocks
+        head = rpc_tip
+        _cap_prefetch(rpc, head)
     total: dict = {}; done = 0
     with transaction() as conn:
         at, rng = scan.cursor(conn, CURSOR, -1)
@@ -348,14 +382,19 @@ def run_once(rpc: RhRpc | None = None, *, head_margin: int | None = None, max_ra
         with transaction() as conn:
             scan.set_cursor(conn, CURSOR, sb - 1, rng, detail); at = sb - 1
     else:
+        # Run reorg_check unconditionally (even when next_range is None) to catch same-height reorgs!
         with transaction() as conn:
             reorg = reorg_check(conn, rpc, scan_tbl="rh_scan", swaps_tbl="rh_swaps", liq_tbl="rh_liquidity",
                                 minutes_tbl="rh_minutes", minutes_cursor="rh_minutes",
-                                at=at, detail=detail, chain="rh")
+                                at=at, detail=detail, chain="rh", block_hashes_tbl="rh_block_hashes",
+                                pools_tbl="rh_pools", tokens_tbl="rh_tokens",
+                                insiders_tbl="rh_insiders", base_prices_tbl="rh_base_prices")
             if reorg is not None:
                 at, detail = reorg
                 rng = scan.shrink(rng)
                 scan.set_cursor(conn, CURSOR, at, rng, detail)
+                if getattr(rpc, "invalidated", False):
+                    return {"through": at, "head": head, "ranges": 0, "counts": {}, "reorg": True}
     for _ in range(max_ranges):
         r = scan.next_range(at, rng, head)
         if r is None:
@@ -364,12 +403,15 @@ def run_once(rpc: RhRpc | None = None, *, head_margin: int | None = None, max_ra
         try:
             with transaction() as conn:
                 c = step(conn, rpc, lo, hi)
+                record_block_hashes(conn, rpc, "rh_block_hashes", lo, hi, detail)
                 rng = scan.grow(rng); at = hi
                 detail = _record_tip(rpc, hi, detail)
                 scan.set_cursor(conn, CURSOR, at, rng, detail)
             for k, v in c.items():
                 total[k] = total.get(k, 0) + v
             done += 1
+        except (DeepReorgError, ForkMismatchError):
+            raise
         except Exception as e:
             rng = scan.shrink(rng) if not scan.is_rate_limit(e) else rng
             with transaction() as conn:

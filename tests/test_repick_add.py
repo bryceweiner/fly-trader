@@ -152,9 +152,11 @@ def test_the_crash_cooldown_covers_this_minutes_own_crash_and_turns_off(book, mo
     assert sold == "crash" and out["entered"] == 0 and on["entered"] == 0 and off["entered"] == 1
 
 
-def test_only_the_fly_book_counts_the_wallets_crash_sales_and_one_query_reads_both_cooldowns(book):
-    """The wallet mirrors the fly's book, so a crash sale of the wallet's own cools the fly's book; the race books (the
-    selector's, rising) count only their own. The take-profit cooldown is still the book's own."""
+def test_only_the_fly_book_counts_the_wallets_crash_sales_and_one_query_reads_both_cooldowns(book, monkeypatch):
+    """The wallet mirrors whichever paper book currently holds the live seat (``handover.active_paper_book``:
+    ``paper_selector`` pre-handover, ``paper_fly`` post-handover), so that active paper book counts the wallet's
+    crash sales while non-leading books count only their own. The take-profit cooldown is always the book's own."""
+    from fly_trader.agent import handover
     from fly_trader.markets import SOL
     m1 = M0 + timedelta(minutes=20)
     with transaction() as conn:
@@ -162,11 +164,19 @@ def test_only_the_fly_book_counts_the_wallets_crash_sales_and_one_query_reads_bo
                         VALUES ('live', 'RPALIVECR', 'P', %s, %s, 0, 0.2, 1.0, 0.7, -0.06, 'closed', 'crash')""", (M0, M0 + timedelta(minutes=5)))
         conn.execute("""INSERT INTO positions (book, mint, pool, opened_at, closed_at, qty, cost_sol, entry_price, exit_price, realized_sol, status, forced_exit_kind, hold_s)
                         VALUES (%s, 'RPATP', 'P', %s, %s, 0, 0.2, 1.0, 2.0, 0.2, 'closed', 'take_profit', %s)""", (BOOK, M0, M0 + timedelta(minutes=10), H))
-        fly_tp, fly_cr = paper_trading.cooling(conn, SOL.fly_book, SOL, m1, H)
+        # Pre-handover: active_paper_book is paper_selector
+        monkeypatch.setattr(handover, "state", lambda c, chain="sol": None)
+        sel_tp_pre, sel_cr_pre = paper_trading.cooling(conn, SOL.selector_book, SOL, m1, H)
+        fly_tp_pre, fly_cr_pre = paper_trading.cooling(conn, SOL.fly_book, SOL, m1, H)
         race_tp, race_cr = paper_trading.cooling(conn, BOOK, SOL, m1, H)
+        # Post-handover: active_paper_book is paper_fly
+        monkeypatch.setattr(handover, "state", lambda c, chain="sol": {"at": "2026-11-18"})
+        sel_tp_post, sel_cr_post = paper_trading.cooling(conn, SOL.selector_book, SOL, m1, H)
+        fly_tp, fly_cr = paper_trading.cooling(conn, SOL.fly_book, SOL, m1, H)
         conn.execute("DELETE FROM positions WHERE book = 'live' AND mint = 'RPALIVECR'")
-    assert "RPALIVECR" in fly_cr and "RPALIVECR" not in race_cr
-    assert "RPATP" in race_tp and "RPATP" not in fly_tp
+    assert "RPALIVECR" in sel_cr_pre and "RPALIVECR" not in fly_cr_pre and "RPALIVECR" not in race_cr
+    assert "RPALIVECR" in fly_cr and "RPALIVECR" not in sel_cr_post and "RPALIVECR" not in race_cr
+    assert "RPATP" in race_tp and "RPATP" not in fly_tp and "RPATP" not in sel_tp_pre and "RPATP" not in sel_tp_post
 
 
 # ---------------------------------------------------------------- the Solana wallet

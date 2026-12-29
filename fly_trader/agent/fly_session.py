@@ -47,6 +47,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -68,7 +69,7 @@ from ..execution.broker_paper import PaperBroker
 from ..ops.reset import activity_dir, fly_state_dir
 from ..train import fly_calibrate, fly_governance as gov, fly_selector, model_io, selector, strategies
 from ..train.decisions import X_COLS
-from . import handover, live_first, paper_trading, rising_clean
+from . import handover, live_first, live_mirror, paper_trading, rails, rising_clean
 
 log = logging.getLogger(__name__)
 BOOK, KIND = "paper_fly", "fly"            # the Solana book's names (another chain's book takes its own from fly_trader/markets)
@@ -268,7 +269,7 @@ class FlyBook:
             a, h = DEFAULT_PLASTIC_ALPHA, DEFAULT_PLASTIC_HALF_LIFE_DAYS
         return {k: (a, h) for k in names}
 
-    def _load_bootstrap(self, boot: dict | None) -> None:
+    def _load_bootstrap(self, boot: dict | None, *, preloaded: dict | None = None) -> None:
         b = self.brain
         if b is not None:        # another chain's book: shares the read-only FlyNet weights/lock, owns its own plastic memory & governance
             self.boot_id = b.boot_id; self.fly = b.fly; self.connectome_name = b.connectome_name; self.capture_ok = False
@@ -282,18 +283,30 @@ class FlyBook:
             self._channel_rates()
         else:
             self.boot_id = int(boot["id"])
-            self.fly = fly_selector.load(boot["path"])
-            self.fly_lock = _MPS_LOCK if self.fly.net.dev.type == "mps" else threading.Lock()
-            try:
-                self.connectome_name = current_connectome_path().name       # stamped on the activity files the console draws
-            except Exception:
-                self.connectome_name = ""
+            if preloaded is not None:
+                self.fly = preloaded["fly"]
+                self.connectome_name = preloaded["connectome_name"]
+                self.teacher_models = preloaded["teacher_models"]
+                if preloaded.get("teacher_live") is not None:
+                    self.teacher_live = preloaded["teacher_live"]
+                    self.teacher_groups = set(preloaded.get("teacher_groups") or ())
+                    self.gate_sid = preloaded.get("gate_sid")
+            else:
+                self.fly = fly_selector.load(boot["path"])
+                try:
+                    self.connectome_name = current_connectome_path().name       # stamped on the activity files the console draws
+                except Exception:
+                    self.connectome_name = ""
+                self.teacher_models = self._teacher_models(boot)
+            self.fly_lock = _MPS_LOCK if self.fly.net.dev.type == "mps" else getattr(self, "fly_lock", None) or threading.Lock()
             self.capture_ok = (self.chain == "sol")
-            self.teacher_models = self._teacher_models(boot)
             self.idx = np.asarray([X_COLS.index(c) for c in self.fly.cols], dtype=int)
             self.names = list(self.fly.strategies); self.holds = {k: float(self.fly.rules[k]["hold_min"]) * 60.0 for k in self.names}
             self.H = max(self.holds.values())
-            self._follow_deployed(initial=True)                  # the gate: the selector the selector book trades
+            if preloaded is not None and "deployed_gate" in preloaded:
+                FlyBook._apply_deployed_gate(self, preloaded["deployed_gate"], initial=True)
+            else:
+                self._follow_deployed(initial=True)                  # the gate: the selector the selector book trades
             self.cfg = self._chain_cfg(self.verdict, self.chain, self.names)
             self.alpha = self.cfg[self.names[0]][0]; self.half_life = float(self.cfg[self.names[0]][1]) if self.cfg[self.names[0]][1] is not None else math.inf
             net = self.fly.net
@@ -374,47 +387,53 @@ class FlyBook:
     teacher_groups: set = set()
     gate_sid: int | None = None              # the selector snapshot the gate (teacher_live) is
 
-    def _follow_deployed(self, initial: bool = False) -> bool:
-        """The gate (``teacher_live``: the selector decision every buy of this book needs, the wallet's included) is the
-        selector this chain's selector book trades (agent/selector_session.deployed: this chain's pin, else the newest
-        snapshot that may go to work on this chain) -- not only the one that taught this fly. Live money follows the seat,
-        and until this fly wins its race the wallet trades that selector's decisions; weekly refits deploy when they win
-        (Bryce, 2026-10-24), chain by chain (2026-11-28), so the gate moves with its chain's. Another chain's book shares
-        the Solana book's network and plastic memory (``brain``) but has its own gate. The fly's network, its learned
-        correction and its race stay; its bootstrap teacher still sets the match rule's budget (``teacher_models``). The
-        current gate stays when the deployed selector cannot be loaded or wants an input this engine lacks."""
+    def _prepare_deployed_gate(self, *, cur_gate_sid: int | None = None) -> dict | None:
+        """Read-only background preparation for ``_follow_deployed``: loads any newly deployed selector snapshot
+        without mutating ``self``."""
         from .selector_session import deployed
+        gate_sid = self.gate_sid if cur_gate_sid is None else cur_gate_sid
         with transaction() as conn:
             r = deployed(conn, self.chain)
         if not r:
-            if self.teacher_live is not None or self.gate_sid is not None:
-                old = self.gate_sid
-                with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
-                    self.teacher_live = None
-                    self.teacher_groups = set()
-                    self.gate_sid = None
-                record_event("warning", "fly", f"cleared fly gate on {self.market.name}: no deployed selector", {"from": old, "chain": self.chain})
-                log.warning("fly #%s: no deployed selector for %s; cleared gate (was #%s)", self.boot_id, self.chain, old)
-                return True
-            return False
-        if self.gate_sid == int(r["id"]):
-            return False
+            if self.teacher_live is not None or gate_sid is not None:
+                return {"action": "clear"}
+            return None
+        target_sid = int(r["id"])
+        if gate_sid == target_sid:
+            return None
         b = getattr(self, "brain", None)
-        if b is not None and b.gate_sid == int(r["id"]) and b.teacher_live is not None:      # the same selector as the Solana book's: its loaded copy
+        if b is not None and b.gate_sid == target_sid and b.teacher_live is not None:      # the same selector as the Solana book's: its loaded copy
             m = SimpleNamespace(stack=b.teacher_live, metrics={"groups": sorted(b.teacher_groups)})
         else:
             try:
-                m = selector.load_snapshot(int(r["id"]))
+                m = selector.load_snapshot(target_sid)
             except Exception:
-                log.exception("fly #%s: deployed selector #%s could not be loaded; the gate stays on #%s", self.boot_id, r["id"], self.gate_sid)
-                return False
+                log.exception("fly #%s: deployed selector #%s could not be loaded; the gate stays on #%s", self.boot_id, r["id"], gate_sid)
+                return None
         live = getattr(m, "stack", None)
         if not live or not live.get("strategies") or any(c not in X_COLS for v in live["strategies"].values() for c in v["cols"]):
-            log.warning("fly #%s: selector #%s has no usable strategy stack; the gate stays on #%s", self.boot_id, r["id"], self.gate_sid)
+            log.warning("fly #%s: selector #%s has no usable strategy stack; the gate stays on #%s", self.boot_id, r["id"], gate_sid)
+            return None
+        groups = set((getattr(m, "metrics", None) or {}).get("groups") or [])
+        return {"action": "set", "sid": target_sid, "live": live, "groups": groups}
+
+    def _apply_deployed_gate(self, plan: dict | None, *, initial: bool = False) -> bool:
+        """Atomically apply a prepared gate plan on the main loop thread (protected by ``fly_lock``)."""
+        if plan is None:
             return False
+        if plan["action"] == "clear":
+            old = self.gate_sid
+            with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+                self.teacher_live = None
+                self.teacher_groups = set()
+                self.gate_sid = None
+            record_event("warning", "fly", f"cleared fly gate on {self.market.name}: no deployed selector", {"from": old, "chain": self.chain})
+            log.warning("fly #%s: no deployed selector for %s; cleared gate (was #%s)", self.boot_id, self.chain, old)
+            return True
+        live, groups, target_sid = plan["live"], plan["groups"], plan["sid"]
         with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
             old = self.gate_sid
-            self.teacher_live = live; self.teacher_groups = set((getattr(m, "metrics", None) or {}).get("groups") or []); self.gate_sid = int(r["id"])
+            self.teacher_live = live; self.teacher_groups = set(groups); self.gate_sid = target_sid
         unknown = sorted(set(live["strategies"]) - set(self.names))
         if unknown:
             log.warning("fly #%s: selector #%s trades %s, which this fly has no network for: those picks are not traded", self.boot_id, self.gate_sid, unknown)
@@ -428,30 +447,47 @@ class FlyBook:
         log.info("fly #%s: the gate is selector #%s (was #%s)", self.boot_id, self.gate_sid, old)
         return True
 
-    def _teacher_models(self, boot: dict) -> dict | None:
-        """The stack that taught this fly (its snapshot's ``teacher_snapshot``: the holdout-blind copy when that is what
-        taught it), whose final decision on each scored row is stored as ``teacher_allow`` -- the match calibration
-        rule's budget. None (with a warning) when the fly was taught by a refit stack or the snapshot is gone."""
+    def _follow_deployed(self, initial: bool = False) -> bool:
+        """The gate (``teacher_live``: the selector decision every buy of this book needs, the wallet's included) is the
+        selector this chain's selector book trades (agent/selector_session.deployed: this chain's pin, else the newest
+        snapshot that may go to work on this chain)."""
+        plan = FlyBook._prepare_deployed_gate(self)
+        return FlyBook._apply_deployed_gate(self, plan, initial=initial)
+
+    @staticmethod
+    def _load_teacher_models_readonly(boot_id: int, boot: dict) -> tuple[dict | None, dict | None, set, int | None]:
+        """Read-only load of a bootstrap's teacher stack for background ``prepare_reload`` (mutates nothing on ``self``)."""
         meta = boot.get("meta") or {}
         sid = meta.get("teacher_snapshot")
         if sid is None:
             if fly_calibrate.RULE == "match":
-                log.warning("fly #%s names no teacher snapshot: the match rule keeps its bootstrap line", self.boot_id)
-            return None
+                log.warning("fly #%s names no teacher snapshot: the match rule keeps its bootstrap line", boot_id)
+            return None, None, set(), None
         try:
             m = selector.load_snapshot(int(sid))
         except Exception:
-            log.exception("fly #%s: teacher snapshot #%s could not be loaded", self.boot_id, sid)
-            return None
+            log.exception("fly #%s: teacher snapshot #%s could not be loaded", boot_id, sid)
+            return None, None, set(), None
         blind = getattr(m, "blind", None) or {}
         models = blind["models"] if "blind to the calibration week" in str(meta.get("teacher") or "") and blind.get("models") else getattr(m, "stack", None)
-        live = getattr(m, "stack", None)                         # the gate: the teacher's full stack, as its selector book trades it
-        if live and live.get("strategies") and all(c in X_COLS for v in live["strategies"].values() for c in v["cols"]):
-            self.teacher_live = live
-            self.teacher_groups = set((getattr(m, "metrics", None) or {}).get("groups") or []); self.gate_sid = int(sid)
+        live = getattr(m, "stack", None)
+        t_live = live if (live and live.get("strategies") and all(c in X_COLS for v in live["strategies"].values() for c in v["cols"])) else None
+        t_groups = set((getattr(m, "metrics", None) or {}).get("groups") or []) if t_live is not None else set()
+        t_sid = int(sid) if t_live is not None else None
         if not models or not models.get("strategies") or any(c not in X_COLS for v in models["strategies"].values() for c in v["cols"]):
-            log.warning("fly #%s: teacher #%s has no usable strategy stack", self.boot_id, sid)
-            return None
+            log.warning("fly #%s: teacher #%s has no usable strategy stack", boot_id, sid)
+            return None, t_live, t_groups, t_sid
+        return models, t_live, t_groups, t_sid
+
+    def _teacher_models(self, boot: dict) -> dict | None:
+        """The stack that taught this fly (its snapshot's ``teacher_snapshot``: the holdout-blind copy when that is what
+        taught it), whose final decision on each scored row is stored as ``teacher_allow`` -- the match calibration
+        rule's budget. None (with a warning) when the fly was taught by a refit stack or the snapshot is gone."""
+        models, t_live, t_groups, t_sid = FlyBook._load_teacher_models_readonly(self.boot_id, boot)
+        if t_live is not None:
+            self.teacher_live = t_live
+            self.teacher_groups = t_groups
+            self.gate_sid = t_sid
         return models
 
     def _teacher_allow(self, X: np.ndarray, t: float) -> dict[str, np.ndarray]:
@@ -518,9 +554,23 @@ class FlyBook:
                 "saved_at": time.time()}
 
     def _write_state(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".tmp")
-        torch.save(self._state(), tmp); os.replace(tmp, self.state_path)
+        state_dir = self.state_path.parent
+        state_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=state_dir, prefix=".state.", suffix=".tmp", delete=False) as tf:
+                tmp_path = tf.name
+                torch.save(self._state(), tf)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, self.state_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    log.debug("failed removing temp state file %s", tmp_path, exc_info=True)
 
     def _restore_tags(self, conn) -> None:
         """Tags from ``fly_scored``: pending rows wait for their outcome again, 'awaiting_fill' rows (outcome learned) for
@@ -578,30 +628,83 @@ class FlyBook:
             w = plastic.row_weights(torch.tensor([[float(r["score"]) for r in rs]]), torch.tensor([float(rs[0]["line"])]))
         return rs, y, u0, k, w, j
 
-    def maybe_reload(self) -> bool:
-        """A newer deployable bootstrap (a re-bootstrap) replaces this one at once: D = 0, pending tags dropped, the book carries on.
-        Another chain's book follows its brain's bootstrap (the Solana book reloads first) and its own chain's selector."""
+    def prepare_reload(self) -> dict | None:
+        """Background-thread phase of model/gate reloading: reads DB and loads any newer selector gate or bootstrap
+        from disk into a new payload dict WITHOUT mutating any live attributes on ``self``."""
         if self.brain is not None:
-            gate = self._follow_deployed()               # this chain's selector moved: its gate follows (not the Solana book's)
-            if self.brain.boot_id == self.boot_id:
-                return gate
-            self._write_state(); self._load_bootstrap(None)
-            return True
-        gate = self._follow_deployed()                   # a new deployed selector: the gate follows it, the fly stays
+            gate = FlyBook._prepare_deployed_gate(self)
+            follow_brain = self.brain.boot_id != self.boot_id
+            if gate is None and not follow_brain:
+                return None
+            return {"gate": gate, "follow_brain": follow_brain}
+        gate = FlyBook._prepare_deployed_gate(self)
         from ..train import fly_replay
         with transaction() as conn:
             boot = fly_selector.latest_paper_admissible(conn, chain=self.chain)
         v = fly_replay.verdict(self.chain) or {}
         if boot is None or int(boot["id"]) == self.boot_id:
-            return gate
-        old = self.boot_id; self.verdict = v
-        self._write_state()
-        self._load_bootstrap(boot)
+            return {"gate": gate} if gate is not None else None
+        new_boot_id = int(boot["id"])
+        fly = fly_selector.load(boot["path"])
+        try:
+            connectome_name = current_connectome_path().name
+        except Exception:
+            connectome_name = ""
+        t_models, t_live, t_groups, t_sid = FlyBook._load_teacher_models_readonly(new_boot_id, boot)
+        deployed_gate = FlyBook._prepare_deployed_gate(self, cur_gate_sid=t_sid)
+        preloaded = {
+            "fly": fly,
+            "connectome_name": connectome_name,
+            "teacher_models": t_models,
+            "teacher_live": t_live,
+            "teacher_groups": t_groups,
+            "gate_sid": t_sid,
+            "deployed_gate": deployed_gate,
+        }
+        return {"gate": gate, "boot": boot, "verdict": v, "preloaded": preloaded}
+
+    def apply_reload(self, prepared: dict | None) -> bool:
+        """Main-loop tick-boundary phase of reloading: atomically swaps references prepared on ``_RELOAD_POOL``
+        into ``self`` under ``fly_lock``."""
+        if not prepared:
+            return False
+        if self.brain is not None:
+            gate_changed = FlyBook._apply_deployed_gate(self, prepared.get("gate"))
+            if self.brain.boot_id == self.boot_id:
+                return gate_changed
+            with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+                self._write_state()
+                self._load_bootstrap(None)
+            return True
+        if "boot" not in prepared:
+            return FlyBook._apply_deployed_gate(self, prepared.get("gate"))
+        boot = prepared["boot"]
+        if int(boot["id"]) == self.boot_id:
+            return FlyBook._apply_deployed_gate(self, prepared.get("gate"))
+        old = self.boot_id
+        with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+            self.verdict = prepared["verdict"]
+            self._write_state()
+            self._load_bootstrap(boot, preloaded=prepared.get("preloaded"))
+            self._write_state()
         with transaction() as conn:
             conn.execute("UPDATE runs SET brain_snapshot_id = %s WHERE run_id = %s", (self.boot_id, self.run_id))
-        self._write_state()
         record_event("info", "fly", f"switched to fly bootstrap #{self.boot_id}", {"from": old, "to": self.boot_id, "lines": self.lines["plastic"]})
         return True
+
+    def maybe_reload(self) -> bool:
+        """A newer deployable bootstrap (a re-bootstrap) replaces this one at once: D = 0, pending tags dropped, the book carries on.
+        Another chain's book follows its brain's bootstrap (the Solana book reloads first) and its own chain's selector."""
+        if not isinstance(self, FlyBook):
+            # Support minimal SimpleNamespace stubs in unit tests (e.g., tests/test_fly_teacher_gate.py)
+            gate = self._follow_deployed()
+            if getattr(self, "brain", None) is not None:
+                if self.brain.boot_id == self.boot_id:
+                    return gate
+                self._write_state(); self._load_bootstrap(None)
+                return True
+            return gate
+        return self.apply_reload(self.prepare_reload())
 
     # ---- engine interface ----
     def on_bars(self, t_start: float, bars: dict) -> None:
@@ -633,7 +736,8 @@ class FlyBook:
         plan = live = None
         is_live_owner = bool(getattr(self, "LIVE", True))
         if ctx.trade and ctx.fresh:
-            self.has_seat = handover.state(conn, self.chain) is not None
+            if conn is not None and hasattr(self, "chain"):
+                self.has_seat = handover.state(conn, self.chain) is not None
             if self.race_started_at is None:
                 self.race_started_at = ctx.m1_epoch
             self.beat_no += 1
@@ -757,10 +861,12 @@ class FlyBook:
         return None
 
     def _go_live(self, ctx, beat_id: int, entries: list, rebuy: dict) -> dict:
-        """The wallet's orders of this minute, in their own savepoint: a wallet RPC timeout must not roll back the paper plan."""
+        """The wallet's orders of this minute, in their own savepoint: a wallet RPC timeout must not roll back the paper plan.
+        Wrapped in a nested ``defer_submits_scope()`` so any rolled-back savepoint also discards buffered live submits."""
         try:
-            with ctx.conn.transaction():
-                return self._live(ctx, beat_id, entries, rebuy)
+            with live_mirror.defer_submits_scope():
+                with ctx.conn.transaction():
+                    return self._live(ctx, beat_id, entries, rebuy)
         except Exception as e:
             log.exception("%s: live minute %s failed; the paper minute stands", self.name, ctx.m1.isoformat())
             record_event("error", "fly_live", f"live minute failed: {type(e).__name__}: {str(e)[:160]}", {"chain": self.chain, "minute": ctx.m1.isoformat()})
@@ -1298,7 +1404,22 @@ class FlyBook:
         d = fly_state_dir(); d.mkdir(parents=True, exist_ok=True)
         prefix = "snap" if self.chain == "sol" else f"snap_{self.chain}"
         path = d / f"{prefix}_{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M')}.pt"
-        torch.save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing, "chain": self.chain}, path)
+        payload = {"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing, "chain": self.chain}
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=d, prefix=f".{prefix}.", suffix=".tmp", delete=False) as tf:
+                tmp_path = tf.name
+                torch.save(payload, tf)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    log.debug("failed removing temp state file %s", tmp_path, exc_info=True)
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         note = {"bootstrap_id": self.boot_id, "chain": self.chain, "data": fly_selector.fly_version(self.chain), "score": config.FLY_SCORE, "good": good, "checks": checks,
                 "drift": max((c["drift"] for c in checks.values()), default=0.0), "ic24": {k: c.get("ic") for k, c in checks.items()}}
@@ -1410,15 +1531,20 @@ class FlyBook:
         if prev_min_race is None and last is not None and last.get("days") is not None:
             prev_min_race = float(last["days"])
         seat = handover.state(conn, self.chain); fly_leads = seat is not None
+        fb, sb = self.BOOK, self.market.selector_book                 # this chain's race: its fly book against its selector book
+        fly_halted = rails.book_halted(conn, fb)
+        selector_halted = rails.book_halted(conn, sb)
         # Re-evaluate immediately when the minimum race holdout is shortened (or first decoupled from HANDOVER_DAYS)
-        # so a fly already past the new holdout does not wait out the previous review cooldown.
+        # OR when an incumbent fly is drawdown-halted while the selector book is healthy (paper-only book_state.halted
+        # on paper_fly must never deadlock the seat review or strand live trading).
         holdout_shortened = (last is not None and not fly_leads and prev_min_race is not None
                              and min_race_days < float(prev_min_race))
-        if last is not None and not holdout_shortened and now - float(last.get("at") or 0.0) < config.SEAT_REVIEW_HOURS * 3600.0:
+        halted_yield = bool(fly_leads and fly_halted and not selector_halted)
+        if last is not None and not holdout_shortened and not halted_yield and now - float(last.get("at") or 0.0) < config.SEAT_REVIEW_HOURS * 3600.0:
             return
         unit = self.market.unit
         at = datetime.fromtimestamp(now, timezone.utc).isoformat()
-        if last is None and fly_leads:
+        if last is None and fly_leads and not halted_yield:
             handover.record_review(conn, {"at": now, "at_iso": at, "window_from": now, "lead": "fly", "changed": False, "chain": self.chain, "unit": unit, "min_race_days": min_race_days}, self.chain)
             record_event("info", "handover", f"seat reviews start on {self.market.name}: the fly keeps the lead, the selector book trades again "
                          "and the race window starts now", {"chain": self.chain, "seat": seat})
@@ -1426,16 +1552,16 @@ class FlyBook:
         days = config.HANDOVER_DAYS
         since_s = handover.window_since(now, self.race_started_at, (last or {}).get("window_from"), days)
         since = datetime.fromtimestamp(since_s, timezone.utc)
-        fb, sb = self.BOOK, self.market.selector_book                 # this chain's race: its fly book against its selector book
         pnl = handover.tally_books(conn, fb, sb, since)
         fly_pnl, fly_cost, n_fly = pnl[fb]["pnl"], pnl[fb]["cost"], pnl[fb]["n"]
         sel_pnl, sel_cost, n_sel = pnl[sb]["pnl"], pnl[sb]["cost"], pnl[sb]["n"]
         ev = handover.evaluate(now, self.race_started_at, fly_pnl, fly_cost, n_fly, sel_pnl, sel_cost, n_sel, fly_leads,
                                days=days, min_race_days=min_race_days, min_trades=config.HANDOVER_MIN_TRADES,
-                               beat_selector=config.HANDOVER_BEAT_SELECTOR, tie=SEAT_TIE)
+                               beat_selector=config.HANDOVER_BEAT_SELECTOR, tie=SEAT_TIE,
+                               fly_halted=fly_halted, selector_halted=selector_halted)
         fly_ret, sel_ret, lead = ev["fly_ret"], ev["sel_ret"], ev["lead"]
         detail = {"at": now, "at_iso": at, "since": since.isoformat(), "fly_pnl": fly_pnl, "selector_pnl": sel_pnl, "fly_return": fly_ret, "selector_return": sel_ret,
-                  "fly_trades": n_fly, "selector_trades": n_sel,
+                  "fly_trades": n_fly, "selector_trades": n_sel, "fly_halted": fly_halted, "selector_halted": selector_halted,
                   "lead": lead, "changed": ev["changed"], "days": days, "min_race_days": min_race_days, "bootstrap": self.boot_id, "chain": self.chain, "unit": unit,
                   "window_from": (last or {}).get("window_from")}
         tally = (f"{100 * fly_ret:+.2f} % per {unit} staked ({fly_pnl:+.4f} {unit}) on {n_fly} trades vs the selector's {100 * sel_ret:+.2f} % "

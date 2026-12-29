@@ -74,6 +74,7 @@ class FakeRpc:
 def w(monkeypatch):
     with transaction() as conn:
         conn.execute("DELETE FROM rh_txs WHERE from_addr = %s", (ADDR,))
+    monkeypatch.setattr(config, "RH_LIVE_ENABLED", True)
     monkeypatch.setattr(config, "RH_CONFIRMATIONS", 3); monkeypatch.setattr(config, "RH_MAX_FEE_GWEI", 5.0)
     monkeypatch.setattr("fly_trader.rh.wallet.RECEIPT_POLL_S", 0.0)
     yield RhWallet(FakeRpc(), KEY, ADDR)

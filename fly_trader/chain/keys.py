@@ -20,6 +20,7 @@ from solders.keypair import Keypair
 
 from .. import config
 from ..db.connection import transaction
+from ..ops import secret_io
 
 log = logging.getLogger(__name__)
 
@@ -101,30 +102,42 @@ def env_file_has_key(path: Path | None = None) -> bool:
 
 
 def create_wallet(env_path: Path | None = None, url: str | None = None) -> str:
-    """Generate the bot keypair once and append it to ``.env`` (mode 600). Returns the pubkey.
+    """Generate the bot keypair once and atomically write it to ``.env`` (mode 600). Returns the pubkey.
 
-    Refuses if ``BOT_PRIVATE_KEY`` is already present in the process environment or in the file.
-    A preceding newline is written when the file does not end with one. Only the pubkey is
-    logged; a ``wallet_events(kind='created')`` row records the event.
+    Refuses if ``BOT_PRIVATE_KEY`` is already present in the process environment or in the file, or if
+    ``env_path`` is a symlink. Serializes concurrent callers via a sibling advisory lock file and writes
+    strictly via ``secret_io.atomic_write_secret`` (zero pre-chmod world-readable window, ``O_NOFOLLOW``).
+    Only the pubkey is logged; a ``wallet_events(kind='created')`` row records the event.
     """
     path = Path(env_path) if env_path else ENV_PATH
     if os.environ.get(ENV_NAME, "").strip():
         raise WalletExists(f"{ENV_NAME} is already set in the environment; refusing to create another wallet")
-    if env_file_has_key(path):
-        raise WalletExists(f"{path} already contains {ENV_NAME}; refusing to overwrite")
-    kp = Keypair()
-    pubkey = str(kp.pubkey())
-    secret_b58 = base58.b58encode(bytes(kp)).decode()
-    needs_newline = path.exists() and path.stat().st_size > 0 and not path.read_bytes().endswith(b"\n")
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            if needs_newline:
-                f.write("\n")
-            f.write(f"{ENV_NAME}={secret_b58}\n")
-    finally:
-        os.chmod(path, 0o600)
-    del secret_b58, kp
+    if path.is_symlink():
+        raise OSError(f"refusing to write secret to symlink: {path}")
+    lock_path = path.with_name(f".{path.name}.lock")
+    with secret_io.file_lock(lock_path):
+        if path.is_symlink():
+            raise OSError(f"refusing to write secret to symlink: {path}")
+        existing = ""
+        if path.exists():
+            rfd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                f = os.fdopen(rfd, "r", encoding="utf-8")
+            except Exception:
+                os.close(rfd)
+                raise
+            with f:
+                existing = f.read()
+        if any(_ENV_LINE.match(line) for line in existing.splitlines()):
+            raise WalletExists(f"{path} already contains {ENV_NAME}; refusing to overwrite")
+        kp = Keypair()
+        pubkey = str(kp.pubkey())
+        secret_b58 = base58.b58encode(bytes(kp)).decode()
+        secret_io.validate_env_kv(ENV_NAME, secret_b58)
+        sep = "\n" if existing and not existing.endswith("\n") else ""
+        new_content = f"{existing}{sep}{ENV_NAME}={secret_b58}\n"
+        secret_io.atomic_write_secret(path, new_content, mode=0o600)
+        del secret_b58, new_content, kp
     try:
         with transaction(url) as conn:
             conn.execute(

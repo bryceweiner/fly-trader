@@ -1,16 +1,22 @@
 """Parameterized JSON-RPC + HyperSync log reader for any EVM chain spec."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
 from .. import config
 from ..db.apilog import record_api_call
 from ..chain.evm import EvmRpc, EvmRpcError
-from .hypersync import LIVE_SPAN, HyperSync
+from .hypersync import LIVE_SPAN, HyperSync, selection as hs_selection
 from .spec import EvmChainSpec
 
+log = logging.getLogger(__name__)
 RATE_LIMIT_TRIES = 6
+
+
+class StitchHashMismatchError(RuntimeError):
+    """Raised when block hashes disagree across a HyperSync -> canonical RPC stitch boundary."""
 
 
 def _rate_limited(e: Exception) -> bool:
@@ -112,11 +118,42 @@ class EvmChainRpc(EvmRpc):
 
 
 class HyperRpc(EvmChainRpc):
-    """An EvmChainRpc whose log reads come from Envio HyperSync up to its archive height, and RPC beyond."""
+    """An EvmChainRpc whose log reads come from Envio HyperSync up to its archive height, and RPC beyond.
+
+    Verifies block-hash and parentHash continuity across every HyperSync -> RPC stitch boundary so logs from
+    diverging forks are never silently concatenated.
+    """
 
     def __init__(self, spec: EvmChainSpec, hs: HyperSync, **kw):
         super().__init__(spec, **kw)
         self.hs = hs
+
+    def _stitch_block(self, n: int) -> dict | None:
+        blk_src = getattr(self, "blocks", None)
+        if blk_src is not None and blk_src is not self:
+            try:
+                b = blk_src.block(n)
+                if isinstance(b, dict) and b.get("hash"):
+                    return b
+            except Exception as e:
+                log.warning("HyperRpc stitch block(%d) via blocks endpoint failed: %s", n, str(e)[:160])
+        return self.block(n)
+
+    def _hs_boundary_hash(self, out: list[dict], addresses, topics, block_num: int) -> str | None:
+        last_blocks = getattr(self.hs, "last_blocks", None)
+        if isinstance(last_blocks, dict):
+            bh = last_blocks.get(block_num)
+            if isinstance(bh, dict) and bh.get("hash"):
+                return str(bh["hash"]).lower()
+        for g in out:
+            if int(g["blockNumber"], 16) == block_num and g.get("blockHash"):
+                return str(g["blockHash"]).lower()
+        if hasattr(self.hs, "get_logs_sel"):
+            self.hs.get_logs_sel([hs_selection(addresses, topics)], block_num, block_num, upto=True, all_blocks=True)
+            bh = (getattr(self.hs, "last_blocks", None) or {}).get(block_num)
+            if isinstance(bh, dict) and bh.get("hash"):
+                return str(bh["hash"]).lower()
+        return None
 
     def get_logs_multi(self, addresses, from_block: int, to_block: int, topics=None) -> list[dict]:
         if self.spec.rpc_url_logs() and self.hs.height and from_block > self.hs.height - LIVE_SPAN:
@@ -124,7 +161,37 @@ class HyperRpc(EvmChainRpc):
         out, through = self.hs.get_logs(addresses, from_block, to_block, topics, upto=True)
         if through >= to_block:
             return out
-        return out + super().get_logs_multi(addresses, max(from_block, through + 1), to_block, topics)
+        tail_lo = max(from_block, through + 1)
+        tail = super().get_logs_multi(addresses, tail_lo, to_block, topics)
+        if through < from_block:
+            return tail
+        hs_hash = self._hs_boundary_hash(out, addresses, topics, through)
+        if not hs_hash:
+            raise StitchHashMismatchError(f"HyperRpc stitch at block {through}: missing HyperSync block hash")
+        rpc_prev = self._stitch_block(through)
+        rpc_next = self._stitch_block(through + 1)
+        if not isinstance(rpc_prev, dict) or not rpc_prev.get("hash"):
+            raise StitchHashMismatchError(f"HyperRpc stitch at block {through}: canonical RPC missing block {through}")
+        if not isinstance(rpc_next, dict) or not rpc_next.get("hash") or not rpc_next.get("parentHash"):
+            raise StitchHashMismatchError(f"HyperRpc stitch at block {through}: canonical RPC missing block {through + 1}")
+        rpc_prev_hash = str(rpc_prev["hash"]).lower()
+        rpc_next_hash = str(rpc_next["hash"]).lower()
+        rpc_next_parent = str(rpc_next["parentHash"]).lower()
+        if hs_hash != rpc_prev_hash:
+            raise StitchHashMismatchError(
+                f"HyperRpc stitch fork mismatch at block {through}: hypersync={hs_hash} != rpc={rpc_prev_hash}"
+            )
+        if rpc_next_parent != rpc_prev_hash:
+            raise StitchHashMismatchError(
+                f"HyperRpc stitch parentHash mismatch at block {through + 1}: parent={rpc_next_parent} != {rpc_prev_hash}"
+            )
+        for g in out:
+            if int(g["blockNumber"], 16) == through and g.get("blockHash") and str(g["blockHash"]).lower() != rpc_prev_hash:
+                raise StitchHashMismatchError(f"HyperRpc stitch log blockHash mismatch at block {through}")
+        for g in tail:
+            if int(g["blockNumber"], 16) == through + 1 and g.get("blockHash") and str(g["blockHash"]).lower() != rpc_next_hash:
+                raise StitchHashMismatchError(f"HyperRpc stitch tail log blockHash mismatch at block {through + 1}")
+        return out + tail
 
 
 def logs_rpc(spec: EvmChainSpec, **kw) -> EvmChainRpc:

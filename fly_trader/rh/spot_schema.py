@@ -50,4 +50,12 @@ RH_SPOT_DDL: list[str] = [
     # Seed dedicated spot circuits (RH_SPOT_CIRCUIT=6, HL_SPOT_CIRCUIT=7).
     "INSERT INTO circuit_state (id) VALUES (6) ON CONFLICT DO NOTHING",
     "INSERT INTO circuit_state (id) VALUES (7) ON CONFLICT DO NOTHING",
+    # ---- transport-ambiguous tx status & pending withdrawal tracking
+    "ALTER TABLE rh_spot_txs DROP CONSTRAINT IF EXISTS rh_spot_txs_status_check",
+    "ALTER TABLE rh_spot_txs ADD CONSTRAINT rh_spot_txs_status_check CHECK (status IN ('signed', 'sent', 'broadcast_unknown', 'mined_ok', 'reverted', 'dropped', 'replaced'))",
+    "ALTER TABLE rh_spot_wallet_flows ADD COLUMN IF NOT EXISTS tx_hash text",
+    "ALTER TABLE rh_spot_wallet_flows ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'confirmed'",
+    "ALTER TABLE rh_spot_wallet_flows DROP CONSTRAINT IF EXISTS rh_spot_wallet_flows_status_check",
+    "ALTER TABLE rh_spot_wallet_flows ADD CONSTRAINT rh_spot_wallet_flows_status_check CHECK (status IN ('pending', 'confirmed', 'failed'))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS rh_spot_wallet_flows_tx_hash_uniq ON rh_spot_wallet_flows (tx_hash) WHERE tx_hash IS NOT NULL",
 ]

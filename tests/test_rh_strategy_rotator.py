@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import numpy as np
+import psycopg
 import pytest
 
 from fly_trader import config, markets
@@ -184,8 +185,25 @@ def test_db_causality_book_isolation_nan_filter_events_and_refresh_interval(db_c
         _insert_closed(db_conn, "paper_rh_selector", f"{PREFIX}SO", "breakout", NOW - 3600.0, 0.01, -0.009, status="open")
         _insert_closed(db_conn, "paper_rh_selector", f"{PREFIX}SZ", "breakout", NOW - 3600.0, 0.0, -0.009)
         _insert_closed(db_conn, "paper_rh_selector", f"{PREFIX}SN", None, NOW - 3600.0, 0.01, -0.009)
-        _insert_closed(db_conn, "paper_rh_selector", f"{PREFIX}SNAN", "breakout", NOW - 3600.0, 0.01, float("nan"))
-        _insert_closed(db_conn, "paper_rh_selector", f"{PREFIX}SCNAN", "breakout", NOW - 3600.0, float("nan"), 0.01)
+        # Postgres positions_finite_vals_check rejects NaN in realized_sol or cost_sol ([STRUCT-09])
+        nan_open = datetime.fromtimestamp(NOW - 7200.0, timezone.utc)
+        nan_close = datetime.fromtimestamp(NOW - 3600.0, timezone.utc)
+        for bad_mint, bad_cost, bad_real in (
+            (f"{PREFIX}SNAN", 0.01, float("nan")),
+            (f"{PREFIX}SCNAN", float("nan"), 0.01),
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with db_conn.transaction():
+                    db_conn.execute(
+                        """INSERT INTO positions (book, mint, opened_at, closed_at, qty, cost_sol, entry_price, realized_sol, status, chain, strategy)
+                           VALUES ('paper_rh_selector', %s, %s, %s, 1, %s, 1.0, %s, 'closed', 'rh', 'breakout')""",
+                        (bad_mint, nan_open, nan_close, bad_cost, bad_real),
+                    )
+        # Rotator's in-memory NaN filtering also drops non-finite rows cleanly
+        assert regime.rotator_stats(
+            [("breakout", NOW - 3600.0, 0.01, float("nan")), ("breakout", NOW - 3600.0, float("nan"), 0.01)],
+            NOW,
+        ) == {}
 
         # 12 winning trades in paper_rh_fly (must NOT leak into paper_rh_selector or live_rh)
         for k in range(12):
@@ -235,6 +253,7 @@ def test_db_causality_book_isolation_nan_filter_events_and_refresh_interval(db_c
         sel.refresh(db_conn, NOW + 3600.0 + 10 * 60.0)
         assert sel.is_paused("breakout") is True and sel.status()["strategies"]["breakout"]["n"] == 10
     finally:
+        db_conn.rollback()
         _clear(db_conn)
 
 

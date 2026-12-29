@@ -205,8 +205,12 @@ def labels(mints) -> dict[str, str]:
 @ttl_cache(5)
 def external_workers() -> frozenset[str]:
     """Workers running as CLI processes (`fly-trader kalshi-stream` and friends), read without touching their rows."""
-    from ..ops.procs import _is_ours
-    return frozenset(r["name"] for r in q("SELECT name, pid FROM processes WHERE stopped_at IS NULL AND cmd[1] <> 'thread'") if _is_ours(r["pid"], r["name"]))
+    from ..ops import procs
+    return frozenset(
+        r["name"]
+        for r in q("SELECT name, pid, cmd, create_time FROM processes WHERE stopped_at IS NULL AND cmd[1] <> 'thread'")
+        if procs._is_ours(r["pid"], r["name"], expected_cmd=r.get("cmd"), expected_create_time=r.get("create_time"))
+    )
 
 
 ENGINE_LOCKS = {
@@ -222,17 +226,16 @@ def runs_elsewhere(name: str) -> str | None:
     console does not run it (a console still winding down, a second `fly-trader ui`)."""
     import importlib
     import os
-    import psutil
-    from ..ops.procs import _is_ours
+    from ..ops import procs
     me = os.getpid()
-    for r in q("SELECT pid, cmd FROM processes WHERE name = %s AND stopped_at IS NULL", (name,)):
+    for r in q("SELECT pid, cmd, create_time FROM processes WHERE name = %s AND stopped_at IS NULL", (name,)):
         pid = int(r["pid"])
         if pid == me:
             continue
         if (r["cmd"] or [None])[0] == "thread":
-            if psutil.pid_exists(pid):
+            if procs.pid_matches(pid, r.get("create_time")):
                 return f"another console (pid {pid}) runs it"
-        elif _is_ours(pid, name):
+        elif procs._is_ours(pid, name, expected_cmd=r.get("cmd"), expected_create_time=r.get("create_time")):
             return f"it runs outside the console (pid {pid})"
     lock = ENGINE_LOCKS.get(name)
     if lock and not runtime.sup().alive(name):

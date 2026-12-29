@@ -73,13 +73,27 @@ def cost_label(program_label: str | None, quote_class: str | None) -> str | None
 
 
 def impact_fraction(value_sol: float, res_quote_sol: float | None, program_label: str | None = None) -> float:
-    if value_sol <= 0:
+    try:
+        v = float(value_sol)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(v):
+        return 1.0
+    if v <= 0.0:
         return 0.0
-    if res_quote_sol is None or res_quote_sol <= 0:
+    if res_quote_sol is None:
         return 1.0  # unknown liquidity: assume the position cannot be exited
+    try:
+        r = float(res_quote_sol)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(r) or r <= 0.0:
+        return 1.0  # unknown or non-finite liquidity: fail closed, never return NaN
     if program_label and any(lbl.lower() in program_label.lower() for lbl in ("dlmm",)):
-        return min(1.0, config.LAMBDA_IMPACT_DLMM * value_sol / (2.0 * res_quote_sol))
-    return value_sol / (value_sol + res_quote_sol)
+        imp = config.LAMBDA_IMPACT_DLMM * v / (2.0 * r)
+        return 1.0 if not math.isfinite(imp) else min(1.0, max(0.0, imp))
+    imp = v / (v + r)
+    return 1.0 if not math.isfinite(imp) else min(1.0, max(0.0, imp))
 
 
 def _ely_hop_fee(quote_class: str | None) -> float:
@@ -92,32 +106,61 @@ def _ely_hop_fee(quote_class: str | None) -> float:
     return float(config.ELY_HOP_FEE)
 
 
+def finite_pos(val) -> float | None:
+    """Return ``float(val)`` iff finite and strictly positive, else None."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
 def fee_fraction(value_sol: float, mcap_sol: float | None, pool_fee: float | None = None, program_label: str | None = None,
                  *, market=None, quote_class: str | None = None) -> float:
     """Fees of one swap of ``value_sol`` as a fraction of it: pool/hook fee + aggregator/hop fee + network gas."""
-    if value_sol <= 0:
+    if isinstance(value_sol, bool):
+        return 1.0
+    try:
+        v = float(value_sol)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(v):
+        return 1.0
+    if v <= 0.0:
         return 0.0
-    if is_montra(program_label) or (market is not None and market.chain == "ely"):
-        hf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee > 0 else config.ELY_HOOK_FEE
+    if program_label is None and market is not None:
+        program_label = getattr(market, "program_label", None)
+    pf_pos = finite_pos(pool_fee)
+    if is_montra(program_label) or (market is not None and getattr(market, "chain", None) == "ely"):
+        hf = pf_pos if pf_pos is not None else config.ELY_HOOK_FEE
         if program_label == MONTRA_MULTIHOP_LABEL or (quote_class not in (None, "hype")):
-            return hf + _ely_hop_fee(quote_class) + config.ELY_TX_FEE_MULTIHOP_HYPE / value_sol
-        return hf + config.ELY_TX_FEE_HYPE / value_sol
-    if is_pons(program_label):
-        hf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee > 0 else config.RH_HOOK_FEE
+            return hf + _ely_hop_fee(quote_class) + config.ELY_TX_FEE_MULTIHOP_HYPE / v
+        return hf + config.ELY_TX_FEE_HYPE / v
+    if is_pons(program_label) or (market is not None and getattr(market, "chain", None) == "rh"):
+        hf = pf_pos if pf_pos is not None else config.RH_HOOK_FEE
         if program_label == PONS_MULTIHOP_LABEL or (quote_class not in (None, "eth")):
-            return hf + config.RH_HOP_FEE + config.RH_TX_FEE_MULTIHOP_ETH / value_sol
-        return hf + config.RH_TX_FEE_ETH / value_sol
-    pf = pool_fee if pool_fee is not None and math.isfinite(pool_fee) and pool_fee >= PUMP_FEE_FLOOR else pool_fee_rate(mcap_sol)
-    return pf + JUPITER_FEE_BPS / 1e4 + TX_FEE_LAMPORTS / config.LAMPORTS_PER_SOL / value_sol
+            return hf + config.RH_HOP_FEE + config.RH_TX_FEE_MULTIHOP_ETH / v
+        return hf + config.RH_TX_FEE_ETH / v
+    pf = pf_pos if pf_pos is not None and pf_pos >= PUMP_FEE_FLOOR else pool_fee_rate(mcap_sol)
+    return pf + JUPITER_FEE_BPS / 1e4 + TX_FEE_LAMPORTS / config.LAMPORTS_PER_SOL / v
 
 
 def exit_cost_fraction(value_sol: float, res_quote_sol: float | None, mcap_sol: float | None, program_label: str | None = None,
                        pool_fee: float | None = None, *, market=None, quote_class: str | None = None) -> float:
     """Everything a swap of ``value_sol`` loses, as a fraction of it: fees plus price impact."""
-    if value_sol <= 0:
+    try:
+        v = float(value_sol)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(v):
+        return 1.0
+    if v <= 0.0:
         return 0.0
-    return min(1.0, fee_fraction(value_sol, mcap_sol, pool_fee, program_label, market=market, quote_class=quote_class)
-               + impact_fraction(value_sol, res_quote_sol, program_label))
+    label = program_label if program_label is not None else getattr(market, "program_label", None)
+    total = fee_fraction(v, mcap_sol, pool_fee, label, market=market, quote_class=quote_class) + impact_fraction(v, res_quote_sol, label)
+    return 1.0 if not math.isfinite(total) else min(1.0, max(0.0, total))
 
 
 def label_size(res_quote_sol, market=None) -> float:
@@ -125,7 +168,7 @@ def label_size(res_quote_sol, market=None) -> float:
     at: the market's label size (``LABEL_SIZE_SOL``; RH ``RH_LABEL_SIZE_ETH``), or ``MAX_POOL_SHARE`` of a shallower pool.
     Unknown liquidity: the label size."""
     ls = float(config.LABEL_SIZE_SOL) if market is None else market.label_size()
-    r = float(res_quote_sol) if res_quote_sol is not None and math.isfinite(float(res_quote_sol)) and float(res_quote_sol) > 0 else None
+    r = finite_pos(res_quote_sol)
     return ls if r is None else float(min(ls, config.MAX_POOL_SHARE * r))
 
 

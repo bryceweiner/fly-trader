@@ -232,15 +232,18 @@ def _run_checks(spec: EvmChainSpec, deadline: float) -> int:
         tok = r["token"]
         try:
             res = token_check.check(rpc, tok, extra_majors=spec.extra_majors)
-            tx = rpc.tx_by_hash(r["init_tx"]) if r.get("init_tx") else None
-            if r.get("init_tx") and tx is None:
-                raise RuntimeError(f"init_tx {r['init_tx']} not found for {tok}")
-            creator = ((tx or {}).get("from") or "").lower() or None
-            ok = bool(res["ok"]); reason = res["reason"]
-            if ok and spec.v4_require_template() and not templates.known(res.get("template")):
-                ok = False; reason = templates.DEVIATES
-            if ok and creator and token_check.creator_can_move(rpc, tok, creator, pm):
-                ok = False; reason = "its creator can move holders' tokens without approval"
+            if not r.get("init_tx"):
+                ok = False; reason = "missing pool init_tx: cannot verify creator safety"; creator = None
+            else:
+                tx = rpc.tx_by_hash(r["init_tx"])
+                if tx is None:
+                    raise RuntimeError(f"init_tx {r['init_tx']} not found for {tok}")
+                creator = ((tx or {}).get("from") or "").lower() or None
+                ok = bool(res["ok"]); reason = res["reason"]
+                if ok and spec.v4_require_template() and not templates.known(res.get("template")):
+                    ok = False; reason = templates.DEVIATES
+                if ok and (not creator or token_check.creator_can_move(rpc, tok, creator, pm)):
+                    ok = False; reason = "its creator can move holders' tokens without approval"
             with transaction() as conn:
                 if ok:
                     index.ensure_asset(conn, rpc, spec, r["quote_asset"])

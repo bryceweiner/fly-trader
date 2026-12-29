@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -36,6 +37,7 @@ HL_APP_PING_INTERVAL_S = 15.0
 HL_IDLE_RECONNECT_S = 20.0
 HL_DATA_RECONNECT_S = 30.0
 WS_MAX_BACKOFF_S = 10.0
+L2_MAX_DRIFT_S = 5.0
 
 
 @dataclass
@@ -78,6 +80,11 @@ class AssetBookState:
     hl_ex_ts_ms: float = 0.0
     hl_recv_ts_ms: float = 0.0
     hl_recv_mono_ms: float | None = None
+    hl_l2_ex_ts_ms: float = 0.0
+    hl_l2_recv_ts_ms: float = 0.0
+    hl_l2_recv_mono_ms: float | None = None
+    l2_depth_invalidated: bool = False
+    tick_seq: int = 0
     hl_last_seq_ms: float = 0.0
     hl_bbo_last_seq_ms: float = 0.0
     _rebuild_epoch: int = 0
@@ -104,6 +111,10 @@ class AssetBookState:
         self.hl_last_seq_ms = 0.0
         self.hl_bbo_last_seq_ms = 0.0
         self.hl_recv_mono_ms = None
+        self.hl_l2_ex_ts_ms = 0.0
+        self.hl_l2_recv_ts_ms = 0.0
+        self.hl_l2_recv_mono_ms = None
+        self.l2_depth_invalidated = False
         self.degraded = True
         self.degraded_reason = "reconnecting; awaiting fresh l2Book"
         self._rebuild_epoch += 1
@@ -142,7 +153,12 @@ class AssetBookState:
         self.hl_ex_ts_ms = float(ex_ts_ms)
         self.hl_recv_ts_ms = float(recv_ts_ms)
         self.hl_recv_mono_ms = float(recv_mono_ms) if recv_mono_ms is not None else self.hl_recv_mono_ms
+        self.hl_l2_ex_ts_ms = float(ex_ts_ms)
+        self.hl_l2_recv_ts_ms = float(recv_ts_ms)
+        self.hl_l2_recv_mono_ms = float(recv_mono_ms) if recv_mono_ms is not None else self.hl_l2_recv_mono_ms
+        self.l2_depth_invalidated = False
         self.hl_last_seq_ms = float(ex_ts_ms)
+        self.tick_seq += 1
         self._rebuild_epoch += 1
         if is_rest_rebuild or clear_reconn:
             self.degraded = False
@@ -173,19 +189,48 @@ class AssetBookState:
         self.hl_bbo_last_seq_ms = float(ex_ts_ms)
         if self.hl_last_seq_ms > 0 and ex_ts_ms < self.hl_last_seq_ms:
             return True  # ignore older cross-channel bbo without overwriting newer l2Book touch or latching degraded
-        if self.bids:
+
+        max_drift_ms = L2_MAX_DRIFT_S * 1000.0
+        ex_drift_ms = (float(ex_ts_ms) - self.hl_l2_ex_ts_ms) if self.hl_l2_ex_ts_ms > 0 else 0.0
+        mono_drift_ms = (
+            (float(recv_mono_ms) - self.hl_l2_recv_mono_ms)
+            if (recv_mono_ms is not None and self.hl_l2_recv_mono_ms is not None)
+            else 0.0
+        )
+        wall_drift_ms = (
+            (float(recv_ts_ms) - self.hl_l2_recv_ts_ms)
+            if (self.hl_l2_recv_mono_ms is None and self.hl_l2_recv_ts_ms > 0)
+            else 0.0
+        )
+        drift_exceeded = (ex_drift_ms > max_drift_ms) or (mono_drift_ms > max_drift_ms) or (wall_drift_ms > max_drift_ms)
+        bid_crossed = len(self.bids) > 1 and (self.bids[1][0] >= bid or self.bids[1][0] >= ask)
+        ask_crossed = len(self.asks) > 1 and (self.asks[1][0] <= ask or self.asks[1][0] <= bid)
+        has_deeper = len(self.bids) > 1 or len(self.asks) > 1
+
+        if bid_crossed or ask_crossed or (has_deeper and drift_exceeded):
+            # Invalidate stale/crossed deeper L2 levels so SaR never computes against stale depth
             self.prev_bids = list(self.bids)
-            self.bids[0] = (bid, bid_sz)
-        else:
-            self.bids = [(bid, bid_sz)]
-        if self.asks:
             self.prev_asks = list(self.asks)
-            self.asks[0] = (ask, ask_sz)
-        else:
+            self.bids = [(bid, bid_sz)]
             self.asks = [(ask, ask_sz)]
+            self.l2_depth_invalidated = True
+        else:
+            if drift_exceeded:
+                self.l2_depth_invalidated = True
+            if self.bids:
+                self.prev_bids = list(self.bids)
+                self.bids[0] = (bid, bid_sz)
+            else:
+                self.bids = [(bid, bid_sz)]
+            if self.asks:
+                self.prev_asks = list(self.asks)
+                self.asks[0] = (ask, ask_sz)
+            else:
+                self.asks = [(ask, ask_sz)]
         self.hl_ex_ts_ms = max(self.hl_ex_ts_ms, float(ex_ts_ms))
         self.hl_recv_ts_ms = float(recv_ts_ms)
         self.hl_recv_mono_ms = float(recv_mono_ms) if recv_mono_ms is not None else self.hl_recv_mono_ms
+        self.tick_seq += 1
         self._rebuild_epoch += 1
         return True
 
@@ -283,6 +328,7 @@ class HLWebSocketFeed:
         hl_ws_url: str | None = None,
         hl_api_url: str | None = None,
         wallet: str | None = None,
+        vault_address: str | None = None,
         stale_ms: float | None = None,
         idle_reconnect_s: float = HL_IDLE_RECONNECT_S,
         data_reconnect_s: float = HL_DATA_RECONNECT_S,
@@ -296,7 +342,13 @@ class HLWebSocketFeed:
         self.assets = [a.upper() for a in assets]
         self.hl_ws_url = hl_ws_url or config.HL_WS_URL
         self.hl_api_url = hl_api_url or config.HL_API_URL
-        self.wallet = (wallet if wallet is not None else config.HL_WALLET_ADDRESS).strip()
+        self.vault_address = (
+            vault_address if vault_address is not None else os.getenv("HL_VAULT_ADDRESS", "")
+        ).strip()
+        if wallet is not None:
+            self.wallet = (self.vault_address or wallet).strip() if vault_address else wallet.strip()
+        else:
+            self.wallet = (self.vault_address or config.HL_WALLET_ADDRESS).strip()
         self.stale_ms = float(config.HL_STALE_MS if stale_ms is None else stale_ms)
         self.idle_reconnect_s = max(0.05, float(idle_reconnect_s))
         self.data_reconnect_s = max(self.idle_reconnect_s, float(data_reconnect_s))
@@ -314,6 +366,8 @@ class HLWebSocketFeed:
         self.connected_cex: dict[str, bool] = {}
         self.reconnects = 0
         self.idle_reconnects = 0
+        self.last_stale_assets: list[str] = []
+        self.last_stale_count: int = 0
         self._lock = threading.Lock()
         self._asset_locks: dict[str, threading.Lock] = {a: threading.Lock() for a in self.assets}
         self._rebuild_inflight: set[str] = set()
@@ -402,17 +456,45 @@ class HLWebSocketFeed:
         if self._thread is not None:
             self._thread.join(timeout=timeout)
 
+    def stale_assets(self, now_ms: float | None = None, *, now_mono_ms: float | None = None) -> list[str]:
+        """Return sorted list of subscribed assets whose HL book is stale past ``self.stale_ms``."""
+        now = time.time() * 1000.0 if now_ms is None else now_ms
+        mono = time.monotonic() * 1000.0 if now_mono_ms is None else now_mono_ms
+        return sorted(a for a, s in list(self.states.items()) if s.is_stale(now, self.stale_ms, now_mono_ms=mono))
+
+    def health_snapshot(self, now_ms: float | None = None, *, now_mono_ms: float | None = None) -> dict:
+        """Return structured per-asset health snapshot including stale and degraded asset lists."""
+        now = time.time() * 1000.0 if now_ms is None else now_ms
+        mono = time.monotonic() * 1000.0 if now_mono_ms is None else now_mono_ms
+        degraded = sorted(a for a, s in list(self.states.items()) if s.degraded)
+        stale = self.stale_assets(now, now_mono_ms=mono)
+        ok, reason = self.healthy(now, now_mono_ms=mono)
+        return {
+            "ok": ok,
+            "reason": reason,
+            "connected_hl": bool(self.connected_hl),
+            "n_assets": len(self.states),
+            "stale_count": len(stale),
+            "stale_assets": stale,
+            "degraded_assets": degraded,
+        }
+
     def healthy(self, now_ms: float | None = None, *, now_mono_ms: float | None = None) -> tuple[bool, str]:
         now = time.time() * 1000.0 if now_ms is None else now_ms
         mono = time.monotonic() * 1000.0 if now_mono_ms is None else now_mono_ms
         if not self.connected_hl:
+            self.last_stale_assets = sorted(self.states.keys())
+            self.last_stale_count = len(self.last_stale_assets)
             return False, "HL WebSocket disconnected"
         degraded = [f"{a}: {s.degraded_reason}" for a, s in list(self.states.items()) if s.degraded]
+        stale = sorted(a for a, s in list(self.states.items()) if s.is_stale(now, self.stale_ms, now_mono_ms=mono))
+        self.last_stale_assets = stale
+        self.last_stale_count = len(stale)
         if degraded:
             return False, "; ".join(degraded[:3])
-        stale = [a for a, s in list(self.states.items()) if s.is_stale(now, self.stale_ms, now_mono_ms=mono)]
-        if len(stale) == len(self.states) and self.states:
-            return False, f"all {len(stale)} HL books stale > {self.stale_ms:.0f}ms"
+        if stale:
+            sample = ", ".join(stale[:5]) + ("..." if len(stale) > 5 else "")
+            return False, f"{len(stale)}/{len(self.states)} HL books stale > {self.stale_ms:.0f}ms ({sample})"
         return True, "ok"
 
     def _schedule_rebuild_l2(self, asset: str) -> bool:
@@ -665,6 +747,7 @@ class HLWebSocketFeed:
                     ex_ts_ms=_f(t.get("time"), recv_ms), recv_ts_ms=recv_ms, tid=int(t.get("tid") or 0),
                 )
                 st.recent_trades.append(tick)
+                st.tick_seq += 1
                 saw_data = True
                 if self.on_trade:
                     self.on_trade(tick)

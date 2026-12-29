@@ -59,7 +59,7 @@ def test_refetch_plans_older_unstamped_hours_newest_first(tmp_path, monkeypatch)
 
 
 def test_stream_drops_every_dlmm_leg_and_learns_graduation_quotes():
-    agg = pumpstream.Aggregator(); m = 1_800_000_000
+    agg = pumpstream.Aggregator(); m = (int(time.time()) // 60 - 5) * 60
     agg.ingest(_trade("meteora-dlmm", "Apump", WSOL, (m + 1) * 1000, "DLMM_A"))                # a pump.fun coin's DLMM pool: dropped
     agg.ingest(_trade("meteora-dlmm", "Apump", WSOL, (m + 2) * 1000, "DLMM_A", "sell"))
     agg.ingest(_trade("pump-amm", "Apump", WSOL, (m + 3) * 1000, "SWAP_A"))

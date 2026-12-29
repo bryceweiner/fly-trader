@@ -41,6 +41,9 @@ import urllib.request
 from pathlib import Path
 
 PROD_HF_REPO = "bryceweiner/fly-trader"
+ARCHIVE_REL_RE = re.compile(r"^releases/release-[0-9]+\.json(?:\.sig)?\Z")
+TABLE_NAME_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]*(?:\.parquet)?\Z")
+KEY_ROTATION_PRINCIPAL = "bryce-recovery"
 PRIVATE_LEAK_RE = re.compile(
     "|".join(
         (
@@ -112,9 +115,7 @@ def load_fly_update(wt: Path):
     return mod
 
 
-def previous(repo: str) -> tuple[int, str | None, dict]:
-    """(seq, sha256 of release.json, manifest) currently on HF, or (0, None, {}) when HF has none (404). Any other
-    failure stops the publish: treating an unreadable release as "none" would publish seq 1 again, which every server refuses."""
+def _ssl_context():
     import ssl
     cafile = os.environ.get("SSL_CERT_FILE")
     if not cafile:
@@ -123,17 +124,147 @@ def previous(repo: str) -> tuple[int, str | None, dict]:
             cafile = certifi.where()
         except ImportError:
             cafile = None
-    ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+
+
+def _fetch_hf_bytes(repo: str, rel_path: str, *, ctx=None, allow_404: bool = False) -> bytes | None:
+    ctx = ctx or _ssl_context()
     try:
-        raw = urllib.request.urlopen(f"https://huggingface.co/{repo}/resolve/main/release.json", timeout=30, context=ctx).read()
+        return urllib.request.urlopen(f"https://huggingface.co/{repo}/resolve/main/{rel_path}", timeout=30, context=ctx).read()
     except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return 0, None, {}
-        raise SystemExit(f"cannot read the current release from Hugging Face: HTTP {e.code}")
+        if allow_404 and e.code == 404:
+            return None
+        raise SystemExit(f"cannot read {rel_path} from Hugging Face: HTTP {e.code}")
     except OSError as e:
-        raise SystemExit(f"cannot read the current release from Hugging Face: {e}")
+        raise SystemExit(f"cannot read {rel_path} from Hugging Face: {e}")
+
+
+def previous(repo: str) -> tuple[int, str | None, dict]:
+    """(seq, sha256 of release.json, manifest) currently on HF, or (0, None, {}) when HF has none (404). Any other
+    failure stops the publish: treating an unreadable release as "none" would publish seq 1 again, which every server refuses."""
+    raw = _fetch_hf_bytes(repo, "release.json", allow_404=True)
+    if raw is None:
+        return 0, None, {}
     man = json.loads(raw)
     return int(man["seq"]), hashlib.sha256(raw).hexdigest(), man
+
+
+def parse_release_chain(raw: bytes | str | None) -> list[dict]:
+    """Parse ``release_chain.jsonl`` into a list of chain entry dicts."""
+    if not raw:
+        return []
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    out: list[dict] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        item = json.loads(s)
+        if isinstance(item, dict) and isinstance(item.get("seq"), int):
+            out.append(item)
+    return out
+
+
+def fetch_existing_archive(
+    repo: str,
+    dest: Path,
+    *,
+    prev_seq: int = 0,
+    list_files_fn=None,
+    fetch_bytes_fn=None,
+    strict: bool = True,
+) -> list[dict]:
+    """Fetch existing archived ``releases/release-*.json(.sig)`` and ``release_chain.jsonl`` from HF into ``dest``
+    so ``upload_folder(..., delete_patterns=["*"])`` preserves the full signed release chain."""
+    ctx = _ssl_context()
+
+    def _get(rel_path: str, *, allow_404: bool = False) -> bytes | None:
+        if fetch_bytes_fn is not None:
+            return fetch_bytes_fn(rel_path, allow_404=allow_404)
+        return _fetch_hf_bytes(repo, rel_path, ctx=ctx, allow_404=allow_404)
+
+    chain: list[dict] = []
+    try:
+        if list_files_fn is not None:
+            repo_files = list(list_files_fn())
+        else:
+            from huggingface_hub import HfApi
+            repo_files = list(HfApi().list_repo_files(repo_id=repo, repo_type="model"))
+    except Exception as e:
+        if strict and prev_seq > 0:
+            raise SystemExit(f"cannot list existing release archive on Hugging Face ({repo}): {e}") from e
+        repo_files = []
+
+    archived_paths = sorted(p for p in repo_files if ARCHIVE_REL_RE.match(p))
+    for rel in archived_paths:
+        data = _get(rel, allow_404=False)
+        if data is not None:
+            out = dest / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+
+    try:
+        raw_chain = _get("release_chain.jsonl", allow_404=True)
+    except SystemExit:
+        if strict and prev_seq > 0:
+            raise
+        raw_chain = None
+    if raw_chain:
+        chain = parse_release_chain(raw_chain)
+
+    # Backfill the immediately preceding release if this repo predates releases/ archiving.
+    if prev_seq > 0:
+        prev_json = dest / "releases" / f"release-{prev_seq}.json"
+        prev_sig = dest / "releases" / f"release-{prev_seq}.json.sig"
+        if not (prev_json.is_file() and prev_sig.is_file()):
+            raw_prev = _get("release.json", allow_404=True)
+            sig_prev = _get("release.json.sig", allow_404=True)
+            if raw_prev is not None and sig_prev is not None:
+                prev_m = json.loads(raw_prev)
+                if int(prev_m.get("seq") or 0) == prev_seq:
+                    prev_json.parent.mkdir(parents=True, exist_ok=True)
+                    prev_json.write_bytes(raw_prev)
+                    prev_sig.write_bytes(sig_prev)
+                    if not any(int(e.get("seq") or 0) == prev_seq for e in chain):
+                        chain.append({
+                            "seq": prev_seq,
+                            "sha256": hashlib.sha256(raw_prev).hexdigest(),
+                            "prev_sha256": prev_m.get("prev_sha256"),
+                            "created_at": prev_m.get("created_at"),
+                            "git_commit": prev_m.get("git_commit"),
+                        })
+    return chain
+
+
+def archive_release(
+    staged_dir: Path,
+    manifest: dict,
+    raw_manifest: bytes,
+    raw_sig: bytes,
+    *,
+    existing_chain: list[dict] | None = None,
+) -> dict:
+    """Write ``releases/release-<seq>.json`` + ``.sig`` and append/merge into ``release_chain.jsonl`` inside ``staged_dir``."""
+    seq = int(manifest["seq"])
+    rel_dir = staged_dir / "releases"
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    (rel_dir / f"release-{seq}.json").write_bytes(raw_manifest)
+    (rel_dir / f"release-{seq}.json.sig").write_bytes(raw_sig)
+    entry = {
+        "seq": seq,
+        "sha256": hashlib.sha256(raw_manifest).hexdigest(),
+        "prev_sha256": manifest.get("prev_sha256"),
+        "created_at": manifest.get("created_at"),
+        "git_commit": manifest.get("git_commit"),
+    }
+    by_seq: dict[int, dict] = {}
+    for item in existing_chain or ():
+        if isinstance(item, dict) and isinstance(item.get("seq"), int):
+            by_seq[int(item["seq"])] = item
+    by_seq[seq] = entry
+    lines = [json.dumps(by_seq[k], sort_keys=True, separators=(",", ":")) for k in sorted(by_seq)]
+    (staged_dir / "release_chain.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return entry
 
 
 def assert_fast_forward(worktree: Path, remote: str = "public", remote_branch: str = "distribution") -> None:
@@ -167,6 +298,8 @@ def push_fast_forward(worktree: Path, seq: int, remote: str = "public", remote_b
 
 def resolve_wallet_skill_table(worktree: Path, name: str, extra_dir: Path | None, fly_update) -> Path:
     """Locate the wallet-skill parquet named in TABLE and verify its SHA256 against TABLE.sha256."""
+    if not TABLE_NAME_RE.match(name):
+        raise SystemExit(f"invalid models/wallet_skill/TABLE value: {name!r}")
     sha_file = worktree / "models" / "wallet_skill" / "TABLE.sha256"
     candidates = [worktree / "models" / "wallet_skill" / name]
     if extra_dir is not None:
@@ -312,12 +445,22 @@ def main() -> None:
                 elif s.get("kind") == "selector":
                     selector_versions[ch] = data
             fly_version = fly_versions.get("sol") or next(iter(fly_versions.values()), None)
-        man = {"schema": 1, "seq": seq + 1, "prev_sha256": prev, "created_at": int(time.time()), "git_commit": commit,
+        prev_signers_sha = next((f.get("sha256") for f in (prev_manifest.get("files") or []) if f.get("path") == "release/allowed_signers"), None)
+        cur_signers_sha = next((f.get("sha256") for f in files if f.get("path") == "release/allowed_signers"), None)
+        if prev_signers_sha is not None and cur_signers_sha != prev_signers_sha and a.principal != KEY_ROTATION_PRINCIPAL:
+            raise SystemExit(
+                f"release/allowed_signers changed vs previous release: must sign with --principal {KEY_ROTATION_PRINCIPAL}"
+            )
+        prev_created = int(prev_manifest.get("created_at") or 0) if isinstance(prev_manifest, dict) else 0
+        created_at = max(int(time.time()), prev_created)
+        man = {"schema": 1, "seq": seq + 1, "prev_sha256": prev, "created_at": created_at, "git_commit": commit,
                "code_digest": code, "fly_version": fly_version, "fly_versions": fly_versions,
                "selector_versions": selector_versions, "files": files}
-        (st / "release.json").write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
+        raw_manifest = (json.dumps(man, indent=1, sort_keys=True) + "\n").encode("utf-8")
+        (st / "release.json").write_bytes(raw_manifest)
         print("signing release.json (approve the Touch ID / agent prompt)")
         sh("ssh-keygen", "-Y", "sign", "-f", str(a.key), "-n", "fly-trader-release", str(st / "release.json"))
+        raw_sig = (st / "release.json.sig").read_bytes()
         pub = a.key.read_text().strip() if a.key.suffix == ".pub" else sh("ssh-keygen", "-y", "-f", str(a.key))
         trusted = wt / "release" / "allowed_signers"
         material = pub.split()[1] if len(pub.split()) > 1 else pub
@@ -327,9 +470,11 @@ def main() -> None:
         signers = Path(d) / "allowed_signers"
         signers.write_text(f'{a.principal} namespaces="fly-trader-release" {pub}\n')
         print(sh(sys.executable, str(wt / "deploy" / "fly_update.py"), "verify", str(st), str(signers), a.principal))
+        existing_chain = fetch_existing_archive(a.repo, st, prev_seq=seq, strict=not a.dry_run)
+        archive_release(st, man, raw_manifest, raw_sig, existing_chain=existing_chain)
         classes = sorted({f["class"] for f in files})
         print(f"release {seq + 1}: {len(files)} files ({', '.join(classes)}), commit {commit[:10]}, prev {str(prev)[:12]}")
-        print(f"manifest sha256 (a new server's EXPECT_MANIFEST): {hashlib.sha256((st / 'release.json').read_bytes()).hexdigest()}")
+        print(f"manifest sha256 (a new server's EXPECT_MANIFEST): {hashlib.sha256(raw_manifest).hexdigest()}")
         if a.dry_run:
             print("dry run: nothing pushed or uploaded")
             return

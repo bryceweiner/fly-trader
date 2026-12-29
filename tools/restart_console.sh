@@ -68,7 +68,7 @@ if [[ "$(uname -s)" == "Darwin" && "$(sysctl -n hw.optional.arm64 2>/dev/null ||
 fi
 
 # AGENTS.md: check all workers for open live positions within 60 minutes of exit (or unknown/in-flight state)
-# before bouncing the console.
+# BEFORE stopping the old console or any external workers.
 if [[ "$FORCE_UNSAFE" -eq 0 ]]; then
   if ! "${PY[@]}" - <<'PY'
 import json
@@ -85,6 +85,8 @@ PY
   then
     exit 1
   fi
+else
+  echo "WARNING: --force-unsafe-restart specified; bypassing pre-flight 60-minute open-position safety check." >&2
 fi
 
 # Collect running console PIDs owned by the current user matching exact `fly-trader ui` / `fly_trader ui`

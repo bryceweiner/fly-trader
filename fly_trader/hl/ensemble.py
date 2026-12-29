@@ -64,7 +64,7 @@ from .features import (
     soft_vpin_quantile,
 )
 from .recorder import load_max_history_panel
-from .risk import blended_covariance, fractional_kelly_weights, portfolio_risk_metrics
+from .risk import blended_covariance, fractional_kelly_weights, neutralize_portfolio_betas, portfolio_risk_metrics
 from .validation import (
     compute_pbo,
     effective_trial_count,
@@ -518,7 +518,8 @@ def compute_kelly_portfolio_step(
         aj = float(eff_a[j])
         if aj <= 1e-9:
             continue
-        w_s = np.nan_to_num(w_sleeves[j][idx_act], nan=0.0)
+        w_s_raw = np.asarray(w_sleeves[j][idx_act], dtype=np.float64)
+        w_s = np.where(np.isfinite(w_s_raw), w_s_raw, 0.0)
         g_s = float(np.sum(np.abs(w_s)))
         if g_s <= 1e-6:
             continue
@@ -839,23 +840,23 @@ def compute_static_kelly_step(
     idx_act = np.flatnonzero(active_mask)
     if len(idx_act) < 2:
         return w_out, mu_full
+    w0 = np.asarray(w_sleeves[0][idx_act], dtype=np.float64)
+    w1 = np.asarray(w_sleeves[1][idx_act], dtype=np.float64)
+    w2 = np.asarray(w_sleeves[2][idx_act], dtype=np.float64)
     w_ens = (
-        np.nan_to_num(w_sleeves[0][idx_act], nan=0.0)
-        + np.nan_to_num(w_sleeves[1][idx_act], nan=0.0)
-        + np.nan_to_num(w_sleeves[2][idx_act], nan=0.0)
+        np.where(np.isfinite(w0), w0, 0.0)
+        + np.where(np.isfinite(w1), w1, 0.0)
+        + np.where(np.isfinite(w2), w2, 0.0)
     ) / 3.0
     scale = float(np.clip(kelly_frac / 0.50, 0.10, 1.0))
-    w = np.clip(w_ens * scale, -max_asset_frac, max_asset_frac)
-    if betas is not None and len(betas) == n_a:
-        b = np.nan_to_num(betas[idx_act], nan=1.0)
-        b_norm = float(np.dot(b, b))
-        net_b = float(np.dot(w, b))
-        if abs(net_b) > max_abs_beta and b_norm > 1e-6:
-            excess = math.copysign(abs(net_b) - max_abs_beta, net_b)
-            w = np.clip(w - (excess / b_norm) * b, -max_asset_frac, max_asset_frac)
-    gross = float(np.sum(np.abs(w)))
-    if gross > max_gross_lev and gross > 1e-12:
-        w *= max_gross_lev / gross
+    b_act = betas[idx_act] if (betas is not None and len(betas) == n_a) else None
+    w = neutralize_portfolio_betas(
+        w_ens * scale,
+        b_act,
+        max_abs_beta=max_abs_beta,
+        max_asset_w=max_asset_frac,
+        max_gross_lev=max_gross_lev,
+    )
     cov_d = cov_4h[np.ix_(idx_act, idx_act)] * float(BARS_PER_DAY)
     cvar99 = 2.665 * math.sqrt(max(float(w @ cov_d @ w), 0.0))
     if cvar99 > cvar_99_limit and cvar99 > 1e-12:

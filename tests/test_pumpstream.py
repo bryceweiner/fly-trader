@@ -1,5 +1,7 @@
 """PumpAPI stream aggregation: filters, minute boundaries, idempotent flush."""
+import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from fly_trader.ingest import pumpstream
 
@@ -13,7 +15,7 @@ def _ev(action, mint, ts_ms, price, sol, trader, pool="pump-amm", quote=WSOL, re
 
 def test_aggregation_and_flush(db_conn):
     agg = pumpstream.Aggregator()
-    m = 1_800_000_000  # a minute boundary (seconds)
+    m = (int(time.time()) // 60 - 5) * 60  # a recent minute boundary (seconds)
     agg.ingest(_ev("buy", "Apump", (m + 1) * 1000, 1.0, 2.0, "t1"))
     agg.ingest(_ev("sell", "Apump", (m + 30) * 1000, 0.9, 1.0, "t2"))
     agg.ingest(_ev("buy", "Apump", (m + 59) * 1000, 1.1, 3.0, "t1"))
@@ -35,9 +37,10 @@ def test_aggregation_and_flush(db_conn):
     assert m + 60 in agg.minutes and m not in agg.minutes
 
 
-def test_band_dominant_pool_and_watermark():
+def test_band_dominant_pool_and_watermark(monkeypatch):
     agg = pumpstream.Aggregator()
-    m = 1_800_000_000
+    m = (int(time.time()) // 60 - 5) * 60
+    monkeypatch.setattr(pumpstream, "time", SimpleNamespace(time=lambda: float(m + 20), monotonic=time.monotonic))
     for k in range(5):
         agg.ingest(_ev("buy", "Epump", (m + 1 + k) * 1000, 1.0, 1.0, f"t{k}"))
     agg.ingest(_ev("buy", "Epump", (m + 10) * 1000, 100.0, 1.0, "tz"))          # 100x off the trailing median: dropped
@@ -55,8 +58,9 @@ def test_band_dominant_pool_and_watermark():
     assert agg.flush_bound(m + 76) == m + 60       # quiet stream: 15 s of wall clock completes it
 
 
-def test_midnight_late_legs_and_lagging_stream():
+def test_midnight_late_legs_and_lagging_stream(monkeypatch):
     agg = pumpstream.Aggregator(); M = 20834 * 86400     # a UTC midnight
+    monkeypatch.setattr(pumpstream, "time", SimpleNamespace(time=lambda: float(M + 40), monotonic=time.monotonic))
     for k in range(5):
         agg.ingest(_ev("buy", "Fpump", (M + 1 + k) * 1000, 1.0, 1.0, f"t{k}"))
     agg.ingest(_ev("buy", "Fpump", (M - 1) * 1000, 1.0, 1.0, "late"))             # a late event from the previous day
@@ -97,7 +101,7 @@ def test_each_transaction_is_taken_once_from_whichever_feed_brought_it_first():
     from collections import Counter
     from types import SimpleNamespace
     agg = pumpstream.Aggregator(); agg.feed = SimpleNamespace(up=lambda now=None: True, wm=0.0, pending=Counter())
-    m = 1_800_000_000
+    m = (int(time.time()) // 60 - 5) * 60
     e = {**_ev("buy", "Apump", (m + 1) * 1000, 1.0, 2.0, "t1"), "signature": "S1"}
     agg.ingest_from(dict(e), "helius"); agg.ingest_from(dict(e), "pumpapi")
     assert agg.row(m, "Apump").nb == 1 and agg.stats["duplicates"] == 1

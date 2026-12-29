@@ -298,24 +298,63 @@ CREATOR_MOVES = "its creator can move holders' tokens without approval"
 
 
 def run_checks(conn, rpc, limit: int | None = None) -> dict:
-    """The contract check (rh/token_check.check) of the busiest pending coins, then the template (rh/templates.py), then the
-    creator probe; the creator is the sender of the coin's first pool's initialization. A ``SlotOver`` ends the checks
-    without counting an attempt."""
+    """The contract check (rh/token_check.check) of the busiest pending coins, then the template (rh/templates.py), then
+    the creator/owner/admin/EIP-1967-admin probe (failing CLOSED on RPC errors or missing creator), and dynamic
+    round-trip honeypot/tax simulation when pool key is available. A ``SlotOver`` ends the checks without counting an attempt."""
+    from ..evm.token_check import simulate_round_trip
     limit = config.RH_V4_CHECKS_PER_SLOT if limit is None else limit
-    todo = conn.execute("""SELECT v.token, (SELECT k.init_tx FROM rh_v4_keys k WHERE k.pool_id = v.first_pool) AS init_tx,
+    todo = conn.execute("""SELECT v.token, v.quote_asset, v.creator AS known_creator,
+                                  k.init_tx, k.currency0, k.currency1, k.fee, k.tick_spacing, k.hooks,
                                   (SELECT coalesce(sum(p.swaps_seen), 0) FROM rh_pools p WHERE p.token = v.token) AS swaps
-                           FROM rh_v4_tokens v WHERE v.status = 'pending' AND v.attempts < %s ORDER BY swaps DESC, v.first_ts DESC LIMIT %s""",
+                           FROM rh_v4_tokens v LEFT JOIN rh_v4_keys k ON k.pool_id = v.first_pool
+                           WHERE v.status = 'pending' AND v.attempts < %s ORDER BY swaps DESC, v.first_ts DESC LIMIT %s""",
                         (MAX_ATTEMPTS, limit)).fetchall()
     out = {"ok": 0, "refused": 0, "error": 0}
     for t in todo:
         try:
             r = token_check.check(rpc, t["token"])
-            tx = rpc.tx_by_hash(t["init_tx"]) if t["init_tx"] else None
-            creator = ((tx or {}).get("from") or "").lower() or None
+            creator = None
+            creator_err = None
+            if t["init_tx"]:
+                try:
+                    tx = rpc.tx_by_hash(t["init_tx"])
+                    creator = ((tx or {}).get("from") or "").lower() or None
+                    if creator is None:
+                        creator_err = "init_tx unreadable or missing sender"
+                except SlotOver:
+                    raise
+                except Exception as e:
+                    creator_err = f"init_tx RPC error: {str(e)[:120]}"
+            else:
+                creator_err = "missing init_tx"
             if r["ok"] and not templates.known(r.get("template")):
                 r = {**r, "ok": False, "reason": templates.DEVIATES}
-            if r["ok"] and creator and token_check.creator_can_move(rpc, t["token"], creator, config.V4_POOL_MANAGER):
-                r = {**r, "ok": False, "reason": CREATOR_MOVES}
+            if r["ok"]:
+                if creator_err is not None:
+                    log.warning("rh v4 coin %s failing closed: %s", t["token"], creator_err)
+                    r = {**r, "ok": False, "reason": f"{CREATOR_MOVES} ({creator_err})"}
+                elif token_check.creator_can_move(
+                    rpc, t["token"], creator, config.V4_POOL_MANAGER,
+                    deployer=t.get("known_creator"), owner=r.get("owner"),
+                ):
+                    r = {**r, "ok": False, "reason": CREATOR_MOVES}
+            if r["ok"] and hasattr(rpc, "call"):
+                pk = None
+                if (t.get("currency0") and t.get("currency1") and t.get("fee") is not None
+                        and t.get("tick_spacing") is not None and t.get("quote_asset")):
+                    try:
+                        from . import univ4
+                        pk = univ4.pool_key(t["currency0"], t["currency1"], int(t["fee"]), int(t["tick_spacing"]), t.get("hooks") or ZERO)
+                    except ValueError:
+                        pk = None
+                if pk is not None:
+                    sim = simulate_round_trip(
+                        rpc, t["token"], pool_key=pk, quoter=config.V4_QUOTER,
+                        quote_asset=t["quote_asset"], holder=config.V4_POOL_MANAGER,
+                    )
+                    r = {**r, "simulation": sim}
+                    if not sim["ok"]:
+                        r = {**r, "ok": False, "reason": sim["reason"]}
         except SlotOver:
             raise
         except Exception as e:

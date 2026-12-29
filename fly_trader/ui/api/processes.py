@@ -299,7 +299,7 @@ def _enable_autostart(names: list[str]) -> None:
             )
 
 
-def _spawn_restart(port: int) -> None:
+def _spawn_restart(port: int, *, force_unsafe: bool = False) -> None:
     """Launch ``tools/restart_console.sh --no-feeds --port <port>`` in a detached session after a 1s grace delay
     so this HTTP response returns cleanly to the browser before the console receives SIGTERM."""
     script = config.REPO_ROOT / "tools" / "restart_console.sh"
@@ -307,7 +307,10 @@ def _spawn_restart(port: int) -> None:
         raise ActionError(f"Restart script not found: {script}", 500)
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = config.LOG_DIR / "console_restart.log"
-    cmd_str = f"sleep 1; exec {shlex.quote(str(script))} --no-feeds --port {int(port)}"
+    args = [str(script), "--no-feeds", "--port", str(int(port))]
+    if force_unsafe:
+        args.append("--force-unsafe-restart")
+    cmd_str = "sleep 1; exec " + " ".join(shlex.quote(a) for a in args)
     with open(log_path, "ab") as out:
         subprocess.Popen(
             ["/bin/bash", "-c", cmd_str],
@@ -331,6 +334,7 @@ def restart_console(body: dict) -> dict:
         raise ActionError("A reset is archiving and clearing books right now: wait for it to finish before restarting.")
     if blocked := _check_restart_safety(None, body):
         return blocked
+    force_unsafe = bool(body.get("force_unsafe", False))
     now_m = time.monotonic()
     with _RESTART_LOCK:
         if _RESTARTING_AT and (now_m - _RESTARTING_AT) < 20.0:
@@ -349,8 +353,16 @@ def restart_console(body: dict) -> dict:
             # Mark every previously external worker for autostart so the fresh console hosts them as threads
             _enable_autostart(sorted(absorb))
         port = int(getattr(runtime, "PORT", 8501))
-        record_event("info", "console", "console restart requested", {"port": port, "stopped_external": stopped_ext})
-        _spawn_restart(port)
+        record_event(
+            "info",
+            "console",
+            "console restart requested",
+            {"port": port, "stopped_external": stopped_ext, "force_unsafe": force_unsafe},
+        )
+        if force_unsafe:
+            _spawn_restart(port, force_unsafe=True)
+        else:
+            _spawn_restart(port)
     except Exception:
         with _RESTART_LOCK:
             _RESTARTING_AT = 0.0

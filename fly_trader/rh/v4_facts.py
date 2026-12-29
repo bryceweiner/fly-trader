@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 from .. import config
 from ..db.connection import transaction
-from . import hypersync, index, meta, prices, v4, v4_universe
+from . import hypersync, index, meta, prices, token_check, v4, v4_universe
 from .rpc import logs_rpc
 
 log = logging.getLogger(__name__)
@@ -184,6 +184,24 @@ FIELDS = ("graduated_at", "create_ts", "creator", "supply", "ttg_min", "dev_sol"
           "curve_known", "rq0", "prior_launches", "prior_grads", "prior_known", "prior_rug_share", "prior_moon_share", "own_dd60", "own_max60")
 
 
+def check_creator_safe(conn, rpc, token: str, creator: str | None) -> bool:
+    """Verify the coin's actual contract deployer/minter (and owner/admin/EIP-1967 admin) cannot move holder tokens.
+
+    Fails closed on any RPC error: marks the coin refused in ``rh_v4_tokens`` and disables indexing on its plain v4 pools.
+    """
+    tok = token.lower()
+    src = getattr(rpc, "blocks", rpc)
+    if token_check.creator_can_move(src, tok, creator, config.V4_POOL_MANAGER, deployer=creator):
+        conn.execute(
+            "UPDATE rh_v4_tokens SET status = 'refused', reason = %s, creator = COALESCE(%s, creator), checked_at = now() WHERE token = %s",
+            (v4_universe.CREATOR_MOVES, creator, tok),
+        )
+        conn.execute("UPDATE rh_pools SET indexed = false WHERE token = %s AND NOT is_pons", (tok,))
+        log.warning("rh v4 facts: refused %s (%s; deployer=%s)", tok[:12], v4_universe.CREATOR_MOVES, creator)
+        return False
+    return True
+
+
 def write(conn, token: str, f: dict) -> bool:
     """``facts`` into the coin's rh_meta row and rh_insiders, with its creator's history and its first hour where the
     minutes hold it. A row that has its facts stays as it is."""
@@ -198,6 +216,7 @@ def write(conn, token: str, f: dict) -> bool:
     n = conn.execute(f"UPDATE rh_meta SET {', '.join(k + ' = %s' for k in FIELDS)}, updated_at = now() WHERE mint = %s AND source = 'v4' AND ttg_min IS NULL",
                      [row.get(k) for k in FIELDS] + [token]).rowcount
     if n:
+        conn.execute("UPDATE rh_v4_tokens SET creator = COALESCE(%s, creator) WHERE token = %s", (f["creator"], token))
         for w in f["owned"]:
             conn.execute("INSERT INTO rh_insiders (mint, wallet, kind) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (token, w, "dev" if w == f["creator"] else "bundle"))
     return bool(n)
@@ -274,7 +293,7 @@ def _slot(clock=time.time, sleep=time.sleep) -> None:
 
 def run_once(limit: int = MAX_COINS) -> dict:
     hypersync._pace = _slot                     # this process's HyperSync calls are all a run's: each takes the slot
-    out = {"due": 0, "written": 0, "no_launch": 0, "failed": 0}
+    out = {"due": 0, "written": 0, "no_launch": 0, "refused": 0, "failed": 0}
     with transaction() as conn:
         why = live_trouble(conn)
         if why:
@@ -294,6 +313,8 @@ def run_once(limit: int = MAX_COINS) -> dict:
             with transaction() as conn:
                 if "why" in f:
                     note_failure(conn, c["token"], f["why"]); out["no_launch"] += 1
+                elif not check_creator_safe(conn, rpc, c["token"], f["creator"]):
+                    out["refused"] += 1
                 elif write(conn, c["token"], f):
                     out["written"] += 1
             log.info("rh v4 facts %s: %s (%.1f s)", c["token"][:10], f.get("why") or {k: f.get(k) for k in ("dev_share", "bundle_share", "ttg_min")}, time.monotonic() - t0)

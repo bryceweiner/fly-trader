@@ -120,15 +120,34 @@ CACHE_DIR = config.CORPUS_DIR / "stack_cache"
 # bands are built on P(clean) instead of the margin, and the lowest band is Kelly 0: the gate. Only on the chains with
 # markets.RULES 'clean_gate' (Solana; Robinhood Chain was neutral, and keeps its EV bands).
 CLEAN_RET, CLEAN_DD = 0.05, -0.15
-# The random-removal test clips each trade to [-100 %, +300 %]: unclipped, one Robinhood Chain moonshot (+226,678 %) decided
-# it for #560's capitulation win filter (filtered 377 against random 2,524).
+# The random-removal test clips each memecoin trade to [-100 %, +300 %]: unclipped, one Robinhood Chain moonshot
+# (+226,678 %) decided it for #560's capitulation win filter (filtered 377 against random 2,524).
+# Bounded $0/$1 binary markets (Kalshi) and perps set ``return_cap = None`` so a 10c binary (+9.0 payout) is NEVER clipped.
 RANDOM_REMOVAL_CAP = 3.0
+_UNSET = object()
 
 
-def clip_returns(r) -> np.ndarray:
-    """Clip memecoin net returns to [-100 %, +RANDOM_REMOVAL_CAP] so extreme tail prints never hijack selection,
-    calibration, sizing, or random baselines. For memecoins ONLY (never Kalshi or perpetual futures)."""
-    return np.clip(np.asarray(r, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP)
+def ds_return_cap(ds: DecisionSet | None, spec: "StackSpec | None" = None) -> float | None:
+    """Resolve the market-parameterized upper return cap for ``ds``/``spec``:
+    - Honours an explicit ``ds.return_cap`` attribute (including ``None`` for no upper clip).
+    - Defaults to ``None`` for Kalshi ``$0/$1`` binaries (``gate == 'significance'`` or ``spec.name != 'memecoin'``)
+      and perpetual futures (``gate == 'perps'``).
+    - Defaults to ``RANDOM_REMOVAL_CAP`` (3.0) for unbounded Solana/EVM memecoins."""
+    if ds is not None and hasattr(ds, "return_cap"):
+        return getattr(ds, "return_cap")
+    gate = getattr(ds, "gate", None) if ds is not None else None
+    if gate in ("significance", "perps") or (spec is not None and getattr(spec, "name", None) != "memecoin"):
+        return None
+    return RANDOM_REMOVAL_CAP
+
+
+def clip_returns(r, return_cap: float | None = RANDOM_REMOVAL_CAP) -> np.ndarray:
+    """Clip net returns to ``[-1.0, return_cap]`` when ``return_cap`` is not None, or enforce only the ``-1.0``
+    limited-liability floor when ``return_cap is None`` (e.g. Kalshi ``$0/$1`` binaries)."""
+    arr = np.asarray(r, dtype=np.float64)
+    if return_cap is None:
+        return np.maximum(arr, -1.0)
+    return np.clip(arr, -1.0, float(return_cap))
 
 
 def _rss_gb() -> float:
@@ -243,14 +262,15 @@ def bars(gate: str, pf_min: float | None = None) -> str:
     return f"≥{WIN_MIN:.0%} winners and PF ≥{pf_bar:g}"
 
 
-def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> Score:
+def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0, *, return_cap=_UNSET) -> Score:
     r = np.asarray(returns[tr], dtype=np.float64); gate = getattr(ds, "gate", "memecoin"); pf_bar = _pf_min(ds)
     ok = np.isfinite(r); r = r[ok]; tr = np.asarray(tr)[ok]
     if len(r) == 0:
         return Score(gate=gate, pf_min=pf_bar)
-    # Clip trade returns consistently with beats_random_removal and _kelly_growth so a single extreme outlier
-    # (+226,678 % moonshot) cannot hijack strategy selection, line selection, PF, or incumbent comparisons.
-    r = np.clip(r, -1.0, RANDOM_REMOVAL_CAP)
+    # Market-parameterized return cap: memecoins clip extreme moonshots at RANDOM_REMOVAL_CAP (3.0), while Kalshi
+    # $0/$1 binaries (return_cap=None) keep exact natural payoffs (e.g. +9.0 on a 10c contract).
+    cap = ds_return_cap(ds) if return_cap is _UNSET else return_cap
+    r = clip_returns(r, return_cap=cap)
     g, l = r[r > 0].sum(), -r[r <= 0].sum()
     d_ords = np.array([(d - day0).days for d in ds.day[tr]], dtype=np.int64)
     wk = d_ords // 7
@@ -280,8 +300,8 @@ def score_trades(ds: DecisionSet, tr: np.ndarray, returns: np.ndarray, day0) -> 
                  days=n_days, t_stat=t_stat, p_val=p_val)
 
 
-def score_pick(ds: DecisionSet, pick: np.ndarray, hold_s, returns: np.ndarray, day0) -> Score:
-    return score_trades(ds, taken_idx(ds.ts, ds.mint, hold_s, np.flatnonzero(pick)), returns, day0)
+def score_pick(ds: DecisionSet, pick: np.ndarray, hold_s, returns: np.ndarray, day0, *, return_cap=_UNSET) -> Score:
+    return score_trades(ds, taken_idx(ds.ts, ds.mint, hold_s, np.flatnonzero(pick)), returns, day0, return_cap=return_cap)
 
 
 def better(a: Score, b: Score | None) -> bool:
@@ -297,17 +317,18 @@ def passes(s: Score, fallback: bool) -> bool:
 
 
 def beats_random_removal(ds: DecisionSet, pick_before: np.ndarray, pick_after: np.ndarray, hold_s, returns, day0,
-                         hold_before=None, returns_before=None) -> tuple[bool, dict]:
+                         hold_before=None, returns_before=None, *, return_cap=_UNSET) -> tuple[bool, dict]:
     """A filter must beat dropping the same number of trades at random from the unfiltered trades. Each book is scored
     with its own holds and returns: the filtered book's arrays hold nothing for a row the filter removed — a zero there
     would let a token re-enter within its own hold, and its return would count as zero profit rather than what it made.
-    Every return is clipped to [-100 %, ``RANDOM_REMOVAL_CAP``], so no single moonshot decides the comparison."""
+    Uses ``ds``'s market-parameterized return cap (``RANDOM_REMOVAL_CAP`` for memecoins, ``None`` for Kalshi binaries)."""
     hb = hold_s if hold_before is None else hold_before
     rb = returns if returns_before is None else returns_before
     t0 = taken_idx(ds.ts, ds.mint, hb, np.flatnonzero(pick_before)); t1 = taken_idx(ds.ts, ds.mint, hold_s, np.flatnonzero(pick_after))
     raw0 = np.asarray(rb[t0], dtype=np.float64); raw1 = np.asarray(returns[t1], dtype=np.float64)
-    r0 = np.clip(raw0[np.isfinite(raw0)], -1.0, RANDOM_REMOVAL_CAP)
-    r1 = np.clip(raw1[np.isfinite(raw1)], -1.0, RANDOM_REMOVAL_CAP)
+    cap = ds_return_cap(ds) if return_cap is _UNSET else return_cap
+    r0 = clip_returns(raw0[np.isfinite(raw0)], return_cap=cap)
+    r1 = clip_returns(raw1[np.isfinite(raw1)], return_cap=cap)
     after = float(r1.sum())
     k = max(0, len(r0) - len(r1))
     if k == 0 or len(r0) == 0:
@@ -833,9 +854,9 @@ def fit_correctness(ds: DecisionSet, f: StrategyFit, uni: np.ndarray, stop=None)
     return _cached(ds, f.cols, tag, stop, lambda: wf_classify(ds, rows, lambda idx: X[np.ix_(idx, ci)], yi, 2, stop)[:, 1])
 
 
-def _kelly_growth(fracs: np.ndarray, r: np.ndarray) -> float | None:
-    """Mean log growth per trade at ``config.KELLY_FRACTION`` of each trade's band fraction, returns clipped to [-100 %, +300 %]."""
-    r = np.clip(np.asarray(r, dtype=np.float64), -1.0, RANDOM_REMOVAL_CAP); ok = np.isfinite(r)
+def _kelly_growth(fracs: np.ndarray, r: np.ndarray, *, return_cap: float | None = RANDOM_REMOVAL_CAP) -> float | None:
+    """Mean log growth per trade at ``config.KELLY_FRACTION`` of each trade's band fraction."""
+    r = clip_returns(r, return_cap=return_cap); ok = np.isfinite(r)
     if not ok.any():
         return None
     return float(np.log1p(np.clip(config.KELLY_FRACTION * np.asarray(fracs, dtype=np.float64)[ok] * r[ok], -0.999999, None)).mean())
@@ -948,7 +969,8 @@ def _book_growth(ds: DecisionSet, fits: list[StrategyFit], pk: np.ndarray, hd: n
         stake = min(frac * bankroll, cash)
         if stake <= 1e-9 * bankroll:
             continue
-        r_clip = float(np.clip(rv, -1.0, RANDOM_REMOVAL_CAP))
+        cap = ds_return_cap(ds)
+        r_clip = float(clip_returns(rv, return_cap=cap))
         cash -= stake
         open_cost += stake
         heapq.heappush(heap, (t_now + float(hd[i]), stake, stake * (1.0 + r_clip)))
@@ -1167,9 +1189,10 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
         return Stack(fallback_groups, fallback_cols, [], "score", None, comps, {}, {}, False, False, "no strategy passed its walk-forward test")
     # sizing tables from each strategy's out-of-sample trades (selection half: used to choose the combination rule)
     tables = {}
+    cap_sp = ds_return_cap(ds, sp)
     for f in fits:
         y_r = sp.label(ds, f.hold_min); t = taken_idx(ds.ts, ds.mint, sp.hold_s(ds, f.hold_min), np.flatnonzero(f.pick(ds, sel, uni)))
-        tables[f.name] = sizing.build_table(f.oos[t] - f.line, clip_returns(y_r[t]) if sp.name == "memecoin" else y_r[t])
+        tables[f.name] = sizing.build_table(f.oos[t] - f.line, clip_returns(y_r[t], return_cap=cap_sp))
     # 3. the book: which passed strategies it keeps and the rule between them -- every subset under each rule, scored as one
     # book. A strategy the book does better without is dropped here, in the open: until 2026-10-19 only the rule was chosen,
     # logged as having "made more" even when no rule cleared the bars (selector #154), and the win filter then priced ev out
@@ -1378,11 +1401,12 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
 
 def _arm_matched_random(ds: DecisionSet, sp: StackSpec, eligible: np.ndarray, tr: np.ndarray, rets: np.ndarray, arms: np.ndarray) -> dict:
     """Random baseline matched to the book's actual execution arms (maker vs random maker, taker vs random taker) when
-    the spec supplies per-arm holds (Kalshi); clipped memecoin random baseline otherwise."""
+    the spec supplies per-arm holds (Kalshi); market-parameterized return cap otherwise."""
     from .decisions import random_trades, summarize
+    cap = ds_return_cap(ds, sp)
     if not sp.random_hold:
         rr = random_trades(ds, eligible, max(1, len(tr)))
-        return summarize(clip_returns(rr) if sp.name == "memecoin" else rr)
+        return summarize(clip_returns(rr, return_cap=cap))
     fin = np.isfinite(rets) if len(rets) else np.zeros(0, dtype=bool)
     arms_f = arms[fin] if len(arms) else np.array([], dtype=object)
     parts = []
@@ -1393,11 +1417,11 @@ def _arm_matched_random(ds: DecisionSet, sp: StackSpec, eligible: np.ndarray, tr
         rr = random_trades(ds, eligible, n_a, hold_s=sp.hold_s(ds, arm), returns=sp.label(ds, arm))
         rr = rr[np.isfinite(rr)]
         if len(rr):
-            parts.append(np.clip(rr, -1.0, RANDOM_REMOVAL_CAP))
+            parts.append(clip_returns(rr, return_cap=cap))
     if not parts:
         rr = random_trades(ds, eligible, max(1, len(tr)), hold_s=sp.random_hold(ds), returns=sp.label(ds, sp.ev_hold))
         rr = rr[np.isfinite(rr)]
-        return summarize(np.clip(rr, -1.0, RANDOM_REMOVAL_CAP))
+        return summarize(clip_returns(rr, return_cap=cap))
     return summarize(np.concatenate(parts))
 def _without_meta(f: StrategyFit, old) -> StrategyFit:
     import copy
@@ -1442,9 +1466,11 @@ def score_holdout(ds: DecisionSet, models: dict, days: list, spec: "StackSpec | 
             hs = sp.hold_s(ds, m["hold_min"]); hold_full[r] = hs[r] if np.ndim(hs) else hs
             ret_full[r] = sp.label(ds, m["hold_min"])[r]
     tr = taken_idx(ds.ts, ds.mint, hold_full, idx)
-    s = score_trades(ds, tr, ret_full, days[0])
-    rnd = summarize(random_trades(ds, eligible, max(1, len(tr)), hold_s=sp.random_hold(ds) if sp.random_hold else None,
-                                  returns=sp.label(ds, sp.ev_hold) if sp.random_hold else None))
+    cap = ds_return_cap(ds, sp)
+    s = score_trades(ds, tr, ret_full, days[0], return_cap=cap)
+    rnd_raw = random_trades(ds, eligible, max(1, len(tr)), hold_s=sp.random_hold(ds) if sp.random_hold else None,
+                            returns=sp.label(ds, sp.ev_hold) if sp.random_hold else None)
+    rnd = summarize(clip_returns(rnd_raw[np.isfinite(rnd_raw)], return_cap=cap))
     return {**out, **s.dict(), "random_mean": rnd.get("mean")}
 
 

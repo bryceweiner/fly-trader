@@ -9,12 +9,13 @@ Fails closed whenever:
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Sequence
 from datetime import datetime, timezone
 
-from .. import markets
+from .. import config, markets
 
 _NUMERIC_TEXT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
 
@@ -63,12 +64,25 @@ def _parse_ts(val) -> datetime | None:
     return val
 
 
+def is_trading_worker(name: str) -> bool:
+    """Whether ``name`` manages live/paper exits and must pass restart-safety checks."""
+    if name == "hl_spot_stream":
+        return bool(config.HL_SPOT_MR_ENABLED)
+    if name in NON_TRADING_WORKERS:
+        return False
+    return True
+
+
 def scoped_chains(workers: Sequence[str] | None) -> set[str] | None:
     """Return the set of chains impacted by restarting ``workers``, or ``None`` for all workers."""
     if workers is None:
         return None
     chains: set[str] = set()
     for w in workers:
+        if w == "hl_spot_stream":
+            if config.HL_SPOT_MR_ENABLED:
+                chains.add("hl_spot")
+            continue
         if w in NON_TRADING_WORKERS:
             continue
         if w in WORKER_CHAINS:
@@ -89,7 +103,7 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     window_min = int(within_min)
     chains = scoped_chains(workers)
-    live_books = {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2", "live_rh_spot"}
+    live_books = {b for m in markets.MARKETS.values() for b in m.all_live_books} | {"live_hl_v2", "live_rh_spot", "live_hl_spot"}
 
     out = {
         "safe": False,
@@ -242,7 +256,55 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
                     else:
                         out["safe_paper_open"] += 1
 
-        # In-flight queries: include 'execute_error' and do NOT drop orders older than 10 minutes.
+        if _want_chain("hl_spot") and _table_exists(c, "hl_spot_positions"):
+            cur = c.execute("SELECT id, book, pair, opened_at, hold_s, detail FROM hl_spot_positions WHERE status = 'open'")
+            for raw in cur.fetchall():
+                r = _row_to_dict(cur, raw)
+                book = str(r.get("book") or "")
+                is_live = book in live_books or book.startswith("live")
+                hold_raw = r.get("hold_s")
+                if hold_raw is None:
+                    det = r.get("detail")
+                    if isinstance(det, str) and det:
+                        try:
+                            det = json.loads(det)
+                        except ValueError:
+                            det = {}
+                    if isinstance(det, dict):
+                        hold_raw = det.get("hold_s")
+                anchor = _parse_ts(r.get("opened_at"))
+                rec = {
+                    "table": "hl_spot_positions",
+                    "id": r.get("id"),
+                    "book": book,
+                    "chain": "hl_spot",
+                    "asset": r.get("pair"),
+                    "is_live": is_live,
+                }
+                hold_val = None
+                if hold_raw is not None:
+                    try:
+                        hv = float(hold_raw)
+                        if math.isfinite(hv) and hv > 0:
+                            hold_val = hv
+                    except (TypeError, ValueError):
+                        pass
+                if anchor is None or hold_val is None:
+                    rec["reason"] = "unknown_exit_time"
+                    rec["minutes_to_exit"] = None
+                    (out["unsafe_live"] if is_live else out["paper_within_window"]).append(rec)
+                else:
+                    min_left = (anchor.timestamp() + hold_val - ref_now.timestamp()) / 60.0
+                    rec["minutes_to_exit"] = round(min_left, 1)
+                    if min_left <= window_min:
+                        rec["reason"] = "overdue" if min_left <= 0 else "exit_within_window"
+                        (out["unsafe_live"] if is_live else out["paper_within_window"]).append(rec)
+                    elif is_live:
+                        out["safe_live_open"] += 1
+                    else:
+                        out["safe_paper_open"] += 1
+
+        # In-flight queries: include 'execute_error', 'partial', and 'broadcast_unknown' and do NOT drop orders older than 10 minutes.
         inflight_queries = [
             ("sol", "orders",
              "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error')",
@@ -251,22 +313,22 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
              "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')",
              "rh_open_intents"),
             ("rh", "rh_txs",
-             "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL",
+             "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL",
              "rh_pending_txs"),
             ("rh", "rh_spot_intents",
              "SELECT count(*) AS n FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted')",
              "rh_spot_open_intents"),
             ("rh", "rh_spot_txs",
-             "SELECT count(*) AS n FROM rh_spot_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL",
+             "SELECT count(*) AS n FROM rh_spot_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL",
              "rh_spot_pending_txs"),
             ("ely", "ely_intents",
              "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')",
              "ely_open_intents"),
             ("ely", "ely_txs",
-             "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL",
+             "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL",
              "ely_pending_txs"),
             ("hl", "hl_order_intents",
-             "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'unknown')",
+             "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'partial', 'unknown')",
              "hl_open_intents"),
         ]
         for ch, tbl, sql, label in inflight_queries:

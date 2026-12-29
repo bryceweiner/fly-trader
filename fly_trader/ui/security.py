@@ -15,8 +15,9 @@ session can invoke, so every request is checked:
 """
 from __future__ import annotations
 
+import contextvars
+import ipaddress
 import json
-import threading
 from urllib.parse import unquote, urlsplit
 
 from .. import config
@@ -26,23 +27,85 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 HEADER = "x-fly-console"
 REMOTE_ALLOWED_ACTIONS = frozenset({"processes.start", "processes.stop", "safety.withdraw"})
 
-_tls = threading.local()
+_remote_restricted: contextvars.ContextVar[bool] = contextvars.ContextVar("_remote_restricted", default=True)
+
+
+def _valid_port(port_str: str) -> bool:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return False
+    port = int(port_str)
+    return 1 <= port <= 65535
 
 
 def _hostname(host: str) -> str:
+    """Parse RFC 3986 Host header (``host[:port]`` or ``[ipv6][:port]``), returning ``""`` on any malformed input."""
+    if not isinstance(host, str):
+        return ""
     host = host.strip().lower()
-    if host.startswith("["):                          # [::1]:8501
-        return host[1:host.find("]")] if "]" in host else host
-    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if not host:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host):
+        return ""
+    if any(ch in host for ch in ("@", "/", "\\", "?", "#")):
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        if end <= 1:
+            return ""
+        interior = host[1:end]
+        rest = host[end + 1:]
+        if rest != "":
+            if not rest.startswith(":") or not _valid_port(rest[1:]):
+                return ""
+        if "%" in interior:
+            return ""
+        try:
+            return str(ipaddress.IPv6Address(interior))
+        except ValueError:
+            return ""
+    if "[" in host or "]" in host:
+        return ""
+    colons = host.count(":")
+    if colons > 1:
+        return ""
+    if colons == 1:
+        name, port_str = host.split(":", 1)
+        if not name or not _valid_port(port_str):
+            return ""
+        return name
+    return host
 
 
 def _headers(scope) -> dict[str, str]:
     return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
 
 
+def _forwarded_proto(headers: dict[str, str]) -> str:
+    """Return the rightmost non-empty X-Forwarded-Proto entry (appended by the trusted reverse proxy)."""
+    parts = [p.strip().lower() for p in headers.get("x-forwarded-proto", "").split(",") if p.strip()]
+    return parts[-1] if parts else ""
+
+
+def _is_loopback_peer(scope) -> bool:
+    """Verify the actual TCP peer IP from ASGI ``scope['client']`` (fails closed as remote if absent/invalid)."""
+    client = scope.get("client") if isinstance(scope, dict) else None
+    if not client or not isinstance(client, (tuple, list)) or len(client) < 1 or client[0] is None:
+        return False
+    ip_str = str(client[0]).strip()
+    if not ip_str:
+        return False
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback)
+
+
 def _effective_scheme(scope, headers: dict[str, str]) -> str:
     if config.CONSOLE_TRUST_PROXY:
-        xfp = headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        xfp = _forwarded_proto(headers)
         if xfp == "wss":
             return "https"
         if xfp == "ws":
@@ -62,15 +125,16 @@ def allowed_hosts() -> set[str]:
 
 
 def is_remote_restricted(scope) -> bool:
-    """True when the request came over HTTPS (or trusted proxy HTTPS) or a non-loopback Host."""
+    """True when the request came from a non-loopback peer, over HTTPS (or trusted proxy HTTPS), or a non-loopback Host."""
+    if not _is_loopback_peer(scope):
+        return True
     headers = _headers(scope)
     if str(scope.get("scheme") or "").lower() in ("https", "wss"):
         return True
     if _hostname(headers.get("host", "")) not in LOOPBACK:
         return True
     if config.CONSOLE_TRUST_PROXY:
-        xfp = headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
-        if xfp in ("https", "wss"):
+        if _forwarded_proto(headers) in ("https", "wss"):
             return True
     return False
 
@@ -82,12 +146,16 @@ def is_action_allowed(scope, action_name: str) -> bool:
     return action_name in REMOTE_ALLOWED_ACTIONS
 
 
-def set_current_remote_restricted(restricted: bool) -> None:
-    _tls.remote_restricted = bool(restricted)
+def set_current_remote_restricted(restricted: bool) -> contextvars.Token:
+    return _remote_restricted.set(bool(restricted))
+
+
+def reset_current_remote_restricted(token: contextvars.Token) -> None:
+    _remote_restricted.reset(token)
 
 
 def current_remote_restricted() -> bool:
-    return bool(getattr(_tls, "remote_restricted", False))
+    return bool(_remote_restricted.get())
 
 
 def same_origin(origin: str | None, host: str, scheme: str | None = None) -> bool:

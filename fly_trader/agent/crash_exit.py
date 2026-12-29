@@ -42,56 +42,135 @@ REFRESH_S = 5.0             # the held coins re-read this often
 RETRY_S = 15.0              # a crashed coin's live sale is sent again this long after the last try while it stays open
 KEEP_S = 86_400.0           # a crash is remembered this long (a paper position of the coin opened before it still sells)
 FILL_DELAY_S = 5.0          # paper's crash sale: the first price this long after the crash (the wallet's sale: order, signer, landing)
+CONFIRMED_COMMITMENTS = frozenset({"confirmed", "finalized"})
+MIN_CRASH_TRADE_SOL = 0.5   # minimum trade size (SOL) for unconfirmed/processed swaps to corroborate a crash
+MIN_CORROBORATING_SWAPS = 2 # distinct tx signatures / swaps required to corroborate small unconfirmed crash ticks
+CORROBORATE_WINDOW_S = 30.0 # window over which unconfirmed crash ticks accumulate corroboration
 _REFRESH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="crash-refresh")
 _SELL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="crash-exit")
 
 
 class Watch:
-    def __init__(self):
+    def __init__(self, quote_fn=None):
         self.lock = threading.Lock()
         self.held: dict[str, tuple[float, float]] = {}          # mint -> (first open position's entry, epoch s; its entry price)
         self.chain_of: dict[str, str] = {}                      # mint -> actual chain of the open position(s)
+        self.pool_of: dict[str, set[str] | str | None] = {}     # mint -> expected pool address(es) of open position(s)
         self.ticks: dict[str, deque] = {}                       # mint -> (epoch s, price) of the last WINDOW_S
         self.crashes: dict[str, list] = {}                      # mint -> [epoch s, price, the window's high, paper's fill or None]
-        self.sent: dict[str, float] = {}                        # mint -> when its live sale was last sent
+        self._crash_mono: dict[str, float] = {}                 # mint -> monotonic time when crash was recorded
+        self._pending_crash: dict[str, deque] = {}              # mint -> (epoch s, price, sig_key, trade_sol) unconfirmed crash candidates
+        self.sent: dict[str, float] = {}                        # mint -> monotonic time when live sale was last sent
         self.refreshed = 0.0; self.refreshing = False
+        self.quote_fn = quote_fn                                # optional (mint, chain) -> live sell price (SOL/token)
+        self.stats = {"ignored_pool": 0, "ignored_unconfirmed": 0, "quote_rejected": 0, "quote_confirmed": 0}
+
+    def _allowed_pools(self, mint: str, h: tuple) -> set[str]:
+        allowed: set[str] = set()
+        entry = self.pool_of.get(mint)
+        if isinstance(entry, str):
+            if entry:
+                allowed.add(entry)
+        elif entry:
+            allowed.update(p for p in entry if isinstance(p, str) and p)
+        if len(h) >= 3 and isinstance(h[2], str) and h[2]:
+            allowed.add(h[2])
+        return allowed
 
     # -------------------------------------------------------------- the stream's thread
-    def observe(self, mint: str, ts: float, price: float, now: float | None = None) -> None:
-        now = time.time() if now is None else now
+    def observe(
+        self,
+        mint: str,
+        ts: float,
+        price: float,
+        now: float | None = None,
+        *,
+        pool: str | None = None,
+        commitment: str | None = None,
+        trade_sol: float | None = None,
+        signature: str | None = None,
+    ) -> None:
+        now = time.monotonic() if now is None else now
         if not (math.isfinite(ts) and math.isfinite(price) and math.isfinite(now)):
             return
+        sol_val: float | None = None
+        if trade_sol is not None:
+            if isinstance(trade_sol, bool):
+                return
+            try:
+                sol_val = float(trade_sol)
+            except (TypeError, ValueError):
+                return
+            if not math.isfinite(sol_val) or sol_val < 0:
+                return
         need_refresh = False
         sell_args = None
         first = False
         with self.lock:
-            if now - self.refreshed >= REFRESH_S and not self.refreshing:
+            if (self.refreshed == 0.0 or now - self.refreshed >= REFRESH_S) and not self.refreshing:
                 self.refreshing = True
                 need_refresh = True
             h = self.held.get(mint)
             if h is not None and price > 0 and math.isfinite(h[0]) and math.isfinite(h[1]) and ts >= h[0]:
-                dq = self.ticks.get(mint)
-                if dq is None:
-                    dq = self.ticks[mint] = deque()
-                dq.append((ts, price))
-                while dq and dq[0][0] < ts - WINDOW_S:
-                    dq.popleft()
-                finite_prices = [p for _, p in dq if math.isfinite(p) and p > 0]
-                if finite_prices:
-                    high = max(finite_prices)
+                allowed = self._allowed_pools(mint, h)
+                if allowed and (not pool or pool not in allowed):
+                    self.stats["ignored_pool"] += 1
+                else:
+                    is_confirmed = commitment in CONFIRMED_COMMITMENTS
+                    is_legacy = commitment is None and sol_val is None and signature is None
+                    has_size = sol_val is not None and sol_val >= MIN_CRASH_TRADE_SOL
+                    trusted_tick = is_confirmed or is_legacy or has_size
+
+                    dq = self.ticks.get(mint)
+                    if trusted_tick:
+                        if dq is None:
+                            dq = self.ticks[mint] = deque()
+                        dq.append((ts, price))
+                    if dq:
+                        while dq and dq[0][0] < ts - WINDOW_S:
+                            dq.popleft()
+
+                    finite_prices = [p for _, p in (dq or ()) if math.isfinite(p) and p > 0]
+                    high = max(finite_prices) if finite_prices else 0.0
                     if h[0] >= ts - WINDOW_S and h[1] > 0:
                         high = max(high, h[1])
                     if math.isfinite(high) and high > 0:
                         c = self.crashes.get(mint)
                         known = c is not None and c[0] >= h[0]     # this holding's crash, its live sale maybe not done yet
-                        if known and c[3] is None and ts >= c[0] + FILL_DELAY_S and math.isfinite(price):
+                        if known and c[3] is None and ts >= c[0] + FILL_DELAY_S and math.isfinite(price) and trusted_tick:
                             c[3] = price
-                        if known or price <= (1.0 - DROP) * high:
+                        is_drop = price <= (1.0 - DROP) * high
+                        confirmed_crash = known
+                        if not known:
+                            if is_drop:
+                                if trusted_tick:
+                                    confirmed_crash = True
+                                    self._pending_crash.pop(mint, None)
+                                else:
+                                    pq_c = self._pending_crash.get(mint)
+                                    if pq_c is None:
+                                        pq_c = self._pending_crash[mint] = deque()
+                                    while pq_c and pq_c[0][0] < ts - CORROBORATE_WINDOW_S:
+                                        pq_c.popleft()
+                                    sig_key = ("sig", signature) if signature else ("anon", len(pq_c), ts)
+                                    if not (signature and any(item[2] == sig_key for item in pq_c)):
+                                        pq_c.append((ts, price, sig_key, sol_val))
+                                    sol_vals = [item[3] for item in pq_c if item[3] is not None]
+                                    if len(pq_c) >= MIN_CORROBORATING_SWAPS and (not sol_vals or sum(sol_vals) >= MIN_CRASH_TRADE_SOL):
+                                        confirmed_crash = True
+                                        self._pending_crash.pop(mint, None)
+                                    else:
+                                        self.stats["ignored_unconfirmed"] += 1
+                            elif trusted_tick:
+                                self._pending_crash.pop(mint, None)
+                        if confirmed_crash:
                             first = not known
                             if first:
                                 c = self.crashes[mint] = [ts, price, high, None]
+                                self._crash_mono[mint] = now
                                 self.sent.pop(mint, None)
-                            if now - self.sent.get(mint, 0.0) >= RETRY_S:
+                            last_sent = self.sent.get(mint)
+                            if last_sent is None or now - last_sent >= RETRY_S:
                                 self.sent[mint] = now
                                 sell_args = (mint, c[1], c[2], first, self.chain_of.get(mint, "sol"))
         if need_refresh:
@@ -108,41 +187,154 @@ class Watch:
             with transaction() as conn:                     # the open positions of the chains with a crash exit (markets.RULES)
                 rows = conn.execute("""SELECT mint, COALESCE(chain, 'sol') AS chain,
                                               min(extract(epoch FROM opened_at)) AS t0,
-                                              (array_agg(entry_price ORDER BY opened_at))[1] AS px
+                                              (array_agg(entry_price ORDER BY opened_at))[1] AS px,
+                                              array_agg(DISTINCT pool) FILTER (WHERE pool IS NOT NULL AND pool <> '') AS pools
                                        FROM positions WHERE status = 'open' AND COALESCE(chain, 'sol') = ANY(%s)
                                        GROUP BY mint, COALESCE(chain, 'sol')""",
                                     (list(markets.chains_with("crash_exit")),)).fetchall()
             held: dict[str, tuple[float, float]] = {}
             chain_of: dict[str, str] = {}
+            pool_of: dict[str, set[str]] = {}
             for r in rows:
                 t0 = float(r["t0"])
                 px = float(r["px"] or 0.0)
                 if math.isfinite(t0) and math.isfinite(px):
                     held[r["mint"]] = (t0, px)
                     chain_of[r["mint"]] = str(r["chain"] or "sol")
+                    raw_pools = r.get("pools")
+                    if raw_pools:
+                        ps = {str(p) for p in raw_pools if p}
+                        if ps:
+                            pool_of[r["mint"]] = ps
+            now_m = time.monotonic()
+            wall_cut = time.time() - KEEP_S
             with self.lock:
                 self.held = held
                 self.chain_of = chain_of
+                self.pool_of = pool_of
                 for m in [m for m in self.ticks if m not in held]:
                     self.ticks.pop(m, None)
-                cut = time.time() - KEEP_S
-                for m in [m for m, c in self.crashes.items() if c[0] < cut]:
-                    self.crashes.pop(m, None); self.sent.pop(m, None)
+                for m in [m for m in self._pending_crash if m not in held]:
+                    self._pending_crash.pop(m, None)
+                for m in list(self.crashes):
+                    cm = self._crash_mono.get(m)
+                    expired = (now_m - cm >= KEEP_S) if cm is not None else (self.crashes[m][0] < wall_cut)
+                    if expired:
+                        self.crashes.pop(m, None)
+                        self._crash_mono.pop(m, None)
+                        self.sent.pop(m, None)
         except Exception:
             log.exception("crash exit: reading the held coins failed")
         finally:
             with self.lock:
-                self.refreshed = time.time(); self.refreshing = False
+                self.refreshed = time.monotonic(); self.refreshing = False
+
+    def _eval_quote(self, mint: str, chain: str, q_price, high: float, threshold: float) -> tuple[bool, float | None]:
+        try:
+            qp = float(q_price) if q_price is not None and not isinstance(q_price, bool) else float("nan")
+        except (TypeError, ValueError):
+            qp = float("nan")
+        if not math.isfinite(qp) or qp <= 0:
+            log.warning("crash exit: invalid live sell quote %r for %s (%s); refusing forced sell", q_price, mint, chain)
+            with self.lock:
+                self.stats["quote_rejected"] += 1
+            return False, None
+        if qp > threshold:
+            log.warning("crash exit: live sell quote %.6g for %s (%s) above crash threshold %.6g (high=%.6g); refusing forced sell",
+                        qp, mint, chain, threshold, high)
+            with self.lock:
+                self.stats["quote_rejected"] += 1
+            return False, qp
+        with self.lock:
+            self.stats["quote_confirmed"] += 1
+        return True, qp
+
+    def _confirm_live_quote(self, mint: str, high: float, chain: str) -> tuple[bool, float | None]:
+        """Confirm the crash price via a live sell quote when a quote callback or broker quote client is available."""
+        threshold = (1.0 - DROP) * high
+        if self.quote_fn is not None:
+            try:
+                q_price = self.quote_fn(mint, chain)
+            except Exception as ex:
+                log.warning("crash exit: live sell quote callback failed for %s (%s): %s", mint, chain, ex)
+                with self.lock:
+                    self.stats["quote_rejected"] += 1
+                return False, None
+            return self._eval_quote(mint, chain, q_price, high, threshold)
+
+        try:
+            from . import live_first
+            mirror = live_first.mirror_of(chain)
+        except Exception:
+            mirror = None
+        broker = getattr(mirror, "broker", None) if mirror is not None else None
+        if broker is None:
+            return True, None
+
+        if callable(getattr(broker, "quote_sell", None)):
+            try:
+                q_price = broker.quote_sell(mint)
+            except Exception as ex:
+                log.warning("crash exit: broker quote_sell failed for %s (%s): %s", mint, chain, ex)
+                with self.lock:
+                    self.stats["quote_rejected"] += 1
+                return False, None
+            return self._eval_quote(mint, chain, q_price, high, threshold)
+
+        try:
+            jup = getattr(broker, "jup", None)
+        except Exception as ex:
+            log.warning("crash exit: broker.jup unavailable for %s: %s", mint, ex)
+            jup = None
+        if chain == "sol" and jup is not None and callable(getattr(jup, "order", None)):
+            try:
+                from .. import config as _cfg
+                with transaction() as conn:
+                    row = conn.execute(
+                        "SELECT p.qty, COALESCE(t.decimals, 6) AS decimals "
+                        "FROM positions p LEFT JOIN tokens t ON t.mint = p.mint "
+                        "WHERE p.book = 'live' AND p.status = 'open' AND p.mint = %s "
+                        "ORDER BY p.opened_at LIMIT 1",
+                        (mint,),
+                    ).fetchone()
+                if not row or not row["qty"] or int(row["qty"]) <= 0:
+                    return True, None
+                qty = int(row["qty"]); dec = int(row["decimals"])
+                q = jup.order(mint, _cfg.WSOL_MINT, qty)
+                if not isinstance(q, dict) or q.get("errorCode") is not None or not q.get("outAmount"):
+                    log.warning("crash exit: live Jupiter sell quote error for %s: %s", mint, (q or {}).get("errorMessage") if isinstance(q, dict) else q)
+                    with self.lock:
+                        self.stats["quote_rejected"] += 1
+                    return False, None
+                q_price = (int(q["outAmount"]) / _cfg.LAMPORTS_PER_SOL) / (qty / (10 ** dec))
+            except Exception as ex:
+                log.warning("crash exit: live Jupiter sell quote failed for %s: %s", mint, ex)
+                with self.lock:
+                    self.stats["quote_rejected"] += 1
+                return False, None
+            return self._eval_quote(mint, chain, q_price, high, threshold)
+
+        return True, None
 
     def _sell(self, mint: str, price: float, high: float, first: bool, chain: str = "sol") -> None:
-        why = f"crash: {(1 - price / high) * 100:.0f}% under its 5-minute high"
+        confirmed, q_price = self._confirm_live_quote(mint, high, chain)
+        if not confirmed:
+            if first:
+                with self.lock:
+                    c = self.crashes.get(mint)
+                    if c is not None and c[1] == price and c[2] == high:
+                        self.crashes.pop(mint, None)
+                        self._crash_mono.pop(mint, None)
+            return
+        eff_price = q_price if q_price is not None else price
+        why = f"crash: {(1 - eff_price / high) * 100:.0f}% under its 5-minute high"
         try:
             from . import live_first
             n = live_first.crash_sale(chain, mint, why)
             if first:
-                record_event("warning", "crash_exit", f"{mint} ({chain}) fell {(1 - price / high) * 100:.0f}% within 5 minutes: "
+                record_event("warning", "crash_exit", f"{mint} ({chain}) fell {(1 - eff_price / high) * 100:.0f}% within 5 minutes: "
                              + (f"the wallet's position sold ({n})" if n else "no live position to sell; paper sells it this minute"),
-                             {"chain": chain, "mint": mint, "price": price, "high": high, "live_sales": n})
+                             {"chain": chain, "mint": mint, "price": eff_price, "stream_price": price, "high": high, "live_sales": n})
         except Exception:
             log.exception("crash exit: selling %s (%s) failed", mint, chain)
 

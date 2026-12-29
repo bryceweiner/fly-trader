@@ -127,7 +127,7 @@ def run_once(spec: EvmChainSpec, limit: int = MAX_COINS, rpc=None) -> dict:
                 continue
             tx = rpc.tx_by_hash(info["mint_tx"])
             creator = (tx.get("from") or "").lower() if tx else None
-            if creator and token_check.creator_can_move(rpc, tok, creator, pm):
+            if not creator or token_check.creator_can_move(rpc, tok, creator, pm, deployer=creator):
                 with transaction() as conn:
                     conn.execute(f"UPDATE {v4_tbl} SET status = 'refused', reason = 'creator can move holder tokens' WHERE token = %s", (tok,))
                     conn.execute(f"UPDATE {p_tbl} SET indexed = false WHERE token = %s AND NOT is_launchpad", (tok,))

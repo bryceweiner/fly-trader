@@ -1,16 +1,21 @@
-"""Native-currency withdrawals for any EVM chain spec (to operator-allowlisted ``*_FUNDING_ADDRESSES`` only)."""
+"""Native-currency withdrawals for any EVM chain spec (to operator-allowlisted ``*_FUNDING_ADDRESSES`` only).
+
+Holds the wallet lock and chain-scoped Postgres advisory lock shared with live swaps/reconcile, and persists a
+``status='pending'`` row in ``{p}wallet_flows`` (keyed by ``tx_hash``) in the same transaction as ``{p}txs`` BEFORE
+broadcasting — updating it to ``'confirmed'`` or ``'failed'`` upon settlement.
+"""
 from __future__ import annotations
 
 from decimal import Decimal
 
 from ..agent import rails
+from ..chain.evm import is_address
 from ..db.apilog import record_event
 from ..db.connection import transaction
-from ..chain.evm import is_address
 from . import guard
 from .rpc import EvmChainRpc
 from .spec import EvmChainSpec
-from .wallet import EvmWallet
+from .wallet import EvmWallet, NoReceipt, chain_lock
 
 WEI = 10 ** 18
 RECEIPT_WAIT_S = 120.0
@@ -52,19 +57,52 @@ def plan(spec: EvmChainSpec, lim: dict, amount: float | None) -> tuple[int, str 
     return wei, None
 
 
+def _persist_pending_flow(conn, spec: EvmChainSpec, tx_id: int) -> None:
+    tx_tbl = spec.t("txs")
+    flow_tbl = spec.t("wallet_flows")
+    tx = conn.execute(f"SELECT hash, value_wei, to_addr FROM {tx_tbl} WHERE id = %s", (tx_id,)).fetchone()
+    if tx is None:
+        return
+    conn.execute(
+        f"INSERT INTO {flow_tbl} (direction, kind, wei, note, tx_hash, status) "
+        "VALUES ('out', 'withdrawal', %s, %s, %s, 'pending') "
+        "ON CONFLICT (tx_hash) WHERE tx_hash IS NOT NULL DO UPDATE "
+        f"SET status = CASE WHEN {flow_tbl}.status = 'failed' THEN 'pending' ELSE {flow_tbl}.status END",
+        (int(tx["value_wei"]), f"to {tx['to_addr']} ({tx['hash']})", tx["hash"]),
+    )
+
+
 def book(conn, spec: EvmChainSpec, tx_id: int, ok: bool) -> None:
+    flow_tbl = spec.t("wallet_flows")
     tx = conn.execute(f"UPDATE {spec.t('txs')} SET applied_at = now() WHERE id = %s AND applied_at IS NULL RETURNING value_wei, to_addr, hash, block",
                       (tx_id,)).fetchone()
-    if tx is None or not ok:
+    if tx is None:
         return
-    conn.execute(f"INSERT INTO {spec.t('wallet_flows')} (block, direction, kind, wei, note) VALUES (%s, 'out', 'withdrawal', %s, %s)",
-                 (tx["block"], int(tx["value_wei"]), f"to {tx['to_addr']} ({tx['hash']})"))
+    if not ok:
+        conn.execute(
+            f"UPDATE {flow_tbl} SET status = 'failed', block = COALESCE(block, %s) WHERE tx_hash = %s AND status = 'pending'",
+            (tx["block"], tx["hash"]),
+        )
+        return
+    updated = conn.execute(
+        f"UPDATE {flow_tbl} SET status = 'confirmed', block = %s WHERE tx_hash = %s RETURNING id",
+        (tx["block"], tx["hash"]),
+    ).fetchone()
+    if updated is None:
+        conn.execute(
+            f"INSERT INTO {flow_tbl} (block, direction, kind, wei, note, tx_hash, status) "
+            "VALUES (%s, 'out', 'withdrawal', %s, %s, %s, 'confirmed')",
+            (tx["block"], int(tx["value_wei"]), f"to {tx['to_addr']} ({tx['hash']})", tx["hash"]),
+        )
     rails.record_withdrawal(conn, {spec.u: int(tx["value_wei"]) / WEI, "to": tx["to_addr"], "hash": tx["hash"]}, spec.market.circuit_id)
 
 
 def settle_pending(spec: EvmChainSpec, w: EvmWallet) -> list[str]:
     from .exec import settle_tx
-    q = f"SELECT * FROM {spec.t('txs')} WHERE from_addr = %s AND kind = 'transfer' AND applied_at IS NULL AND status IN ('signed', 'sent') ORDER BY nonce, id"
+    q = (
+        f"SELECT * FROM {spec.t('txs')} WHERE from_addr = %s AND kind = 'transfer' AND applied_at IS NULL "
+        "AND status IN ('signed', 'sent', 'broadcast_unknown') ORDER BY nonce, id"
+    )
     with transaction() as conn:
         rows = [dict(r) for r in conn.execute(q, (w.address,)).fetchall()]
     for tx in rows:
@@ -79,14 +117,20 @@ def withdraw(spec: EvmChainSpec, amount: float | None, to: str, rpc=None, w: Evm
         w = wallet(spec, to, rpc)
     else:
         guard.check_withdrawal(spec, w.rpc, to)
-    with w.lock:
+    with w.lock, chain_lock(spec.chain):
         if left := settle_pending(spec, w):
             raise WithdrawRefused(f"an earlier withdrawal ({left[0]}) has not landed yet: try again in a few minutes")
         lim = limits(spec, w, to)
         wei, why = plan(spec, lim, amount)
         if why:
             raise WithdrawRefused(why)
-        s = w.send(to=to, data=b"", value=wei, kind="transfer", gas=lim["gas"], fees=(lim["max_fee"], lim["tip"]))
+        try:
+            s = w.send(
+                to=to, data=b"", value=wei, kind="transfer", gas=lim["gas"], fees=(lim["max_fee"], lim["tip"]),
+                on_persist=lambda conn, tid: _persist_pending_flow(conn, spec, tid),
+            )
+        except NoReceipt as e:
+            return {"status": "pending", "hash": e.tx_hash, "wei": wei, "to": to, "block": None}
         rc = w.wait(s["hash"], RECEIPT_WAIT_S)
         if rc is None:
             return {"status": "pending", "hash": s["hash"], "wei": wei, "to": to, "block": None}

@@ -21,6 +21,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -34,12 +36,30 @@ import pyarrow.parquet as pq
 from .. import config
 from ..db.apilog import record_event
 from ..db.connection import transaction
-from ..logging_setup import setup
+from ..logging_setup import scrub, setup
 
 log = logging.getLogger(__name__)
 WSOL = "So11111111111111111111111111111111111111112"
 PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+MINT_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 SLOTS_PER_S = 2.5
+
+
+def validate_mint(mint: object) -> str:
+    """Strictly validate a Solana Base58 mint address before using it in any URL or filesystem path."""
+    if not isinstance(mint, str) or not MINT_RE.fullmatch(mint):
+        raise ValueError(f"invalid Solana mint address: {str(mint)[:80]!r}")
+    return mint
+
+
+def safe_mint_path(base_dir: Path, mint: object, suffix: str = ".parquet") -> Path:
+    """Resolve ``base_dir / f'{mint}{suffix}'`` only after strict Base58 validation and containment check."""
+    m = validate_mint(mint)
+    base = base_dir.resolve()
+    target = (base / f"{m}{suffix}").resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"mint path escapes base directory: {m!r}")
+    return target
 RETRY_ERROR_H = 6.0       # a token that failed transiently (retries exhausted on 5xx/429, network, disk) is pulled again after this
 CANDLE_SCHEMA = pa.schema([("ts", pa.timestamp("ms", tz="UTC")), ("interval", pa.string()), ("open", pa.float64()),
                            ("high", pa.float64()), ("low", pa.float64()), ("close", pa.float64()), ("volume_sol", pa.float64())])
@@ -61,16 +81,17 @@ class Status:
     def __init__(self):
         self.s: dict = {"started_at": datetime.now(timezone.utc).isoformat(), "req_ok": 0, "req_429": 0, "candles_rows": 0, "trades_rows": 0,
                         "tokens_pulled": 0, "with_trades": 0}
-        self.lock = threading.Lock(); self.last = 0.0; self.t0 = time.time()
+        self.lock = threading.Lock(); self.last = 0.0; self.t0 = time.monotonic()
 
     def update(self, force: bool = False, **kv) -> None:
         with self.lock:
             self.s.update(kv); self.s["updated_at"] = datetime.now(timezone.utc).isoformat()
-            hours = (time.time() - self.t0) / 3600
+            now_m = time.monotonic()
+            hours = (now_m - self.t0) / 3600
             self.s["tokens_per_h"] = self.s["tokens_pulled"] / hours if hours > 0.01 else 0.0
-            if not force and time.time() - self.last < 3.0:
+            if not force and self.last > 0.0 and now_m - self.last < 3.0:
                 return
-            self.last = time.time(); payload = dict(self.s)
+            self.last = now_m; payload = dict(self.s)
         try:
             with transaction() as conn:
                 conn.execute("INSERT INTO ui_settings (key, value) VALUES ('corpus_status', %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
@@ -90,10 +111,11 @@ class Pacer:
         self.pace = pace_s; self.floor = floor_s; self.last = 0.0; self.clean = 0
 
     def wait(self, stop: threading.Event | None) -> None:
-        dt = time.time() - self.last
-        if dt < self.pace:
-            _sleep(self.pace - dt, stop)
-        self.last = time.time()
+        if self.last > 0.0:
+            dt = time.monotonic() - self.last
+            if dt < self.pace:
+                _sleep(self.pace - dt, stop)
+        self.last = time.monotonic()
 
     def ok(self) -> None:
         self.clean += 1
@@ -106,11 +128,14 @@ class Pacer:
 
 
 def _sleep(seconds: float, stop: threading.Event | None) -> None:
-    end = time.time() + seconds
-    while time.time() < end:
+    end = time.monotonic() + seconds
+    while True:
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return
         if stop is not None and stop.is_set():
             return
-        time.sleep(min(1.0, end - time.time()))
+        time.sleep(min(1.0, rem))
 
 
 def _db_retry(stop: threading.Event | None, what: str, fn, *args):
@@ -120,7 +145,7 @@ def _db_retry(stop: threading.Event | None, what: str, fn, *args):
         try:
             return fn(*args)
         except psycopg.Error as e:
-            log.warning("%s failed (%s: %s); retrying in %.0fs", what, type(e).__name__, str(e)[:160], delay)
+            log.warning("%s failed (%s: %s); retrying in %.0fs", what, type(e).__name__, scrub(str(e))[:160], delay)
             _sleep(delay, stop); delay = min(60.0, delay * 2)
     return None
 
@@ -138,7 +163,7 @@ class SwapApi:
             try:
                 r = self.c.get(path, params=params)
             except httpx.HTTPError as e:
-                log.warning("swap-api %s: %s", path, e); _sleep(5.0 * (attempt + 1), self.stop); continue
+                log.warning("swap-api %s: %s", path, scrub(str(e))); _sleep(5.0 * (attempt + 1), self.stop); continue
             if r.status_code == 200:
                 self.pacer.ok(); self.status.bump("req_ok"); return r.json()
             if r.status_code == 429:
@@ -147,10 +172,11 @@ class SwapApi:
                 self.pacer.throttled(self.stop, float(ra) if ra and ra.isdigit() else None); continue
             if r.status_code >= 500:
                 _sleep(5.0 * (attempt + 1), self.stop); continue
-            raise (Permanent if 400 <= r.status_code < 500 else RuntimeError)(f"swap-api {path} HTTP {r.status_code}: {r.text[:160]}")
+            raise (Permanent if 400 <= r.status_code < 500 else RuntimeError)(f"swap-api {path} HTTP {r.status_code}: {scrub(r.text[:160])}")
         raise RuntimeError(f"swap-api {path}: gave up after retries")
 
     def candles(self, mint: str, interval: str, created_ms: int, before_ms: int | None = None) -> list[dict]:
+        mint = validate_mint(mint)
         p = {"interval": interval, "limit": 1000, "createdTs": created_ms, "currency": "SOL"}
         if before_ms is not None:
             p["beforeTs"] = before_ms
@@ -158,6 +184,7 @@ class SwapApi:
         return j if isinstance(j, list) else (j.get("candles") or [])
 
     def trades(self, mint: str, cursor: str | None) -> tuple[list[dict], str | None]:
+        mint = validate_mint(mint)
         p = {"limit": 100}
         if cursor:
             p["cursor"] = cursor
@@ -173,19 +200,20 @@ class Helius:
 
     def gtfa(self, address: str, opts: dict) -> dict:
         for attempt in range(5):
-            dt = time.time() - self.last
-            if dt < 0.3:
-                time.sleep(0.3 - dt)
-            self.last = time.time()
+            if self.last > 0.0:
+                dt = time.monotonic() - self.last
+                if dt < 0.3:
+                    time.sleep(0.3 - dt)
+            self.last = time.monotonic()
             try:
                 r = self.c.post(f"{config.HELIUS_HTTP}?api-key={config.HELIUS_API_KEY}",
                                 json={"jsonrpc": "2.0", "id": 1, "method": "getTransactionsForAddress", "params": [address, opts]})
                 j = r.json()
             except (httpx.HTTPError, ValueError) as e:
-                log.warning("helius gTFA: %s", e); _sleep(3.0 * (attempt + 1), self.stop); continue
+                log.warning("helius gTFA: %s", scrub(str(e))); _sleep(3.0 * (attempt + 1), self.stop); continue
             if "result" in j and j["result"] is not None:
                 return j["result"]
-            err = (j.get("error") or {}).get("message", "unknown error")
+            err = scrub(str((j.get("error") or {}).get("message", "unknown error")))
             if "rate" in err.lower() or r.status_code == 429:
                 _sleep(5.0 * (attempt + 1), self.stop); continue
             raise RuntimeError(f"helius gTFA: {err}")
@@ -209,8 +237,12 @@ def _graduations_from_page(data: list[dict]) -> list[tuple[str, int, str, int]]:
         mints = {b.get("mint") for b in ((tx.get("meta") or {}).get("postTokenBalances") or [])} - {WSOL, None}
         if len(mints) != 1:
             continue
+        cand_mint = mints.pop()
+        if not isinstance(cand_mint, str) or not MINT_RE.fullmatch(cand_mint):
+            log.warning("corpus_pull: skipping invalid mint from Helius graduation page: %r", str(cand_mint)[:80])
+            continue
         sig = tx["transaction"]["signatures"][0] if tx["transaction"].get("signatures") else None
-        out.append((mints.pop(), int(tx["blockTime"]), sig, int(tx["slot"])))
+        out.append((cand_mint, int(tx["blockTime"]), sig, int(tx["slot"])))
     return out
 
 
@@ -286,8 +318,13 @@ def enumerate_graduations(hel: Helius, status: Status, stop: threading.Event | N
 
 # ---------------------------------------------------------------- per-token pull
 def _write_atomic(table: pa.Table, path: Path) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    pq.write_table(table, tmp, compression="zstd"); tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        pq.write_table(table, tmp, compression="zstd")
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _candle_rows(cands: list[dict], interval: str) -> list[dict]:
@@ -315,10 +352,10 @@ def pull_token(api: SwapApi, row: dict, status: Status) -> dict:
     30 curve minutes), then the newest 5-minute page (which also tells how long the token lived), paged back to the
     1-minute window and capped at CORPUS_CANDLE_5M_D days. Trades (first CORPUS_TRADES_H hours) for a deterministic
     CORPUS_TRADES_SAMPLE share of tokens that lived ≥ CORPUS_MIN_LIFE_H and graduated within CORPUS_TRADES_DAYS."""
-    mint: str = row["mint"]; grad: datetime = row["graduated_at"]
+    mint: str = validate_mint(row["mint"]); grad: datetime = row["graduated_at"]
     g_ms = int(grad.timestamp() * 1000); created_ms = g_ms - 86_400_000
     cdir = config.CORPUS_DIR / "candles"; tdir = config.CORPUS_DIR / "trades"
-    cpath, tpath = cdir / f"{mint}.parquet", tdir / f"{mint}.parquet"
+    cpath, tpath = safe_mint_path(cdir, mint), safe_mint_path(tdir, mint)
     upd: dict = {"status": "done", "candles_1m": 0, "candles_5m": 0, "trades": 0, "trades_through": None, "candle_path": None, "trade_path": None}
     start_ms = g_ms - 30 * 60_000; win1_end = g_ms + int(config.CORPUS_CANDLE_1M_H * 3.6e6); win2_end = g_ms + int(config.CORPUS_CANDLE_5M_D * 86_400_000)
     one_m = _page_back(api, mint, "1m", created_ms, win1_end, start_ms, max_pages=3)
@@ -408,8 +445,10 @@ def main(stop_event: threading.Event | None = None) -> None:
             except InterruptedError:
                 break
             except Exception as e:
-                log.exception("enumeration failed"); record_event("error", "corpus", f"enumeration failed: {type(e).__name__}: {e}")
-                status.update(stage="enumeration error", last_error=str(e)[:200], force=True); _sleep(30, stop)
+                err_s = scrub(f"{type(e).__name__}: {e}")
+                log.warning("enumeration failed: %s", err_s)
+                record_event("error", "corpus", f"enumeration failed: {err_s}")
+                status.update(stage="enumeration error", last_error=err_s[:200], force=True); _sleep(30, stop)
             pending = _db_retry(stop, "corpus pending query", _next_pending)
             if pending is None:
                 break
@@ -424,9 +463,10 @@ def main(stop_event: threading.Event | None = None) -> None:
                     upd = pull_token(api, row, status)
                 except InterruptedError:
                     break
-                except Exception as e:      # a 4xx is permanent; anything else is requeued by _next_pending after RETRY_ERROR_H
-                    perm = "permanent: " if isinstance(e, Permanent) else ""
-                    log.warning("pull %s failed: %s%s", row["mint"], perm, e); upd = {"status": "error", "last_error": f"{perm}{type(e).__name__}: {e}"[:300]}
+                except Exception as e:      # a 4xx or invalid mint is permanent; anything else is requeued by _next_pending after RETRY_ERROR_H
+                    perm = "permanent: " if isinstance(e, (Permanent, ValueError)) else ""
+                    err_s = scrub(f"{perm}{type(e).__name__}: {e}")
+                    log.warning("pull %s failed: %s", row["mint"], err_s); upd = {"status": "error", "last_error": err_s[:300]}
                 _db_retry(stop, "corpus mark", _mark, row["mint"], upd); status.bump("tokens_pulled")
                 c = _db_retry(stop, "corpus counts", counts) or {}
                 status.update(stage="pulling", last_mint=row["mint"], last_graduated=row["graduated_at"].isoformat(), pending=c.get("pending", 0), done=c.get("done", 0),

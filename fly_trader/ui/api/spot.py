@@ -13,11 +13,12 @@ import sys
 import threading
 from datetime import datetime, timezone
 
-from ... import config
+from ... import config, markets
 from ...db.apilog import record_event
 from ...db.connection import transaction
 from ...db.queries import q, q1
 from ...logging_setup import scrub
+from ...ops import book_stats
 from .. import runtime
 from ..hub import ActionError, TopicError, action, topic
 from ..state import runs_elsewhere, setting
@@ -108,104 +109,87 @@ def _classify_exit(raw_kind: str | None, *, null_as: str = "mr_target") -> str:
 
 
 def _rh_book_summary(book: str) -> dict:
-    w = q1(
-        "SELECT wealth, peak, drawdown, exposure, n_open, sol_free, positions_value, ts "
-        "FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1",
-        (book,),
-    ) or {}
-    c = q1(
-        """SELECT count(*) AS n,
-                  COALESCE(sum(realized_sol), 0) AS pnl,
-                  count(*) FILTER (WHERE realized_sol > 0) AS wins,
-                  COALESCE(sum(realized_sol) FILTER (WHERE realized_sol > 0), 0) AS gross_win,
-                  COALESCE(sum(abs(realized_sol)) FILTER (WHERE realized_sol < 0), 0) AS gross_loss
-           FROM positions
-           WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'aborted'""",
-        (book,),
-    ) or {}
-    n_closed = int(c.get("n") or 0)
-    wins = int(c.get("wins") or 0)
-    gross_win = _fin(c.get("gross_win")) or 0.0
-    gross_loss = _fin(c.get("gross_loss")) or 0.0
-    pf = (gross_win / gross_loss) if gross_loss > 0 else (None if gross_win <= 0 else float("inf"))
-    cap = float(config.RH_SPOT_CAPITAL_ETH)
-    wealth = _fin(w.get("wealth"))
+    """Canonical per-book RH Spot summary via ``ops/book_stats.money_summary`` (and ``ops/wallets.money`` for live_rh_spot)."""
+    with transaction() as conn:
+        ms = book_stats.money_summary(conn, markets.RH, book)
+    mark = ms["mark"]
+    pf = ms.get("profit_factor")
     return {
         "book": book,
         "unit": "ETH",
-        "capital": cap,
-        "wealth": wealth,
-        "pnl_since_start": (wealth - cap) if wealth is not None else None,
-        "realized_pnl": _fin(c.get("pnl")) or 0.0,
-        "drawdown": _fin(w.get("drawdown")),
-        "peak": _fin(w.get("peak")),
-        "exposure": _fin(w.get("exposure")) or 0.0,
-        "free_eth": _fin(w.get("sol_free")),
-        "positions_value": _fin(w.get("positions_value")) or 0.0,
-        "n_open": int(w.get("n_open") or 0),
-        "closed": n_closed,
-        "wins": wins,
-        "win_rate": (wins / n_closed) if n_closed > 0 else None,
+        "capital": ms["capital"],
+        "wealth": ms["wealth"],
+        "pnl_since_start": ms["pnl_since_start"],
+        "realized_pnl": ms["realized"] if ms["realized"] is not None else 0.0,
+        "closed_pnl": ms["closed_pnl"] if ms["closed_pnl"] is not None else 0.0,
+        "drawdown": ms["drawdown"],
+        "peak": _fin(mark.get("peak")),
+        "exposure": ms["exposure"] if ms["exposure"] is not None else 0.0,
+        "free_eth": _fin(mark.get("sol_free")),
+        "positions_value": _fin(mark.get("positions_value")) or 0.0,
+        "n_open": ms["n_open"],
+        "closed": ms["closed"],
+        "wins": ms["wins"],
+        "win_rate": ms["win_rate"],
         "profit_factor": pf if (pf is not None and math.isfinite(pf)) else None,
-        "ts": w.get("ts"),
+        "ts": mark.get("ts"),
     }
 
 
 def _rh_closed_stats(book: str, limit: int = 200) -> dict:
+    cf = book_stats.CLOSED_FILTER
+    cf_p = book_stats.closed_filter("p")
+    with transaction() as conn:
+        closed_s = book_stats.closed_summary(conn, book)
     agg = q1(
-        """SELECT count(*) AS n,
-                  count(*) FILTER (WHERE realized_sol > 0) AS wins,
-                  COALESCE(sum(realized_sol) FILTER (WHERE realized_sol > 0), 0) AS gross_win,
-                  COALESCE(sum(abs(realized_sol)) FILTER (WHERE realized_sol < 0), 0) AS gross_loss,
-                  COALESCE(sum(realized_sol), 0) AS pnl_eth,
-                  avg(realized_sol / cost_sol * 10000.0) FILTER (WHERE cost_sol > 0 AND realized_sol IS NOT NULL) AS mean_net_bp,
-                  avg(fees_sol / cost_sol * 10000.0) FILTER (WHERE cost_sol > 0 AND fees_sol IS NOT NULL) AS avg_fee_drag_bp,
-                  avg(COALESCE(
-                      hold_s / 3600.0,
-                      CASE WHEN opened_at IS NOT NULL AND closed_at IS NOT NULL
-                           THEN GREATEST(0.0, EXTRACT(EPOCH FROM (closed_at - opened_at)) / 3600.0)
-                      END
-                  )) AS avg_hold_h
-           FROM positions
-           WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'aborted'""",
+        f"""SELECT avg(realized_sol / cost_sol * 10000.0) FILTER (WHERE cost_sol > 0 AND realized_sol IS NOT NULL) AS mean_net_bp,
+                   avg(fees_sol / cost_sol * 10000.0) FILTER (WHERE cost_sol > 0 AND fees_sol IS NOT NULL) AS avg_fee_drag_bp,
+                   avg(COALESCE(
+                       hold_s / 3600.0,
+                       CASE WHEN opened_at IS NOT NULL AND closed_at IS NOT NULL
+                            THEN GREATEST(0.0, EXTRACT(EPOCH FROM (closed_at - opened_at)) / 3600.0)
+                       END
+                   )) AS avg_hold_h
+            FROM positions
+            WHERE book = %s AND {cf}""",
         (book,),
     ) or {}
     em_rows = q(
-        """SELECT forced_exit_kind AS raw_kind,
-                  count(*) AS n,
-                  count(*) FILTER (WHERE realized_sol > 0) AS wins,
-                  COALESCE(sum(realized_sol), 0) AS pnl_eth,
-                  COALESCE(sum(realized_sol / cost_sol * 10000.0) FILTER (WHERE cost_sol > 0 AND realized_sol IS NOT NULL), 0) AS ret_bp_sum,
-                  count(*) FILTER (WHERE cost_sol > 0 AND realized_sol IS NOT NULL) AS ret_bp_n
-           FROM positions
-           WHERE book = %s AND status = 'closed' AND COALESCE(forced_exit_kind, '') <> 'aborted'
-           GROUP BY 1""",
+        f"""SELECT forced_exit_kind AS raw_kind,
+                   count(*) AS n,
+                   count(*) FILTER (WHERE realized_sol > 0) AS wins,
+                   COALESCE(sum(realized_sol), 0) AS pnl_eth,
+                   COALESCE(sum(realized_sol / cost_sol * 10000.0) FILTER (WHERE cost_sol > 0 AND realized_sol IS NOT NULL), 0) AS ret_bp_sum,
+                   count(*) FILTER (WHERE cost_sol > 0 AND realized_sol IS NOT NULL) AS ret_bp_n
+            FROM positions
+            WHERE book = %s AND {cf}
+            GROUP BY 1""",
         (book,),
     )
     qc_rows = q(
-        """SELECT lower(COALESCE(NULLIF(t.quote_class, ''), 'unknown')) AS quote_class,
-                  count(*) AS n,
-                  count(*) FILTER (WHERE p.realized_sol > 0) AS wins,
-                  COALESCE(sum(p.realized_sol), 0) AS pnl_eth,
-                  COALESCE(sum(p.realized_sol / p.cost_sol * 10000.0) FILTER (WHERE p.cost_sol > 0 AND p.realized_sol IS NOT NULL), 0) AS ret_bp_sum,
-                  count(*) FILTER (WHERE p.cost_sol > 0 AND p.realized_sol IS NOT NULL) AS ret_bp_n
-           FROM positions p
-           LEFT JOIN rh_tokens t ON t.token = p.mint
-           WHERE p.book = %s AND p.status = 'closed' AND COALESCE(p.forced_exit_kind, '') <> 'aborted'
-           GROUP BY 1""",
+        f"""SELECT lower(COALESCE(NULLIF(t.quote_class, ''), 'unknown')) AS quote_class,
+                   count(*) AS n,
+                   count(*) FILTER (WHERE p.realized_sol > 0) AS wins,
+                   COALESCE(sum(p.realized_sol), 0) AS pnl_eth,
+                   COALESCE(sum(p.realized_sol / p.cost_sol * 10000.0) FILTER (WHERE p.cost_sol > 0 AND p.realized_sol IS NOT NULL), 0) AS ret_bp_sum,
+                   count(*) FILTER (WHERE p.cost_sol > 0 AND p.realized_sol IS NOT NULL) AS ret_bp_n
+            FROM positions p
+            LEFT JOIN rh_tokens t ON t.token = p.mint
+            WHERE p.book = %s AND {cf_p}
+            GROUP BY 1""",
         (book,),
     )
     rows = q(
-        """SELECT p.id, p.book, p.mint, p.strategy, p.quote_asset, p.opened_at, p.closed_at,
-                  p.entry_price, p.exit_price, p.cost_sol, p.realized_sol, p.fees_sol,
-                  p.hold_s, p.forced_exit_kind,
-                  COALESCE(NULLIF(t.symbol, ''), left(p.mint, 8)) AS symbol,
-                  COALESCE(NULLIF(t.quote_class, ''), 'unknown') AS quote_class
-           FROM positions p
-           LEFT JOIN rh_tokens t ON t.token = p.mint
-           WHERE p.book = %s AND p.status = 'closed' AND COALESCE(p.forced_exit_kind, '') <> 'aborted'
-           ORDER BY p.closed_at DESC NULLS LAST, p.id DESC
-           LIMIT %s""",
+        f"""SELECT p.id, p.book, p.mint, p.strategy, p.quote_asset, p.opened_at, p.closed_at,
+                   p.entry_price, p.exit_price, p.cost_sol, p.realized_sol, p.fees_sol,
+                   p.hold_s, p.forced_exit_kind,
+                   COALESCE(NULLIF(t.symbol, ''), left(p.mint, 8)) AS symbol,
+                   COALESCE(NULLIF(t.quote_class, ''), 'unknown') AS quote_class
+            FROM positions p
+            LEFT JOIN rh_tokens t ON t.token = p.mint
+            WHERE p.book = %s AND {cf_p}
+            ORDER BY p.closed_at DESC NULLS LAST, p.id DESC
+            LIMIT %s""",
         (book, limit),
     )
 
@@ -263,10 +247,6 @@ def _rh_closed_stats(book: str, limit: int = 200) -> dict:
             "raw_exit_kind": r.get("forced_exit_kind"),
         })
 
-    n = int(agg.get("n") or 0)
-    wins = int(agg.get("wins") or 0)
-    gross_win = _fin(agg.get("gross_win")) or 0.0
-    gross_loss = _fin(agg.get("gross_loss")) or 0.0
     exit_list = sorted(
         (
             {
@@ -293,18 +273,18 @@ def _rh_closed_stats(book: str, limit: int = 200) -> dict:
         ),
         key=lambda x: -x["n"],
     )
-    pf = (gross_win / gross_loss) if gross_loss > 0 else None
+    pf = closed_s.get("profit_factor")
     return {
         "rows": out_rows,
         "summary": {
-            "n": n,
-            "wins": wins,
-            "win_rate": (wins / n) if n else None,
+            "n": closed_s["n"],
+            "wins": closed_s["wins"],
+            "win_rate": closed_s["win_rate"],
             "profit_factor": pf if (pf is not None and math.isfinite(pf)) else None,
             "mean_net_bp": _fin(agg.get("mean_net_bp")),
             "avg_fee_drag_bp": _fin(agg.get("avg_fee_drag_bp")),
             "avg_hold_h": _fin(agg.get("avg_hold_h")),
-            "pnl_eth": _fin(agg.get("pnl_eth")) or 0.0,
+            "pnl_eth": closed_s["pnl"] if closed_s["pnl"] is not None else 0.0,
         },
         "exit_mix": exit_list,
         "quote_class": qclass_list,

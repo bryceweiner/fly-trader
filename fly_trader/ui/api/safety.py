@@ -581,16 +581,16 @@ def _hl_spot_mr_status() -> dict:
 @topic("safety.rails", every=2)
 def rails_panel(params: dict) -> dict:
     cids = _circuits()
-    rows = {r["id"]: r for r in q("SELECT id, kill_switch, kill_reason, tripped, fail_count, entries_paused FROM circuit_state WHERE id = ANY(%s)", (cids,))}
+    rows = {r["id"]: r for r in q("SELECT id, kill_switch, kill_kind, kill_reason, tripped, fail_count, entries_paused FROM circuit_state WHERE id = ANY(%s)", (cids,))}
     halted = q("SELECT book, reason FROM book_state WHERE halted ORDER BY book")
     pols = _drawdown_policies(cids)
     out = []
     for cid in cids:
         c = rows.get(cid) or {}; section, title, scope = CIRCUITS[cid]; pol = pols[cid]
-        ks = bool(c.get("kill_switch")); kr = c.get("kill_reason")
-        st = rails.CircuitState(kill_switch=ks, kill_reason=kr)
+        ks = bool(c.get("kill_switch")); kk = c.get("kill_kind"); kr = c.get("kill_reason")
+        st = rails.CircuitState(kill_switch=ks, kill_kind=kk, kill_reason=kr)
         item = {"id": cid, "chain": CIRCUIT_CHAIN[cid], "network": CIRCUIT_NAME[cid], "section": section, "title": title, "scope": scope,
-                "kill_switch": ks, "kill_reason": kr, "drawdown_kill": rails.is_drawdown_kill(st),
+                "kill_switch": ks, "kill_kind": kk, "kill_reason": kr, "drawdown_kill": rails.is_drawdown_kill(st),
                 "tripped": bool(c.get("tripped")), "fail_count": int(c.get("fail_count") or 0), "entries_paused": bool(c.get("entries_paused")),
                 "open_live": _open_live_count(cid),
                 "can_liquidate": cid not in (rails.KALSHI_CIRCUIT, rails.HYPERLIQUID_CIRCUIT, rails.RH_SPOT_CIRCUIT, rails.HL_SPOT_CIRCUIT),
@@ -1189,7 +1189,17 @@ def maintenance(params: dict) -> dict:
 
 @topic("safety.api_errors", every=15)
 def api_errors(params: dict) -> dict:
-    return {"rows": q("SELECT ts, service, endpoint, status, error FROM api_calls WHERE NOT ok ORDER BY id DESC LIMIT 30")}
+    rows = q("SELECT ts, service, endpoint, status, error FROM api_calls WHERE NOT ok ORDER BY id DESC LIMIT 30")
+    return {
+        "rows": [
+            {
+                **r,
+                "endpoint": scrub(r["endpoint"]) if r.get("endpoint") is not None else None,
+                "error": scrub(r["error"]) if r.get("error") is not None else None,
+            }
+            for r in rows
+        ]
+    }
 
 
 @action("safety.reset_training")

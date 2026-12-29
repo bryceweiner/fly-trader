@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,7 +33,7 @@ _BEARER_RE = re.compile(r"(bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
 _HEADER_SECRET_RE = re.compile(r"(['\"]?x-api-key['\"]?\s*[:=]\s*['\"]?)[^'\",\s}]+", re.IGNORECASE)
 _URL_PASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)")
 _KEY_NAME_RE = re.compile(r"(SECRET|TOKEN|PRIVATE_KEY|PASSWORD|API_KEY)", re.IGNORECASE)
-_EMPTY_WALLET_KEYS = ("BOT_PRIVATE_KEY", "RH_BOT_PRIVATE_KEY", "ELY_BOT_PRIVATE_KEY")
+_EMPTY_WALLET_KEYS = ("BOT_PRIVATE_KEY", "RH_BOT_PRIVATE_KEY", "RH_SPOT_BOT_PRIVATE_KEY", "ELY_BOT_PRIVATE_KEY")
 _SOL_WSOL = "So11111111111111111111111111111111111111112"
 
 
@@ -167,6 +168,8 @@ def check_env_items(env_path: Path) -> tuple[dict[str, str], list[dict]]:
 
     if values.get("RH_BOT_PRIVATE_KEY") and not values.get("RH_BOT_ADDRESS"):
         items.append(_item("env:RH_BOT_ADDRESS", "error", "RH_BOT_PRIVATE_KEY is set without matching RH_BOT_ADDRESS."))
+    if values.get("RH_SPOT_BOT_PRIVATE_KEY") and not values.get("RH_SPOT_BOT_ADDRESS"):
+        items.append(_item("env:RH_SPOT_BOT_ADDRESS", "error", "RH_SPOT_BOT_PRIVATE_KEY is set without matching RH_SPOT_BOT_ADDRESS."))
     if values.get("ELY_BOT_PRIVATE_KEY") and not values.get("ELY_BOT_ADDRESS"):
         items.append(_item("env:ELY_BOT_ADDRESS", "error", "ELY_BOT_PRIVATE_KEY is set without matching ELY_BOT_ADDRESS."))
     if _truthy(values.get("HL_LIVE_ENABLED"), False) and (not values.get("HL_WALLET_ADDRESS") or not values.get("HL_PRIVATE_KEY")):
@@ -239,16 +242,31 @@ def effective_modes(env_map: dict[str, str]) -> dict[str, dict]:
             return "paper_until_handover"
         return "live_when_funded"
 
+    rh_spot_on = rh_on and _truthy(env_map.get("RH_SPOT_ENABLED"), False)
+    rh_spot_live = _truthy(env_map.get("RH_SPOT_LIVE_ENABLED"), True)
+    rh_spot_missing = []
+    if rh_spot_on:
+        if not rh_spot_live:
+            rh_spot_missing.append("RH_SPOT_LIVE_ENABLED=1")
+        if not env_map.get("RH_SPOT_BOT_PRIVATE_KEY"):
+            rh_spot_missing.append("RH_SPOT_BOT_PRIVATE_KEY")
+        if not env_map.get("RH_SPOT_BOT_ADDRESS"):
+            rh_spot_missing.append("RH_SPOT_BOT_ADDRESS")
+
     return {
         "sol": {"enabled": True, "mode": _mode(True, sol_live, sol_missing, not sol_handover), "missing": sol_missing,
                 "live_without_handover": sol_handover},
         "rh": {"enabled": rh_on, "mode": _mode(rh_on, rh_live, rh_missing), "missing": rh_missing},
+        "rh_spot": {"enabled": rh_spot_on, "mode": _mode(rh_spot_on, rh_spot_live, rh_spot_missing), "missing": rh_spot_missing},
         "ely": {"enabled": ely_on, "mode": _mode(ely_on, ely_live, ely_missing), "missing": ely_missing},
         "hl": {"enabled": hl_on, "mode": _mode(hl_on, hl_live, hl_missing), "missing": hl_missing},
     }
 
 
 def _http_json(url: str, method: str = "GET", headers: dict[str, str] | None = None, body: dict | None = None, timeout_s: float = 10.0) -> tuple[int, dict | list | None, str | None]:
+    parsed_url = urllib.parse.urlsplit(str(url or ""))
+    if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
+        return 0, None, f"refused unsupported URL scheme {parsed_url.scheme!r}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     hdrs = {"User-Agent": "fly-trader-doctor/1"}
     if body is not None:
@@ -469,17 +487,19 @@ def _row_to_dict(cur, row) -> dict:
 
 
 _INFLIGHT_QUERIES = (
-    ("orders", "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed') AND ts > now() - interval '10 minutes'", "sol_live_orders"),
+    ("orders", "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error')", "sol_live_orders"),
     ("rh_intents", "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_open_intents"),
-    ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "rh_pending_txs"),
+    ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "rh_pending_txs"),
+    ("rh_spot_intents", "SELECT count(*) AS n FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_spot_open_intents"),
+    ("rh_spot_txs", "SELECT count(*) AS n FROM rh_spot_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "rh_spot_pending_txs"),
     ("ely_intents", "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "ely_open_intents"),
-    ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent') AND applied_at IS NULL", "ely_pending_txs"),
-    ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'unknown')", "hl_open_intents"),
+    ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "ely_pending_txs"),
+    ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE state IN ('pending', 'sent', 'acked', 'partial', 'unknown')", "hl_open_intents"),
 )
 
 
 def _live_books() -> set[str]:
-    return {m.live_book for m in markets.MARKETS.values()} | {"live_hl_v2"}
+    return {b for m in markets.MARKETS.values() for b in m.all_live_books} | {"live_hl_v2", "live_hl_spot"}
 
 
 def _collect_inflight(conn) -> list[dict]:
@@ -513,7 +533,7 @@ def live_money_status(conn=None) -> dict:
     }
 
     def _run_on(c) -> None:
-        for tbl in ("positions", "hl_positions"):
+        for tbl in ("positions", "hl_positions", "hl_spot_positions"):
             if not _table_exists(c, tbl):
                 continue
             cur = c.execute(

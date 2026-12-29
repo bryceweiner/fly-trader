@@ -860,6 +860,12 @@ def deployed_teacher(ds: DecisionSet, train: np.ndarray, calib_start: date | Non
     return StackTeacher(st, scaler_on(ds, tr_idx, seed=7), list(ds.cols), chain=c), f"deployed selector #{sid}: {names}{seen}", sid
 
 
+def slot_key(name: str, chain: str | None = "sol") -> str:
+    """Canonical (strategy, chain) slot key: ``name`` on Solana, ``f'{name}@{chain}'`` on other chains."""
+    c = chain or "sol"
+    return name if c == "sol" else f"{name}@{c}"
+
+
 def row_chains(X: np.ndarray, cols: list[str], chain: str | np.ndarray | None = None) -> np.ndarray:
     """Each row's chain: uses explicit ``chain`` when given, else inspects ``chain_ely`` and ``chain_rh`` ('sol' default)."""
     X = np.atleast_2d(X)
@@ -948,8 +954,8 @@ def bootstrap(ds: DecisionSet, S: date, epochs: int = EPOCHS, stop: threading.Ev
             cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], H * 60.0, V[known, j], y[ci], rule=fly_calibrate.RULE, target_trades=target,
                                           prev_line=fly.lines.get(name) if chain != "sol" else None)
             fly.set_line(name, chain, cal.line, cal.sizing)
-            per[name if chain == "sol" else f"{name}@{chain}"] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "hold_min": H,
-                                                                "rule": fly_calibrate.RULE, "teacher_trades": target, "chain": chain}
+            per[slot_key(name, chain)] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "hold_min": H,
+                                          "rule": fly_calibrate.RULE, "teacher_trades": target, "chain": chain}
     d = fly_decide(fly, ds.X[wi], ds.cols, V, off="", chain=wch) if len(wi) else {"strategy": np.array([], dtype=object), "hold_s": np.array([])}
     picked = np.array([x is not None for x in d["strategy"]], bool)
     ret = np.array([ds.fwd_h.get(fly.rules[x]["hold_min"], ds.fwd_pess)[i] if x is not None else np.nan for i, x in zip(wi, d["strategy"])])
@@ -1045,8 +1051,8 @@ def _match_lines(ds: DecisionSet, fly: FlyModel, teacher: StackTeacher, rows: np
             cal = fly_calibrate.calibrate(ds.ts[ci], ds.mint[ci], H * 60.0, V[known, j], ys[j][ci], rule="match", target_trades=target,
                                           prev_line=fly.lines.get(name) if chain != "sol" else None)
             fly.set_line(name, chain, cal.line, cal.sizing)
-            per[name if chain == "sol" else f"{name}@{chain}"] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "hold_min": H,
-                                                                "rule": "match", "teacher_trades": target, "chain": chain, "rows": int(len(ci))}
+            per[slot_key(name, chain)] = {"line": cal.line, "trades": cal.trades, "mean": cal.mean, "total": cal.total, "hold_min": H,
+                                          "rule": "match", "teacher_trades": target, "chain": chain, "rows": int(len(ci))}
     return per, int(len(wi))
 
 

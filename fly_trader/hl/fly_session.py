@@ -104,10 +104,10 @@ class HLFlySession:
         found = latest_bootstrap(require_deployable=self.require_deployable)
         if found is None:
             return False
-        bid, path, _meta = found
+        bid, path, meta = found
         if bid == self.boot_id and self.fly is not None:
             return False
-        fly = load_bootstrap(path)
+        fly = load_bootstrap(path, expected_sha256=(meta or {}).get("sha256"))
         verdict = {}
         with transaction() as conn:
             verdict = _load_json_setting(conn, HL_FLY_REPLAY_KEY)

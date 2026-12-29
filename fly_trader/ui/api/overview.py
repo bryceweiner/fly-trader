@@ -399,10 +399,11 @@ def rising(params: dict) -> dict:
     if not t:
         return {"hidden": False, "running": False, "days": rising_clean.TEST_DAYS, "observer": observer}
     since = datetime.fromisoformat(t["started_at"]); books = [rising_clean.BOOK, mk.selector_book]
-    rows = q("""SELECT p.book, COALESCE((d.detail->>'stake_x')::float, 1) > 1 AS doubled, count(*) FILTER (WHERE p.status = 'closed') AS closed,
-                       count(*) FILTER (WHERE p.status = 'open') AS open, COALESCE(sum(p.realized_sol) FILTER (WHERE p.status = 'closed'), 0) AS pnl,
-                       COALESCE(sum(p.cost_sol) FILTER (WHERE p.status = 'closed'), 0) AS cost
-                FROM positions p LEFT JOIN decisions d ON d.id = p.entry_decision_id WHERE p.book = ANY(%s) AND p.opened_at >= %s GROUP BY 1, 2""", (books, since))
+    cf = book_stats.closed_filter("p")
+    rows = q(f"""SELECT p.book, COALESCE((d.detail->>'stake_x')::float, 1) > 1 AS doubled, count(*) FILTER (WHERE {cf}) AS closed,
+                        count(*) FILTER (WHERE p.status = 'open') AS open, COALESCE(sum(p.realized_sol) FILTER (WHERE {cf}), 0) AS pnl,
+                        COALESCE(sum(p.cost_sol) FILTER (WHERE {cf}), 0) AS cost
+                 FROM positions p LEFT JOIN decisions d ON d.id = p.entry_decision_id WHERE p.book = ANY(%s) AND p.opened_at >= %s GROUP BY 1, 2""", (books, since))
 
     def stat(pick) -> dict:
         got = [r for r in rows if pick(r)]; cost = sum(float(r["cost"]) for r in got); pnl = sum(float(r["pnl"]) for r in got)
@@ -498,6 +499,8 @@ def _archived(signature: tuple) -> list[tuple[int, str, datetime, float | None]]
         try:
             with open(path, newline="") as f:
                 for r in csv.DictReader(f):
+                    if (r.get("forced_exit_kind") or "") == "aborted":
+                        continue
                     t = _utc_of(r.get("opened_at"))
                     if t is None or not r.get("id") or not r.get("book"):
                         continue
@@ -534,7 +537,7 @@ def hours(params: dict) -> dict:
     by the UTC hour it was entered, per chain (Solana, then Robinhood Chain when enabled), all books and live alone."""
     rows, n_archives = _every_position()
     enabled = markets.enabled()
-    per = hour_buckets([(book, t.hour, realized) for book, t, realized in rows], {m.live_book for m in enabled})
+    per = hour_buckets([(book, t.hour, realized) for book, t, realized in rows], {b for m in enabled for b in m.all_live_books})
     return {"tz": "UTC", "archives": n_archives,
             "chains": [{"chain": m.chain, "name": m.name, "unit": m.unit, **per.get(m.chain, {"all": _empty_hours(), "live": _empty_hours()})} for m in enabled]}
 
@@ -543,7 +546,8 @@ def _every_position(books: list[str] | None = None, since: datetime | None = Non
     """(book, opened (UTC), realized) of every memecoin position ever opened -- the positions table and every reset's
     archive, a row in both counted once -- of ``books`` (all: None) opened since ``since``; and how many archives."""
     seen: set[int] = set(); rows = []
-    for r in q("SELECT id, book, opened_at, realized_sol FROM positions WHERE opened_at IS NOT NULL" + (" AND book = ANY(%s)" if books else "")
+    for r in q("SELECT id, book, opened_at, realized_sol FROM positions WHERE opened_at IS NOT NULL AND COALESCE(forced_exit_kind, '') <> 'aborted'"
+               + (" AND book = ANY(%s)" if books else "")
                + (" AND opened_at >= %s" if since else ""), tuple(x for x in (books, since) if x)):
         seen.add(int(r["id"])); rows.append((r["book"], _utc_of(r["opened_at"]), _num(r["realized_sol"])))
     sig = _archive_signature()

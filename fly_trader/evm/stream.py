@@ -124,9 +124,9 @@ def one_pass(spec: EvmChainSpec, rpc, skill=None) -> dict:
             if pre.hi >= rng[0]:
                 ix = index.run_once(spec, src, max_ranges=1, head=pre.hi)
             else:
-                ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
+                ix = index.run_once(spec, rpc, max_ranges=0, head=head - spec.confirmations())
         else:
-            ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
+            ix = index.run_once(spec, rpc, max_ranges=0, head=head - spec.confirmations())
         lap("index")
         px = prices.run_once(spec, max_ranges=2, rpc=src); lap("prices")
     else:

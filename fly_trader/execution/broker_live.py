@@ -26,22 +26,25 @@ Every write is committed immediately so a crash mid-poll leaves an auditable row
 """
 from __future__ import annotations
 
+import hashlib
+import inspect
 import logging
 import math
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 from psycopg.types.json import Jsonb
+from solders.signature import Signature
 from .. import config
 from ..chain.balances import tx_deltas, tx_hop_deposits, tx_mint_deposit, Snapshot, compute_delta, snapshot_balances
 from ..chain.cluster_guard import assert_signing_allowed
 from ..chain.jupiter_swap import JupiterError, JupiterSwap
-from ..chain.rpc import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, HttpSolanaRpc
-from ..chain.signing import n_lookup_programs, static_program_ids
+from ..chain.rpc import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, HttpSolanaRpc, RpcError, RpcTransportError
+from ..chain.signing import n_lookup_programs, static_program_ids, transaction_id
 from ..signer import client as signer_client
 from ..signer.client import SignerUnavailable
 from ..signer.policy import EXCLUDE_ROUTERS, PolicyError
@@ -52,7 +55,9 @@ from . import ledger
 
 log = logging.getLogger(__name__)
 
-_INFLIGHT = threading.Lock()  # one token-account close at a time (``close_empty_atas``)
+SOL_WALLET_TX_LOCK = 0x534F4C5F5458        # cross-process Postgres advisory lock coordinating Solana wallet swaps, closes & withdrawals
+SOL_WALLET_LOCK_WAIT_S = 30.0
+_INFLIGHT = threading.Lock()               # retained only for legacy references; cross-process exclusion uses SOL_WALLET_TX_LOCK
 _UNSETTLED: dict[str, dict] = {}   # token-account closes sent whose wait ended before they landed or expired (``settle_closes``)
 _UNSETTLED_LOCK = threading.Lock()
 _IO = ThreadPoolExecutor(max_workers=8, thread_name_prefix="runner-exec-io")   # a swap's reads beside its order, signing and confirmation
@@ -61,8 +66,12 @@ _SWAPS_LOCK = threading.Lock()
 
 CONFIRM_POLL_S = 0.4          # one slot
 BLOCKHASH_VALIDITY_BLOCKS = 150  # fallback horizon when /order carries no lastValidBlockHeight
+SEARCH_HISTORY_AFTER_S = 25.0    # switch getSignatureStatuses to searchTransactionHistory=True past this elapsed time
+NEAR_EXPIRY_BLOCKS = 10          # also switch to searchTransactionHistory=True when within this many blocks of lvbh
+FINALIZED_EXPIRY_BUFFER = 5      # require finalized_height > lvbh + 5 before declaring a tx expired
 PROCESSED_MAX_BLOCKS = 64     # bound processed-only polling past lastValidBlockHeight
 PROCESSED_MAX_WAIT_S = 180.0  # monotonic ceiling while waiting on a processed signature
+SELL_QUOTE_MIN_RATIO = 0.25   # refuse sell quotes implied below 25% of recent mark price unless forced_kind == 'liquidation'
 CLOSE_ATA_BATCH = 10
 BASE_FEE_LAMPORTS = 5_000       # one signature, no priority fee: what the signer's close transaction pays
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
@@ -73,6 +82,119 @@ KNOWN_PROGRAM_IDS = frozenset({SYSTEM_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID, ASS
                                TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, *JUPITER_PROGRAM_IDS})
 RETRY_CODES = frozenset({-1000})  # aggregator: failed to land
 _SLIPPAGE_RE = re.compile(r"slippage|0x1771|\b6001\b", re.IGNORECASE)  # Jupiter SlippageToleranceExceeded = 6001
+_DEFAULT_SIG = str(Signature.default())
+
+
+class WalletLockBusy(RuntimeError):
+    """Raised when ``SOL_WALLET_TX_LOCK`` cannot be acquired within the timeout."""
+
+
+@contextmanager
+def sol_wallet_tx_lock(*, shared: bool = False, timeout_s: float = SOL_WALLET_LOCK_WAIT_S, url: str | None = None):
+    """Cross-process Postgres advisory lock on ``SOL_WALLET_TX_LOCK``.
+    Swaps acquire it shared (allowing concurrent swaps of distinct mints in the same runner), while withdrawals and
+    ATA closes acquire it exclusively so a withdrawal never overlaps a swap's broadcast/settle window across processes."""
+    conn = connect(url, autocommit=True)
+    acquired = False
+    try_fn = "pg_try_advisory_lock_shared" if shared else "pg_try_advisory_lock"
+    unlock_fn = "pg_advisory_unlock_shared" if shared else "pg_advisory_unlock"
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    try:
+        while not conn.execute(f"SELECT {try_fn}(%s) AS ok", (SOL_WALLET_TX_LOCK,)).fetchone()["ok"]:
+            if time.monotonic() >= deadline:
+                raise WalletLockBusy("Solana wallet transaction lock is busy (swap/withdrawal/close in flight)")
+            time.sleep(0.05)
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            try:
+                conn.execute(f"SELECT {unlock_fn}(%s)", (SOL_WALLET_TX_LOCK,))
+            except Exception:
+                log.warning("sol_wallet_tx_lock unlock failed", exc_info=True)
+        try:
+            conn.close()
+        except Exception:
+            log.debug("sol_wallet_tx_lock close failed", exc_info=True)
+
+
+def live_order_xact_key(book: str, mint: str) -> int:
+    """Deterministic signed 64-bit key for short ``pg_try_advisory_xact_lock`` guards on live order writes."""
+    return int.from_bytes(hashlib.sha256(f"live-order:{book}:{mint}".encode()).digest()[:8], "big", signed=True)
+
+
+def _accepts_kw(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _get_signature_statuses(rpc, sigs: list[str], *, search_history: bool = False) -> list[dict | None]:
+    fn = rpc.get_signature_statuses
+    if _accepts_kw(fn, "search_history"):
+        res = fn(sigs, search_history=bool(search_history))
+    else:
+        res = fn(sigs)
+    return list(res) if res else [None] * len(sigs)
+
+
+def _get_block_height(rpc, *, commitment: str | None = None) -> int:
+    fn = rpc.get_block_height
+    if commitment is not None and _accepts_kw(fn, "commitment"):
+        return int(fn(commitment=commitment))
+    return int(fn())
+
+
+def _get_transaction(rpc, sig: str, *, commitment: str | None = None) -> dict | None:
+    fn = getattr(rpc, "get_transaction", None)
+    if fn is None:
+        return None
+    if commitment is not None and _accepts_kw(fn, "commitment"):
+        return fn(sig, commitment=commitment)
+    return fn(sig)
+
+
+def _extract_tx_signature(tx_b64: str | None, fallback: str | None = None) -> str | None:
+    """Compute the deterministic base58 transaction signature directly from the signed transaction's first 64-byte
+    signature slot. Falls back to ``fallback`` only when a synthetic test stub passes a non-serialized placeholder."""
+    if tx_b64:
+        try:
+            sig = transaction_id(tx_b64)
+            if sig and sig != _DEFAULT_SIG:
+                return sig
+        except Exception:
+            pass
+    if fallback and str(fallback) != _DEFAULT_SIG:
+        return str(fallback)
+    return None
+
+
+def _verify_expired(rpc, signature: str, lvbh: int) -> tuple[str, dict | None]:
+    """Verify a transaction has truly expired before declaring ``'expired'``:
+    1. Query ``get_block_height(commitment='finalized')`` and require ``finalized_height > lvbh + 5``.
+    2. Run a final ``get_signature_statuses([signature], search_history=True)`` check.
+    3. Run a final ``get_transaction(signature, commitment='finalized')`` check.
+    Returns ``('confirmed'|'failed_on_chain'|'expired'|'pending'|'processed', status_dict)``."""
+    finalized_height = _get_block_height(rpc, commitment="finalized")
+    if finalized_height <= int(lvbh) + FINALIZED_EXPIRY_BUFFER:
+        return "pending", None
+    if _accepts_kw(rpc.get_signature_statuses, "search_history"):
+        st_final = _get_signature_statuses(rpc, [signature], search_history=True)[0]
+        if st_final:
+            if st_final.get("err") is not None:
+                return "failed_on_chain", st_final
+            if st_final.get("confirmationStatus") in ("confirmed", "finalized"):
+                return "confirmed", st_final
+            return "processed", st_final
+    tx = _get_transaction(rpc, signature, commitment="finalized")
+    if tx is not None:
+        meta = tx.get("meta") or {}
+        if meta.get("err") is not None:
+            return "failed_on_chain", {"err": meta.get("err"), "slot": tx.get("slot"), "confirmationStatus": "finalized"}
+        return "confirmed", {"err": None, "slot": tx.get("slot"), "confirmationStatus": "finalized"}
+    return "expired", None
 
 
 @dataclass
@@ -106,35 +228,70 @@ def _pause_entries_separate(kind: str, detail: dict, reason: str) -> None:
 
 
 def _int_or_none(v) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, float):
+        if not math.isfinite(v) or not v.is_integer():
+            return None
+        return int(v)
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
     try:
-        return int(v) if v is not None else None
+        return int(v)
     except (TypeError, ValueError):
         return None
 
 
 def await_confirmation(rpc, signature: str | None, last_valid_block_height: int | None, until=None) -> tuple[str, dict | None]:
-    """Poll until the signature is confirmed/finalized, fails on chain, expires past ``last_valid_block_height``
-    with no status, or hits the bounded ``processed`` ceiling (``block_height > lvbh + 64`` or ``180 s`` monotonic,
+    """Poll until the signature is confirmed/finalized, fails on chain, expires past finalized
+    ``last_valid_block_height + 5`` (verified with ``searchTransactionHistory=True`` + finalized ``getTransaction``),
+    or hits the bounded ``processed`` ceiling (``block_height > lvbh + 64`` or ``180 s`` monotonic,
     returning ``'unknown'`` so callers pause entries and reconcile).
-    Sleeps ``CONFIRM_POLL_S`` (0.4 s) between polls; ``until`` is checked ten times a poll and its True ends the wait
-    with ``'pending'`` (the transaction may still land until its blockhash expires)."""
+    Switches to ``searchTransactionHistory=True`` once elapsed > 25 s or ``status is None`` near block-height expiry."""
     if not signature:
         return "unsent", None
     if last_valid_block_height is None:
-        last_valid_block_height = rpc.get_block_height() + BLOCKHASH_VALIDITY_BLOCKS
+        last_valid_block_height = _get_block_height(rpc) + BLOCKHASH_VALIDITY_BLOCKS
     lvbh = int(last_valid_block_height)
     started = time.monotonic()
+    use_history = False
     while True:
-        st = (rpc.get_signature_statuses([signature]) or [None])[0]
+        elapsed = time.monotonic() - started
+        if elapsed >= SEARCH_HISTORY_AFTER_S:
+            use_history = True
+        st = _get_signature_statuses(rpc, [signature], search_history=use_history)[0]
         if st:
             if st.get("err") is not None:
                 return "failed_on_chain", st
             if st.get("confirmationStatus") in ("confirmed", "finalized"):
                 return "confirmed", st
-            if time.monotonic() - started >= PROCESSED_MAX_WAIT_S or rpc.get_block_height() > lvbh + PROCESSED_MAX_BLOCKS:
+            if time.monotonic() - started >= PROCESSED_MAX_WAIT_S or _get_block_height(rpc) > lvbh + PROCESSED_MAX_BLOCKS:
                 return "unknown", st
-        elif rpc.get_block_height() > lvbh:
-            return "expired", st
+        else:
+            cur_height = _get_block_height(rpc)
+            if cur_height >= lvbh - NEAR_EXPIRY_BLOCKS and not use_history:
+                use_history = True
+                if _accepts_kw(rpc.get_signature_statuses, "search_history"):
+                    st_h = _get_signature_statuses(rpc, [signature], search_history=True)[0]
+                    if st_h:
+                        if st_h.get("err") is not None:
+                            return "failed_on_chain", st_h
+                        if st_h.get("confirmationStatus") in ("confirmed", "finalized"):
+                            return "confirmed", st_h
+                        if time.monotonic() - started >= PROCESSED_MAX_WAIT_S or cur_height > lvbh + PROCESSED_MAX_BLOCKS:
+                            return "unknown", st_h
+                        st = st_h
+            if st is None and cur_height > lvbh:
+                v_status, v_st = _verify_expired(rpc, signature, lvbh)
+                if v_status in ("confirmed", "failed_on_chain", "expired"):
+                    return v_status, v_st
+                use_history = True
         if until is None:
             time.sleep(CONFIRM_POLL_S)
             continue
@@ -190,9 +347,11 @@ class LiveBroker:
 
     # ---- public ----
     def swap(self, conn=None, *, decision_id: int | None, book: str, side: str, mint: str, amount_in: int,
-             slippage_bps: int, max_slippage_bps: int, step_bps: int, ref_price: float | None = None, decimals: int | None = None) -> FillResult:
-        """Buy (lamports in -> ``mint``) or sell (raw token units in -> SOL) with balance verification. ``ref_price`` (a
-        buy: SOL per whole token, ``decimals`` the token's): the most its quote may exceed by ``MAX_ENTRY_CHASE``."""
+             slippage_bps: int, max_slippage_bps: int, step_bps: int, ref_price: float | None = None,
+             decimals: int | None = None, forced_kind: str | None = None) -> FillResult:
+        """Buy (lamports in -> ``mint``) or sell (raw token units in -> SOL) with balance verification. ``ref_price``:
+        on a buy, the decision's paper fill price (checked against ``MAX_ENTRY_CHASE``); on a sell, the recent mark
+        price (checked against ``SELL_QUOTE_MIN_RATIO`` unless ``forced_kind == 'liquidation'``)."""
         assert_signing_allowed()
         if side not in ("buy", "sell"):
             raise ValueError(f"side must be 'buy' or 'sell', got {side!r}")
@@ -213,7 +372,7 @@ class LiveBroker:
                 result, retryable = self._attempt(
                     conn, decision_id=decision_id, book=book, side=side, mint=mint, input_mint=input_mint,
                     output_mint=output_mint, amount_in=amount_in, slippage_bps=slip, attempt=attempt,
-                    ref_price=ref_price if side == "buy" else None, decimals=decimals, seen=seen)
+                    ref_price=ref_price, decimals=decimals, seen=seen, forced_kind=forced_kind)
             finally:
                 with _SWAPS_LOCK:
                     _SWAPS["active"] -= 1
@@ -228,7 +387,7 @@ class LiveBroker:
 
     # ---- one attempt ----
     def _attempt(self, conn, *, decision_id, book, side, mint, input_mint, output_mint, amount_in,
-                 slippage_bps, attempt, ref_price=None, decimals=None, seen=(0, 0)) -> tuple[FillResult, bool]:
+                 slippage_bps, attempt, ref_price=None, decimals=None, seen=(0, 0), forced_kind=None) -> tuple[FillResult, bool]:
         """``seen``: (swaps in flight, swaps started) when this one began (``swap``)."""
         taker = self.pubkey
         request = {"inputMint": input_mint, "outputMint": output_mint, "amount": str(amount_in), "taker": taker,
@@ -270,15 +429,15 @@ class LiveBroker:
         min_out = _int_or_none(raw_min_out)
         if min_out is None or min_out <= 0:
             return fail("order_error", f"missing or invalid otherAmountThreshold: {raw_min_out!r}", None, order)
-        out_amt = _int_or_none(order.get("outAmount"))
-        if out_amt is not None:
-            if out_amt <= 0:
-                return fail("order_error", f"invalid outAmount: {order.get('outAmount')!r}", None, order)
-            expected_min_out = max(1, (out_amt * (10_000 - int(slippage_bps))) // 10_000)
-            if min_out < expected_min_out:
-                return fail("order_error", f"otherAmountThreshold {min_out} < expected {expected_min_out} "
-                                           f"(outAmount={out_amt}, slippage_bps={slippage_bps})", None, order)
-        if ref_price is not None:          # the quote and worst-case min_out against the decision's paper fill
+        raw_out_amt = order.get("outAmount")
+        out_amt = _int_or_none(raw_out_amt)
+        if out_amt is None or out_amt <= 0:
+            return fail("order_error", f"missing or invalid outAmount: {raw_out_amt!r}", None, order)
+        expected_min_out = max(1, (out_amt * (10_000 - int(slippage_bps))) // 10_000)
+        if min_out < expected_min_out:
+            return fail("order_error", f"otherAmountThreshold {min_out} < expected {expected_min_out} "
+                                       f"(outAmount={out_amt}, slippage_bps={slippage_bps})", None, order)
+        if side == "buy" and ref_price is not None:          # the quote and worst-case min_out against the decision's paper fill
             try:
                 ref_px = float(ref_price)
             except (TypeError, ValueError):
@@ -287,16 +446,40 @@ class LiveBroker:
                 return fail("order_error", f"invalid ref_price: {ref_price!r}", None, order)
             if decimals is None:
                 return fail("order_error", "ref_price provided without token decimals", None, order)
-            out = out_amt or 0
             scale = 10 ** int(decimals)
-            px = (amount_in / config.LAMPORTS_PER_SOL) / (out / scale) if out > 0 else float("inf")
-            if px > ref_px * (1.0 + config.MAX_ENTRY_CHASE):
+            px = (amount_in / config.LAMPORTS_PER_SOL) / (out_amt / scale)
+            if not math.isfinite(px) or px > ref_px * (1.0 + config.MAX_ENTRY_CHASE):
                 return fail("price_ran", f"price ran: quoted {px:.6g} SOL per token, {px / ref_px - 1:+.1%} over the decision's {ref_px:.6g} "
                                          f"(at most +{config.MAX_ENTRY_CHASE:.0%})", None, order)
             worst_px = (amount_in / config.LAMPORTS_PER_SOL) / (min_out / scale)
-            if worst_px > ref_px * (1.0 + config.MAX_ENTRY_CHASE):
+            if not math.isfinite(worst_px) or worst_px > ref_px * (1.0 + config.MAX_ENTRY_CHASE):
                 return fail("price_ran", f"price ran (min_out): worst fill {worst_px:.6g} SOL per token, {worst_px / ref_px - 1:+.1%} over the decision's {ref_px:.6g} "
                                          f"(at most +{config.MAX_ENTRY_CHASE:.0%})", None, order)
+        elif side == "sell":
+            sell_ref = ref_price
+            if sell_ref is None and forced_kind != "dead_bag_sweep":
+                sell_ref = self._open_mark_price(book, mint)
+            if sell_ref is not None:
+                try:
+                    mark_px = float(sell_ref)
+                except (TypeError, ValueError):
+                    return fail("order_error", f"invalid sell ref_price: {sell_ref!r}", None, order)
+                if not math.isfinite(mark_px) or mark_px <= 0:
+                    return fail("order_error", f"invalid sell ref_price: {sell_ref!r}", None, order)
+                sell_dec = decimals if decimals is not None else self._lookup_decimals(conn, mint)
+                if sell_dec is None:
+                    return fail("order_error", "sell ref_price provided without token decimals", None, order)
+                scale = 10 ** int(sell_dec)
+                quoted_px = (out_amt / config.LAMPORTS_PER_SOL) / (amount_in / scale)
+                if not math.isfinite(quoted_px) or quoted_px <= 0 or quoted_px < mark_px * SELL_QUOTE_MIN_RATIO:
+                    if forced_kind == "liquidation":
+                        log.warning("sell %s liquidation proceeding despite degraded quote %.6g vs mark %.6g",
+                                    mint, quoted_px, mark_px)
+                    else:
+                        return fail("quote_degraded",
+                                    f"sell quote degraded: quoted {quoted_px:.6g} SOL per token vs recent mark {mark_px:.6g} "
+                                    f"({(quoted_px / mark_px) if mark_px > 0 else 0:.1%} < {SELL_QUOTE_MIN_RATIO:.0%})",
+                                    None, order)
         lvbh = _int_or_none(order.get("lastValidBlockHeight"))
         program_ids = static_program_ids(tx_b64)
         unknown = [p for p in program_ids if p not in KNOWN_PROGRAM_IDS and p not in self.labels]
@@ -309,83 +492,107 @@ class LiveBroker:
             conn, **base, order_response=order, request_id=order.get("requestId"), router=order.get("router"),
             fee_bps=_int_or_none(order.get("feeBps")), program_ids=program_ids, lvbh=lvbh, status="ordered")
 
-        # Start pre-trade balance snapshot beside signing (after /order validation succeeds)
-        pre_f = _IO.submit(snapshot_balances, self.rpc, taker)
-
-        # 2. sign: the signer checks the transaction (programs, roles, a simulation of our balances) and signs our slot
+        # Hold cross-process SOL_WALLET_TX_LOCK (shared) across snapshot -> sign -> pre-broadcast persist -> execute -> settle
+        # so withdrawals / ATA closes in another process never overlap this swap's balance window.
         try:
-            signed = self.signer.call("sign_swap", tx=tx_b64, in_mint=input_mint, out_mint=output_mint, in_amount=amount_in,
-                                      min_out=min_out)
-        except PolicyError as e:
-            r = fail("sign_refused", f"{e.code}: {scrub(str(e))}", None, order_id=order_id)
-            if e.code == "policy":
-                record_event("error", "signer", f"swap refused: {e}", {"order_id": order_id, "side": side, "mint": mint})
-            return r[0], e.code == "in_flight"          # a simulation that failed (slippage, stale route): retry with a new order
-        except SignerUnavailable as e:
-            return fail("sign_error", scrub(str(e)), None, order_id=order_id)
-        signed_b64, tx_sig = signed["tx"], signed["signature"]
-        try:
-            pre = pre_f.result()                         # taken before anything is sent
-        except Exception as e:
-            return fail("unsent", f"the balances before could not be read: {type(e).__name__}: {scrub(str(e))}", None, order_id=order_id)
+            lock_ctx = sol_wallet_tx_lock(shared=True, timeout_s=SOL_WALLET_LOCK_WAIT_S)
+            lock_ctx.__enter__()
+        except WalletLockBusy as e:
+            return fail("unsent", scrub(str(e)), None, order_id=order_id)
 
-        # 3. execute
-        exec_req = {"requestId": order.get("requestId"), "lastValidBlockHeight": lvbh, "signedTransaction": signed_b64}
-        ex: dict | None
         try:
-            ex = self.jup.execute(signed_b64, order.get("requestId"), lvbh)
-        except JupiterError as e:
-            ex = None
-            code = None
-            error = scrub(str(e))
-            signature = tx_sig  # the transaction may still have been broadcast: poll it anyway
-            self._update_order(conn, order_id, execute_request=exec_req, execute_response=None, signature=signature,
-                               status="execute_error", error_code=None, error=error)
-        else:
-            code = _int_or_none(ex.get("code"))
-            error = ex.get("error")
-            signature = ex.get("signature") or tx_sig
-            if ex.get("signature") and ex["signature"] != tx_sig:
-                log.warning("execute signature %s differs from our transaction id %s", ex["signature"], tx_sig)
-            self._update_order(conn, order_id, execute_request=exec_req, execute_response=ex, signature=signature,
-                               status="executed", error_code=code, error=error, latency_ms=ex.get("_latency_ms"))
+            # Start pre-trade balance snapshot beside signing (after /order validation succeeds)
+            pre_f = _IO.submit(snapshot_balances, self.rpc, taker)
 
-        # 4. confirm (or expire), 5. verify: the balances after, beside the swap's own transaction — retried: a transport
-        # error here must not leave a landed swap unrecorded. Collect post_f and tx_f independently so a snapshot 429
-        # never discards a readable confirmed transaction (whose exact deltas are authoritative).
-        chain_status = st = post = tx = None; last_exc = None
-        for k in range(4):
-            if chain_status is None:
+            # 2. sign: the signer checks the transaction (programs, roles, a simulation of our balances) and signs our slot
+            try:
+                signed = self.signer.call("sign_swap", tx=tx_b64, in_mint=input_mint, out_mint=output_mint, in_amount=amount_in,
+                                          min_out=min_out)
+            except PolicyError as e:
+                r = fail("sign_refused", f"{e.code}: {scrub(str(e))}", None, order_id=order_id)
+                if e.code == "policy":
+                    record_event("error", "signer", f"swap refused: {e}", {"order_id": order_id, "side": side, "mint": mint})
+                return r[0], e.code == "in_flight"          # a simulation that failed (slippage, stale route): retry with a new order
+            except SignerUnavailable as e:
+                return fail("sign_error", scrub(str(e)), None, order_id=order_id)
+            signed_b64 = signed["tx"]
+            tx_sig = _extract_tx_signature(signed_b64, signed.get("signature"))
+            if not tx_sig:
+                return fail("sign_error", "signed transaction missing deterministic signature", None, order_id=order_id)
+            try:
+                pre = pre_f.result()                         # taken before anything is sent
+            except Exception as e:
+                return fail("unsent", f"the balances before could not be read: {type(e).__name__}: {scrub(str(e))}", None, order_id=order_id)
+
+            if lvbh is None:
                 try:
-                    chain_status, st = await_confirmation(self.rpc, signature, lvbh)
-                    self._update_order(conn, order_id, status=chain_status)
-                except Exception as e:                       # RPC transport / RPC errors
-                    last_exc = e; log.warning("confirm attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
-                    if k < 3:
-                        time.sleep(2.0 * (k + 1))
-                    continue
-            if chain_status == "unknown":
-                break
-            post_f = _IO.submit(snapshot_balances, self.rpc, taker) if post is None else None
-            tx_f = _IO.submit(self._landed, signature) if (chain_status == "confirmed" and tx is None) else None
-            if post_f is not None:
-                try:
-                    post = post_f.result()
+                    lvbh = _get_block_height(self.rpc) + BLOCKHASH_VALIDITY_BLOCKS
                 except Exception as e:
-                    last_exc = e; log.warning("verify snapshot attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
-            if tx_f is not None:
-                try:
-                    tx = tx_f.result()
-                except Exception as e:
-                    last_exc = e; log.warning("verify tx attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
-            with _SWAPS_LOCK:
-                moved = seen[0] > 0 or _SWAPS["started"] - seen[1] > 1
-            if post is not None and (chain_status != "confirmed" or tx is not None or not moved):
-                break
-            if chain_status == "confirmed" and tx is not None and tx_deltas(tx, str(taker), mint) is not None and k >= 1:
-                break
-            if k < 3:
-                time.sleep(2.0 * (k + 1))
+                    return fail("unsent", f"could not read block height before submit: {type(e).__name__}: {scrub(str(e))}", None, order_id=order_id)
+
+            # 3. persist (signature, last_valid_block_height, status='submitted') BEFORE broadcasting over HTTP
+            exec_req = {"requestId": order.get("requestId"), "lastValidBlockHeight": lvbh, "signedTransaction": signed_b64}
+            self._persist_submitted_order(order_id, book=book, mint=mint, execute_request=exec_req,
+                                          signature=tx_sig, last_valid_block_height=lvbh)
+
+            # Broadcast signed transaction to Jupiter /execute
+            ex: dict | None
+            try:
+                ex = self.jup.execute(signed_b64, order.get("requestId"), lvbh)
+            except JupiterError as e:
+                ex = None
+                code = None
+                error = scrub(str(e))
+                signature = tx_sig  # the transaction may still have been broadcast: poll it anyway
+                self._update_order(conn, order_id, execute_request=exec_req, execute_response=None, signature=signature,
+                                   status="execute_error", error_code=None, error=error)
+            else:
+                code = _int_or_none(ex.get("code"))
+                error = ex.get("error")
+                signature = ex.get("signature") or tx_sig
+                if ex.get("signature") and ex["signature"] != tx_sig:
+                    log.warning("execute signature %s differs from our transaction id %s", ex["signature"], tx_sig)
+                self._update_order(conn, order_id, execute_request=exec_req, execute_response=ex, signature=signature,
+                                   status="executed", error_code=code, error=error, latency_ms=ex.get("_latency_ms"))
+
+            # 4. confirm (or expire), 5. verify: the balances after, beside the swap's own transaction — retried: a transport
+            # error here must not leave a landed swap unrecorded. Collect post_f and tx_f independently so a snapshot 429
+            # never discards a readable confirmed transaction (whose exact deltas are authoritative).
+            chain_status = st = post = tx = None; last_exc = None
+            for k in range(4):
+                if chain_status is None:
+                    try:
+                        chain_status, st = await_confirmation(self.rpc, signature, lvbh)
+                        self._update_order(conn, order_id, status=chain_status)
+                    except Exception as e:                       # RPC transport / RPC errors
+                        last_exc = e; log.warning("confirm attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+                        if k < 3:
+                            time.sleep(2.0 * (k + 1))
+                        continue
+                if chain_status == "unknown":
+                    break
+                post_f = _IO.submit(snapshot_balances, self.rpc, taker) if post is None else None
+                tx_f = _IO.submit(self._landed, signature) if (chain_status == "confirmed" and tx is None) else None
+                if post_f is not None:
+                    try:
+                        post = post_f.result()
+                    except Exception as e:
+                        last_exc = e; log.warning("verify snapshot attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+                if tx_f is not None:
+                    try:
+                        tx = tx_f.result()
+                    except Exception as e:
+                        last_exc = e; log.warning("verify tx attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
+                with _SWAPS_LOCK:
+                    moved = seen[0] > 0 or _SWAPS["started"] - seen[1] > 1
+                if post is not None and (chain_status != "confirmed" or tx is not None or not moved):
+                    break
+                if chain_status == "confirmed" and tx is not None and tx_deltas(tx, str(taker), mint) is not None and k >= 1:
+                    break
+                if k < 3:
+                    time.sleep(2.0 * (k + 1))
+        finally:
+            lock_ctx.__exit__(None, None, None)
         # another swap, a deposit or a token-account close left unsettled may move the wallet between the
         # two snapshots: the fill is the swap's own transaction's deltas, so SOL landing meanwhile never becomes part of a
         # trade's cost or proceeds; with other swaps in flight the snapshots cannot stand in for an unreadable transaction
@@ -516,10 +723,26 @@ class LiveBroker:
             pass
         return None
 
-    def _decimals(self, conn, mint: str, pre: Snapshot, post: Snapshot) -> int | None:
-        d = post.decimals.get(mint, pre.decimals.get(mint))
-        if d is not None:
-            return int(d)
+    def _open_mark_price(self, book: str, mint: str) -> float | None:
+        try:
+            with connect(autocommit=True) as rc:
+                row = rc.execute(
+                    "SELECT last_mark_price, entry_price FROM positions WHERE book = %s AND mint = %s AND status = 'open' LIMIT 1",
+                    (book, mint),
+                ).fetchone()
+            if not row:
+                return None
+            for col in ("last_mark_price", "entry_price"):
+                v = row.get(col)
+                if v is not None:
+                    f = float(v)
+                    if math.isfinite(f) and f > 0.0:
+                        return f
+        except Exception:
+            log.debug("open mark price lookup failed for %s/%s", book, mint, exc_info=True)
+        return None
+
+    def _lookup_decimals(self, conn, mint: str) -> int | None:
         try:
             if conn is not None:
                 with conn.transaction():
@@ -535,6 +758,12 @@ class LiveBroker:
             return self.rpc.get_mint_decimals(mint)
         except Exception:
             return None
+
+    def _decimals(self, conn, mint: str, pre: Snapshot, post: Snapshot) -> int | None:
+        d = post.decimals.get(mint, pre.decimals.get(mint))
+        if d is not None:
+            return int(d)
+        return self._lookup_decimals(conn, mint)
 
     @staticmethod
     def _fee_lamports(side: str, lam: int, amount_in: int, ex: dict | None, order: dict) -> int | None:
@@ -552,6 +781,23 @@ class LiveBroker:
         prio = _int_or_none(order.get("prioritizationFeeLamports")) or 0
         return sig_fee + prio
 
+    @staticmethod
+    def _sanitize_json(obj):
+        """Recursively replace non-finite floats (NaN/Inf) with string representations so Postgres jsonb never rejects
+        malformed upstream API payloads when logging order_error/execute_response audit rows."""
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else str(obj)
+        if isinstance(obj, dict):
+            return {k: LiveBroker._sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [LiveBroker._sanitize_json(v) for v in obj]
+        if isinstance(obj, tuple):
+            return [LiveBroker._sanitize_json(v) for v in obj]
+        return obj
+
+    def _safe_jsonb(self, obj):
+        return Jsonb(self._sanitize_json(obj)) if obj is not None else None
+
     def _insert_order(self, conn, *, decision_id, book, attempt, side, input_mint, output_mint, amount_in,
                       slippage_bps, request, order_response=None, request_id=None, router=None, fee_bps=None,
                       program_ids=None, lvbh=None, status, error_code=None, error=None) -> int:
@@ -561,18 +807,38 @@ class LiveBroker:
                 "INSERT INTO orders (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, "
                 "request, order_response, request_id, router, fee_bps, program_ids, last_valid_block_height, status, "
                 "error_code, error) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, Jsonb(request),
-                 Jsonb(order_response) if order_response is not None else None, request_id, router, fee_bps,
+                (decision_id, book, attempt, side, input_mint, output_mint, amount_in, slippage_bps, self._safe_jsonb(request),
+                 self._safe_jsonb(order_response), request_id, router, fee_bps,
                  list(program_ids) if program_ids is not None else None, lvbh, status, error_code, error),
             ).fetchone()
             return int(row["id"])
+
+    def _persist_submitted_order(self, order_id: int, *, book: str, mint: str, execute_request: dict,
+                                 signature: str, last_valid_block_height: int) -> None:
+        """Durably commit ``(signature, last_valid_block_height, status='submitted')`` BEFORE broadcasting over HTTP,
+        guarded by a short ``pg_try_advisory_xact_lock`` for ``(book, mint)``."""
+        xkey = live_order_xact_key(book, mint)
+        deadline = time.monotonic() + 2.0
+        while True:
+            with transaction() as oc:
+                got = oc.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (xkey,)).fetchone()["ok"]
+                if got:
+                    oc.execute(
+                        "UPDATE orders SET execute_request = %s, signature = %s, last_valid_block_height = %s, "
+                        "status = 'submitted' WHERE id = %s",
+                        (self._safe_jsonb(execute_request), signature, int(last_valid_block_height), order_id),
+                    )
+                    return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"could not acquire live order xact lock for {book}/{mint} (order {order_id})")
+            time.sleep(0.02)
 
     def _update_order(self, conn, order_id: int, **fields) -> None:
         json_cols = {"execute_request", "execute_response", "order_response"}
         cols, vals = [], []
         for k, v in fields.items():
             cols.append(f"{k} = %s")
-            vals.append(Jsonb(v) if k in json_cols and v is not None else v)
+            vals.append(self._safe_jsonb(v) if k in json_cols else v)
         with connect(autocommit=True) as oc:
             oc.execute(f"UPDATE orders SET {', '.join(cols)} WHERE id = %s", (*vals, order_id))
 
@@ -594,48 +860,55 @@ class LiveBroker:
 
     def _insert_fill(self, conn, order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports,
                      price_sol, fee_lamports, platform_fee, verified_by, pre: Snapshot, post: Snapshot) -> int:
+        if price_sol is not None and not math.isfinite(float(price_sol)):
+            raise ValueError(f"non-finite fill price_sol: {price_sol!r}")
         row = conn.execute(
             "INSERT INTO fills (order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports, price_sol, "
             "fee_lamports, platform_fee, verified_by, pre_snapshot, post_snapshot) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
             (order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports, price_sol, fee_lamports,
-             Jsonb(platform_fee) if platform_fee is not None else None, verified_by,
-             Jsonb(pre.to_json()), Jsonb(post.to_json())),
+             self._safe_jsonb(platform_fee), verified_by,
+             self._safe_jsonb(pre.to_json()), self._safe_jsonb(post.to_json())),
         ).fetchone()
         return int(row["id"])
 
 
 def swap_smoke(sol: float) -> None:
     """Operator smoke test (plan phase 3.12): SOL -> USDC then USDC -> SOL through the live broker.
-    Requires the full live gate (LIVE_ENABLED=1 etc.). Prints both FillResults and the net lamports."""
+    Requires the full live gate (LIVE_ENABLED=1 etc.). Never holds an uncommitted DB transaction across swaps."""
     assert_signing_allowed()
     lamports = int(round(float(sol) * config.LAMPORTS_PER_SOL))
     broker = LiveBroker()
     print(f"swap-smoke: wallet {broker.pubkey}: {sol} SOL -> USDC -> SOL")
-    with connect() as conn:
-        r1 = broker.swap(conn, decision_id=None, book="live", side="buy", mint=config.USDC_MINT, amount_in=lamports,
-                         slippage_bps=config.SLIPPAGE_ENTRY_BPS, max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS,
-                         step_bps=config.SLIPPAGE_STEP_BPS)
-        print(f"leg 1 (buy USDC): {r1}")
-        net = r1.lamports_delta
-        if r1.ok and r1.token_delta > 0:
-            r2 = broker.swap(conn, decision_id=None, book="live", side="sell", mint=config.USDC_MINT,
-                             amount_in=r1.token_delta, slippage_bps=config.SLIPPAGE_EXIT_BPS,
-                             max_slippage_bps=config.SLIPPAGE_FORCED_BPS, step_bps=config.SLIPPAGE_STEP_BPS)
-            print(f"leg 2 (sell USDC): {r2}")
-            net += r2.lamports_delta
-        else:
-            print("leg 2 skipped: leg 1 was not a verified fill")
+    r1 = broker.swap(None, decision_id=None, book="live", side="buy", mint=config.USDC_MINT, amount_in=lamports,
+                     slippage_bps=config.SLIPPAGE_ENTRY_BPS, max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS,
+                     step_bps=config.SLIPPAGE_STEP_BPS)
+    if r1.ok and r1.pending_fill is not None:
+        with transaction() as conn:
+            r1.fill_id = broker.book_fill(conn, r1.pending_fill)
+    print(f"leg 1 (buy USDC): {r1}")
+    net = r1.lamports_delta
+    if r1.ok and r1.token_delta > 0:
+        r2 = broker.swap(None, decision_id=None, book="live", side="sell", mint=config.USDC_MINT,
+                         amount_in=r1.token_delta, slippage_bps=config.SLIPPAGE_EXIT_BPS,
+                         max_slippage_bps=config.SLIPPAGE_FORCED_BPS, step_bps=config.SLIPPAGE_STEP_BPS)
+        if r2.ok and r2.pending_fill is not None:
+            with transaction() as conn:
+                r2.fill_id = broker.book_fill(conn, r2.pending_fill)
+        print(f"leg 2 (sell USDC): {r2}")
+        net += r2.lamports_delta
+    else:
+        print("leg 2 skipped: leg 1 was not a verified fill")
     print(f"net lamports delta: {net} ({net / config.LAMPORTS_PER_SOL:.9f} SOL)")
 
 
-def _persist_ata_close(sig: str, close: dict, url: str | None = None, *, settling: bool = True) -> None:
+def _persist_ata_close(sig: str, close: dict, url: str | None = None, *, settling: bool = True, status: str = "pending") -> None:
     with transaction(url) as conn:
         conn.execute(
             "INSERT INTO ata_closes (signature, owner, last_valid_block_height, accounts, status, settling, settling_at) "
-            "VALUES (%s, %s, %s, %s, 'pending', %s, CASE WHEN %s THEN now() ELSE NULL END) "
+            "VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s THEN now() ELSE NULL END) "
             "ON CONFLICT (signature) DO UPDATE SET updated_at = now()",
-            (sig, close["owner"], int(close["last_valid_block_height"]), Jsonb(close["accounts"]), settling, settling),
+            (sig, close["owner"], int(close["last_valid_block_height"]), Jsonb(close["accounts"]), status, settling, settling),
         )
 
 
@@ -644,7 +917,7 @@ def _pending_close_accounts(url: str | None = None) -> set[str]:
         sent = {a["address"] for c in _UNSETTLED.values() for a in c["accounts"]}
     try:
         with transaction(url) as conn:
-            rows = conn.execute("SELECT accounts FROM ata_closes WHERE status = 'pending'").fetchall()
+            rows = conn.execute("SELECT accounts FROM ata_closes WHERE status IN ('pending', 'submitted')").fetchall()
         for r in rows:
             for a in (r["accounts"] or []):
                 if isinstance(a, dict) and a.get("address"):
@@ -657,8 +930,9 @@ def _pending_close_accounts(url: str | None = None) -> set[str]:
 def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int = CLOSE_ATA_BATCH, skip_mints: set | None = None,
                      until=None, book_lock=None) -> dict:
     """Close every zero-balance token account owned by the bot (rent back to the wallet) and book what each returned
-    (``_book_close``). Persists pending close signatures in ``ata_closes`` immediately after send so restarts reconcile
-    them and concurrent callers never double-credit rent. Re-checks ``until`` before signing and before sending."""
+    (``_book_close``). Persists deterministic ``(signature, last_valid_block_height, status='submitted')`` in ``ata_closes``
+    BEFORE broadcasting over HTTP so restarts reconcile them and concurrent callers never double-credit rent. Coordinates
+    exclusively with swaps and withdrawals via cross-process ``SOL_WALLET_TX_LOCK``."""
     assert_signing_allowed()
     signer = signer or signer_client.get()
     owner_s = signer.call("pubkeys")["trading"]
@@ -676,7 +950,13 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
             break
         chunk = empties[i:i + batch]
         accounts = [a["address"] for a in chunk]
-        with _INFLIGHT:
+        try:
+            lock_ctx = sol_wallet_tx_lock(shared=False, timeout_s=min(5.0, SOL_WALLET_LOCK_WAIT_S), url=url)
+            lock_ctx.__enter__()
+        except WalletLockBusy as e:
+            result["failed"].append({"accounts": accounts, "error": scrub(str(e))})
+            break
+        try:
             if until is not None and until():
                 break
             try:
@@ -689,24 +969,53 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
                 continue
             if until is not None and until():
                 break
+            close = {"owner": owner_s, "last_valid_block_height": int(built[0]["last_valid_block_height"]),
+                     "accounts": [{"address": a["address"], "mint": a["mint"], "lamports": int(a.get("lamports") or 0)} for a in chunk]}
+            pre_sig = _extract_tx_signature(built[0].get("tx"), built[0].get("signature"))
+            if pre_sig is not None:
+                # Commit (signature, last_valid_block_height, status='submitted') BEFORE broadcasting over HTTP
+                _persist_ata_close(pre_sig, close, url=url, status="submitted")
+                with _UNSETTLED_LOCK:
+                    _UNSETTLED[pre_sig] = close
             try:
-                sig = rpc.send_transaction(built[0]["tx"])
-            except Exception as e:
+                sent_sig = rpc.send_transaction(built[0]["tx"])
+            except RpcError as e:
                 err = f"{type(e).__name__}: {scrub(str(e))}"
+                if pre_sig is not None:
+                    with transaction(url) as c:
+                        c.execute("UPDATE ata_closes SET status = 'rejected', settling = false, settling_at = NULL, "
+                                  "error = %s, updated_at = now() WHERE signature = %s", (err[:300], pre_sig))
+                    with _UNSETTLED_LOCK:
+                        _UNSETTLED.pop(pre_sig, None)
                 result["failed"].append({"accounts": accounts, "error": err})
                 record_event("error", "close_empty_atas", "close transaction rejected", {"accounts": accounts, "error": err})
                 continue
-            close = {"owner": owner_s, "last_valid_block_height": int(built[0]["last_valid_block_height"]),
-                     "accounts": [{"address": a["address"], "mint": a["mint"], "lamports": int(a.get("lamports") or 0)} for a in chunk]}
-            _persist_ata_close(sig, close, url=url)
-            with _UNSETTLED_LOCK:
-                _UNSETTLED[sig] = close
+            except Exception as e:
+                err = f"{type(e).__name__}: {scrub(str(e))}"
+                if pre_sig is not None:
+                    # Transport error: tx may have been broadcast; keep persisted 'submitted' row for settle_closes
+                    _release_close_claim(pre_sig, url=url)
+                    result["pending"].append(pre_sig)
+                    log.warning("close_empty_atas: send transport error for %s (%s); kept submitted in ata_closes", pre_sig[:12], err)
+                    break
+                result["failed"].append({"accounts": accounts, "error": err})
+                record_event("error", "close_empty_atas", "close transaction rejected", {"accounts": accounts, "error": err})
+                continue
+            sig = pre_sig or sent_sig
+            if pre_sig is None:
+                _persist_ata_close(sig, close, url=url, status="submitted")
+                with _UNSETTLED_LOCK:
+                    _UNSETTLED[sig] = close
+            elif sent_sig and sent_sig != pre_sig:
+                log.warning("close_empty_atas: sendTransaction returned %s != precomputed %s", sent_sig, pre_sig)
             status, st = await_confirmation(rpc, sig, close["last_valid_block_height"], until=until)
             if status in ("pending", "unknown"):
                 _release_close_claim(sig, url=url)
                 result["pending"].append(sig)
                 log.info("close_empty_atas: %s status=%s; persisted in ata_closes for later settlement", sig, status)
                 break
+        finally:
+            lock_ctx.__exit__(None, None, None)
         n, credited = _book_close(rpc, sig, close, status, st, url=url, book_lock=book_lock, from_db=True)
         with _UNSETTLED_LOCK:
             _UNSETTLED.pop(sig, None)
@@ -725,14 +1034,14 @@ def unsettled_closes(url: str | None = None) -> bool:
             return True
     try:
         with transaction(url) as conn:
-            return conn.execute("SELECT 1 FROM ata_closes WHERE status = 'pending' LIMIT 1").fetchone() is not None
+            return conn.execute("SELECT 1 FROM ata_closes WHERE status IN ('pending', 'submitted') LIMIT 1").fetchone() is not None
     except Exception:
         log.warning("failed checking unsettled ata_closes; assuming unsettled", exc_info=True)
         return True
 
 
 def _claim_pending_closes(url: str | None = None) -> list[tuple[str, dict, bool]]:
-    """Atomically claim pending ``ata_closes`` rows via ``FOR UPDATE SKIP LOCKED`` plus any memory-only entries."""
+    """Atomically claim pending/submitted ``ata_closes`` rows via ``FOR UPDATE SKIP LOCKED`` plus any memory-only entries."""
     claimed: list[tuple[str, dict, bool]] = []
     seen: set[str] = set()
     try:
@@ -741,7 +1050,7 @@ def _claim_pending_closes(url: str | None = None) -> list[tuple[str, dict, bool]
                 """UPDATE ata_closes SET settling = true, settling_at = now(), updated_at = now()
                    WHERE signature IN (
                        SELECT signature FROM ata_closes
-                       WHERE status = 'pending' AND (NOT settling OR settling_at < now() - interval '5 minutes')
+                       WHERE status IN ('pending', 'submitted') AND (NOT settling OR settling_at < now() - interval '5 minutes')
                        FOR UPDATE SKIP LOCKED
                    )
                    RETURNING signature, owner, last_valid_block_height, accounts""",
@@ -767,23 +1076,30 @@ def _release_close_claim(sig: str, url: str | None = None) -> None:
     try:
         with transaction(url) as conn:
             conn.execute("UPDATE ata_closes SET settling = false, settling_at = NULL, updated_at = now() "
-                         "WHERE signature = %s AND status = 'pending'", (sig,))
+                         "WHERE signature = %s AND status IN ('pending', 'submitted')", (sig,))
     except Exception:
         log.warning("failed releasing ata_closes claim for %s", sig[:12], exc_info=True)
 
 
 def settle_closes(rpc, conn=None, url: str | None = None, book_lock=None) -> int:
-    """Book every unsettled close that has since landed and forget those that expired; returns how many are left.
-    Claims DB rows atomically via ``FOR UPDATE SKIP LOCKED`` so concurrent callers can never double-credit rent."""
+    """Book every unsettled close that has since landed and forget those verified expired past finalized
+    ``last_valid_block_height + 5``; returns how many are left. Always queries ``searchTransactionHistory=True``
+    and claims DB rows atomically via ``FOR UPDATE SKIP LOCKED``."""
     for sig, close, from_db in _claim_pending_closes(url=url):
         try:
-            st = (rpc.get_signature_statuses([sig]) or [None])[0]
+            st = _get_signature_statuses(rpc, [sig], search_history=True)[0]
             if st and st.get("err") is not None:
                 status = "failed_on_chain"
             elif st and st.get("confirmationStatus") in ("confirmed", "finalized"):
                 status = "confirmed"
-            elif not st and rpc.get_block_height() > int(close["last_valid_block_height"]):
-                status = "expired"
+            elif not st:
+                v_status, v_st = _verify_expired(rpc, sig, int(close["last_valid_block_height"]))
+                if v_status in ("confirmed", "failed_on_chain", "expired"):
+                    status, st = v_status, v_st
+                else:
+                    if from_db:
+                        _release_close_claim(sig, url=url)
+                    continue
             else:
                 if from_db:
                     _release_close_claim(sig, url=url)
@@ -799,7 +1115,7 @@ def settle_closes(rpc, conn=None, url: str | None = None, book_lock=None) -> int
         mem_left = len(_UNSETTLED)
     try:
         with transaction(url) as c:
-            db_left = int(c.execute("SELECT count(*) AS n FROM ata_closes WHERE status = 'pending'").fetchone()["n"])
+            db_left = int(c.execute("SELECT count(*) AS n FROM ata_closes WHERE status IN ('pending', 'submitted')").fetchone()["n"])
     except Exception:
         db_left = 0
     return max(mem_left, db_left)
@@ -848,7 +1164,7 @@ def _book_guarded(conn, sig: str, close: dict, status: str, st: dict | None, ref
             "SELECT status FROM ata_closes WHERE signature = %s FOR UPDATE",
             (sig,),
         ).fetchone()
-        if row is not None and row["status"] != "pending":
+        if row is not None and row["status"] not in ("pending", "submitted"):
             return 0, 0.0
     res = _book(conn, sig, close, status, st, refunds, fee)
     if from_db:

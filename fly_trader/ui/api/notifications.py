@@ -3,12 +3,22 @@ events (kill switch and breaker trips, halts, pauses, resets) and every live-mon
 from __future__ import annotations
 
 from ... import markets
+from ...agent import rails
 from ...db.queries import q
+from ...logging_setup import scrub
 from ..hub import topic
 from ..state import kalshi_enabled, labels
 
 N_EVENTS, N_CIRCUIT, N_FILLS = 50, 30, 30
-CIRCUIT = {1: "Solana", 2: "Kalshi", 3: "Robinhood Chain", 4: "Elysium", 5: "Hyperliquid"}
+CIRCUIT = {
+    rails.SOLANA_CIRCUIT: "Solana",
+    rails.KALSHI_CIRCUIT: "Kalshi",
+    rails.RH_CIRCUIT: "Robinhood Chain",
+    rails.ELY_CIRCUIT: "Elysium",
+    rails.HYPERLIQUID_CIRCUIT: "Hyperliquid",
+    rails.RH_SPOT_CIRCUIT: "Robinhood Chain — Spot",
+    rails.HL_SPOT_CIRCUIT: "Hyperliquid — Spot",
+}
 
 
 def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
@@ -17,6 +27,10 @@ def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
     book = d.get("book")
     if kind == "tripped":
         return "error", f"{c} circuit breaker tripped after {d.get('fail_count', '?')} failures: {d.get('reason') or 'no reason recorded'}"
+    if kind == "retripped":
+        return "error", f"{c} circuit breaker re-tripped after {d.get('fail_count', '?')} failures: {d.get('reason') or 'no reason recorded'}"
+    if kind == "rearmed":
+        return "info", f"{c} circuit breaker re-armed"
     if kind == "kill_switch":
         return "error", f"{c} kill switch tripped: wealth {float(d['wealth']):.4f} vs peak {float(d['peak']):.4f}; no new entries" if d.get("wealth") is not None \
             else f"{c} kill switch tripped: no new entries"
@@ -47,6 +61,8 @@ def _circuit_text(kind: str, d: dict) -> tuple[str, str]:
         return "error", f"Unknown live fill ({d.get('side') or '?'} {d.get('mint') or '?'}): live trading paused until checked"
     if kind == "rh_reconcile":
         return "warning", "Robinhood Chain books reconciled against the chain"
+    if kind == "rh_spot_reconcile":
+        return "warning", "Robinhood Chain — Spot books reconciled against the chain"
     if kind == "ely_reconcile":
         return "warning", "Elysium books reconciled against the chain"
     return "info", f"{c}: {kind.replace('_', ' ')}"
@@ -58,16 +74,17 @@ def recent(params: dict) -> dict:
     # warnings and errors; the rails' own (source 'rails') arrive as circuit events below, so they are not listed twice
     for r in q("""SELECT id, ts, level, source, message FROM events WHERE level IN ('warning', 'error') AND COALESCE(source, '') <> 'rails'
                   ORDER BY id DESC LIMIT %s""", (N_EVENTS,)):
-        items.append({"id": f"e:{r['id']}", "ts": r["ts"], "level": r["level"], "source": r["source"] or "system", "text": r["message"]})
+        items.append({"id": f"e:{r['id']}", "ts": r["ts"], "level": r["level"], "source": r["source"] or "system", "text": scrub(r["message"])})
     for r in q("SELECT id, ts, kind, detail FROM circuit_events ORDER BY id DESC LIMIT %s", (N_CIRCUIT,)):
         level, text = _circuit_text(r["kind"], r["detail"] if isinstance(r["detail"], dict) else {})
-        items.append({"id": f"c:{r['id']}", "ts": r["ts"], "level": level, "source": "rails", "text": text})
+        items.append({"id": f"c:{r['id']}", "ts": r["ts"], "level": level, "source": "rails", "text": scrub(text)})
     fills = q("SELECT id, ts, book, side, mint, sol_delta_lamports, signature FROM fills WHERE book LIKE 'live%%' ORDER BY id DESC LIMIT %s", (N_FILLS,))
     names = labels([r["mint"] for r in fills])
     for r in fills:
         m = markets.for_book(r["book"]); amt = abs((r["sol_delta_lamports"] or 0) / 1e9)
+        venue = "Robinhood Chain — Spot" if r["book"] == "live_rh_spot" else m.name
         items.append({"id": f"f:{r['id']}", "ts": r["ts"], "level": "live", "source": r["book"], "chain": m.chain, "mint": r["mint"],
-                      "text": f"Live {'buy' if r['side'] == 'buy' else 'sell'} on {m.name}: {names.get(r['mint'], r['mint'])} for {amt:,.4f} {m.unit}"})
+                      "text": f"Live {'buy' if r['side'] == 'buy' else 'sell'} on {venue}: {names.get(r['mint'], r['mint'])} for {amt:,.4f} {m.unit}"})
     if kalshi_enabled():
         for r in q("SELECT trade_id, ts, book, ticker, side, action, price_cents, count FROM kalshi_fills ORDER BY ts DESC LIMIT %s", (N_FILLS,)):
             items.append({"id": f"k:{r['trade_id']}", "ts": r["ts"], "level": "live", "source": r["book"] or "live_kalshi", "ticker": r["ticker"],

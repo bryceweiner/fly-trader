@@ -22,7 +22,7 @@ from . import config
 _B58_SECRET = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{87,88}\b")
 _JSON_KEY64 = re.compile(r"\[\s*\d{1,3}(?:\s*,\s*\d{1,3}){63}\s*\]")
 _URL_PASS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)[^@\s]+(@)")
-_QS_SECRET = re.compile(r"([?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key)=)[^&\s\"']+", re.IGNORECASE)
+_QS_SECRET = re.compile(r"([?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key|sig)=)[^&\s\"']+", re.IGNORECASE)
 _API_KEY_HDR = re.compile(r"(['\"]?x-api-key['\"]?\s*[:=]\s*['\"]?)[^'\",\s}]+", re.IGNORECASE)
 _BEARER = re.compile(r"(bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _KV_SECRET = re.compile(

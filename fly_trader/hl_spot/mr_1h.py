@@ -55,6 +55,7 @@ STATUS_KEY = "hl_spot_mr_status"
 MR_DIR = config.BRAIN_DIR / "hl_spot_mr"
 
 MIN_HIST_BARS = 50
+MIN_1H_MINUTE_COVERAGE = 50
 SL_CANDIDATES: tuple[float, ...] = (0.0, 0.08, 0.15)
 SL_DIAGNOSTIC: tuple[float, ...] = (0.05,)
 
@@ -687,6 +688,8 @@ class _ClosedBar:
     close: float
     vol_usd: float
     n_trades: int
+    n_minutes: int = 0
+    exchange_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -731,7 +734,9 @@ class _PairHourlyState:
         "vol_win_24", "vol_win_7d", "rel_r1_win",
         "n_bars", "last_bar_ts_ms",
         "cur_h_ms", "cur_o", "cur_hi", "cur_lo", "cur_c", "cur_vol_usd", "cur_n_trades",
+        "cur_min_count", "cur_exchange_confirmed",
         "min_ts_ms", "min_o", "min_hi", "min_lo", "min_c", "min_vol_usd", "min_n_trades",
+        "min_exchange_confirmed",
         "last_folded_min_ts_ms", "pending_closed",
     )
 
@@ -763,6 +768,8 @@ class _PairHourlyState:
         self.cur_c = 0.0
         self.cur_vol_usd = 0.0
         self.cur_n_trades = 0
+        self.cur_min_count = 0
+        self.cur_exchange_confirmed = False
         # Active forming 1m candle (overwritten on progressive WS updates)
         self.min_ts_ms = -1
         self.min_o = 0.0
@@ -771,6 +778,7 @@ class _PairHourlyState:
         self.min_c = 0.0
         self.min_vol_usd = 0.0
         self.min_n_trades = 0
+        self.min_exchange_confirmed = False
         self.last_folded_min_ts_ms = -1
         self.pending_closed: deque[_ClosedBar] = deque()
 
@@ -780,9 +788,10 @@ class HourlyBarState:
 
     Supports ``"1h"`` (default), ``"4h"``, and ``"1d"`` (plus ``"15m"``) natively.
     Progressive intra-minute ticks (``ts_ms == min_ts_ms``) overwrite the active forming 1m candle without
-    double-counting. Completed UTC-aligned bars are parked in ``pending_closed`` and emitted strictly inside
-    ``finalize_due(now_s, grace_s=...)`` in deterministic ``(ts_ms, 0 if UBTC else 1, pair)`` order so
-    ``UBTC/USDC`` and cross-sectional Top-K / ``rs_rank`` are always aligned.
+    double-counting. Completed UTC-aligned bars require minimum intra-hour coverage (``>= 50`` of 60 1m bars
+    scaled by timeframe, or explicit exchange closed-candle confirmation) before parking in ``pending_closed``
+    and emitting strictly inside ``finalize_due(now_s, grace_s=...)`` in deterministic
+    ``(ts_ms, 0 if UBTC else 1, pair)`` order so ``UBTC/USDC`` and cross-sectional Top-K / ``rs_rank`` stay aligned.
     """
 
     def __init__(
@@ -797,6 +806,7 @@ class HourlyBarState:
         top_n: int | None = None,
         friction_mult: float = 1.0,
         maker: bool = False,
+        min_minute_coverage: int = MIN_1H_MINUTE_COVERAGE,
     ):
         self.timeframe = timeframe
         self.tf = get_timeframe_spec(timeframe)
@@ -814,6 +824,9 @@ class HourlyBarState:
         self.top_n = int(config.HL_SPOT_MR_TOP_N) if top_n is None else max(1, int(top_n))
         self.friction_mult = float(friction_mult)
         self.maker = bool(maker)
+        self.min_minute_coverage = max(1, int(min_minute_coverage))
+        self.min_bar_minutes = max(1, int(math.ceil(self.min_minute_coverage * (self.iv_ms / float(HOUR_MS)))))
+        self.dropped_partial_bars: int = 0
         self._pairs: dict[str, _PairHourlyState] = {}
         self._ubtc_closes: dict[int, float] = {}
         self._ubtc_sma50: dict[int, float] = {}
@@ -1225,11 +1238,25 @@ class HourlyBarState:
     def _park_cur(self, st: _PairHourlyState) -> None:
         if st.cur_h_ms is None:
             return
+        cur_ts = st.cur_h_ms
+        min_cnt = st.cur_min_count
+        ex_conf = st.cur_exchange_confirmed
+        has_coverage = ex_conf or (min_cnt >= self.min_bar_minutes)
         bar = _ClosedBar(
-            ts_ms=st.cur_h_ms, open=st.cur_o, high=st.cur_hi, low=st.cur_lo, close=st.cur_c,
+            ts_ms=cur_ts, open=st.cur_o, high=st.cur_hi, low=st.cur_lo, close=st.cur_c,
             vol_usd=st.cur_vol_usd, n_trades=st.cur_n_trades,
+            n_minutes=min_cnt, exchange_confirmed=ex_conf,
         )
         st.cur_h_ms = None
+        st.cur_min_count = 0
+        st.cur_exchange_confirmed = False
+        if not has_coverage:
+            self.dropped_partial_bars += 1
+            log.warning(
+                "hl_spot_mr dropping partial %s bar for %s ts=%d (%d/%d 1m bars, unconfirmed)",
+                self.timeframe, st.hl_coin, cur_ts, min_cnt, self.min_bar_minutes,
+            )
+            return
         if st.last_bar_ts_ms is None or bar.ts_ms > st.last_bar_ts_ms:
             if not st.pending_closed or bar.ts_ms > st.pending_closed[-1].ts_ms:
                 st.pending_closed.append(bar)
@@ -1248,14 +1275,73 @@ class HourlyBarState:
             st.cur_c = st.min_c
             st.cur_vol_usd = st.min_vol_usd
             st.cur_n_trades = st.min_n_trades
+            st.cur_min_count = 1
+            st.cur_exchange_confirmed = bool(st.min_exchange_confirmed)
         elif m_b_ms == st.cur_h_ms:
             st.cur_hi = max(st.cur_hi, st.min_hi)
             st.cur_lo = min(st.cur_lo, st.min_lo)
             st.cur_c = st.min_c
             st.cur_vol_usd += st.min_vol_usd
             st.cur_n_trades += st.min_n_trades
+            st.cur_min_count += 1
+            st.cur_exchange_confirmed = st.cur_exchange_confirmed or bool(st.min_exchange_confirmed)
         st.last_folded_min_ts_ms = max(st.last_folded_min_ts_ms, st.min_ts_ms)
         st.min_ts_ms = -1
+        st.min_exchange_confirmed = False
+
+    def push_official_closed_bar(
+        self,
+        pair: str,
+        hl_coin: str,
+        ts_ms: int,
+        *,
+        open_px: float,
+        high_px: float,
+        low_px: float,
+        close_px: float,
+        vol_usd: float,
+        n_trades: int = 0,
+    ) -> bool:
+        """Accept an official exchange-confirmed closed ``self.timeframe`` candle into ``pending_closed``."""
+        if not all(math.isfinite(x) for x in (open_px, high_px, low_px, close_px, vol_usd)):
+            return False
+        if not (open_px > 0.0 and high_px > 0.0 and low_px > 0.0 and close_px > 0.0 and high_px >= low_px):
+            return False
+        if high_px + 1e-12 < max(open_px, close_px) or low_px - 1e-12 > min(open_px, close_px):
+            return False
+        ts_i = int(ts_ms)
+        if (ts_i % self.iv_ms) != 0:
+            return False
+        st = self._get(pair, hl_coin)
+        if st.last_bar_ts_ms is not None and ts_i <= st.last_bar_ts_ms:
+            return False
+        # Clear any partial forming state for this same or older bucket so the official bar supersedes it cleanly.
+        if st.min_ts_ms >= 0 and (st.min_ts_ms // self.iv_ms) * self.iv_ms <= ts_i:
+            st.last_folded_min_ts_ms = max(st.last_folded_min_ts_ms, st.min_ts_ms)
+            st.min_ts_ms = -1
+            st.min_exchange_confirmed = False
+        if st.cur_h_ms is not None and st.cur_h_ms <= ts_i:
+            st.cur_h_ms = None
+            st.cur_min_count = 0
+            st.cur_exchange_confirmed = False
+        bar = _ClosedBar(
+            ts_ms=ts_i,
+            open=float(open_px),
+            high=float(high_px),
+            low=float(low_px),
+            close=float(close_px),
+            vol_usd=max(0.0, float(vol_usd)),
+            n_trades=max(0, int(n_trades)),
+            n_minutes=self.min_bar_minutes,
+            exchange_confirmed=True,
+        )
+        if st.pending_closed and st.pending_closed[-1].ts_ms == ts_i:
+            st.pending_closed[-1] = bar
+            return True
+        if not st.pending_closed or ts_i > st.pending_closed[-1].ts_ms:
+            st.pending_closed.append(bar)
+            return True
+        return False
 
     def update_minute(
         self,
@@ -1269,11 +1355,13 @@ class HourlyBarState:
         close_px: float,
         vol_usd: float,
         n_trades: int = 0,
+        exchange_confirmed: bool = False,
     ) -> BarEvaluation | None:
         """Feed one 1m candle tick (progressive updates for the same minute overwrite cleanly).
 
-        Completed UTC-aligned buckets are parked and emitted strictly via ``finalize_due(now_s, grace_s=...)``
-        so ``UBTC/USDC`` and cross-sectional Top-K / ``rs_rank`` always align deterministically.
+        Completed UTC-aligned buckets require ``>= self.min_bar_minutes`` distinct 1m bars (or
+        ``exchange_confirmed=True``) before parking in ``pending_closed`` and emitting strictly via
+        ``finalize_due(now_s, grace_s=...)`` so ``UBTC/USDC`` and cross-sectional Top-K / ``rs_rank`` stay aligned.
         """
         if not all(math.isfinite(x) for x in (open_px, high_px, low_px, close_px, vol_usd)):
             return None
@@ -1299,6 +1387,7 @@ class HourlyBarState:
             st.min_c = float(close_px)
             st.min_vol_usd = max(0.0, float(vol_usd))
             st.min_n_trades = max(0, int(n_trades))
+            st.min_exchange_confirmed = st.min_exchange_confirmed or bool(exchange_confirmed)
             return None
 
         # Advancing to a strictly newer minute: fold prior forming minute, then park closed bucket if rolling
@@ -1314,6 +1403,7 @@ class HourlyBarState:
         st.min_c = float(close_px)
         st.min_vol_usd = max(0.0, float(vol_usd))
         st.min_n_trades = max(0, int(n_trades))
+        st.min_exchange_confirmed = bool(exchange_confirmed)
         return None
 
     def finalize_due(self, now_s: float, *, grace_s: float = 0.0) -> list[BarEvaluation]:

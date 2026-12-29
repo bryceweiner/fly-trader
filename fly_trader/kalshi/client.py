@@ -24,9 +24,21 @@ from .. import config
 from ..chain.jupiter_tokens import TokenBucket
 from ..db.apilog import record_api_call
 from ..logging_setup import scrub
+from . import auth as kalshi_auth
 
 log = logging.getLogger(__name__)
 RETRIES_429 = 5
+
+
+class _AuthBridge:
+    """Adapter for ``kalshi_python_async.KalshiClient`` delegating every request signature to ``kalshi.auth``."""
+
+    def __init__(self, key_id: str, pem_path: str):
+        self.key_id = key_id
+        self.pem_path = pem_path
+
+    def create_auth_headers(self, method: str, url: str) -> dict[str, str]:
+        return kalshi_auth.sign_headers(self.key_id, self.pem_path, method, url)
 
 
 class KalshiApiError(RuntimeError):
@@ -89,6 +101,12 @@ class KalshiRest:
         return 0
 
     # ---- lifecycle ----
+    def auth_headers(self, method: str, url_or_path: str, ts_ms: int | None = None) -> dict[str, str]:
+        """Build RSA-PSS auth headers via shared ``kalshi.auth`` (expanding ``~``, enforcing ``0600``+``O_NOFOLLOW``)."""
+        if not config.KALSHI_API_KEY_ID or not config.KALSHI_PRIVATE_KEY_PATH:
+            raise RuntimeError("KALSHI_API_KEY_ID and KALSHI_PRIVATE_KEY_PATH are not set")
+        return kalshi_auth.sign_headers(config.KALSHI_API_KEY_ID, config.KALSHI_PRIVATE_KEY_PATH, method, url_or_path, ts_ms=ts_ms)
+
     def _ensure(self):
         with self._lock:
             if self._client is not None:
@@ -98,8 +116,7 @@ class KalshiRest:
             from kalshi_python_async import Configuration, KalshiClient
             cfg = Configuration(); cfg.host = self.base
             cfg.api_key_id = config.KALSHI_API_KEY_ID
-            with open(config.KALSHI_PRIVATE_KEY_PATH) as f:
-                cfg.private_key_pem = f.read()
+            cfg.private_key_pem = kalshi_auth.load_private_key_pem(config.KALSHI_PRIVATE_KEY_PATH)
             try:
                 import certifi
                 cfg.ssl_ca_cert = certifi.where()
@@ -108,7 +125,9 @@ class KalshiRest:
             self._loop = asyncio.new_event_loop()
             self._thread = threading.Thread(target=self._loop.run_forever, name=f"{threading.current_thread().name}-kalshi-io", daemon=True)
             self._thread.start()
-            self._client = asyncio.run_coroutine_threadsafe(self._make(cfg, KalshiClient), self._loop).result(30)
+            client = asyncio.run_coroutine_threadsafe(self._make(cfg, KalshiClient), self._loop).result(30)
+            client.kalshi_auth = _AuthBridge(config.KALSHI_API_KEY_ID, config.KALSHI_PRIVATE_KEY_PATH)
+            self._client = client
             return self._client
 
     @staticmethod

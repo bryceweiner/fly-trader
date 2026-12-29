@@ -28,24 +28,27 @@ RANDOM_REMOVAL_CAP = 3.0     # mirrors train.strategies.RANDOM_REMOVAL_CAP witho
 _F_GRID = np.linspace(0.0, 0.99, 100)
 
 
-def kelly_fraction(r: np.ndarray) -> float:
+def kelly_fraction(r: np.ndarray, *, return_cap: float | None = RANDOM_REMOVAL_CAP) -> float:
     """Fraction of the bankroll per bet that maximises mean log growth over the empirical net returns ``r`` (0 if no edge)."""
     r = np.asarray(r, dtype=float)
     r = r[np.isfinite(r)]
     if len(r) == 0:
         return 0.0
-    r = np.clip(r, -1.0, RANDOM_REMOVAL_CAP)
+    r = np.clip(r, -1.0, return_cap) if return_cap is not None else np.maximum(r, -1.0)
     if r.mean() <= 0:
         return 0.0
     growth = np.log1p(np.clip(_F_GRID[:, None] * r[None, :], -0.999999, None)).mean(axis=1)
     return float(_F_GRID[int(np.argmax(growth))])
 
 
-def build_table(margins: np.ndarray, returns: np.ndarray, n_bands: int = N_BANDS) -> list[dict]:
+def build_table(margins: np.ndarray, returns: np.ndarray, n_bands: int = N_BANDS, *,
+                return_cap: float | None = RANDOM_REMOVAL_CAP) -> list[dict]:
     """Bands of score margin (score − the model's threshold) over out-of-sample trades, lowest first:
     [{lo, n, mean, win, kelly}] where ``lo`` is the band's lowest margin (the first band starts at 0)."""
     m = np.asarray(margins, dtype=float); r = np.asarray(returns, dtype=float)
-    ok = np.isfinite(m) & np.isfinite(r); m, r = m[ok], np.clip(r[ok], -1.0, RANDOM_REMOVAL_CAP)
+    ok = np.isfinite(m) & np.isfinite(r)
+    m = m[ok]
+    r = np.clip(r[ok], -1.0, return_cap) if return_cap is not None else np.maximum(r[ok], -1.0)
     if len(r) < MIN_BAND_TRADES:
         return []
     k = max(1, min(n_bands, len(r) // MIN_BAND_TRADES))
@@ -55,7 +58,7 @@ def build_table(margins: np.ndarray, returns: np.ndarray, n_bands: int = N_BANDS
         sel = (m >= edges[b]) & ((m < edges[b + 1]) if b < k - 1 else np.ones(len(m), bool))
         rb = r[sel]
         out.append({"lo": float(edges[b]), "n": int(len(rb)), "mean": float(rb.mean()) if len(rb) else None,
-                    "win": float((rb > 0).mean()) if len(rb) else None, "kelly": kelly_fraction(rb)})
+                    "win": float((rb > 0).mean()) if len(rb) else None, "kelly": kelly_fraction(rb, return_cap=return_cap)})
     return out
 
 

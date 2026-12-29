@@ -64,6 +64,10 @@ FEED_POOLS = ("pump-amm",)
 RESQ_BAND = (0.001, 100000.0)     # train/mature.py: quote_in_pool BETWEEN 0.001 AND 100000
 PRICE_BAND = 50.0                  # train/mature.py: within 50x of the trailing median of the mint's previous 200 legs
 REF_LEGS = 200
+MAX_REF_LEGS_PER_TX = 1            # aggregate per-tx (<= 8) into median price deque so one multi-leg tx cannot evict history
+MAX_TX_LEGS = 32                   # bound per-tx breakdown leg count processed by the aggregator
+MAX_FUTURE_SKEW_S = 30.0           # reject events stamped more than 30 s ahead of local wall clock
+MAX_PAST_SKEW_S = 3600.0           # reject events stamped more than 1 h behind local wall clock
 FLUSH_GRACE_S = 2.0
 FLUSH_CHECK_S = 0.05         # how often complete minutes are looked for: a written minute is published at once (live money first)
 FLUSH_FALLBACK_S = 15.0
@@ -106,7 +110,7 @@ class Aggregator:
         self.flushed_through: datetime | None = None                       # start of the newest complete minute written
         self.insiders: dict[str, frozenset] = {}                           # mint → creator/bundle/early wallets (token_insiders)
         self.skill: dict | None = None; self.skill_day: str | None = None  # wallet → skill decile for the current UTC day (train/wallet_skill.py)
-        self.stats = {"events": 0, "trades": 0, "dropped_band": 0, "dropped_late": 0, "dropped_custom_pool": 0, "flushed_minutes": 0, "flushed_rows": 0, "creates": 0, "migrates": 0,
+        self.stats = {"events": 0, "trades": 0, "dropped_band": 0, "dropped_skew": 0, "dropped_late": 0, "dropped_custom_pool": 0, "flushed_minutes": 0, "flushed_rows": 0, "creates": 0, "migrates": 0,
                       "custom_pools": 0, "blocked_pools": 0, "reconnects": 0, "outcomes_filled": 0, "duplicates": 0, "started_at": datetime.now(timezone.utc).isoformat()}
         self.feed = None                                                   # our own feed (ingest/helius_feed.HeliusFeed): the minutes' clock while it is up
         self.wm_pumpapi = 0.0                                              # PumpAPI's newest trade time: the clock while our feed is down
@@ -164,19 +168,42 @@ class Aggregator:
     def ingest(self, e: dict, source: str = "pumpapi") -> None:
         self.stats["events"] += 1
         a = e.get("action"); pool = e.get("pool"); mint = e.get("mint"); ts = e.get("timestamp")
+        now_s = time.time()
         if a == "createPool" and pool == "pump-amm" and (e.get("poolCreatedBy") or "custom") != "pump":
             pid = e.get("poolId")                   # not a pump.fun migration: the owner can pull the liquidity unseen
             if pid:
+                ts_dt = None
+                if ts is not None:
+                    if isinstance(ts, bool):
+                        self.stats["dropped_skew"] += 1
+                        return
+                    try:
+                        ts_val = float(ts)
+                    except (TypeError, ValueError):
+                        self.stats["dropped_skew"] += 1
+                        return
+                    if not math.isfinite(ts_val) or ts_val <= 0:
+                        self.stats["dropped_skew"] += 1
+                        return
+                    ts_s = ts_val / 1000.0
+                    if ts_s > now_s + MAX_FUTURE_SKEW_S or ts_s < now_s - MAX_PAST_SKEW_S:
+                        self.stats["dropped_skew"] += 1
+                        return
+                    ts_dt = datetime.fromtimestamp(ts_s, timezone.utc)
                 self.block([pid]); self.stats["custom_pools"] += 1
-                self.pending_pools.append((pid, mint, e.get("poolCreatedBy"), datetime.fromtimestamp(ts / 1000, timezone.utc) if ts is not None else None))
+                self.pending_pools.append((pid, mint, e.get("poolCreatedBy"), ts_dt))
             return
-        if ts is None or not mint:
+        if ts is None or isinstance(ts, bool) or not mint:
             return
         try:
             ts_val = float(ts)
         except (TypeError, ValueError):
             return
         if not math.isfinite(ts_val) or ts_val <= 0:
+            return
+        ts_s = ts_val / 1000.0
+        if ts_s > now_s + MAX_FUTURE_SKEW_S or ts_s < now_s - MAX_PAST_SKEW_S:
+            self.stats["dropped_skew"] += 1
             return
         if a in ("buy", "sell") and pool == "pump":
             self._curve(e)
@@ -203,10 +230,22 @@ class Aggregator:
                 return
             if not math.isfinite(p) or p <= 0 or not math.isfinite(qf) or not (RESQ_BAND[0] <= qf <= RESQ_BAND[1]):
                 return
-            ts_s = ts_val / 1000.0; self.max_event_s = max(self.max_event_s, ts_s); self.last_event_wall = time.time()
+            self.max_event_s = max(self.max_event_s, ts_s); self.last_event_wall = now_s
             if source == "pumpapi":
                 self.wm_pumpapi = max(self.wm_pumpapi, ts_s)
-            legs = e.get("breakdown") or [{"action": a, "trader": e.get("txSigner"), "quoteAmount": e.get("quoteAmount")}]
+            raw_bd = e.get("breakdown")
+            if isinstance(raw_bd, list) and raw_bd:
+                legs = [b for b in raw_bd[:MAX_TX_LEGS] if isinstance(b, dict)]
+            else:
+                legs = [{"action": a, "trader": e.get("txSigner"), "quoteAmount": e.get("quoteAmount")}]
+            if not legs:
+                legs = [{"action": a, "trader": e.get("txSigner"), "quoteAmount": e.get("quoteAmount")}]
+            ev_day = int(ts_s // 86400)
+            if self.ref_day is None:
+                self.ref_day = ev_day
+            elif ev_day > self.ref_day:
+                self.ref.clear()
+                self.ref_day = ev_day
             dq = self.ref.get(mint)
             if dq is None:
                 while len(self.ref) >= MAX_REF_MINTS:
@@ -219,10 +258,25 @@ class Aggregator:
             if not ok:
                 self.stats["dropped_band"] += 1
                 return
-            for _ in legs:
+            for _ in range(min(len(legs), MAX_REF_LEGS_PER_TX)):
                 dq.append(p)
-            crash_exit.WATCH.observe(mint, ts_s, p)          # a held coin 25 % under its 5-minute high is sold now (agent/crash_exit.py)
-            m = int(ts_s // 60) * 60; pid = e.get("poolId") or ""
+            tx_sol = 0.0
+            for b in legs:
+                try:
+                    s_leg = float(b.get("quoteAmount") or 0.0)
+                except (TypeError, ValueError):
+                    s_leg = 0.0
+                if math.isfinite(s_leg) and s_leg > 0:
+                    tx_sol += s_leg
+            pid = e.get("poolId") or ""
+            crash_exit.WATCH.observe(
+                mint, ts_s, p,
+                pool=pid or None,
+                commitment=e.get("commitment") or "processed",
+                trade_sol=tx_sol,
+                signature=e.get("signature"),
+            )                                                # a held coin 25 % under its 5-minute high is sold now (agent/crash_exit.py)
+            m = int(ts_s // 60) * 60
             if self.flushed_through is not None and m <= self.flushed_through.timestamp():
                 self.stats["dropped_late"] += 1           # its minute is written and consumed; a partial re-write would corrupt it
                 return
@@ -279,11 +333,21 @@ class Aggregator:
         if st is None:
             return                                   # created before this process started: the archive fills its facts (fail closed until then)
         slot = int(e.get("block") or 0)
-        for b in e.get("breakdown") or [{"action": e.get("action"), "trader": e.get("txSigner"), "tokenAmount": e.get("tokenAmount")}]:
+        raw_bd = e.get("breakdown")
+        legs = [b for b in raw_bd[:MAX_TX_LEGS] if isinstance(b, dict)] if isinstance(raw_bd, list) and raw_bd else []
+        if not legs:
+            legs = [{"action": e.get("action"), "trader": e.get("txSigner"), "tokenAmount": e.get("tokenAmount")}]
+        for b in legs:
             w = b.get("trader") or e.get("txSigner")
             if not w:
                 continue
-            rec = st["wallets"].setdefault(w, [None, 0.0, 0.0]); tok = float(b.get("tokenAmount") or 0.0)
+            try:
+                tok = float(b.get("tokenAmount") or 0.0)
+            except (TypeError, ValueError):
+                tok = 0.0
+            if not math.isfinite(tok) or tok < 0:
+                continue
+            rec = st["wallets"].setdefault(w, [None, 0.0, 0.0])
             if (b.get("action") or e.get("action")) == "buy":
                 rec[1] += tok; rec[0] = slot if rec[0] is None else min(rec[0], slot)
             elif (b.get("action") or e.get("action")) == "sell":
@@ -420,7 +484,7 @@ class Aggregator:
         ``HOLD_MAX_S``."""
         cur = int(now // 60) * 60
         feed = self.feed
-        if feed is not None and feed.up(now):
+        if feed is not None and feed.up():
             wm = int((feed.wm - getattr(feed, "grace_s", HELIUS_GRACE_S)) // 60) * 60
         else:
             wm = int(((self.wm_pumpapi if feed is not None else self.max_event_s) - FLUSH_GRACE_S) // 60) * 60
@@ -579,7 +643,7 @@ async def _pumpapi(stop: threading.Event | None, agg: Aggregator, io: dict) -> N
                         msg = await asyncio.wait_for(ws.recv(), timeout=30)
                     except asyncio.TimeoutError:
                         log.warning("pumpstream: no events for 30 s; reconnecting"); break
-                    io["last_msg"] = time.time(); io["rate_n"] += 1
+                    io["last_msg"] = time.monotonic(); io["rate_n"] += 1
                     try:
                         e = orjson.loads(msg)
                     except orjson.JSONDecodeError:
@@ -596,11 +660,12 @@ async def _pumpapi(stop: threading.Event | None, agg: Aggregator, io: dict) -> N
 async def _housekeeping(stop: threading.Event | None, agg: Aggregator, io: dict) -> None:
     """The minutes' flush on its own clock (``FLUSH_CHECK_S``: a feed's reconnect never holds a minute back), the
     engine woken the moment one is written (agent/live_first.minute_published), then the status and the periodic loads."""
-    last_pools = time.time(); last_ins = 0.0; last_status = last_outcomes = 0.0; last_archive = time.time() - 3000
+    now_m0 = time.monotonic()
+    last_pools = now_m0; last_ins = 0.0; last_status = 0.0; last_outcomes = 0.0; last_archive = now_m0 - 3000
     bg: dict[str, asyncio.Task | None] = {"archive": None, "outcomes": None, "blocked": None}
     while not (stop is not None and stop.is_set()):
         await asyncio.sleep(FLUSH_CHECK_S)
-        now = time.time()
+        now = time.time(); now_m = time.monotonic()
         try:
             before = agg.flushed_through
             try:
@@ -608,32 +673,34 @@ async def _housekeeping(stop: threading.Event | None, agg: Aggregator, io: dict)
             except Exception:
                 log.exception("minute flush failed; rows kept for the next attempt")
             published = agg.flushed_through != before
-            if published or now - last_status >= 5.0:     # a minute was written: the engine hears of it now, not at the next 5 s status
+            if published or last_status == 0.0 or now_m - last_status >= 5.0:     # a minute was written: the engine hears of it now, not at the next 5 s status
                 agg.write_creates(); agg.write_pools(); agg.write_quotes()
-                _status(agg, {"events_per_s": io["rate_n"] / max(now - io["rate_t"], 1e-9), "pending_minutes": len(agg.minutes), "lag_s": now - io["last_msg"],
-                              "connected": io["connected"] or bool(agg.feed and agg.feed.up(now)), "pumpapi_connected": io["connected"], "last_error": io["last_error"],
-                              "source": agg.feed.source if agg.feed is not None and agg.feed.up(now) else "pumpapi", "feed": agg.feed.status() if agg.feed is not None else None,
+                feed_up = bool(agg.feed and agg.feed.up())
+                _status(agg, {"events_per_s": io["rate_n"] / max(now_m - io["rate_t"], 1e-9), "pending_minutes": len(agg.minutes),
+                              "lag_s": (now_m - io["last_msg"]) if io["last_msg"] > 0.0 else None,
+                              "connected": io["connected"] or feed_up, "pumpapi_connected": io["connected"], "last_error": io["last_error"],
+                              "source": agg.feed.source if feed_up else "pumpapi", "feed": agg.feed.status() if agg.feed is not None else None,
                               "flushed_through": agg.flushed_through.isoformat() if agg.flushed_through else None,
                               "event_watermark": datetime.fromtimestamp(agg.max_event_s, timezone.utc).isoformat() if agg.max_event_s else None})
-                io["rate_n"] = 0; io["rate_t"] = now; last_status = now
+                io["rate_n"] = 0; io["rate_t"] = now_m; last_status = now_m
                 if published:
                     from ..agent import live_first
                     live_first.minute_published()
             agg.expire_claims(now)
-            if now - last_pools >= 300:
+            if now_m - last_pools >= 300:
                 if bg["blocked"] is None or bg["blocked"].done():      # on a thread: the minutes' flush never waits for the read
                     bg["blocked"] = asyncio.create_task(asyncio.to_thread(_load_blocked, agg))
-                last_pools = now
+                last_pools = now_m
                 try:
                     load_skill(agg, now)
                 except Exception:
                     log.exception("wallet skill load failed; retried in 5 min")
-            if now - last_ins >= 60:
-                _load_insiders(agg); last_ins = now
-            if now - last_outcomes >= 60 and (bg["outcomes"] is None or bg["outcomes"].done()):
-                bg["outcomes"] = asyncio.create_task(asyncio.to_thread(_logged, "stream outcomes filled", fill_outcomes)); last_outcomes = now
-            if now - last_archive >= 3600 and (bg["archive"] is None or bg["archive"].done()):
-                bg["archive"] = asyncio.create_task(asyncio.to_thread(_logged, "archived old minute rows", archive_old, config.PUMP_MINUTES_KEEP_DAYS)); last_archive = now
+            if last_ins == 0.0 or now_m - last_ins >= 60:
+                _load_insiders(agg); last_ins = now_m
+            if (last_outcomes == 0.0 or now_m - last_outcomes >= 60) and (bg["outcomes"] is None or bg["outcomes"].done()):
+                bg["outcomes"] = asyncio.create_task(asyncio.to_thread(_logged, "stream outcomes filled", fill_outcomes)); last_outcomes = now_m
+            if now_m - last_archive >= 3600 and (bg["archive"] is None or bg["archive"].done()):
+                bg["archive"] = asyncio.create_task(asyncio.to_thread(_logged, "archived old minute rows", archive_old, config.PUMP_MINUTES_KEEP_DAYS)); last_archive = now_m
         except Exception:
             log.exception("pumpstream housekeeping failed (retried at once)")
     for t in bg.values():
@@ -653,7 +720,7 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
         load_skill(agg)
     except Exception:
         log.exception("wallet skill load failed; retried in 5 min")
-    io = {"connected": False, "last_msg": 0.0, "rate_n": 0, "rate_t": time.time(), "last_error": None}
+    io = {"connected": False, "last_msg": 0.0, "rate_n": 0, "rate_t": time.monotonic(), "last_error": None}
     jobs = [_pumpapi(stop, agg, io), _housekeeping(stop, agg, io)]
     def emit(events, source):
         for e in events:

@@ -88,10 +88,19 @@ class MarketSpec:
     _pf_min: str | None = None       # config name of minimum walk-forward profit factor (0 / None = strategies.PF_MIN)
     extra_books: tuple[str, ...] = () # standalone paper books scoped to this market (e.g. paper_rh_mr)
     extra_live_books: tuple[str, ...] = () # standalone live books scoped to this market (e.g. live_rh_spot)
+    return_cap: float | None = 3.0   # market-native per-trade return cap (None = bounded payoff markets such as binaries)
 
     @property
     def books(self) -> tuple[str, str, str]:
         return self.selector_book, self.fly_book, self.live_book
+
+    @property
+    def all_books(self) -> tuple[str, ...]:
+        return (*self.books, *self.extra_books, *self.extra_live_books)
+
+    @property
+    def all_live_books(self) -> tuple[str, ...]:
+        return (self.live_book, *self.extra_live_books)
 
     @property
     def paper_books(self) -> tuple[str, ...]:

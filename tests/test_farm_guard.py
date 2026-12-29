@@ -203,7 +203,8 @@ def test_usd_conversion_and_stale_rejection(db_conn):
         fake_log = {
             "blockNumber": hex(100),
             "logIndex": hex(1),
-            "data": "0x" + ("0" * 64) * 2 + f"{sp_word:064x}",
+            "topics": [rh_prices.SWAP_V3],
+            "data": "0x" + ("0" * 64) * 2 + f"{sp_word:064x}" + ("0" * 64) * 2,
         }
         hop = {
             "emitter": "0x" + "1" * 40, "pool": "0x" + "2" * 40,

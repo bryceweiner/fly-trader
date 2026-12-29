@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import logging
 import os
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -23,6 +22,7 @@ from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.transaction import VersionedTransaction
 
+from .. import config
 from . import policy
 from .ledger import Ledger
 from .policy import NATIVE_MINT, TOKEN, TOKEN_2022, PolicyError
@@ -38,6 +38,8 @@ def _require_int(val, name: str) -> int:
     if not isinstance(val, int) or isinstance(val, bool):
         raise PolicyError(f"{name} must be an integer")
     return val
+
+
 @dataclass
 class SignerConfig:
     max_buy_lamports: int = int(1.0 * LAMPORTS)
@@ -47,6 +49,7 @@ class SignerConfig:
     min_value_ratio: float = 0.6
     allowed_t22_mints: tuple[str, ...] = ()
     max_transfer_fee_bps: int = policy.MAX_TOKEN2022_TRANSFER_FEE_BPS
+    max_slippage_bps: int = field(default_factory=lambda: config.SIGNER_MAX_SLIPPAGE_BPS)
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -57,7 +60,8 @@ class SignerConfig:
                    daily_buy_lamports=int(f("SIGNER_DAILY_BUY_SOL", 10) * LAMPORTS), swaps_per_min=int(f("SIGNER_SWAPS_PER_MIN", 6)),
                    max_priority_lamports=int(f("SIGNER_MAX_PRIORITY_SOL", 0.005) * LAMPORTS), min_value_ratio=f("SIGNER_MIN_VALUE_RATIO", 0.6),
                    allowed_t22_mints=t22,
-                   max_transfer_fee_bps=int(env.get("SIGNER_MAX_TRANSFER_FEE_BPS") or policy.MAX_TOKEN2022_TRANSFER_FEE_BPS))
+                   max_transfer_fee_bps=int(env.get("SIGNER_MAX_TRANSFER_FEE_BPS") or policy.MAX_TOKEN2022_TRANSFER_FEE_BPS),
+                   max_slippage_bps=int(env.get("SIGNER_MAX_SLIPPAGE_BPS") or config.SIGNER_MAX_SLIPPAGE_BPS))
 
 
 def _b64(tx: VersionedTransaction) -> str:
@@ -91,8 +95,15 @@ class Signer:
         me = self.trading.pubkey()
         tokens = {}
         for a, acc in zip(addrs[1:], accounts[1:]):
-            if acc and acc["owner"] in (TOKEN, TOKEN_2022) and len(acc["data"]) >= 72 and policy.token_owner(acc["data"]) == me:
-                tokens[a] = (policy.token_mint(acc["data"]), policy.token_amount(acc["data"]), acc["lamports"])
+            if not acc or acc["owner"] not in (TOKEN, TOKEN_2022):
+                continue
+            data = acc["data"]
+            if len(data) < policy.TOKEN_ACCOUNT_SIZE:
+                continue
+            if acc["owner"] == TOKEN_2022 and len(data) > policy.TOKEN_ACCOUNT_SIZE and data[policy.TOKEN_ACCOUNT_SIZE] != policy.T22_ACCOUNT_TYPE_ACCOUNT:
+                continue
+            if policy.token_owner(data) == me:
+                tokens[a] = (policy.token_mint(data), policy.token_amount(data), acc["lamports"])
         return policy.Snapshot(lamports=accounts[0]["lamports"] if accounts[0] else 0, tokens=tokens)
 
     # ------------------------------------------------------------------ methods
@@ -107,96 +118,150 @@ class Signer:
         me = self.trading.pubkey()
         in_m, out_m = Pubkey.from_string(in_mint), Pubkey.from_string(out_mint)
         buy = in_m == NATIVE_MINT
-        now = time.time()
-        if len(self.ledger.swaps_since(now - 60)) >= self.cfg.swaps_per_min:
-            raise PolicyError("swap rate limit", code="cap")
-        spent_24h = 0
-        if buy:
-            if in_amount > self.cfg.max_buy_lamports:
-                raise PolicyError(f"buy of {in_amount} lamports is above the per-trade cap {self.cfg.max_buy_lamports}")
-            spent_24h = self._buy_spent_since(now - 86400)
-            if spent_24h + in_amount > self.cfg.daily_buy_lamports:
-                raise PolicyError("daily buy volume cap reached", code="cap")
-        vt = VersionedTransaction.from_bytes(base64.b64decode(tx))
-        look_keys = list(dict.fromkeys(lk.account_key for lk in getattr(vt.message, "address_table_lookups", ())))
-        tok = out_m if buy else in_m
-        f_prices = _IO.submit(self.rpc.usd_prices, [str(tok), str(NATIVE_MINT)])
-        use_pinning = callable(getattr(self.rpc, "candidate_urls", None)) and callable(getattr(self.rpc, "view", None))
-        cands = self.rpc.candidate_urls() if use_pinning else [None]
-        url_idx = 0
-        while True:
-            cur_url = cands[url_idx]
-            active_rpc = self.rpc.view(cur_url) if use_pinning else self.rpc
-            try:
-                f_mints = _IO.submit(active_rpc.accounts, [in_m, out_m])
-                f_spl, f_t22 = _IO.submit(active_rpc.token_accounts, me, TOKEN), _IO.submit(active_rpc.token_accounts, me, TOKEN_2022)
-                mint_acc = f_mints.result()
-                if buy and mint_acc[1] is None:
-                    raise PolicyError(f"output mint {out_m} not found")
-                if buy and mint_acc[1]["owner"] == TOKEN_2022:
-                    policy.check_token2022_mint(out_m, mint_acc[1]["data"],
-                                                allowed_mints=self.cfg.allowed_t22_mints,
-                                                max_transfer_fee_bps=self.cfg.max_transfer_fee_bps)
-                progs = {m: (a["owner"] if a else TOKEN) for m, a in zip((in_m, out_m), mint_acc)}
-                alt_map = {t: self._resolve_alt(t, active_rpc) for t in look_keys}
-                chk = policy.check_swap_static(
-                    vt, me, lambda table, _m=alt_map: _m[table], self.cfg.max_priority_lamports,
-                    in_mint=in_m, out_mint=out_m, in_amount=in_amount,
-                )
-                addrs = [me] + f_spl.result() + f_t22.result()
-                for a in [policy.ata(me, m, progs[m]) for m in (in_m, out_m)] + chk.opens + chk.writable:   # writable: accounts the route opens
-                    if a not in addrs:
-                        addrs.append(a)
-                f_pre = _IO.submit(active_rpc.accounts, addrs)
-                f_sims = [_IO.submit(active_rpc.simulate, tx, addrs[i:i + SIM_MAX_ACCOUNTS]) for i in range(0, len(addrs), SIM_MAX_ACCOUNTS)]   # in chunks: the RPC caps accounts per simulation
-                pre_accs = f_pre.result()
-                sim_results = [f.result() for f in f_sims]
-                if use_pinning and cur_url is not None:
-                    self.rpc.mark_healthy(cur_url)
-                break
-            except Exception as e:
-                if use_pinning and cur_url is not None and getattr(e, "failover", False) and url_idx + 1 < len(cands):
-                    if getattr(e, "cooldown", True):
-                        self.rpc.mark_unhealthy(cur_url)
-                    url_idx += 1
-                    continue
-                raise
-        assert chk is not None
-        pre = self._snapshot(pre_accs, addrs)
-        post_accs: list[dict | None] = []
-        for sim in sim_results:
-            if sim.get("err") is not None:
-                raise PolicyError(f"the swap fails in simulation: {sim['err']} {(sim.get('logs') or [])[-3:]}", code="in_flight")
-            post_accs += [None if a is None else {"lamports": a["lamports"], "owner": Pubkey.from_string(a["owner"]), "data": base64.b64decode(a["data"][0])}
-                          for a in sim["accounts"]]
-        post = self._snapshot(post_accs, addrs)
-        vault_rent = 0 if not buy else policy.rent_opened_for_others(pre_accs, post_accs, (NATIVE_MINT, in_m, out_m))
-        slack = (policy.BASE_FEE_LAMPORTS * vt.message.header.num_required_signatures
-                 + chk.priority_lamports + 10_000 + vault_rent)
-        eff = policy.check_swap_effects(pre, post, in_mint=in_m, out_mint=out_m, in_amount=in_amount, min_out=min_out, slack_lamports=slack)
-        if buy:
-            charged = max(in_amount, -eff["sol"])
-            if spent_24h + charged > self.cfg.daily_buy_lamports:
-                raise PolicyError("daily buy volume cap reached", code="cap")
-        tok_acc = mint_acc[1] if buy else mint_acc[0]
-        if tok_acc is None or len(tok_acc["data"]) <= 44:
-            raise PolicyError(f"token mint account {tok} missing or malformed")
+        if buy and in_amount > self.cfg.max_buy_lamports:
+            raise PolicyError(f"buy of {in_amount} lamports is above the per-trade cap {self.cfg.max_buy_lamports}")
+        effective_max_slip = min(int(self.cfg.max_slippage_bps), policy.MAX_JUPITER_SLIPPAGE_BPS)
+        # Atomically reserve rate + daily cap BEFORE simulation to eliminate multi-process TOCTOU.
+        res_id = self.ledger.reserve(
+            "buy" if buy else "sell",
+            in_amount if buy else 0,
+            self.cfg.swaps_per_min,
+            self.cfg.daily_buy_lamports,
+            in_mint=in_mint,
+            out_mint=out_mint,
+            in_amount=in_amount,
+        )
+        finalized = False
+        f_prices = None
         try:
-            prices = f_prices.result()
-        except Exception as e:
-            log.error("swap value check failed: usd_prices error: %s", type(e).__name__)
-            raise PolicyError(f"price check unavailable ({type(e).__name__})", code="in_flight") from None
-        if prices.get(str(tok)) is None and tok not in policy.ESTABLISHED_MINTS:
-            log.warning("usd_prices missing price for non-established mint %s; proceeding on simulation bounds", tok)
-        ratio = policy.check_value("buy" if buy else "sell", eff["sol"], abs(eff["token"]), tok_acc["data"][44],
-                                   prices.get(str(tok)), prices.get(str(NATIVE_MINT)), self.cfg.min_value_ratio,
-                                   require_sol=True, require_token=(tok in policy.ESTABLISHED_MINTS))
-        sigs = list(vt.signatures)
-        sigs[chk.signer_index] = self.trading.sign_message(to_bytes_versioned(vt.message))
-        signed = VersionedTransaction.populate(vt.message, sigs)
-        sig = str(sigs[chk.signer_index])
-        self.ledger.record_swap("buy" if buy else "sell", in_mint, out_mint, in_amount, -eff["sol"], sig)
-        return {"tx": _b64(signed), "signature": sig, "simulated": eff, "value_ratio": ratio, "vault_rent": vault_rent}
+            vt = VersionedTransaction.from_bytes(base64.b64decode(tx))
+            look_keys = list(dict.fromkeys(lk.account_key for lk in getattr(vt.message, "address_table_lookups", ())))
+            tok = out_m if buy else in_m
+            f_prices = _IO.submit(self.rpc.usd_prices, [str(tok), str(NATIVE_MINT)])
+            use_pinning = callable(getattr(self.rpc, "candidate_urls", None)) and callable(getattr(self.rpc, "view", None))
+            cands = self.rpc.candidate_urls() if use_pinning else [None]
+            url_idx = 0
+            while True:
+                cur_url = cands[url_idx]
+                active_rpc = self.rpc.view(cur_url) if use_pinning else self.rpc
+                try:
+                    f_mints = _IO.submit(active_rpc.accounts, [in_m, out_m])
+                    f_spl = _IO.submit(active_rpc.token_accounts, me, TOKEN)
+                    f_t22 = _IO.submit(active_rpc.token_accounts, me, TOKEN_2022)
+                    mint_acc = f_mints.result()
+                    if buy and mint_acc[1] is None:
+                        raise PolicyError(f"output mint {out_m} not found")
+                    if buy:
+                        policy.check_mint_safety(
+                            out_m, mint_acc[1]["owner"], mint_acc[1]["data"],
+                            allowed_mints=self.cfg.allowed_t22_mints,
+                            max_transfer_fee_bps=self.cfg.max_transfer_fee_bps,
+                            max_slippage_bps=effective_max_slip,
+                        )
+                    progs = {m: (a["owner"] if a else TOKEN) for m, a in zip((in_m, out_m), mint_acc)}
+                    alt_map = {t: self._resolve_alt(t, active_rpc) for t in look_keys}
+                    chk = policy.check_swap_static(
+                        vt, me, lambda table, _m=alt_map: _m[table], self.cfg.max_priority_lamports,
+                        in_mint=in_m, out_mint=out_m, in_amount=in_amount,
+                        in_program=progs[in_m], out_program=progs[out_m],
+                        max_slippage_bps=effective_max_slip,
+                    )
+                    # Build minimal required account set so simulation runs atomically in a single RPC call
+                    # (payer + bot ATAs + writable owned token accounts + output mint + newly opened vault candidates).
+                    writable_set = set(chk.writable)
+                    bot_owned = f_spl.result() + f_t22.result()
+                    core_addrs: list[Pubkey] = [me]
+                    for a in ([policy.ata(me, m, progs[m]) for m in (in_m, out_m)]
+                              + chk.opens
+                              + [a for a in bot_owned if a in writable_set]
+                              + ([out_m] if buy else [])):
+                        if a not in core_addrs:
+                            core_addrs.append(a)
+                    core_set = set(core_addrs)
+                    vault_candidates = [a for a in chk.writable if a not in core_set] if buy else []
+                    all_pre_addrs = core_addrs + vault_candidates
+                    all_pre_accs = active_rpc.accounts(all_pre_addrs)
+                    if len(all_pre_accs) != len(all_pre_addrs):
+                        raise PolicyError("RPC getMultipleAccounts returned unexpected account count", code="in_flight")
+                    pre_by_addr = dict(zip(all_pre_addrs, all_pre_accs))
+                    # Only nonexistent writable accounts can be newly opened fee vaults (rent_opened_for_others).
+                    new_vaults = [a for a in vault_candidates if not (pre_by_addr[a] and pre_by_addr[a]["lamports"])]
+                    sim_addrs = core_addrs + new_vaults
+                    sim_pre_accs = [pre_by_addr[a] for a in sim_addrs]
+                    if len(sim_addrs) <= SIM_MAX_ACCOUNTS:
+                        sim_results = [active_rpc.simulate(tx, sim_addrs)]
+                    else:
+                        log.warning("sign_swap requires %d simulated accounts (>%d); chunking simulation",
+                                    len(sim_addrs), SIM_MAX_ACCOUNTS)
+                        f_sims = [_IO.submit(active_rpc.simulate, tx, sim_addrs[i:i + SIM_MAX_ACCOUNTS])
+                                  for i in range(0, len(sim_addrs), SIM_MAX_ACCOUNTS)]
+                        sim_results = [f.result() for f in f_sims]
+                    if use_pinning and cur_url is not None:
+                        self.rpc.mark_healthy(cur_url)
+                    break
+                except Exception as e:
+                    if use_pinning and cur_url is not None and getattr(e, "failover", False) and url_idx + 1 < len(cands):
+                        if getattr(e, "cooldown", True):
+                            self.rpc.mark_unhealthy(cur_url)
+                        url_idx += 1
+                        continue
+                    raise
+            assert chk is not None
+            pre = self._snapshot(sim_pre_accs, sim_addrs)
+            post_accs: list[dict | None] = []
+            for sim in sim_results:
+                if sim.get("err") is not None:
+                    raise PolicyError(f"the swap fails in simulation: {sim['err']} {(sim.get('logs') or [])[-3:]}", code="in_flight")
+                post_accs += [None if a is None else {"lamports": a["lamports"], "owner": Pubkey.from_string(a["owner"]), "data": base64.b64decode(a["data"][0])}
+                              for a in sim["accounts"]]
+            if len(post_accs) != len(sim_addrs):
+                raise PolicyError("RPC simulateTransaction returned unexpected account count", code="in_flight")
+            post = self._snapshot(post_accs, sim_addrs)
+            post_by_addr = dict(zip(sim_addrs, post_accs))
+            vault_rent = 0 if not buy else policy.rent_opened_for_others(sim_pre_accs, post_accs, (NATIVE_MINT, in_m, out_m))
+            slack = (policy.BASE_FEE_LAMPORTS * vt.message.header.num_required_signatures
+                     + chk.priority_lamports + 10_000 + vault_rent)
+            post_out_mint = (post_by_addr.get(out_m) or mint_acc[1]) if buy else None
+            eff = policy.check_swap_effects(
+                pre, post, in_mint=in_m, out_mint=out_m, in_amount=in_amount, min_out=min_out, slack_lamports=slack,
+                quoted_out=chk.quoted_out, ix_slippage_bps=chk.slippage_bps, max_slippage_bps=effective_max_slip,
+                uses_token_ledger=chk.uses_token_ledger, out_mint_account=post_out_mint,
+                allowed_t22_mints=self.cfg.allowed_t22_mints, max_transfer_fee_bps=self.cfg.max_transfer_fee_bps,
+            )
+            charged = max(in_amount, -eff["sol"]) if buy else None
+            self.ledger.confirm_reservation(res_id, charged, self.cfg.daily_buy_lamports)
+            tok_acc = mint_acc[1] if buy else mint_acc[0]
+            if tok_acc is None or len(tok_acc["data"]) <= 44:
+                raise PolicyError(f"token mint account {tok} missing or malformed")
+            try:
+                prices = f_prices.result()
+            except Exception as e:
+                log.error("swap value check failed: usd_prices error: %s", type(e).__name__)
+                raise PolicyError(f"price check unavailable ({type(e).__name__})", code="in_flight") from None
+            if prices.get(str(tok)) is None and tok not in policy.ESTABLISHED_MINTS:
+                log.warning("usd_prices missing price for non-established mint %s; enforcing cap & simulation bounds", tok)
+            ratio = policy.check_value(
+                "buy" if buy else "sell", eff["sol"], abs(eff["token"]), tok_acc["data"][44],
+                prices.get(str(tok)), prices.get(str(NATIVE_MINT)), self.cfg.min_value_ratio,
+                require_sol=True, require_token=(tok in policy.ESTABLISHED_MINTS),
+                max_buy_lamports=self.cfg.max_buy_lamports, in_lamports=(in_amount if buy else None),
+            )
+            sigs = list(vt.signatures)
+            sigs[chk.signer_index] = self.trading.sign_message(to_bytes_versioned(vt.message))
+            signed = VersionedTransaction.populate(vt.message, sigs)
+            sig = str(sigs[chk.signer_index])
+            self.ledger.finalize(res_id, sig, sol_spent=-eff["sol"])
+            finalized = True
+            return {"tx": _b64(signed), "signature": sig, "simulated": eff, "value_ratio": ratio, "vault_rent": vault_rent}
+        except BaseException:
+            if f_prices is not None and not f_prices.done():
+                f_prices.cancel()
+            if not finalized:
+                try:
+                    self.ledger.abort(res_id)
+                except Exception as abort_err:
+                    log.error("failed to abort ledger reservation %s: %s", res_id, type(abort_err).__name__)
+            raise
 
     def close_atas(self, accounts: list[str]) -> list[dict]:
         if not isinstance(accounts, list):

@@ -82,9 +82,9 @@ def one_pass(rpc, skill=None) -> dict:
             if pre.hi >= rng[0]:
                 ix = index.run_once(src, max_ranges=1, head=pre.hi)
             else:
-                ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
+                ix = index.run_once(rpc, max_ranges=0, head=head - config.RH_CONFIRMATIONS)
         else:
-            ix = {"through": at, "head": head, "ranges": 0, "counts": {}}
+            ix = index.run_once(rpc, max_ranges=0, head=head - config.RH_CONFIRMATIONS)
         lap("index")
         px = prices.run_once(max_ranges=2, rpc=src); lap("prices")
     else:

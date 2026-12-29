@@ -140,12 +140,26 @@ def spectral_radius(row: np.ndarray, col: np.ndarray, values_abs: np.ndarray, N:
 
 
 def content_hash(indices: np.ndarray, values_raw: np.ndarray, W_KM0: np.ndarray, root_ids: np.ndarray,
-                 pop_ranges_json: str, nt_sign_mode: str) -> str:
-    h = hashlib.sha256()
-    for part in (indices.tobytes(), values_raw.tobytes(), W_KM0.tobytes(), root_ids.tobytes(),
-                 pop_ranges_json.encode(), nt_sign_mode.encode()):
-        h.update(part)
-    return h.hexdigest()
+                 pop_ranges_json: str, nt_sign_mode: str, *, M_KM: np.ndarray | None = None,
+                 s0: float | None = None, flybrain_group: np.ndarray | None = None,
+                 flybrain_group_names: np.ndarray | list | None = None,
+                 cell_type: np.ndarray | None = None) -> str:
+    from .connectome import compute_content_sha256
+    payload = {
+        "indices": indices, "values_raw": values_raw, "W_KM0": W_KM0, "root_ids": root_ids,
+        "pop_ranges": pop_ranges_json, "nt_sign_mode": nt_sign_mode,
+    }
+    if M_KM is not None:
+        payload["M_KM"] = M_KM
+    if s0 is not None:
+        payload["s0"] = s0
+    if flybrain_group is not None:
+        payload["flybrain_group"] = flybrain_group
+    if flybrain_group_names is not None:
+        payload["flybrain_group_names"] = np.array(flybrain_group_names)
+    if cell_type is not None:
+        payload["cell_type"] = cell_type
+    return compute_content_sha256(payload)
 
 
 def _git_sha() -> str | None:
@@ -268,7 +282,11 @@ def main(annotations: str | None = None, nt_sign_mode: str | None = None, source
 
     # ---- artifact ----
     pop_ranges_json = json.dumps(pops.ranges)
-    chash = content_hash(indices, values_raw, W_KM0, pops.root_ids, pop_ranges_json, mode)
+    chash = content_hash(
+        indices, values_raw, W_KM0, pops.root_ids, pop_ranges_json, mode,
+        M_KM=M_KM, s0=s0, flybrain_group=pops.flybrain_group,
+        flybrain_group_names=pops.flybrain_group_names, cell_type=pops.cell_type.astype(str),
+    )
     fname = f"fafb783_{chash[:12]}.npz"
     path = out_dir / fname
     build_cfg = {

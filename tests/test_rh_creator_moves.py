@@ -4,6 +4,7 @@ import pytest
 
 from fly_trader import config, markets
 from fly_trader.agent import minute_engine as me
+from fly_trader.evm import token_check as ETC
 from fly_trader.rh import templates as TP, token_check as T, v4_universe as U
 from fly_trader.chain.evm import EvmRpcError
 
@@ -15,10 +16,16 @@ class _Rpc:
         self.moves, self.error, self.seen = moves or set(), error, []
 
     def call(self, method, params):
-        q = params[0]; self.seen.append(q)
-        assert method == "eth_call" and q["data"].startswith("0x" + T.TRANSFER_FROM) and q["data"][10 + 24:10 + 64] == config.V4_POOL_MANAGER.lower()[2:]
         if self.error:
             raise self.error
+        if method == "eth_getStorageAt":
+            return "0x" + "00" * 32
+        assert method == "eth_call"
+        q = params[0]
+        if q.get("data") in ("0x" + ETC.OWNER_SEL, "0x" + ETC.ADMIN_GETTER_SEL):
+            return "0x" + "00" * 32
+        self.seen.append(q)
+        assert q["data"].startswith("0x" + T.TRANSFER_FROM) and q["data"][10 + 24:10 + 64] == config.V4_POOL_MANAGER.lower()[2:]
         if q["from"] in self.moves:
             return "0x" + "0" * 63 + "1"
         raise EvmRpcError("eth_call", {"code": 3, "message": "execution reverted"})
@@ -30,8 +37,11 @@ class _Rpc:
 def test_the_simulation_tells_a_backdoor_from_a_standard_token():
     assert T.creator_can_move(_Rpc({CREATOR}), TOKEN, CREATOR, config.V4_POOL_MANAGER)
     assert not T.creator_can_move(_Rpc(), TOKEN, CREATOR, config.V4_POOL_MANAGER)                 # no allowance: reverts
-    with pytest.raises(EvmRpcError):                                                             # unreadable: the caller retries later
-        T.creator_can_move(_Rpc(error=EvmRpcError("eth_call", {"code": -32000, "message": "header not found"})), TOKEN, CREATOR, config.V4_POOL_MANAGER)
+    # Unreadable / non-revert RPC error fails closed (returns True = unsafe) for [GAP-07]
+    assert T.creator_can_move(
+        _Rpc(error=EvmRpcError("eth_call", {"code": -32000, "message": "header not found"})),
+        TOKEN, CREATOR, config.V4_POOL_MANAGER,
+    ) is True
 
 
 def _pending(conn):

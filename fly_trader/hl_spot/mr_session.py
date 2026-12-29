@@ -571,12 +571,102 @@ class HlSpotMrSession:
 
         return replayed
 
+    def _recover_entry_hour_sl_from_1m_locked(self) -> int:
+        """Scan ``1m/*.parquet`` from ``opened_at`` onward for EVERY open position to recover entry-hour SL breaches.
+
+        Closed 1h bar recovery skips bars whose open ``ts_ms < opened_at_ms`` (skipping the entire entry hour when
+        ``opened_at_ms`` is mid-hour), and ``_hydrate_1m_current_hour_locked`` only scans after the last closed 1h bar.
+        Scanning 1m history directly from ``opened_at_ms`` closes that restart blind spot without pre-entry lookahead.
+        """
+        dir_1m = self.history_dir / "1m"
+        if not self._open or not dir_1m.exists():
+            return 0
+
+        breaches = 0
+        for pair, pos in sorted(self._open.items()):
+            opened_at_ms = int(pos["opened_at_ms"])
+            sl = pos.get("stop_loss_frac")
+            has_sl = sl is not None and 0.0 < float(sl) < 1.0
+            sl_lvl = float(pos["entry_px"]) * (1.0 - float(sl)) if has_sl else float("nan")
+            entry_min_start = (opened_at_ms // 60_000) * 60_000
+            try:
+                fp = dir_1m / f"{safe_pair_name(pair)}.parquet"
+            except ValueError as e:
+                log.warning("hl_spot_mr_session skipping invalid 1m pair name %r during SL recovery: %s", pair, e)
+                continue
+            if not fp.exists():
+                continue
+
+            try:
+                tbl = pq.read_table(fp, filters=[("ts_ms", ">=", entry_min_start)])
+                df = tbl.to_pandas()
+            except Exception:
+                try:
+                    df = pd.read_parquet(fp)
+                except Exception as e:
+                    log.warning("hl_spot_mr_session unreadable 1m parquet %s during SL recovery: %s", fp, e)
+                    continue
+            if df is None or df.empty:
+                continue
+            if not all(col in df.columns for col in ("ts_ms", "low", "close")):
+                continue
+
+            work = df[["ts_ms", "low", "close"]].copy()
+            work["ts_ms"] = pd.to_numeric(work["ts_ms"], errors="coerce")
+            work["low"] = pd.to_numeric(work["low"], errors="coerce")
+            work["close"] = pd.to_numeric(work["close"], errors="coerce")
+            work = work.dropna(subset=["ts_ms", "low", "close"])
+            if work.empty:
+                continue
+            work["ts_ms"] = work["ts_ms"].astype(np.int64)
+            work = work.loc[(work["ts_ms"] + 60_000) > opened_at_ms]
+            if work.empty:
+                continue
+            work = work.sort_values("ts_ms", kind="mergesort").drop_duplicates(subset=["ts_ms"], keep="last")
+
+            ts_a = work["ts_ms"].to_numpy(dtype=np.int64)
+            lo_a = work["low"].to_numpy(dtype=np.float64)
+            c_a = work["close"].to_numpy(dtype=np.float64)
+
+            if len(c_a) > 0 and math.isfinite(c_a[-1]) and c_a[-1] > 0.0:
+                self._last_close.setdefault(pair, float(c_a[-1]))
+                if int(ts_a[-1]) + 60_000 - 1 >= opened_at_ms:
+                    pos["mark_px"] = float(c_a[-1])
+
+            if not has_sl:
+                continue
+            for i in range(len(ts_a)):
+                t_i = int(ts_a[i])
+                lo_i = float(lo_a[i])
+                c_i = float(c_a[i])
+                if not (math.isfinite(lo_i) and math.isfinite(c_i) and lo_i > 0.0 and c_i > 0.0):
+                    continue
+                # Strictly after entry: intrabar low is guaranteed post-entry.
+                # Entry minute itself (t_i < opened_at_ms < t_i + 60_000): only minute close is guaranteed post-entry.
+                hit = (lo_i <= sl_lvl) if (t_i >= opened_at_ms) else (c_i <= sl_lvl)
+                if hit:
+                    breach_ref = min(c_i, sl_lvl)
+                    prev = self.pending_sl_exit.get(pair)
+                    self.pending_sl_exit[pair] = min(prev, breach_ref) if prev is not None else breach_ref
+                    breaches += 1
+                    log.warning(
+                        "hl_spot_mr_session recovered entry-hour/downtime 1m SL breach for %s "
+                        "(opened_at=%d, 1m ts=%d, low=%.6g, close=%.6g <= sl=%.6g)",
+                        pair, opened_at_ms, t_i, lo_i, c_i, sl_lvl,
+                    )
+                    break
+        return breaches
+
     def _hydrate_history_locked(self) -> None:
         # Always load 1h bars: hydrate_all_hourly_bars resamples 1h -> 4h/1d via resample_from_1h.
         bars_by_pair = mr_1h.load_hourly_parquet(history_dir=self.history_dir)
         if not bars_by_pair:
+            n_sl = self._recover_entry_hour_sl_from_1m_locked()
             self._needs_rehydrate = False
-            log.info("hl_spot_mr_session no historical 1h parquet bars found in %s (tf=%s)", self.history_dir, self.timeframe)
+            log.info(
+                "hl_spot_mr_session no historical 1h parquet bars found in %s (tf=%s, 1m_sl_breaches=%d)",
+                self.history_dir, self.timeframe, n_sl,
+            )
             return
 
         hours_per_bar = max(1, int(self.tf_spec.iv_ms // mr_1h.HOUR_MS))
@@ -592,6 +682,7 @@ class HlSpotMrSession:
             bars_map[pair] = df.iloc[-raw_1h_keep:].reset_index(drop=True)
 
         if not bars_map:
+            self._recover_entry_hour_sl_from_1m_locked()
             self._needs_rehydrate = False
             return
         evals_by_pair = self.hourly.hydrate_all_hourly_bars(bars_map, max_bars=_HYDRATE_MAX_BARS)
@@ -653,10 +744,11 @@ class HlSpotMrSession:
                             break
 
         n_1m = self._hydrate_1m_current_hour_locked(ordered)
+        n_sl_1m = self._recover_entry_hour_sl_from_1m_locked()
         self._needs_rehydrate = False
         log.info(
-            "hl_spot_mr_session hydrated %d pairs on tf=%s (%d warm >= %d bars, %d forming 1m bars) from %s",
-            len(bars_map), self.timeframe, len(self._warm_pairs), self.tf_spec.min_hist_bars, n_1m, self.history_dir,
+            "hl_spot_mr_session hydrated %d pairs on tf=%s (%d warm >= %d bars, %d forming 1m bars, %d 1m SL recoveries) from %s",
+            len(bars_map), self.timeframe, len(self._warm_pairs), self.tf_spec.min_hist_bars, n_1m, n_sl_1m, self.history_dir,
         )
 
     def maybe_reload(self, *, force: bool = False) -> bool:
@@ -1045,6 +1137,7 @@ class HlSpotMrSession:
                         close_px=c_px,
                         vol_usd=vol_usd,
                         n_trades=n_trades,
+                        exchange_confirmed=bool(row.get("exchange_confirmed")),
                     )
                     if ev is not None:
                         evals.append(ev)
@@ -1059,6 +1152,43 @@ class HlSpotMrSession:
                         "ts_ms": ts_ms,
                         "close_ts_ms": close_ts_ms,
                     })
+
+                elif stream_name in ("candles_1h", "candles_closed", f"candles_{self.timeframe}"):
+                    try:
+                        ts_ms = int(row["ts_ms"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if ts_ms <= 0:
+                        continue
+                    o_px = _pos_float(row.get("open"))
+                    h_px = _pos_float(row.get("high"))
+                    l_px = _pos_float(row.get("low"))
+                    c_px = _pos_float(row.get("close"))
+                    if o_px is None or h_px is None or l_px is None or c_px is None or h_px < l_px:
+                        continue
+                    vol_usd = _finite_float(row.get("vol_usd"))
+                    if vol_usd is None or vol_usd < 0.0:
+                        vol_base = _nonneg_float(row.get("volume"), 0.0)
+                        vol_usd = vol_base * c_px
+                    try:
+                        n_trades = max(0, int(row.get("n_trades") or 0))
+                    except (TypeError, ValueError):
+                        n_trades = 0
+                    hl_coin = str(row.get("hl_coin") or pair).strip()
+                    self.hourly.push_official_closed_bar(
+                        pair,
+                        hl_coin,
+                        ts_ms,
+                        open_px=o_px,
+                        high_px=h_px,
+                        low_px=l_px,
+                        close_px=c_px,
+                        vol_usd=vol_usd,
+                        n_trades=n_trades,
+                    )
+                    self._last_close[pair] = float(c_px)
+                    if pair in self._open and (ts_ms + int(self.tf_spec.iv_ms) - 1) >= self._open[pair]["opened_at_ms"]:
+                        self._open[pair]["mark_px"] = float(c_px)
 
             # Finalize any UTC hour bars completed by eff_now_ms (grace_s=3.0 so :59 updates land; UBTC first).
             evals.extend(self.hourly.finalize_due(float(eff_now_ms) / 1000.0, grace_s=_GRACE_S))

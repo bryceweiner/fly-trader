@@ -932,6 +932,23 @@ class HLFlyModel:
         return out, meta
 
 
+def _to_safe_primitives(obj):
+    """Recursively convert numpy/Path scalars into weights_only-safe Python primitives."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _to_safe_primitives(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_safe_primitives(v) for v in obj]
+    return str(obj)
+
+
 def save_bootstrap(fly: HLFlyModel, info: dict, *, run_id: str | None = None) -> tuple[Path, int]:
     """Persist segregated HL fly bootstrap checkpoint + ``brain_snapshots`` row (kind='hl_fly_selector')."""
     import hashlib
@@ -948,8 +965,8 @@ def save_bootstrap(fly: HLFlyModel, info: dict, *, run_id: str | None = None) ->
         "timeframe": fly.timeframe,
         "channels": list(fly.channels),
         "rules": {c: {"hold_min": TF_META[fly.timeframe]["bar_minutes"] * fly.max_hold_bars} for c in fly.channels},
-        "theta_exec": dict(fly.theta_exec),
-        "bitter_max": dict(fly.bitter_max),
+        "theta_exec": {str(k): float(v) for k, v in fly.theta_exec.items()},
+        "bitter_max": {str(k): float(v) for k, v in fly.bitter_max.items()},
         "sweet_min": float(fly.sweet_min),
         "use_aoc": bool(fly.use_aoc),
         "use_maker": bool(fly.use_maker),
@@ -959,12 +976,12 @@ def save_bootstrap(fly: HLFlyModel, info: dict, *, run_id: str | None = None) ->
         "max_abs_beta": float(fly.max_abs_beta),
         "cvar_99_limit": float(fly.cvar_99_limit),
         "max_hold_bars": int(fly.max_hold_bars),
-        "plastic_init": fly.plastic_init,
+        "plastic_init": _to_safe_primitives(fly.plastic_init),
         "deployable": bool(fly.deployable),
         "reason": str(fly.reason),
-        "metrics": info,
+        "metrics": _to_safe_primitives(info),
     }
-    torch.save(payload, path)
+    model_io.torch_save(payload, path)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     with transaction() as conn:
         row = conn.execute(
@@ -975,8 +992,26 @@ def save_bootstrap(fly: HLFlyModel, info: dict, *, run_id: str | None = None) ->
     return path, int(row["id"])
 
 
-def load_bootstrap(path: str | Path, *, g=None, device=None) -> HLFlyModel:
-    d = model_io.torch_load(path)
+def load_bootstrap(
+    path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    allow_root: Path | None = None,
+    g=None,
+    device=None,
+) -> HLFlyModel:
+    """Load an HL fly bootstrap checkpoint strictly contained within ``config.BRAIN_DIR`` with mandatory SHA-256 verification."""
+    if not expected_sha256 or not isinstance(expected_sha256, str) or not expected_sha256.strip():
+        raise model_io.UnsafeModel(f"{Path(path).name}: load_bootstrap requires non-empty expected_sha256")
+    brain_root = Path(config.BRAIN_DIR).resolve(strict=False)
+    if allow_root is None:
+        root = config.BRAIN_DIR
+    else:
+        cand_root = Path(allow_root).resolve(strict=False)
+        if not cand_root.is_relative_to(brain_root):
+            raise model_io.UnsafeModel(f"{allow_root}: allow_root escapes config.BRAIN_DIR ({brain_root})")
+        root = cand_root
+    d = model_io.torch_load(path, expected_sha256=expected_sha256, allow_root=root)
     gg = g if g is not None else graph()
     dev = torch.device(device) if device is not None else brain_device.resolve()
     net = HLFlyNet(gg, n_strategies=len(d.get("channels") or CHANNELS), device=dev)
@@ -1009,7 +1044,7 @@ def latest_bootstrap(*, require_deployable: bool = False) -> tuple[int, Path, di
     import json
     from ..db.queries import q
 
-    rows = q("SELECT id, path, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 15", (HL_FLY_KIND,))
+    rows = q("SELECT id, path, sha256, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 15", (HL_FLY_KIND,))
     for r in rows:
         p = Path(r["path"] or "")
         if not p.is_file():
@@ -1023,5 +1058,8 @@ def latest_bootstrap(*, require_deployable: bool = False) -> tuple[int, Path, di
             continue
         if require_deployable and not meta.get("deployable"):
             continue
+        if r.get("sha256"):
+            meta = dict(meta)
+            meta["sha256"] = str(r["sha256"])
         return int(r["id"]), p, meta
     return None

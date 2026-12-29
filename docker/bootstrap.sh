@@ -35,12 +35,30 @@ for f in models/wallet_skill/*; do
   case "$(basename "$f")" in TABLE|TABLE.sha256) continue;; esac
   [ -e "data/corpus/wallet_skill/$(basename "$f")" ] || cp "$f" data/corpus/wallet_skill/
 done
-T=$(cat models/wallet_skill/TABLE 2>/dev/null || true)
-WANT=$(cat models/wallet_skill/TABLE.sha256 2>/dev/null || true)
+T=""
+if [ -f models/wallet_skill/TABLE ]; then
+  T=$(cat models/wallet_skill/TABLE 2>/dev/null || true)
+fi
+if [ -n "$T" ]; then
+  if ! printf '%s\n' "$T" | awk 'NR==1 && /^[a-z0-9_][a-z0-9_-]*(\.parquet)?$/ { ok=1; next } { ok=0 } END { exit (ok && NR==1 ? 0 : 1) }'; then
+    echo "fly-trader: ERROR invalid models/wallet_skill/TABLE value; refusing" >&2
+    exit 1
+  fi
+fi
+WANT=""
+if [ -f models/wallet_skill/TABLE.sha256 ]; then
+  WANT=$(awk 'NR==1 {print $1; exit}' models/wallet_skill/TABLE.sha256 2>/dev/null | tr 'A-F' 'a-f' || true)
+fi
+if [ -n "$WANT" ]; then
+  if ! printf '%s\n' "$WANT" | awk 'NR==1 && length($0)==64 && /^[0-9a-f]+$/ { ok=1; next } { ok=0 } END { exit (ok && NR==1 ? 0 : 1) }'; then
+    echo "fly-trader: ERROR invalid models/wallet_skill/TABLE.sha256 value; refusing" >&2
+    exit 1
+  fi
+fi
 if [ -n "$T" ] && [ ! -e "data/corpus/wallet_skill/$T" ] && [ -n "$WANT" ]; then
   echo "fly-trader: fetching the wallet-skill table $T (~300 MB, once; checked against its pinned sha256)"
   if curl -fsSL --retry 5 -o "data/corpus/wallet_skill/$T.part" "https://huggingface.co/${HF_REPO:-bryceweiner/fly-trader}/resolve/main/models/wallet_skill/$T" \
-     && [ "$(sha256sum "data/corpus/wallet_skill/$T.part" | cut -d' ' -f1)" = "$WANT" ]; then
+     && [ "$(sha256sum "data/corpus/wallet_skill/$T.part" | awk '{print $1}' | tr 'A-F' 'a-f')" = "$WANT" ]; then
     mv "data/corpus/wallet_skill/$T.part" "data/corpus/wallet_skill/$T"
   else
     rm -f "data/corpus/wallet_skill/$T.part"

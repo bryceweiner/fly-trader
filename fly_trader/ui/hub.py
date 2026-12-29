@@ -24,7 +24,7 @@ from ..db.queries import reuse_connection_in_this_thread
 from ..logging_setup import scrub
 from . import runtime
 from .jsonio import dumps, loads
-from .security import is_remote_restricted, set_current_remote_restricted
+from .security import is_remote_restricted, reset_current_remote_restricted, set_current_remote_restricted
 
 log = logging.getLogger(__name__)
 MAX_WS_CLIENTS = 32
@@ -93,17 +93,17 @@ def run_topic(name: str, params: dict | None) -> Any:
     return t.fn(dict(params or {}))
 
 
-def run_action(name: str, body: dict | None, *, remote_restricted: bool = False) -> dict:
+def run_action(name: str, body: dict | None, *, remote_restricted: bool = True) -> dict:
     a = ACTIONS.get(name)
     if a is None:
         raise ActionError(f"no action {name}", 404)
     if isinstance(runtime.sup(), runtime.Observer):   # a preview changes nothing: every write belongs to the hosting console
         raise runtime.ObserverMode("this console only observes (fly-trader ui --observe): act from the console that hosts the workers")
-    set_current_remote_restricted(remote_restricted)
+    tok = set_current_remote_restricted(remote_restricted)
     try:
         return a.fn(dict(body or {})) or {}
     finally:
-        set_current_remote_restricted(False)
+        reset_current_remote_restricted(tok)
 
 
 # ---------------------------------------------------------------- pushing
@@ -111,7 +111,7 @@ class Client:
     """One WebSocket. Outgoing frames go through a bounded queue drained by its own task, so a slow tab never holds up a
     poller; a tab that falls 256 frames behind is disconnected (it reconnects and resubscribes)."""
 
-    def __init__(self, ws, *, remote_restricted: bool = False):
+    def __init__(self, ws, *, remote_restricted: bool = True):
         self.ws = ws
         self.remote_restricted = remote_restricted
         self.q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=256)

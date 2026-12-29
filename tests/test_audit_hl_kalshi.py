@@ -486,12 +486,17 @@ def test_kalshi_gate_no_3x_clip_and_day_clustered_ev_ci():
 
 def test_kalshi_selector_verified_joblib(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
-    p = tmp_path / "sel.joblib"
-    joblib.dump({"ok": 7}, p)
-    sha = hashlib.sha256(p.read_bytes()).hexdigest()
-    assert k_sel._load_verified_joblib(str(p), sha) == {"ok": 7}
-    assert k_sel._load_verified_joblib(str(p), "bad") is None
-    assert k_sel._load_verified_joblib(str(p), "") is None
+    model = k_sel.KalshiSelectorModel(stack={"strategies": {}}, cols=["side_mid"], trained_through="2026-12-27")
+    p_skops, sha_skops = k_sel.save_artifact(model, tmp_path / "sel.skops")
+    loaded = k_sel.load_verified_selector(str(p_skops), sha_skops)
+    assert isinstance(loaded, k_sel.KalshiSelectorModel)
+    assert loaded.cols == ["side_mid"] and loaded.trained_through == "2026-12-27"
+    assert k_sel.load_verified_selector(str(p_skops), "0" * 64) is None
+    assert k_sel.load_verified_selector(str(p_skops), "") is None
+    p_jb = tmp_path / "sel.joblib"
+    joblib.dump({"ok": 7}, p_jb)
+    sha_jb = hashlib.sha256(p_jb.read_bytes()).hexdigest()
+    assert k_sel.load_verified_selector(str(p_jb), sha_jb) is None
 
 
 def test_kalshi_stream_seq_gap_bad_side_fee_dollars_and_post_commit_cutoff(monkeypatch):

@@ -3,8 +3,33 @@ operator console also calls. Always run as ``.venv/bin/python -m fly_trader <com
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import sys
+
+
+@contextmanager
+def _advisory_lock(lock_key: int, busy_msg: str):
+    """Acquire a non-blocking Postgres session advisory lock before running a mutating CLI command."""
+    from .db.connection import connect
+    lock_conn = connect(autocommit=True)
+    locked = False
+    try:
+        row = lock_conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (int(lock_key),)).fetchone()
+        locked = bool(row and row["ok"])
+        if not locked:
+            raise SystemExit(busy_msg)
+        yield lock_conn
+    finally:
+        if locked:
+            try:
+                lock_conn.execute("SELECT pg_advisory_unlock(%s)", (int(lock_key),))
+            except Exception as e:
+                print(f"advisory unlock failed for key {lock_key:#x}: {e}", file=sys.stderr)
+        try:
+            lock_conn.close()
+        except Exception as e:
+            print(f"advisory lock connection close failed: {e}", file=sys.stderr)
 
 
 def _cmd_init_db(args):
@@ -70,22 +95,25 @@ def _cmd_resume(args):
 
 
 def _cmd_reset_training(args):
+    from .agent.runner import RUNNER_LOCK_KEY
     from .ops.reset import reset_training_state
-    import json
-    print(json.dumps(reset_training_state(reason="cli", archive=not args.no_archive), indent=1))
+    with _advisory_lock(
+        RUNNER_LOCK_KEY,
+        "the trading engine is running (runner advisory lock held): stop the console or runner before reset-training",
+    ):
+        print(json.dumps(reset_training_state(reason="cli", archive=not args.no_archive), indent=1))
 
 
 def _cmd_reset_paper(args):
     """Zero the paper race books' stats (ops/reset.reset_paper_books), refused while a trading engine holds its lock."""
-    from .db.queries import q1
     from .agent.runner import RUNNER_LOCK_KEY
-    held = q1("SELECT 1 AS held FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND classid = %s::oid AND objid = %s::oid "
-              "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())", (RUNNER_LOCK_KEY >> 32, RUNNER_LOCK_KEY & 0xFFFFFFFF))
-    if held:
-        raise SystemExit("the trading engine is running: stop the console (or the runner) first")
     from .ops.reset import reset_paper_books
     chains = [c.strip() for c in args.chain.split(",") if c.strip()]
-    print(json.dumps(reset_paper_books(chains, reason=args.reason), indent=1, default=str))
+    with _advisory_lock(
+        RUNNER_LOCK_KEY,
+        "the trading engine is running: stop the console (or the runner) first",
+    ):
+        print(json.dumps(reset_paper_books(chains, reason=args.reason), indent=1, default=str))
 
 
 def _cmd_ui(args):
@@ -832,9 +860,13 @@ def _cmd_train_worker(args) -> int:
                 if procs._is_ours(r["pid"], "train", expected_cmd=r.get("cmd"), expected_create_time=r.get("create_time")):
                     raise RuntimeError(f"train-worker already running (pid {r['pid']}, row {r['id']})")
                 conn.execute("UPDATE processes SET stopped_at = now(), exit_code = -1 WHERE id = %s", (r["id"],))
+            my_pid = os.getpid()
+            my_pgid = procs.proc_pgid(my_pid)
+            my_ct = procs.proc_create_time(my_pid)
             row = conn.execute(
-                "INSERT INTO processes (name, pid, cmd, log_path, started_by) VALUES ('train', %s, %s, 'logs/train.log', 'systemd') RETURNING id",
-                (os.getpid(), cmd),
+                "INSERT INTO processes (name, pid, pgid, cmd, log_path, started_by, create_time) "
+                "VALUES ('train', %s, %s, %s, 'logs/train.log', 'systemd', %s) RETURNING id",
+                (my_pid, my_pgid, cmd, my_ct),
             ).fetchone()
             row_id = int(row["id"])
         pipeline.main(stop_event=stop_event, lock_conn=lock_conn)
@@ -951,18 +983,22 @@ def _cmd_hl_flatten(args) -> None:
     import math as _math
     from .agent import rails
     from .db.connection import transaction
-    from .hl.engine import HyperliquidV2Engine
+    from .hl.engine import HL_ENGINE_LOCK_KEY, HyperliquidV2Engine
     from .hl.venue import sync_venue_state
     if not args.yes:
         raise SystemExit("Refusing to flatten without --yes")
-    with transaction() as conn:
-        rails.pause_entries(conn, "CLI hl-flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
-    eng = HyperliquidV2Engine()
-    eng.state = sync_venue_state(fetch_l2=False)
-    with transaction() as conn:
-        eng.restore(conn)
-    mids = {a: s.mid_px for a, s in eng.state.assets.items() if _math.isfinite(s.mid_px) and s.mid_px > 0}
-    print(_json.dumps({"book": eng.book, "flattened": eng.flatten_all(mids, reason="cli_flatten")}))
+    with _advisory_lock(
+        HL_ENGINE_LOCK_KEY,
+        "hl_engine is running (advisory lock held): stop hl_engine first or queue flatten via the console (hl.flatten)",
+    ):
+        with transaction() as conn:
+            rails.pause_entries(conn, "CLI hl-flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
+        eng = HyperliquidV2Engine()
+        eng.state = sync_venue_state(fetch_l2=False)
+        with transaction() as conn:
+            eng.restore(conn)
+        mids = {a: s.mid_px for a, s in eng.state.assets.items() if _math.isfinite(s.mid_px) and s.mid_px > 0}
+        print(_json.dumps({"book": eng.book, "flattened": eng.flatten_all(mids, reason="cli_flatten")}))
 
 
 def _cmd_hl_spot_sync(args) -> None:

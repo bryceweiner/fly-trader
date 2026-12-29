@@ -239,10 +239,11 @@ def decode_call(signature: str, calldata: bytes) -> list:
 
 
 def decode_call_exact(signature: str, calldata: bytes) -> list:
-    """Decode calldata of ``signature``; refuses another selector, trailing bytes, or non-canonical length."""
-    vals = decode_call(signature, calldata)
-    if len(encode_call(signature, *vals)) != len(calldata):
-        raise ValueError(f"calldata for {signature.split('(')[0]} has trailing or non-canonical bytes")
+    """Decode calldata of ``signature``; refuses another selector, aliased offsets, trailing bytes, or non-canonical encoding."""
+    raw = bytes(calldata)
+    vals = decode_call(signature, raw)
+    if bytes(encode_call(signature, *vals)) != raw:
+        raise ValueError(f"calldata for {signature.split('(')[0]} has trailing, aliased, or non-canonical bytes")
     return vals
 
 

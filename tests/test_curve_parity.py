@@ -1,7 +1,9 @@
 """Graduation-time rug facts: the archive scan (corpus_meta.update_curve_facts) and the live stream (pumpstream curve
 tracking + _graduation) compute the same bundle share, dev holding and selling, holding concentration and insider
 wallets from the same curve trading; the creator's first buy rides on the create event."""
+import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -46,6 +48,7 @@ def test_archive_and_live_curve_facts_match(tmp_path, monkeypatch, db_conn):
         conn.execute("DELETE FROM corpus_meta WHERE mint IN (%s, %s)", (arch, live)); conn.execute("DELETE FROM token_insiders WHERE mint IN (%s, %s)", (arch, live))
         conn.execute("INSERT INTO corpus_meta (mint, create_ts, graduated_at, creator, supply, dev_tokens) VALUES (%s,%s,%s,'C',%s,%s)", (arch, T0, g, SUPPLY, IB))
     assert corpus_meta.update_curve_facts() >= 1
+    monkeypatch.setattr(pumpstream, "time", SimpleNamespace(time=lambda: T0.timestamp() + 60.0, monotonic=time.monotonic))
     agg = pumpstream.Aggregator(); ms = lambda s: int((T0.timestamp() + s) * 1000)
     agg.ingest({"action": "create", "pool": "pump", "mint": live, "timestamp": ms(0), "block": 100, "txSigner": "C", "supply": SUPPLY, "initialBuy": IB,
                 "quoteAmount": 0.03, "signature": "sigCurveLive"})

@@ -9,6 +9,7 @@ import functools
 import json
 import logging
 import math
+import os
 import threading
 from datetime import datetime, timezone
 
@@ -72,7 +73,8 @@ def _active_book(params: dict | None = None) -> str:
     b = (params or {}).get("book")
     if isinstance(b, str) and b in HL_BOOKS:
         return b
-    return LIVE_BOOK if (config.HL_LIVE_ENABLED and config.HL_WALLET_ADDRESS and config.HL_PRIVATE_KEY) else SHADOW_BOOK
+    has_acct = bool(str(config.HL_WALLET_ADDRESS or "").strip() or os.getenv("HL_VAULT_ADDRESS", "").strip())
+    return LIVE_BOOK if (config.HL_LIVE_ENABLED and has_acct and config.HL_PRIVATE_KEY) else SHADOW_BOOK
 
 
 def _book_status(book: str) -> tuple[dict, str | None]:
@@ -326,17 +328,31 @@ def act_reconcile(params: dict) -> dict:
 @action("hl.flatten")
 def act_flatten(params: dict) -> dict:
     _require_hl()
-    book = _active_book(params)
+    raw_book = (params or {}).get("book")
+    explicit_book = raw_book if (isinstance(raw_book, str) and raw_book in HL_BOOKS) else None
+    live_enabled = bool(config.HL_LIVE_ENABLED)
+    # When HL_LIVE_ENABLED is True, NEVER silently fall back to SHADOW_BOOK or a live_mode=False paper engine
+    # that closes DB rows without closing real exchange positions!
+    if live_enabled and explicit_book not in (INTRADAY_SHADOW_BOOK, FLY_SHADOW_BOOK):
+        book = LIVE_BOOK
+        require_live_exchange = True
+    else:
+        book = explicit_book or _active_book(params)
+        require_live_exchange = (book == LIVE_BOOK)
+
     with transaction() as conn:
         rails.pause_entries(conn, "operator Tier-3 flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
     from ...hl.engine import HL_ENGINE_LOCK_KEY, HyperliquidV2Engine
     from ...hl.venue import sync_venue_state
+
     def _queue_flatten(reason: str):
         payload = {
             "book": book,
             "reason": reason,
+            "exchange_flatten": bool(require_live_exchange),
             "requested_at": datetime.now(timezone.utc).isoformat(),
             "paused": True,
+            "status": "pending",
         }
         with transaction() as conn:
             conn.execute(
@@ -349,6 +365,7 @@ def act_flatten(params: dict) -> dict:
                 "ok": False,
                 "queued": True,
                 "book": book,
+                "exchange_flatten": bool(require_live_exchange),
                 "error": f"Hyperliquid engine is active; entries are paused and hl_flatten_request was queued for {book}. Stop hl_engine before running direct flatten.",
             },
             status_code=409,
@@ -363,6 +380,46 @@ def act_flatten(params: dict) -> dict:
         acquired = bool(lock_conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (HL_ENGINE_LOCK_KEY,)).fetchone()["ok"])
         if not acquired:
             return _queue_flatten("operator_flatten")
+
+        if require_live_exchange:
+            eff_acct = (os.getenv("HL_VAULT_ADDRESS", "").strip() or str(config.HL_WALLET_ADDRESS or "").strip())
+            if not (eff_acct and str(config.HL_PRIVATE_KEY or "").strip()):
+                raise ActionError(
+                    "HL_LIVE_ENABLED=1 requires HL_WALLET_ADDRESS (or HL_VAULT_ADDRESS) and HL_PRIVATE_KEY "
+                    "to cancel and flatten live Hyperliquid exchange positions; refusing paper-only DB flatten.",
+                    503,
+                )
+            eng = HyperliquidV2Engine(book=LIVE_BOOK, track="swing")
+            if not eng.live_mode:
+                raise ActionError(
+                    "Refusing paper-only flatten while HL_LIVE_ENABLED=1: live execution signer is inactive.",
+                    503,
+                )
+            try:
+                eng.state = sync_venue_state(fetch_l2=False, vault_address=eng.router.vault_address)
+            except Exception as e:
+                log.error("hl.flatten failed to reach Hyperliquid exchange: %s", scrub(str(e)))
+                raise ActionError(f"Cannot reach Hyperliquid exchange for live flatten: {scrub(str(e))}", 502) from e
+            with transaction() as conn:
+                eng.restore(conn)
+            mids = {a: s.mid_px for a, s in eng.state.assets.items() if math.isfinite(s.mid_px) and s.mid_px > 0}
+            res = eng.close_all_exchange_positions(mids, reason="operator_flatten")
+            if not res.get("ok") or res.get("remaining_positions"):
+                raise ActionError(
+                    f"Live Hyperliquid flatten incomplete: remaining={res.get('remaining_positions')} errors={res.get('errors')}",
+                    502,
+                )
+            with transaction() as conn:
+                conn.execute("DELETE FROM ui_settings WHERE key = 'hl_flatten_request'")
+            return {
+                "ok": True,
+                "live": True,
+                "book": eng.book,
+                "cancelled": int(res.get("cancelled") or 0),
+                "closed": int(res.get("closed") or 0),
+                "message": f"Cancelled {int(res.get('cancelled') or 0)} live order(s) and flattened {int(res.get('closed') or 0)} exchange position(s) on {eng.book}.",
+            }
+
         track = "fly" if book == FLY_SHADOW_BOOK else ("intraday" if book == INTRADAY_SHADOW_BOOK else "swing")
         eng = HyperliquidV2Engine(book=book, track=track)
         eng.state = sync_venue_state(fetch_l2=False)

@@ -9,12 +9,13 @@ import asyncio
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP
 
 import httpx
 
@@ -34,20 +35,126 @@ HL_IP_WEIGHT_PER_MIN = 1200
 
 
 # ---------------------------------------------------------------- Hyperliquid exact price & lot formatting
-def format_size(qty: float, sz_decimals: int) -> float:
-    """Round order size strictly down to ``szDecimals`` via Decimal (never oversizes margin)."""
-    if not math.isfinite(qty) or qty <= 0:
-        return 0.0
+_LOT_STEP_SNAP_TOL = Decimal("1e-9")
+
+
+def to_decimal_size(qty: float | Decimal | str, sz_decimals: int | None = None) -> Decimal:
+    """Convert a quantity to exact ``Decimal``, snapping IEEE-754 noise within ``1e-9`` of a lot step."""
+    if isinstance(qty, Decimal):
+        d = qty
+    elif isinstance(qty, str):
+        try:
+            d = Decimal(qty.strip())
+        except InvalidOperation:
+            return Decimal("0")
+    else:
+        if not isinstance(qty, (int, float)) or isinstance(qty, bool) or not math.isfinite(float(qty)):
+            return Decimal("0")
+        try:
+            d = Decimal(str(float(qty)))
+        except InvalidOperation:
+            return Decimal("0")
+    if not d.is_finite() or d <= 0:
+        return Decimal("0")
+    if sz_decimals is None:
+        return d
     dec = max(0, int(sz_decimals))
     step = Decimal(10) ** -dec
     try:
-        return float(Decimal(str(qty)).quantize(step, rounding=ROUND_DOWN))
+        nearest = d.quantize(step, rounding=ROUND_HALF_EVEN)
     except InvalidOperation:
-        return 0.0
+        return Decimal("0")
+    if abs(d - nearest) <= _LOT_STEP_SNAP_TOL * step:
+        return max(Decimal("0"), nearest)
+    return d
 
 
-def format_size_wire(qty: float, sz_decimals: int) -> str:
-    return float_to_wire(format_size(qty, sz_decimals))
+def format_size_decimal(
+    qty: float | Decimal | str,
+    sz_decimals: int,
+    *,
+    reduce_only: bool = False,
+) -> Decimal:
+    """Quantize order size to ``szDecimals`` using exact ``Decimal`` arithmetic.
+
+    Eliminates IEEE-754 float-subtraction stranding (e.g. ``0.3 - 0.1 == 0.19999999999999998``) by
+    snapping values within ``1e-9`` of a lot step via ``ROUND_HALF_EVEN``, while strictly using
+    ``ROUND_DOWN`` for risk-increasing open sizing so margin is never oversized.
+    """
+    d = to_decimal_size(qty, sz_decimals=None)
+    if not d.is_finite() or d <= 0:
+        return Decimal("0")
+    dec = max(0, int(sz_decimals))
+    step = Decimal(10) ** -dec
+    try:
+        nearest = d.quantize(step, rounding=ROUND_HALF_EVEN)
+        tol = min(_LOT_STEP_SNAP_TOL, step * Decimal("1e-4")) if not reduce_only else _LOT_STEP_SNAP_TOL
+        if abs(d - nearest) <= tol:
+            return max(Decimal("0"), nearest)
+        return max(Decimal("0"), d.quantize(step, rounding=ROUND_DOWN))
+    except InvalidOperation:
+        return Decimal("0")
+
+
+def format_size(qty: float | Decimal | str, sz_decimals: int, *, reduce_only: bool = False) -> float:
+    """Round order size cleanly to ``szDecimals`` via exact Decimal (eliminates float-subtraction lot stranding)."""
+    return float(format_size_decimal(qty, sz_decimals, reduce_only=reduce_only))
+
+
+def format_size_wire(qty: float | Decimal | str, sz_decimals: int, *, reduce_only: bool = False) -> str:
+    return float_to_wire(format_size_decimal(qty, sz_decimals, reduce_only=reduce_only))
+
+
+def sub_size_decimal(
+    cur_qty: float | Decimal | str,
+    fill_qty: float | Decimal | str,
+    sz_decimals: int | None = None,
+) -> Decimal:
+    """Exact ``Decimal`` subtraction ``max(0, cur_qty - fill_qty)`` quantized cleanly to ``sz_decimals``."""
+    d_cur = to_decimal_size(cur_qty, sz_decimals=sz_decimals)
+    d_fill = to_decimal_size(fill_qty, sz_decimals=sz_decimals)
+    rem = d_cur - d_fill
+    if rem <= Decimal("0"):
+        return Decimal("0")
+    if sz_decimals is not None:
+        dec = max(0, int(sz_decimals))
+        step = Decimal(10) ** -dec
+        try:
+            nearest = rem.quantize(step, rounding=ROUND_HALF_EVEN)
+        except InvalidOperation:
+            return Decimal("0")
+        return max(Decimal("0"), nearest)
+    if rem <= Decimal("1e-12"):
+        return Decimal("0")
+    return rem
+
+
+def sub_size(
+    cur_qty: float | Decimal | str,
+    fill_qty: float | Decimal | str,
+    sz_decimals: int | None = None,
+) -> float:
+    """Exact ``Decimal`` remaining-quantity subtraction returning float (zero IEEE-754 lot stranding)."""
+    return float(sub_size_decimal(cur_qty, fill_qty, sz_decimals=sz_decimals))
+
+
+def add_size(
+    qty_a: float | Decimal | str,
+    qty_b: float | Decimal | str,
+    sz_decimals: int | None = None,
+) -> float:
+    """Exact ``Decimal`` addition returning float (avoids IEEE-754 drift like ``0.1 + 0.2 = 0.30000000000000004``)."""
+    d_a = to_decimal_size(qty_a, sz_decimals=sz_decimals)
+    d_b = to_decimal_size(qty_b, sz_decimals=sz_decimals)
+    tot = d_a + d_b
+    if sz_decimals is not None:
+        dec = max(0, int(sz_decimals))
+        step = Decimal(10) ** -dec
+        try:
+            tot = tot.quantize(step, rounding=ROUND_HALF_EVEN)
+        except InvalidOperation:
+            return 0.0
+    return float(max(Decimal("0"), tot))
 
 
 def tick_size_at(px: float, sz_decimals: int, *, is_spot: bool = False) -> float:
@@ -376,12 +483,16 @@ def sync_venue_state(
     min_oi_usd: float | None = None,
     max_sar_bps: float | None = None,
     slot_notional_usd: float | None = None,
+    vault_address: str | None = None,
     fetch_l2: bool = True,
     timeout: float = 12.0,
 ) -> VenueState:
     """Pull live Hyperliquid ``/info`` metadata, fees, OI, funding, account state, and top-N L2 books."""
     url = api_url or config.HL_API_URL
-    addr = (wallet if wallet is not None else config.HL_WALLET_ADDRESS).strip()
+    base_wallet = (wallet if wallet is not None else config.HL_WALLET_ADDRESS).strip()
+    raw_vault = vault_address if vault_address is not None else os.getenv("HL_VAULT_ADDRESS", "")
+    eff_vault = raw_vault.strip() or None
+    addr = (eff_vault or base_wallet).strip()
     mainnet = config.HL_IS_MAINNET if is_mainnet is None else bool(is_mainnet)
     cap_n = config.HL_MAX_ASSETS if max_assets is None else int(max_assets)
     min_vol = config.HL_MIN_DAY_VOL_USD if min_day_vol_usd is None else float(min_day_vol_usd)

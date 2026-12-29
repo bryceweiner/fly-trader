@@ -26,6 +26,7 @@ from .. import config
 from ..agent import live_first, live_mirror, rails
 from ..agent.live_mirror import GAP_MAX, GAP_TRADES, MARK_WAIT_S, SWEEP_S, LiveMirrorBase
 from ..db.connection import transaction
+from ..evm.wallet import chain_lock
 from ..execution import ledger
 from ..markets import RH, RH_SPOT_CIRCUIT
 from . import mr_1h, spot_accounting as A
@@ -392,6 +393,15 @@ class RhSpotLiveMirror(LiveMirrorBase):
     def after(self, conn, ctx, *, run_id: str, beat_id: int) -> dict:
         return {**super().after(conn, ctx, run_id=run_id, beat_id=beat_id), "reconcile": self.last_reconciled}
 
+    def _after_order(self, res) -> None:
+        super()._after_order(res)
+        if res is not None and res.ok and self._side(res.request) != "buy":
+            try:
+                with transaction() as conn:
+                    self.gap(conn)
+            except Exception:
+                self.log.warning("%s gap check after settled exit failed", self.LOG_NAME, exc_info=True)
+
     def idle(self) -> None:
         now = time.time()
         self._mark_when_idle(now)
@@ -403,9 +413,10 @@ class RhSpotLiveMirror(LiveMirrorBase):
                 self.sweep(conn, datetime.now(timezone.utc))
         elif now - self.last_reconcile >= RECONCILE_S and self.wallet.lock.acquire(blocking=False):
             try:
-                self.last_reconcile = now
-                with transaction() as conn:
-                    self.last_reconciled = A.reconcile(conn, self.wallet)
+                with chain_lock("rh_spot"):
+                    self.last_reconcile = now
+                    with transaction() as conn:
+                        self.last_reconciled = A.reconcile(conn, self.wallet)
             finally:
                 self.wallet.lock.release()
 
@@ -488,7 +499,15 @@ class RhSpotLiveMirror(LiveMirrorBase):
             if lot["asset"] == A.NATIVE or lot["asset"].lower() in inflight:
                 continue
             mark, _ = A.base_mark(conn, lot["asset"])
-            value = int(lot["qty_raw"]) / 10 ** A._decimals(conn, lot["asset"]) * (mark or 0.0)
+            if mark is None or not math.isfinite(mark) or mark <= 0.0:
+                log.warning("live rh spot sweep: skipping lot %s (%s): missing or non-finite base mark (%r)",
+                            lot["id"], lot["asset"], mark)
+                continue
+            value = int(lot["qty_raw"]) / 10 ** A._decimals(conn, lot["asset"]) * mark
+            if not math.isfinite(value):
+                log.warning("live rh spot sweep: skipping lot %s (%s): non-finite lot value (%r)",
+                            lot["id"], lot["asset"], value)
+                continue
             if value < config.RH_MIN_SWEEP_ETH:
                 conn.execute("UPDATE rh_spot_base_lots SET status = 'dust', closed_at = now() WHERE id = %s", (lot["id"],))
                 continue

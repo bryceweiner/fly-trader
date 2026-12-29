@@ -151,8 +151,8 @@ class DecisionSet:
                           chain=None if self.chain is None else self.chain[m],
                           fee_rate=None if self.fee_rate is None else self.fee_rate[m],
                           farm_flag=None if self.farm_flag is None else self.farm_flag[m])
-        # Preserve dataset-level metadata (e.g. Kalshi's significance gate, row cap, feature version, rolling window, PF bar) across subsets.
-        for attr in ("gate", "train_max_rows", "data_version", "train_window_days", "pf_min"):
+        # Preserve dataset-level metadata (e.g. Kalshi's significance gate, return_cap, row cap, feature version, rolling window, PF bar) across subsets.
+        for attr in ("gate", "return_cap", "train_max_rows", "data_version", "train_window_days", "pf_min"):
             if hasattr(self, attr):
                 setattr(sub, attr, getattr(self, attr))
         return sub

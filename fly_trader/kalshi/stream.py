@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import math
+import queue
 import ssl
 import threading
 import time
@@ -34,18 +35,114 @@ from .. import config
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..logging_setup import setup
+from . import auth as kalshi_auth
 from . import data as D
 
 log = logging.getLogger(__name__)
 STATUS_KEY = "kalshi_stream_status"
 FLUSH_GRACE_S, FLUSH_FALLBACK_S = 2.0, 15.0
 FLUSH_CHECK_S = 0.25         # how often complete minutes are looked for: a written minute is published at once (live money first)
-QUOTE_FLUSH_S, STATUS_S, CATALOGUE_S, LIFECYCLE_S, ARCHIVE_S = 5.0, 5.0, 3600.0, 30.0, 3600.0
+QUOTE_FLUSH_S, STATUS_S, CATALOGUE_S, LIFECYCLE_S, ARCHIVE_S, FILL_CATCHUP_S = 5.0, 5.0, 3600.0, 30.0, 3600.0, 300.0
 PUBLIC_CHANNELS = ("ticker", "trade", "market_lifecycle_v2")
 PRIVATE_CHANNELS = ("fill", "user_orders")
 COMBO_PREFIX = "KXMVE"
 SETTLE_EVENTS = ("determined", "settled")
 CATALOGUE_EVENTS = ("created", "activated", "close_date_updated", "reactivated")
+_TYPE_TO_CHANNEL = {
+    "ticker": "ticker",
+    "trade": "trade",
+    "market_lifecycle_v2": "market_lifecycle_v2",
+    "fill": "fill",
+    "user_order": "user_orders",
+    "user_orders": "user_orders",
+    "order": "user_orders",
+}
+
+
+def load_ws_cursor(conn, channel: str) -> dict | None:
+    """Read the persisted WebSocket cursor row from ``kalshi_ws_cursors`` for ``channel``, or None."""
+    row = conn.execute(
+        "SELECT channel, last_seq, last_fill_ts, updated_at FROM kalshi_ws_cursors WHERE channel = %s",
+        (str(channel),),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def save_ws_cursor(
+    conn,
+    channel: str,
+    *,
+    last_seq: int | None = None,
+    last_fill_ts: datetime | None = None,
+) -> None:
+    """Atomically upsert one channel's persisted cursor in ``kalshi_ws_cursors`` (monotonic ``last_fill_ts``)."""
+    conn.execute(
+        "INSERT INTO kalshi_ws_cursors (channel, last_seq, last_fill_ts, updated_at) VALUES (%s, %s, %s, now()) "
+        "ON CONFLICT (channel) DO UPDATE SET "
+        "last_seq = COALESCE(EXCLUDED.last_seq, kalshi_ws_cursors.last_seq), "
+        "last_fill_ts = CASE "
+        "  WHEN kalshi_ws_cursors.last_fill_ts IS NULL THEN EXCLUDED.last_fill_ts "
+        "  WHEN EXCLUDED.last_fill_ts IS NULL THEN kalshi_ws_cursors.last_fill_ts "
+        "  ELSE GREATEST(kalshi_ws_cursors.last_fill_ts, EXCLUDED.last_fill_ts) "
+        "END, "
+        "updated_at = now()",
+        (str(channel), last_seq, last_fill_ts),
+    )
+
+
+def _drain_queue(q: queue.Queue) -> list:
+    items = []
+    while True:
+        try:
+            items.append(q.get_nowait())
+        except queue.Empty:
+            break
+    return items
+
+
+def _parse_fill_row(msg: dict) -> tuple | None:
+    """Normalize a Kalshi V2 WS or REST fill payload into the ``kalshi_fills`` insert tuple."""
+    tid = msg.get("trade_id") or msg.get("fill_id")
+    oid = msg.get("order_id")
+    tk = msg.get("market_ticker") or msg.get("ticker")
+    if not (tid and tk):
+        return None
+    px_c = (
+        _cents(msg.get("yes_price_dollars"))
+        if msg.get("yes_price_dollars") is not None
+        else (_cents(msg.get("price")) if msg.get("price") is not None else _num(msg.get("yes_price"), math.nan))
+    )
+    fee_c = (
+        _cents(msg.get("fee_cost_dollars"))
+        if msg.get("fee_cost_dollars") is not None
+        else (_cents(msg.get("fee_cost")) if msg.get("fee_cost") is not None else math.nan)
+    )
+    cnt = _num(msg.get("count_fp")) if "count_fp" in msg else _num(msg.get("count"))
+    post_pos = _num(msg.get("post_position_fp") if "post_position_fp" in msg else msg.get("post_position"), math.nan)
+    side, act = normalize_fill_side_action(msg)
+    ts_raw = msg.get("ts")
+    if isinstance(ts_raw, str) and ts_raw:
+        try:
+            ts_s = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            ts_s = _num(ts_raw, time.time())
+    else:
+        ts_s = _num(ts_raw, time.time())
+    return (
+        str(tid),
+        str(oid) if oid is not None else None,
+        str(tk),
+        side,
+        px_c,
+        cnt,
+        fee_c,
+        bool(msg.get("is_taker")),
+        act,
+        float(ts_s),
+        post_pos,
+        msg.get("subaccount"),
+        json.dumps(msg, default=str),
+    )
 
 
 def _cents(v) -> float:
@@ -101,18 +198,39 @@ class Aggregator:
         self._flush_cutoff: float = -math.inf                                  # committed late-frame drop watermark (advanced only in commit_flush)
         self._in_flight_minutes: set[int] = set()                              # popped minutes awaiting DB commit (drop late frames without advancing cutoff)
         self._last_seq: dict[int, int] = {}
+        self._channel_by_sid: dict[int, str] = {}
+        self._cursor_seq: dict[str, int] = {}
+        self._persisted_seq: dict[str, int] = {}
+        self._last_fill_ts: float | None = None
         self.seq_gap_detected: bool = False
         self.settled: list[tuple] = []                                            # (ticker, result, settled_ts, event_type)
         self.catalogue_todo: set[str] = set()                                     # tickers to fetch from REST
-        self.fills: list[tuple] = []; self.order_updates: list[tuple] = []
+        # Thread-safe queues marshalling private WS fills & order updates from the WS thread to the DB writer.
+        self.fill_queue: queue.Queue[tuple] = queue.Queue()
+        self.order_queue: queue.Queue[tuple] = queue.Queue()
         self.stats = {"events": 0, "tickers": 0, "trades": 0, "lifecycle": 0, "fills": 0, "orders": 0, "dropped_late": 0, "dropped_combo": 0,
                       "dropped_bad_side": 0, "seq_gaps": 0, "flushed_minutes": 0,
-                      "flushed_rows": 0, "reconnects": 0, "settled": 0, "catalogued": 0, "started_at": datetime.now(timezone.utc).isoformat()}
+                      "flushed_rows": 0, "reconnects": 0, "settled": 0, "catalogued": 0, "fills_catchup": 0,
+                      "started_at": datetime.now(timezone.utc).isoformat()}
+
+    @property
+    def fills(self) -> list[tuple]:
+        """Thread-safe snapshot of currently queued fill tuples (marshalled via ``fill_queue``)."""
+        with self.fill_queue.mutex:
+            return list(self.fill_queue.queue)
+
+    @property
+    def order_updates(self) -> list[tuple]:
+        """Thread-safe snapshot of currently queued order update tuples (marshalled via ``order_queue``)."""
+        with self.order_queue.mutex:
+            return list(self.order_queue.queue)
 
     def reset_seq(self) -> None:
         """Clear per-subscription sequence trackers after reconnect/resubscribe."""
-        self._last_seq.clear()
-        self.seq_gap_detected = False
+        with self._io_lock:
+            self._last_seq.clear()
+            self._channel_by_sid.clear()
+            self.seq_gap_detected = False
 
     def abort_flush(self, done: list[int]) -> None:
         """Release in-flight minute markers if a batch is permanently abandoned."""
@@ -136,6 +254,14 @@ class Aggregator:
 
     def ingest(self, e: dict) -> None:
         self.stats["events"] += 1
+        t = e.get("type"); msg = e.get("msg") or {}
+        if t == "subscribed":
+            sub_sid = msg.get("sid") if isinstance(msg, dict) else None
+            sub_ch = msg.get("channel") if isinstance(msg, dict) else None
+            if isinstance(sub_sid, int) and not isinstance(sub_sid, bool) and isinstance(sub_ch, str) and sub_ch:
+                with self._io_lock:
+                    self._channel_by_sid[sub_sid] = sub_ch
+            return
         sid = e.get("sid"); seq = e.get("seq")
         if isinstance(sid, int) and not isinstance(sid, bool) and isinstance(seq, int) and not isinstance(seq, bool):
             prev_seq = self._last_seq.get(sid)
@@ -148,7 +274,10 @@ class Aggregator:
                 if seq <= prev_seq:
                     return
             self._last_seq[sid] = seq
-        t = e.get("type"); msg = e.get("msg") or {}
+            chan = self._channel_by_sid.get(sid) or _TYPE_TO_CHANNEL.get(str(t or ""))
+            if chan:
+                with self._io_lock:
+                    self._cursor_seq[chan] = seq
         if t == "ticker":
             tk = msg.get("market_ticker")
             if not tk or tk.startswith(COMBO_PREFIX):
@@ -216,24 +345,15 @@ class Aggregator:
                 self.catalogue_todo.add(tk)
         elif t == "fill":
             self.stats["fills"] += 1
-            px_c = _cents(msg.get("yes_price_dollars")) if "yes_price_dollars" in msg else (_cents(msg.get("price")) if "price" in msg else _num(msg.get("yes_price"), math.nan))
-            fee_c = (
-                _cents(msg.get("fee_cost_dollars"))
-                if msg.get("fee_cost_dollars") is not None
-                else (_cents(msg.get("fee_cost")) if msg.get("fee_cost") is not None else math.nan)
-            )
-            post_pos = _num(msg.get("post_position_fp") if "post_position_fp" in msg else msg.get("post_position"), math.nan)
-            side, act = normalize_fill_side_action(msg)
-            self.fills.append((msg.get("trade_id"), msg.get("order_id"), msg.get("market_ticker"), side,
-                               px_c, _num(msg.get("count_fp")) if "count_fp" in msg else _num(msg.get("count")),
-                               fee_c, bool(msg.get("is_taker")), act,
-                               _num(msg.get("ts"), time.time()), post_pos, msg.get("subaccount"), json.dumps(msg, default=str)))
+            parsed = _parse_fill_row(msg)
+            if parsed is not None:
+                self.fill_queue.put(parsed)
         elif t in ("user_order", "user_orders", "order"):
             self.stats["orders"] += 1
             o = msg.get("order") or msg
             if o.get("order_id"):
-                self.order_updates.append((o.get("order_id"), o.get("status"), _num(o.get("fill_count_fp") if "fill_count_fp" in o else o.get("fill_count"), math.nan),
-                                           _num(o.get("remaining_count_fp") if "remaining_count_fp" in o else o.get("remaining_count"), math.nan), json.dumps(o, default=str)))
+                self.order_queue.put((o.get("order_id"), o.get("status"), _num(o.get("fill_count_fp") if "fill_count_fp" in o else o.get("fill_count"), math.nan),
+                                      _num(o.get("remaining_count_fp") if "remaining_count_fp" in o else o.get("remaining_count"), math.nan), json.dumps(o, default=str)))
 
     # ---- persistence ----
     def prepare_flush(self, before_minute: int) -> tuple[list[int], list[tuple]]:
@@ -340,9 +460,17 @@ class Aggregator:
         return len(rows)
 
     def write_private(self) -> int:
-        fills, self.fills = self.fills, []; orders, self.order_updates = self.order_updates, []
-        if not fills and not orders:
+        fills = _drain_queue(self.fill_queue)
+        orders = _drain_queue(self.order_queue)
+        with self._io_lock:
+            dirty_cursors = {ch: seq for ch, seq in self._cursor_seq.items() if self._persisted_seq.get(ch) != seq}
+        if not fills and not orders and not dirty_cursors:
             return 0
+        max_fill_ts_s: float | None = None
+        for rec in fills:
+            ts_v = rec[9]
+            if isinstance(ts_v, (int, float)) and math.isfinite(ts_v):
+                max_fill_ts_s = ts_v if max_fill_ts_s is None else max(max_fill_ts_s, float(ts_v))
         try:
             with transaction() as conn:
                 if fills:
@@ -356,11 +484,75 @@ class Aggregator:
                     conn.cursor().executemany("UPDATE kalshi_orders SET status = COALESCE(%s, status), fill_count = COALESCE(%s, fill_count), remaining = COALESCE(%s, remaining), "
                                               "response = %s::jsonb, updated_at = now() WHERE order_id = %s",
                                               [(st, fc if math.isfinite(fc) else None, rem if math.isfinite(rem) else None, raw, oid) for oid, st, fc, rem, raw in orders])
+                fill_dt = datetime.fromtimestamp(max_fill_ts_s, timezone.utc) if max_fill_ts_s is not None else None
+                if fill_dt is not None or "fill" in dirty_cursors:
+                    save_ws_cursor(conn, "fill", last_seq=dirty_cursors.get("fill"), last_fill_ts=fill_dt)
+                for ch, seq in dirty_cursors.items():
+                    if ch != "fill":
+                        save_ws_cursor(conn, ch, last_seq=seq)
         except Exception:
-            self.fills = fills + self.fills; self.order_updates = orders + self.order_updates
-            log.exception("fill/order rows failed; retried")
+            for item in fills:
+                self.fill_queue.put(item)
+            for item in orders:
+                self.order_queue.put(item)
+            log.exception("fill/order rows failed; re-queued %d fill(s) and %d order update(s)", len(fills), len(orders))
             return 0
+        with self._io_lock:
+            self._persisted_seq.update(dirty_cursors)
+            if max_fill_ts_s is not None:
+                self._last_fill_ts = max_fill_ts_s if self._last_fill_ts is None else max(self._last_fill_ts, max_fill_ts_s)
         return len(fills) + len(orders)
+
+
+def catchup_fills_rest(
+    rest=None,
+    *,
+    subaccount: int | None = None,
+    lookback_s: float = 3600.0,
+    agg: Aggregator | None = None,
+) -> int:
+    """Catch up any missed fills via REST ``GET /portfolio/fills`` starting from the persisted
+    ``kalshi_ws_cursors('fill').last_fill_ts`` (minus a 60 s overlap window), strictly deduplicated by
+    ``kalshi_fills.trade_id`` (``ON CONFLICT (trade_id) DO NOTHING``)."""
+    from .client import rest as _rest
+    rest = rest or _rest()
+    sub = config.KALSHI_SUBACCOUNT if subaccount is None else int(subaccount)
+    with transaction() as conn:
+        cur = load_ws_cursor(conn, "fill")
+    if cur and cur.get("last_fill_ts") is not None:
+        min_ts = max(0, int(cur["last_fill_ts"].timestamp()) - 60)
+    else:
+        min_ts = max(0, int(time.time() - float(lookback_s)))
+    raw_fills = rest.fills(subaccount=sub, min_ts=min_ts) or []
+    parsed_rows = []
+    max_ts_s: float | None = None
+    for f in raw_fills:
+        row = _parse_fill_row(f)
+        if row is None or not math.isfinite(row[4]):
+            continue
+        parsed_rows.append(row)
+        if math.isfinite(row[9]):
+            max_ts_s = row[9] if max_ts_s is None else max(max_ts_s, float(row[9]))
+    inserted = 0
+    with transaction() as conn:
+        for tid, oid, tk, side, px, cnt, fee, taker, act, ts_s, pp, _sub, raw in parsed_rows:
+            res = conn.execute(
+                "INSERT INTO kalshi_fills (trade_id, order_id, book, ticker, side, price_cents, count, fee_cents, is_taker, action, ts, post_position, raw) "
+                "SELECT %s, %s, o.book, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM (SELECT %s::text AS oid) q LEFT JOIN kalshi_orders o ON o.order_id = q.oid "
+                "ON CONFLICT (trade_id) DO NOTHING RETURNING trade_id",
+                (tid, oid, tk, side, px, cnt, fee if math.isfinite(fee) else None, taker, act,
+                 datetime.fromtimestamp(ts_s, timezone.utc), pp if math.isfinite(pp) else None, raw, oid),
+            ).fetchone()
+            if res is not None:
+                inserted += 1
+        if max_ts_s is not None:
+            save_ws_cursor(conn, "fill", last_fill_ts=datetime.fromtimestamp(max_ts_s, timezone.utc))
+    if agg is not None:
+        with agg._io_lock:
+            agg.stats["fills_catchup"] = agg.stats.get("fills_catchup", 0) + inserted
+            if max_ts_s is not None:
+                agg._last_fill_ts = max_ts_s if agg._last_fill_ts is None else max(agg._last_fill_ts, max_ts_s)
+    return inserted
 
 
 # ---------------------------------------------------------------- the catalogue (REST, in a thread)
@@ -432,14 +624,11 @@ def _status(agg: Aggregator, extra: dict) -> None:
         log.debug("kalshi stream status write failed", exc_info=True)
 
 
-def auth_headers() -> dict | None:
-    from kalshi_python_async.auth import KalshiAuth
-    from .vendor.kalshi_client import _load_private_key
-    key = _load_private_key()
-    if not (config.KALSHI_API_KEY_ID and key):
+def auth_headers(ws_url: str | None = None, ts_ms: int | None = None) -> dict | None:
+    if not (config.KALSHI_API_KEY_ID and config.KALSHI_PRIVATE_KEY_PATH):
         return None
-    path = "/" + config.KALSHI_WS_URL.split("/", 3)[3] if config.KALSHI_WS_URL.count("/") >= 3 else "/trade-api/ws/v2"
-    return KalshiAuth(config.KALSHI_API_KEY_ID, key).create_auth_headers("GET", path)
+    url = ws_url or config.KALSHI_WS_URL
+    return kalshi_auth.sign_headers(config.KALSHI_API_KEY_ID, config.KALSHI_PRIVATE_KEY_PATH, "GET", url, ts_ms=ts_ms)
 
 
 def subscribe_commands(private: bool) -> list[dict]:
@@ -447,9 +636,9 @@ def subscribe_commands(private: bool) -> list[dict]:
     return [{"id": i, "cmd": "subscribe", "params": {"channels": [c]}} for i, c in enumerate(chans, start=1)]
 
 
-def _logged(name: str, fn, *args):
+def _logged(name: str, fn, *args, **kwargs):
     try:
-        n = fn(*args)
+        n = fn(*args, **kwargs)
         if n:
             log.info("%s: %d", name, n)
         return n
@@ -464,8 +653,8 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
     if auth_headers() is None:
         raise RuntimeError("the Kalshi websocket needs KALSHI_API_KEY_ID and a readable KALSHI_PRIVATE_KEY_PATH")
     private = config.KALSHI_SUBACCOUNT > 0 and config.KALSHI_LIVE_ENABLED
-    last_status = last_flush = last_quotes = last_life = 0.0; last_cat = time.time() - CATALOGUE_S + 30; last_msg = 0.0; rate_n = 0; rate_t = time.time()
-    bg: dict[str, asyncio.Task | None] = {"catalogue": None, "fetch": None, "archive": None}; last_archive = time.time() - ARCHIVE_S + 120
+    last_status = last_flush = last_quotes = last_life = last_fill_catchup = 0.0; last_cat = time.time() - CATALOGUE_S + 30; last_msg = 0.0; rate_n = 0; rate_t = time.time()
+    bg: dict[str, asyncio.Task | None] = {"catalogue": None, "fetch": None, "archive": None, "fills_catchup": None}; last_archive = time.time() - ARCHIVE_S + 120
     while not (stop is not None and stop.is_set()):
         try:
             headers = auth_headers()                          # signed with the current timestamp: a reconnect with the first handshake's signature is refused (401)
@@ -473,6 +662,11 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
                 agg.reset_seq()
                 for cmd in subscribe_commands(private):
                     await ws.send(json.dumps(cmd))
+                if private and (bg["fills_catchup"] is None or bg["fills_catchup"].done()):
+                    bg["fills_catchup"] = asyncio.create_task(
+                        asyncio.to_thread(_logged, "REST fill catch-up on connect", catchup_fills_rest, None, subaccount=config.KALSHI_SUBACCOUNT, agg=agg)
+                    )
+                    last_fill_catchup = time.time()
                 log.info("kalshi stream connected (%s)", "public + private channels" if private else "public channels"); backoff = 1.0
                 while not (stop is not None and stop.is_set()):
                     try:
@@ -494,6 +688,8 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
                                 agg.reset_seq()
                                 break
                     now = time.time()
+                    if not agg.fill_queue.empty() or not agg.order_queue.empty():
+                        agg.write_private()
                     if now - last_flush >= FLUSH_CHECK_S:
                         before = agg.flushed_through
                         try:
@@ -505,6 +701,11 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
                             last_status = 0.0      # a minute was written: the engine hears of it now, not at the next 5 s status
                     if now - last_quotes >= QUOTE_FLUSH_S:
                         agg.write_quotes(); agg.write_settlements(); agg.write_private(); last_quotes = now
+                    if private and now - last_fill_catchup >= FILL_CATCHUP_S and (bg["fills_catchup"] is None or bg["fills_catchup"].done()):
+                        bg["fills_catchup"] = asyncio.create_task(
+                            asyncio.to_thread(_logged, "REST fill catch-up periodic sweep", catchup_fills_rest, None, subaccount=config.KALSHI_SUBACCOUNT, agg=agg)
+                        )
+                        last_fill_catchup = now
                     if now - last_life >= LIFECYCLE_S and agg.catalogue_todo and (bg["fetch"] is None or bg["fetch"].done()):
                         todo = sorted(agg.catalogue_todo)[:200]; agg.catalogue_todo -= set(todo)
                         bg["fetch"] = asyncio.create_task(asyncio.to_thread(_logged, "markets fetched from the lifecycle channel", fetch_markets, todo)); last_life = now

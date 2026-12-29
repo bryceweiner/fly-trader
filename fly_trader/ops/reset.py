@@ -34,7 +34,7 @@ from ..db.connection import transaction
 
 log = logging.getLogger(__name__)
 
-_MARKET_BOOKS = tuple(b for m in markets.MARKETS.values() for b in m.books)
+_MARKET_BOOKS = tuple(b for m in markets.MARKETS.values() for b in m.all_books)
 PRESERVED_BOOKS = (*_MARKET_BOOKS, "paper_rising", "paper_kalshi_taker", "paper_kalshi_maker", "live_kalshi_taker", "live_kalshi_maker")
 _MEME_RACE_KINDS = tuple(k for m in markets.MARKETS.values() for k in (("selector", "fly") if m.chain == "sol" else (f"selector_{m.chain}", f"fly_{m.chain}")))
 RACE_RUN_KINDS = (*_MEME_RACE_KINDS, "rising", "kalshi_fly")
@@ -63,16 +63,16 @@ def _sql_list(xs) -> str:
     return "(" + ",".join(f"'{x}'" for x in xs) + ")"
 
 
-_LIVE_BOOKS = _sql_list(m.live_book for m in markets.MARKETS.values())
+_LIVE_BOOKS = _sql_list(b for m in markets.MARKETS.values() for b in m.all_live_books)
 _BOOKS, _KINDS, _RACE = _sql_list(PRESERVED_BOOKS), _sql_list(MODEL_KINDS), _sql_list(RACE_RUN_KINDS)
 _RACE_RUNS = f"SELECT run_id FROM runs WHERE kind IN {_RACE}"
-_KEPT_DECISIONS = (f"SELECT decision_id FROM orders WHERE book IN {_BOOKS} AND decision_id IS NOT NULL "
-                   f"UNION SELECT entry_decision_id FROM positions WHERE book IN {_BOOKS} AND entry_decision_id IS NOT NULL "
-                   f"UNION SELECT exit_decision_id FROM positions WHERE book IN {_BOOKS} AND exit_decision_id IS NOT NULL "
+_KEPT_DECISIONS = (f"SELECT decision_id FROM orders WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND decision_id IS NOT NULL "
+                   f"UNION SELECT entry_decision_id FROM positions WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND entry_decision_id IS NOT NULL "
+                   f"UNION SELECT exit_decision_id FROM positions WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND exit_decision_id IS NOT NULL "
                    f"UNION SELECT id FROM decisions WHERE run_id IN ({_RACE_RUNS})")
-_LIVE_DECISIONS = (f"SELECT decision_id FROM orders WHERE book IN {_LIVE_BOOKS} AND decision_id IS NOT NULL "
-                   f"UNION SELECT entry_decision_id FROM positions WHERE book IN {_LIVE_BOOKS} AND entry_decision_id IS NOT NULL "
-                   f"UNION SELECT exit_decision_id FROM positions WHERE book IN {_LIVE_BOOKS} AND exit_decision_id IS NOT NULL")
+_LIVE_DECISIONS = (f"SELECT decision_id FROM orders WHERE (book IN {_LIVE_BOOKS} OR book LIKE 'live%') AND decision_id IS NOT NULL "
+                   f"UNION SELECT entry_decision_id FROM positions WHERE (book IN {_LIVE_BOOKS} OR book LIKE 'live%') AND entry_decision_id IS NOT NULL "
+                   f"UNION SELECT exit_decision_id FROM positions WHERE (book IN {_LIVE_BOOKS} OR book LIKE 'live%') AND exit_decision_id IS NOT NULL")
 
 
 def _archive(conn, table: str, where: str, out_dir: Path) -> int:
@@ -127,9 +127,9 @@ def reset_training_state(reason: str = "runner start", archive: bool = True) -> 
     out_dir = _archive_dir("reset")
     plan = [("decisions", f"WHERE id NOT IN ({_KEPT_DECISIONS})"),
             ("beats", f"WHERE run_id IS NULL OR run_id NOT IN ({_RACE_RUNS})"),
-            ("wealth_marks", f"WHERE book NOT IN {_BOOKS}"),
+            ("wealth_marks", f"WHERE book NOT IN {_BOOKS} AND book NOT LIKE 'live%'"),
             ("brain_snapshots", f"WHERE kind NOT IN {_KINDS}"),
-            *[(t, f"WHERE book NOT IN {_BOOKS}") for t in BOOK_TABLES],
+            *[(t, f"WHERE book NOT IN {_BOOKS} AND book NOT LIKE 'live%'") for t in BOOK_TABLES],
             ("runs", f"WHERE kind NOT IN ('connectome_build','calibration') AND kind NOT IN {_RACE}")]
     with transaction() as conn:
         counts = _wipe(conn, plan, out_dir if archive else None)

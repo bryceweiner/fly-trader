@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 
 from .. import config
 from ..db.connection import transaction
@@ -75,8 +76,8 @@ def discover(conn, rpc, asset: str, decimals: int, kyber: K.Kyber | None = None)
         if _is_id(pool):                                           # a singleton manager's pool id: find the manager from its logs
             head = rpc.block_number(); emitter = None; lo = head - 200_000
             while emitter is None and lo > head - 2_000_000:
-                got = rpc.get_logs_multi(None, lo, lo + 20_000, [None, pool]); scan.pause()
-                emitter = next((g["address"].lower() for g in got if len(g["data"]) >= 2 + 64 * 3), None); lo -= 20_000
+                got = rpc.get_logs_multi(None, lo, lo + 20_000, [V4_SWAP_TOPIC0, pool]); scan.pause()
+                emitter = next((g["address"].lower() for g in got if _decode(g, is_v4=True, pool_id=pool) is not None), None); lo -= 20_000
             if emitter is None:
                 raise K.KyberError(f"no swaps seen for reference pool {pool}")
         else:
@@ -98,7 +99,164 @@ def hop_price(h: dict, sqrt_price_x96: int) -> float:
     return p10 if h["token_in"] == h["token0"] else (1.0 / p10 if p10 > 0 else float("nan"))
 
 
-SWAP_V3 = abi.event_topic("Swap(address,address,int256,int256,uint160,uint128,int24)")      # Uniswap v3 and Slipstream pools
+SWAP_V3 = abi.event_topic("Swap(address,address,int256,int256,uint160,uint128,int24)").lower()      # Uniswap v3 and Slipstream pools
+V4_SWAP_TOPIC0 = v4.TOPIC["Swap"].lower()                   # Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)
+V4_SWAP_DATA_LEN = 2 + 64 * 6                               # exact hex length of v4 Swap log data (6 ABI words)
+MIN_SQRT_PRICE = 4295128739                                 # TickMath.MIN_SQRT_PRICE
+MAX_SQRT_PRICE = 1461446703485210103287273052203988822378723970342  # TickMath.MAX_SQRT_PRICE
+OUTLIER_MAX_RATIO = 5.0                                     # reject single-block jumps > 5.0x
+OUTLIER_MIN_RATIO = 0.2                                     # reject single-block drops < 0.2x
+_V3_SLOT0_DATA = "0x" + abi.selector("slot0()").hex()
+_V4_GET_SLOT0_SEL = abi.selector("getSlot0(bytes32)").hex()
+
+
+def _decode_sqrt_price_word(word_hex: str) -> int | None:
+    """Parse a 32-byte ABI word as uint160 sqrtPriceX96, requiring upper 96 bits == 0 and TickMath bounds."""
+    if not isinstance(word_hex, str) or len(word_hex) != 64:
+        return None
+    try:
+        val = int(word_hex, 16)
+    except ValueError:
+        return None
+    if (val >> 160) != 0:
+        return None
+    if val < MIN_SQRT_PRICE or val > MAX_SQRT_PRICE:
+        return None
+    return val
+
+
+def _decode(g: dict, *, is_v4: bool, pool_id: str | None = None) -> int | None:
+    """Strictly verify and decode sqrtPriceX96 from a reference-pool Swap log.
+
+    Rejects non-Swap events (e.g. ModifyLiquidity on singleton PoolManager), wrong data lengths,
+    non-zero upper 96 bits in the uint160 word, and out-of-range sqrtPriceX96 values.
+    """
+    if not isinstance(g, dict):
+        return None
+    topics = g.get("topics") or []
+    data = g.get("data")
+    if not isinstance(data, str) or not data.startswith("0x"):
+        return None
+    hex_body = data[2:]
+    if is_v4:
+        if len(topics) < 2 or not isinstance(topics[0], str) or topics[0].lower() != V4_SWAP_TOPIC0:
+            return None
+        if pool_id is not None and (not isinstance(topics[1], str) or topics[1].lower() != pool_id.lower()):
+            return None
+        if len(data) != V4_SWAP_DATA_LEN:
+            return None
+    else:
+        if len(topics) < 1 or not isinstance(topics[0], str) or topics[0].lower() != SWAP_V3:
+            return None
+        if len(data) < 2 + 64 * 3 or (len(hex_body) % 64) != 0:
+            return None
+    try:
+        bytes.fromhex(hex_body)
+    except ValueError:
+        return None
+    return _decode_sqrt_price_word(hex_body[128:192])
+
+
+def _read_slot0_sqrt_price(rpc, h: dict) -> int | None:
+    """Verify a reference pool's current sqrtPriceX96 on-chain via slot0() (v3) or StateView.getSlot0() (v4)."""
+    if rpc is None:
+        return None
+    try:
+        if _is_id(h["pool"]):
+            to = config.V4_STATE_VIEW
+            pid_hex = h["pool"][2:] if h["pool"].startswith("0x") else h["pool"]
+            if len(pid_hex) != 64:
+                return None
+            data = "0x" + _V4_GET_SLOT0_SEL + pid_hex.lower()
+        else:
+            to = h["emitter"]
+            data = _V3_SLOT0_DATA
+        if hasattr(rpc, "eth_call"):
+            raw = rpc.eth_call(to, data)
+        elif hasattr(rpc, "call"):
+            raw = rpc.call("eth_call", [{"to": to, "data": data}, "latest"])
+        else:
+            return None
+    except Exception as e:
+        log.warning("rh prices slot0 verification failed for %s/%s: %s", h.get("emitter"), str(h.get("pool"))[:14], str(e)[:160])
+        return None
+    if not isinstance(raw, str) or not raw.startswith("0x") or len(raw) < 2 + 64:
+        return None
+    return _decode_sqrt_price_word(raw[2:66])
+
+
+def _filter_hop_outliers(rpc, h: dict, seq: list[tuple[float, int, int, int]], state: dict, hop_idx: int) -> list[tuple[float, int, int, int]]:
+    """Reject reference-pool price jumps > 5.0x or < 0.2x vs the prior confirmed mark unless corroborated
+    by >= 2 consistent swaps in separate blocks or confirmed via on-chain slot0 RPC read."""
+    prior = state.get(str(hop_idx))
+    confirmed_p: float | None = None
+    if prior is not None:
+        try:
+            cp = hop_price(h, int(prior[1]))
+            if math.isfinite(cp) and cp > 0.0:
+                confirmed_p = cp
+        except (TypeError, ValueError, IndexError):
+            confirmed_p = None
+    raw_pend = state.get(f"pending:{hop_idx}")
+    pending: list[tuple[int, float]] = []
+    if isinstance(raw_pend, list):
+        for item in raw_pend:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                try:
+                    pb, pp = int(item[0]), float(item[1])
+                    if math.isfinite(pp) and pp > 0.0:
+                        pending.append((pb, pp))
+                except (TypeError, ValueError):
+                    continue
+    slot0_checked = False
+    slot0_p: float | None = None
+    accepted: list[tuple[float, int, int, int]] = []
+    for t, blk, li, sp in seq:
+        p = hop_price(h, sp)
+        if not (math.isfinite(p) and p > 0.0):
+            continue
+        if confirmed_p is None:
+            accepted.append((t, blk, li, sp))
+            confirmed_p = p
+            pending.clear()
+            continue
+        if OUTLIER_MIN_RATIO * confirmed_p <= p <= OUTLIER_MAX_RATIO * confirmed_p:
+            accepted.append((t, blk, li, sp))
+            confirmed_p = p
+            pending.clear()
+            continue
+        # Outlier jump (> 5.0x or < 0.2x): require >= 2 consistent swaps in separate blocks OR slot0 confirmation
+        corroborated = any(
+            ob != blk and OUTLIER_MIN_RATIO * op <= p <= OUTLIER_MAX_RATIO * op
+            for ob, op in pending
+        )
+        if corroborated:
+            accepted.append((t, blk, li, sp))
+            confirmed_p = p
+            pending.clear()
+            continue
+        if not slot0_checked:
+            slot0_checked = True
+            s0_sp = _read_slot0_sqrt_price(rpc, h)
+            if s0_sp is not None:
+                s0_p = hop_price(h, s0_sp)
+                if math.isfinite(s0_p) and s0_p > 0.0:
+                    slot0_p = s0_p
+        if slot0_p is not None and OUTLIER_MIN_RATIO * slot0_p <= p <= OUTLIER_MAX_RATIO * slot0_p:
+            accepted.append((t, blk, li, sp))
+            confirmed_p = p
+            pending.clear()
+            continue
+        log.warning("rh prices outlier rejected pool=%s block=%d price=%.6g confirmed=%.6g", h["pool"][:14], blk, p, confirmed_p)
+        if not any(ob == blk and abs(op - p) <= 1e-12 * max(1.0, p) for ob, op in pending):
+            pending.append((blk, p))
+            if len(pending) > 4:
+                pending = pending[-4:]
+    if pending:
+        state[f"pending:{hop_idx}"] = [[b, p] for b, p in pending]
+    else:
+        state.pop(f"pending:{hop_idx}", None)
+    return accepted
 
 
 def _logs(rpc, addresses, lo: int, hi: int, topics) -> list[dict]:
@@ -108,18 +266,21 @@ def _logs(rpc, addresses, lo: int, hi: int, topics) -> list[dict]:
 
 def _swap_logs(rpc, h: dict, lo: int, hi: int) -> list[dict]:
     if _is_id(h["pool"]):
-        return _logs(rpc, [h["emitter"]], lo, hi, [None, h["pool"]])
+        return _logs(rpc, [h["emitter"]], lo, hi, [V4_SWAP_TOPIC0, h["pool"]])
     return _logs(rpc, [h["emitter"]], lo, hi, [SWAP_V3])
 
 
 def fetch_pool_logs(rpc, pools: dict, lo: int, hi: int) -> dict:
     """Swap logs of every reference pool in ``pools`` (``_hop_key`` → hop) over lo..hi, in as few queries as the venues
     allow: one for all the standalone pool contracts (one address list, one Swap topic) and one per singleton manager
-    (its pool ids as the topic-1 list). 2026-10-07: 69 pools queried one by one made a live pass take 1–3.5 min."""
+    (explicit V4_SWAP_TOPIC0 and its pool ids as the topic-1 list). 2026-10-07: 69 pools queried one by one made a live pass take 1–3.5 min."""
     out = {k: [] for k in pools}
     plain = sorted({h["emitter"].lower() for h in pools.values() if not _is_id(h["pool"])})
     if plain:
         for g in _logs(rpc, plain, lo, hi, [SWAP_V3]):
+            tp = g.get("topics") or []
+            if not tp or not isinstance(tp[0], str) or tp[0].lower() != SWAP_V3:
+                continue
             k = (g["address"].lower(), g["address"].lower())
             if k in out:
                 out[k].append(g)
@@ -128,9 +289,11 @@ def fetch_pool_logs(rpc, pools: dict, lo: int, hi: int) -> dict:
         if _is_id(h["pool"]):
             managers.setdefault(h["emitter"].lower(), []).append(h["pool"].lower())
     for em, ids in sorted(managers.items()):
-        for g in _logs(rpc, [em], lo, hi, [None, sorted(set(ids))]):
+        for g in _logs(rpc, [em], lo, hi, [V4_SWAP_TOPIC0, sorted(set(ids))]):
             tp = g.get("topics") or []
-            k = (em, tp[1].lower()) if len(tp) > 1 else None
+            if len(tp) < 2 or not isinstance(tp[0], str) or tp[0].lower() != V4_SWAP_TOPIC0:
+                continue
+            k = (em, tp[1].lower())
             if k in out:
                 out[k].append(g)
     return out
@@ -148,12 +311,28 @@ def scan_asset(conn, rpc, asset: str, hops: list[dict], lo: int, hi: int, state:
     from ..evm.prices import usd_from_native
     per_hop = []
     for i, h in enumerate(hops):
+        is_v4 = _is_id(h["pool"])
+        pid = h["pool"] if is_v4 else None
         got = logs_by_hop[_hop_key(h)] if logs_by_hop is not None else _swap_logs(rpc, h, lo, hi)
-        logs = [g for g in got if len(g["data"]) >= 2 + 64 * 3 and lo <= int(g["blockNumber"], 16) <= hi]
-        ts = times(sorted({int(g["blockNumber"], 16) for g in logs})) if logs else {}
-        seq = sorted((ts[int(g["blockNumber"], 16)], int(g["logIndex"], 16), v4.sqrt_price_word(g)) for g in logs)
+        decoded: list[tuple[int, int, int]] = []
+        for g in got:
+            try:
+                bn = int(g["blockNumber"], 16)
+                li = int(g["logIndex"], 16)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (lo <= bn <= hi):
+                continue
+            sp = _decode(g, is_v4=is_v4, pool_id=pid)
+            if sp is None:
+                log.warning("rh prices dropped invalid/non-Swap log on %s/%s block %d", h["emitter"], h["pool"][:14], bn)
+                continue
+            decoded.append((bn, li, sp))
+        ts = times(sorted({bn for bn, _, _ in decoded})) if decoded else {}
+        seq = sorted((ts[bn], bn, li, sp) for bn, li, sp in decoded if bn in ts)
+        seq = _filter_hop_outliers(rpc, h, seq, state, i)
         per_hop.append(seq)
-    minutes = sorted({int(t // 60) * 60 for seq in per_hop for t, _, _ in seq})
+    minutes = sorted({int(t // 60) * 60 for seq in per_hop for t, _, _, _ in seq})
     rows = []
     idx = [0] * len(hops)
     for m in minutes:
@@ -161,14 +340,14 @@ def scan_asset(conn, rpc, asset: str, hops: list[dict], lo: int, hi: int, state:
         for i, h in enumerate(hops):
             seq = per_hop[i]
             while idx[i] < len(seq) and seq[idx[i]][0] < end:
-                t, _, sp = seq[idx[i]]; state[str(i)] = [t, sp]; idx[i] += 1; n_obs += 1
+                t, _, _, sp = seq[idx[i]]; state[str(i)] = [t, sp]; idx[i] += 1; n_obs += 1
             last = state.get(str(i))
             if last is None:
                 price = None; break
             if end - last[0] > STALE_S:
                 stale = True
             price *= hop_price(h, int(last[1]))
-        if price is not None and price > 0:
+        if price is not None and math.isfinite(price) and price > 0:
             is_st = bool(stable_asset and asset.lower() == stable_asset.lower())
             spx = None if is_st else (stable_px_fn(end) if stable_px_fn is not None else None)
             p_usd = usd_from_native(price, spx, is_stable=is_st)

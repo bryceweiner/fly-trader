@@ -15,7 +15,12 @@ from solders.transaction import VersionedTransaction
 from fly_trader import config
 from fly_trader.agent import rails
 from fly_trader.chain import withdraw as sw
-from fly_trader.chain.cluster_guard import SigningRefused, assert_withdraw_allowed
+from fly_trader.chain.cluster_guard import (
+    MAINNET_GENESIS_HASH,
+    SigningRefused,
+    assert_withdraw_allowed,
+    clear_genesis_cache,
+)
 from fly_trader.chain.rpc import RpcError
 from fly_trader.db.connection import transaction
 from fly_trader.markets import RH_CIRCUIT, SOLANA_CIRCUIT
@@ -54,13 +59,28 @@ class FakeSol:
         self.height += 100
         return self.height
 
+    def call(self, method, params=None):
+        if method == "getGenesisHash":
+            return MAINNET_GENESIS_HASH
+        raise AssertionError(f"unexpected FakeSol.call: {method}")
+
 
 @pytest.fixture
 def sol(monkeypatch):
+    clear_genesis_cache()
     kp, to = Keypair(), str(Keypair().pubkey())
     me = str(kp.pubkey())
     monkeypatch.setattr(config, "FUNDING_ADDRESSES", [to])
     monkeypatch.setattr(config, "SOLANA_CLUSTER", "mainnet-beta"); monkeypatch.setattr(config, "LIVE_ENABLED", False)
+    monkeypatch.setattr(config, "SOLANA_RPC_URL", "https://rpc.test.invalid", raising=False)
+    monkeypatch.setattr(config, "SOLANA_TX_RPC_URL", None, raising=False)
+    monkeypatch.setattr(config, "SIGNER_RPC_URL", None, raising=False)
+    monkeypatch.setattr(config, "SOLANA_RPC_FALLBACK_URLS", (), raising=False)
+    monkeypatch.setattr(config, "SIGNER_RPC_FALLBACK_URLS", (), raising=False)
+    monkeypatch.setattr(
+        "fly_trader.chain.rpc.HttpSolanaRpc.call",
+        lambda self, method, params=None: MAINNET_GENESIS_HASH if method == "getGenesisHash" else None,
+    )
     monkeypatch.setattr("fly_trader.execution.broker_live.CONFIRM_POLL_S", 0.0)
 
     def clean():
@@ -71,6 +91,7 @@ def sol(monkeypatch):
     clean()
     yield SimpleNamespace(kp=kp, me=me, to=to, rpc=FakeSol(me, 2 * LAM, to))
     clean()
+    clear_genesis_cache()
 
 
 def test_sol_plan_leaves_zero_or_rent_and_the_gas_reserve_while_positions_are_open():
@@ -209,7 +230,7 @@ def rh(monkeypatch):
 
 def _flows() -> list[int]:
     with transaction() as conn:
-        return [int(r["wei"]) for r in conn.execute("SELECT wei FROM rh_wallet_flows WHERE kind = 'withdrawal' AND direction = 'out' ORDER BY id")]
+        return [int(r["wei"]) for r in conn.execute("SELECT wei FROM rh_wallet_flows WHERE kind = 'withdrawal' AND direction = 'out' AND status = 'confirmed' ORDER BY id")]
 
 
 def test_rh_guard_needs_a_listed_address_but_not_live_trading(rh, monkeypatch):

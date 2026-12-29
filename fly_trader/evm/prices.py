@@ -226,22 +226,34 @@ def make_stable_px_fn(
 
 def scan_asset(conn, rpc, spec: EvmChainSpec, asset: str, hops: list[dict], lo: int, hi: int, state: dict, times, logs_by_hop: dict | None = None,
                *, stable_asset: str | None = None, stable_px_fn=None) -> int:
+    from ..rh.prices import _decode as _strict_decode, _filter_hop_outliers
     per_hop = []
-    for h in hops:
+    for i, h in enumerate(hops):
+        is_v4 = _is_id(h["pool"])
         got = logs_by_hop[_hop_key(h)] if logs_by_hop is not None else (
-            _logs(rpc, [h["emitter"]], lo, hi, [v4.TOPIC["Swap"], h["pool"]]) if _is_id(h["pool"]) else _logs(rpc, [h["emitter"]], lo, hi, [SWAP_V3]))
-        logs = [g for g in got if len(g["data"]) >= 2 + 64 * 3 and lo <= int(g["blockNumber"], 16) <= hi]
-        ts = times(sorted({int(g["blockNumber"], 16) for g in logs})) if logs else {}
-        seq = sorted((ts[int(g["blockNumber"], 16)], int(g["logIndex"], 16), v4.sqrt_price_word(g)) for g in logs)
+            _logs(rpc, [h["emitter"]], lo, hi, [v4.TOPIC["Swap"], h["pool"]]) if is_v4 else _logs(rpc, [h["emitter"]], lo, hi, [SWAP_V3]))
+        valid = []
+        for g in got:
+            bn = int(g["blockNumber"], 16)
+            if not (lo <= bn <= hi):
+                continue
+            sp = _strict_decode(g, is_v4=is_v4, pool_id=h["pool"] if is_v4 else None)
+            if sp is None:
+                log.warning("%s prices dropped invalid/non-Swap log on %s/%s block %d", spec.chain, h.get("emitter"), str(h.get("pool"))[:14], bn)
+                continue
+            valid.append((bn, int(g["logIndex"], 16), sp))
+        ts = times(sorted({bn for bn, _, _ in valid})) if valid else {}
+        seq = sorted((ts[bn], bn, li, sp) for bn, li, sp in valid if bn in ts)
+        seq = _filter_hop_outliers(rpc, h, seq, state, i)
         per_hop.append(seq)
-    mins = sorted({int(t // 60) * 60 for seq in per_hop for t, _, _ in seq})
+    mins = sorted({int(t // 60) * 60 for seq in per_hop for t, _, _, _ in seq})
     rows = []; idx = [0] * len(hops)
     for m in mins:
         end = m + 60; stale = False; price = 1.0; n_obs = 0
         for i, h in enumerate(hops):
             seq = per_hop[i]
             while idx[i] < len(seq) and seq[idx[i]][0] < end:
-                t, _, sp = seq[idx[i]]; state[str(i)] = [t, sp]; idx[i] += 1; n_obs += 1
+                t, _, _, sp = seq[idx[i]]; state[str(i)] = [t, sp]; idx[i] += 1; n_obs += 1
             last = state.get(str(i))
             if last is None:
                 price = None; break

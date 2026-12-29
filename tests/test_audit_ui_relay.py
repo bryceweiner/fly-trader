@@ -39,12 +39,13 @@ def _load_module(name: str, rel_path: str):
     return mod
 
 
-def _scope(kind="http", method="GET", scheme="http", path="/api/meta", **headers):
+def _scope(kind="http", method="GET", scheme="http", path="/api/meta", client=("127.0.0.1", 50000), **headers):
     return {
         "type": kind,
         "method": method,
         "scheme": scheme,
         "path": path,
+        "client": client,
         "headers": [(k.replace("_", "-").encode(), v.encode()) for k, v in headers.items()],
     }
 
@@ -93,7 +94,7 @@ def audit_console(monkeypatch):
     hosted = runtime.HOSTS_WORKERS
     app = server.create_app(hosts_workers=True)
     try:
-        with TestClient(app, base_url="http://localhost") as c:
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as c:
             c.sup = sup
             yield c
     finally:
@@ -112,6 +113,11 @@ def test_remote_restricted_action_allowlist_and_meta(audit_console, monkeypatch)
     assert m_local["remote_restricted"] is False
     assert "safety.entries" in m_local["allowed_actions"]
     assert "processes.start" in m_local["allowed_actions"]
+
+    # Non-loopback TCP peer is ALWAYS remote-restricted, even with Host: 127.0.0.1:8501
+    assert security.is_remote_restricted(_scope(host="127.0.0.1:8501", scheme="http", client=("203.0.113.42", 12345)))
+    assert security.refusal(_scope(method="POST", scheme="http", path="/api/action/safety.entries",
+                                   host="127.0.0.1:8501", client=("203.0.113.42", 12345), x_fly_console="1")) is not None
 
     # Direct HTTPS: restricted
     assert security.is_remote_restricted(_scope(host="127.0.0.1:8501", scheme="https"))
@@ -463,8 +469,9 @@ def test_stream_relay_hardening(tmp_path, monkeypatch):
     # Compressed tap size cap and calendar.timegm prune
     tap = relay.TransferTap(str(tmp_path), max_mb=0.0002, start=False, keep_days=14)
     tap.note("Gpump")
+    now_ms = int(time.time() * 1000)
     for k in range(10):
-        tap.write({"action": "transfer", "timestamp": 1_800_000_000_000, "transfers": [{"mint": "Gpump", "amount": k, "from": "a" * 20, "to": "b" * 20}]})
+        tap.write({"action": "transfer", "timestamp": now_ms, "transfers": [{"mint": "Gpump", "amount": k, "from": "a" * 20, "to": "b" * 20}]})
     tap.close()
     assert tap.stats["tap_written"] >= 1 and tap.stats["tap_dropped"] >= 1
     assert tap.stats["tap_bytes_today"] <= 200
@@ -479,7 +486,9 @@ def test_stream_relay_hardening(tmp_path, monkeypatch):
         stop = asyncio.Event()
         r = relay.Relay(size=16)
         r.connected = True
-        r.last_upstream = time.time()
+        now_m = time.monotonic()
+        r.last_upstream = now_m
+        r.last_trade_event_ts = now_m
         srv = asyncio.create_task(relay.main(stop=stop, relay=r, port=port, upstream=False))
         await asyncio.sleep(0.25)
         try:

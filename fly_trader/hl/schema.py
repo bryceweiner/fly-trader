@@ -271,4 +271,29 @@ HL_DDL: list[str] = [
         detail jsonb NOT NULL DEFAULT '{}'::jsonb,
         PRIMARY KEY (hour, channel)
     )""",
+    # Strictly tid-idempotent Hyperliquid fill ledger (eliminates WS-vs-HTTP double-accounting & dropped recovery fills)
+    """CREATE TABLE IF NOT EXISTS hl_fills (
+        tid text PRIMARY KEY,
+        book text NOT NULL,
+        cloid text,
+        oid bigint,
+        asset text NOT NULL,
+        side smallint NOT NULL,
+        qty double precision NOT NULL,
+        px double precision NOT NULL,
+        fee_usd double precision NOT NULL DEFAULT 0,
+        closed_pnl double precision,
+        fill_ts timestamptz NOT NULL,
+        source text NOT NULL,
+        applied_at timestamptz NOT NULL DEFAULT now(),
+        raw jsonb
+    )""",
+    "CREATE INDEX IF NOT EXISTS hl_fills_book_ts_idx ON hl_fills (book, fill_ts DESC)",
+    "CREATE INDEX IF NOT EXISTS hl_fills_cloid_idx ON hl_fills (cloid) WHERE cloid IS NOT NULL",
+    # Persisted monotonic high-water nonce per signer wallet (survives restarts & NTP backward steps)
+    """CREATE TABLE IF NOT EXISTS hl_router_nonce (
+        wallet text PRIMARY KEY,
+        last_nonce bigint NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+    )""",
 ]

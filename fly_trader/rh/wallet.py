@@ -1,14 +1,7 @@
-"""The RH bot wallet: nonces, fees, signing, persist-before-broadcast, receipts, exact ERC-20 approvals.
+"""The RH bot wallet: nonces, fees, signing, persist-before-broadcast, finality/reorg checks, exact ERC-20 approvals.
 
-Rules (docs: plan "Accounting / Idempotency"):
-- one transaction in flight per wallet (a lock around send→receipt), so a native-ETH balance delta belongs to exactly
-  one transaction;
-- the signed transaction (nonce, raw bytes, hash) is written to ``rh_txs`` and committed BEFORE it is broadcast, so a
-  crash after broadcast can always be recovered (rebroadcast the same bytes, or cancel at that nonce);
-- nonce = max(the chain's pending count, the highest nonce we signed that is not dropped/replaced + 1);
-- fee = 2 × base fee + tip, never above ``RH_MAX_FEE_GWEI`` per gas (a spike refuses rather than overpays);
-- approvals are exact (never 2**256-1), skipped when the allowance already covers the amount, reset to 0 first only for a
-  token that refuses to change a non-zero allowance.
+Delegates broadcast classification, concrete-block replacement detection, post-confirmation reorg checks, bounded
+cancel fee calculation, and dynamic live/circuit gating to the canonical helpers in ``evm/wallet.py``.
 """
 from __future__ import annotations
 
@@ -19,31 +12,40 @@ import threading
 import time
 
 from .. import config
-from ..db.connection import transaction
 from ..chain.evm import EvmRpcError
+from ..db.connection import transaction
+from ..evm.wallet import (
+    FINALITY_BLOCKS,
+    GAS_MARGIN_ADD,
+    GAS_MARGIN_DEN,
+    GAS_MARGIN_NUM,
+    KNOWN_TX_PHRASES,
+    MAX_UINT,
+    UNSETTLED_STATUSES,
+    FeeTooHigh,
+    NoReceipt,
+    SendFailed,
+    _calldata,
+    _mark_tx_replaced,
+    assert_send_allowed,
+    chain_lock,
+    compute_cancel_fees,
+    confirmed_receipt,
+    is_confirmed_replaced,
+    is_deterministic_send_rejection,
+    verify_recent_mined,
+)
+from ..markets import RH_CIRCUIT
 from . import abi, guard
 from .tx import Eip1559Tx, sign
 
 log = logging.getLogger(__name__)
-
-GAS_MARGIN_NUM, GAS_MARGIN_DEN, GAS_MARGIN_ADD = 13, 10, 10_000     # estimate × 1.3 + 10k: Orbit estimates include the L1 part
 RECEIPT_POLL_S = 1.0
-MAX_UINT = 2 ** 256 - 1
-KNOWN_TX_PHRASES = ("already known", "known transaction", "already in mempool", "transaction already imported")
-
-
-class FeeTooHigh(RuntimeError):
-    pass
-
-
-class NoReceipt(RuntimeError):
-    """Sent, no receipt within the wait: left to ``recover`` (the intent stays open, its token pending)."""
 
 
 class WalletLock:
     """One RH address, one transaction in flight — across threads (trading intents, withdrawals) and processes
-    (CLI tools): a re-entrant thread lock plus a Postgres advisory lock held while the outermost holder has it. The
-    executor's balance deltas are only that intent's because nothing else can send from the address meanwhile."""
+    (CLI tools): a re-entrant thread lock plus a Postgres advisory lock held while the outermost holder has it."""
 
     def __init__(self, address: str):
         self.key = int.from_bytes(hashlib.sha256(("rh-wallet:" + address.lower()).encode()).digest()[:8], "big", signed=True)
@@ -91,16 +93,6 @@ def wallet_lock(address: str) -> WalletLock:
         return _LOCKS.setdefault(address.lower(), WalletLock(address))
 
 
-class SendFailed(RuntimeError):
-    pass
-
-
-def _calldata(d) -> bytes:
-    if isinstance(d, (bytes, bytearray)):
-        return bytes(d)
-    return bytes.fromhex(d[2:] if d.startswith("0x") else d)
-
-
 class RhWallet:
     def __init__(self, rpc, key: bytes | None = None, address: str | None = None):
         self.rpc = rpc
@@ -145,22 +137,33 @@ class RhWallet:
             params.append(state_overrides)
         return self.rpc.call("eth_call", params)
 
+    def verify_reorgs(self, conn, *, finality_blocks: int = FINALITY_BLOCKS) -> list[dict]:
+        return verify_recent_mined(
+            conn, self.rpc, "rh_txs", self.address,
+            finality_blocks=finality_blocks, source="rh_live",
+            circuit_id=RH_CIRCUIT, flow_table="rh_wallet_flows",
+        )
+
     def _settle_unconfirmed(self, conn) -> None:
-        rows = conn.execute("SELECT id, hash, nonce FROM rh_txs WHERE from_addr = %s AND status IN ('signed', 'sent') ORDER BY nonce, id",
-                            (self.address,)).fetchall()
+        conf = config.RH_CONFIRMATIONS
+        self.verify_reorgs(conn)
+        rows = conn.execute(
+            "SELECT id, hash, nonce, kind FROM rh_txs WHERE from_addr = %s AND status IN ('signed', 'sent', 'broadcast_unknown') ORDER BY nonce, id",
+            (self.address,),
+        ).fetchall()
         for row in rows:
             try:
-                rc = self.rpc.receipt(row["hash"])
-                if rc is not None and rc.get("blockNumber"):
+                rc, ok_conf = confirmed_receipt(self.rpc, row["hash"], conf)
+                if ok_conf and rc is not None:
                     self.record_receipt(conn, int(row["id"]), rc)
                     continue
-                if self.rpc.tx_count(self.address, "latest") > int(row["nonce"]):
-                    rc2 = self.rpc.receipt(row["hash"])
-                    if rc2 is not None and rc2.get("blockNumber"):
-                        self.record_receipt(conn, int(row["id"]), rc2)
-                    else:
-                        conn.execute("UPDATE rh_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s AND status IN ('signed', 'sent')",
-                                     (int(row["id"]),))
+                if rc is not None:
+                    continue
+                replaced, rc_orig = is_confirmed_replaced(conn, self.rpc, "rh_txs", self.address, row["hash"], int(row["nonce"]), conf)
+                if rc_orig is not None:
+                    self.record_receipt(conn, int(row["id"]), rc_orig)
+                elif replaced:
+                    _mark_tx_replaced(conn, "rh_txs", "rh_wallet_flows", int(row["id"]), row["hash"], row["kind"])
             except EvmRpcError as e:
                 log.warning("rh next_nonce: could not check unconfirmed tx %s: %s", row["hash"], e)
 
@@ -171,61 +174,94 @@ class RhWallet:
         return max(chain, (int(r["n"]) + 1) if r and r["n"] is not None else 0)
 
     # ---- send
-    def send(self, *, to: str, data=b"", value: int = 0, kind: str, intent_id: int | None = None, position_id: int | None = None,
-             gas: int | None = None, nonce: int | None = None, fees: tuple[int, int] | None = None, router: str | None = None,
-             quote: dict | None = None, build: dict | None = None, on_persist=None) -> dict:
-        """Sign, persist, broadcast. Returns {id, hash, nonce, gas, max_fee}. Raises SendFailed (the row is marked dropped,
-        so its nonce is reused) or FeeTooHigh (nothing signed). ``on_persist(conn, tx_id)`` runs inside the transaction
-        that persists the signed row, so a caller's own link to it is committed before broadcast too."""
+    def send(
+        self,
+        *,
+        to: str,
+        data=b"",
+        value: int = 0,
+        kind: str,
+        intent_id: int | None = None,
+        position_id: int | None = None,
+        gas: int | None = None,
+        nonce: int | None = None,
+        fees: tuple[int, int] | None = None,
+        router: str | None = None,
+        quote: dict | None = None,
+        build: dict | None = None,
+        on_persist=None,
+        liquidation: bool = False,
+    ) -> dict:
+        """Sign, persist, broadcast. Dynamically re-checks ``RH_LIVE_ENABLED`` and Circuit 3 state on non-liquidation
+        broadcasts; marks ``'dropped'`` only on explicit deterministic pre-mempool rejections and ``'broadcast_unknown'``
+        on transport/ambiguous errors so the nonce stays locked for recovery."""
         data = _calldata(data)
         with self.lock:
+            if kind not in ("transfer", "cancel") and not liquidation and not config.RH_LIVE_ENABLED:
+                raise guard.SigningRefused("RH_LIVE_ENABLED is off")
             gas = gas or self.estimate(to, data, value)
             mx, tip = fees or self.fees()
             with transaction() as conn:
+                assert_send_allowed(
+                    conn,
+                    live_enabled=bool(config.RH_LIVE_ENABLED),
+                    live_flag_name="RH_LIVE_ENABLED",
+                    circuit_id=RH_CIRCUIT,
+                    kind=kind,
+                    liquidation=liquidation,
+                    signing_refused_cls=guard.SigningRefused,
+                )
                 n = self.next_nonce(conn) if nonce is None else nonce
                 stx = sign(Eip1559Tx(chain_id=self.rpc.chain_id, nonce=n, max_priority_fee_per_gas=tip, max_fee_per_gas=mx, gas=gas,
                                      to=to.lower(), value=value, data=data), self._key)
                 row = conn.execute(
                     "INSERT INTO rh_txs (intent_id, position_id, kind, from_addr, nonce, hash, raw, to_addr, value_wei, data_sha256, gas_limit, "
                     "max_fee_wei, max_prio_wei, router, quote, build) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                    # the same fields re-signed after a failed broadcast give the same hash: revive that row, never a second one
                     "ON CONFLICT (hash) DO UPDATE SET status = CASE WHEN rh_txs.status = 'dropped' THEN 'signed' ELSE rh_txs.status END, "
                     "error = NULL, updated_at = now() RETURNING id",
                     (intent_id, position_id, kind, self.address, n, stx.hash, stx.raw_hex, to.lower(), value, hashlib.sha256(data).hexdigest(), gas,
                      mx, tip, router, json.dumps(quote) if quote else None, json.dumps(build) if build else None)).fetchone()
                 if on_persist is not None:
                     on_persist(conn, int(row["id"]))
-            tid = int(row["id"])                                              # committed: a crash from here on is recoverable
+            tid = int(row["id"])
             try:
                 self.rpc.send_raw(stx.raw_hex)
-            except EvmRpcError as e:
-                msg = (e.message or "").lower()
-                if any(p in msg for p in KNOWN_TX_PHRASES):
-                    pass                                                      # the node has it: same hash, carry on
-                else:
+            except Exception as e:
+                msg = ((e.message if isinstance(e, EvmRpcError) else str(e)) or "").lower()
+                if isinstance(e, EvmRpcError) and any(p in msg for p in KNOWN_TX_PHRASES):
+                    pass
+                elif is_deterministic_send_rejection(e, self.rpc, self.address, n, stx.hash):
                     with transaction() as conn:
                         conn.execute("UPDATE rh_txs SET status = 'dropped', error = %s, updated_at = now() WHERE id = %s", (str(e)[:300], tid))
+                        if kind == "transfer":
+                            conn.execute("UPDATE rh_wallet_flows SET status = 'failed' WHERE tx_hash = %s AND status = 'pending'", (stx.hash,))
                     raise SendFailed(str(e)) from None
+                else:
+                    log.warning("rh send_raw ambiguous error for %s (nonce %d): %s; marking broadcast_unknown", stx.hash, n, e)
+                    with transaction() as conn:
+                        conn.execute(
+                            "UPDATE rh_txs SET status = 'broadcast_unknown', error = %s, updated_at = now() WHERE id = %s AND status = 'signed'",
+                            (str(e)[:300], tid),
+                        )
+                    raise NoReceipt(f"broadcast unknown ({stx.hash}): {str(e)[:200]}", tx_hash=stx.hash, tx_id=tid) from None
             with transaction() as conn:
                 conn.execute("UPDATE rh_txs SET status = 'sent', updated_at = now() WHERE id = %s AND status = 'signed'", (tid,))
-            return {"id": tid, "hash": stx.hash, "nonce": n, "gas": gas, "max_fee": mx}
+            return {"id": tid, "hash": stx.hash, "nonce": n, "gas": gas, "max_fee": mx, "max_prio": tip}
 
     def wait(self, tx_hash: str, timeout_s: float = 120.0, confirmations: int | None = None) -> dict | None:
         """The receipt once it has ``confirmations`` blocks on top (``RH_CONFIRMATIONS``), or None at the timeout."""
         conf = config.RH_CONFIRMATIONS if confirmations is None else confirmations
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            rc = self.rpc.receipt(tx_hash)
-            if rc is not None and rc.get("blockNumber"):
-                if self.rpc.block_number("latest") - int(rc["blockNumber"], 16) >= conf:
-                    return rc
+            rc, ok_conf = confirmed_receipt(self.rpc, tx_hash, conf)
+            if ok_conf and rc is not None:
+                return rc
             time.sleep(RECEIPT_POLL_S)
         return None
 
     @staticmethod
     def record_receipt(conn, tx_id: int, rc: dict) -> dict:
-        """Store a receipt's outcome on its rh_txs row. Returns {ok, fee_wei, gas_used, block}. A withdrawal (kind
-        'transfer') is booked with its receipt (rh/withdraw.book), once, whichever path records it."""
+        """Store a receipt's outcome on its rh_txs row. Books withdrawals via ``rh/withdraw.book``."""
         gas_used = int(rc["gasUsed"], 16); price = int(rc.get("effectiveGasPrice") or "0x0", 16); fee = gas_used * price
         ok = int(rc.get("status", "0x0"), 16) == 1
         row = conn.execute("UPDATE rh_txs SET status = %s, block = %s, block_hash = %s, gas_used = %s, eff_gas_price_wei = %s, fee_wei = %s, "
@@ -237,8 +273,6 @@ class RhWallet:
         return {"ok": ok, "fee_wei": fee, "gas_used": gas_used, "block": int(rc["blockNumber"], 16)}
 
     def send_and_wait(self, timeout_s: float = 120.0, **kw) -> dict:
-        """``send`` then ``wait`` then ``record_receipt``. Returns the send dict plus {ok, fee_wei, gas_used, block, receipt};
-        ``receipt`` None means no receipt yet (the row stays 'sent' for recovery)."""
         with self.lock:
             s = self.send(**kw)
             rc = self.wait(s["hash"], timeout_s)
@@ -248,15 +282,43 @@ class RhWallet:
                 out = self.record_receipt(conn, s["id"], rc)
             return {**s, **out, "receipt": rc}
 
-    def cancel(self, nonce: int, prev_max_fee: int) -> dict:
-        """Replace whatever sits at ``nonce`` with a 0-value self-transfer at ≥ 1.25 × its fee (the node's replacement rule)."""
-        mx, tip = self.fees()
-        mx = max(mx, prev_max_fee * 5 // 4 + 1); tip = min(max(tip, 1), mx)
-        return self.send(to=self.address, data=b"", value=0, kind="cancel", gas=21_000, nonce=nonce, fees=(mx, tip))
+    def cancel(
+        self,
+        nonce: int,
+        prev_max_fee: int,
+        prev_prio_fee: int = 0,
+        *,
+        intent_id: int | None = None,
+        position_id: int | None = None,
+    ) -> dict:
+        """Replace whatever sits at ``nonce`` with a 0-value self-transfer bumping both prio and max fee by >=25% + 1 wei."""
+        with self.lock:
+            with transaction() as conn:
+                prev = conn.execute(
+                    "SELECT COALESCE(max(max_fee_wei), 0) AS mf, COALESCE(max(max_prio_wei), 0) AS mp "
+                    "FROM rh_txs WHERE from_addr = %s AND nonce = %s AND status <> 'dropped'",
+                    (self.address, int(nonce)),
+                ).fetchone()
+            old_max = max(int(prev_max_fee or 0), int(prev["mf"] or 0) if prev else 0)
+            old_prio = max(int(prev_prio_fee or 0), int(prev["mp"] or 0) if prev else 0)
+            mx, tip = compute_cancel_fees(old_max, old_prio, self.rpc.base_fee(), self.rpc.max_priority_fee(), config.RH_MAX_FEE_GWEI)
+            return self.send(
+                to=self.address, data=b"", value=0, kind="cancel",
+                intent_id=intent_id, position_id=position_id,
+                gas=21_000, nonce=nonce, fees=(mx, tip),
+            )
 
     # ---- ERC-20 approvals: exact, never unlimited
-    def approve_exact(self, token: str, spender: str, amount: int, *, intent_id: int | None = None, position_id: int | None = None) -> dict | None:
-        """Make ``spender``'s allowance at least ``amount`` with an approval of exactly ``amount``. None if it already is."""
+    def approve_exact(
+        self,
+        token: str,
+        spender: str,
+        amount: int,
+        *,
+        intent_id: int | None = None,
+        position_id: int | None = None,
+        liquidation: bool = False,
+    ) -> dict | None:
         if amount <= 0 or amount >= MAX_UINT // 2:
             raise ValueError(f"refusing an approval of {amount}: exact amounts only, never unlimited")
         with self.lock:
@@ -267,16 +329,21 @@ class RhWallet:
             if cur > 0:
                 try:
                     self.simulate(token, data)
-                except EvmRpcError:                                           # a token that refuses non-zero → non-zero changes
-                    z = self.send_and_wait(to=token, data=abi.encode_call("approve(address,uint256)", spender, 0), kind="approve",
-                                           intent_id=intent_id, position_id=position_id)
+                except EvmRpcError:
+                    z = self.send_and_wait(
+                        to=token, data=abi.encode_call("approve(address,uint256)", spender, 0), kind="approve",
+                        intent_id=intent_id, position_id=position_id, liquidation=liquidation,
+                    )
                     if z.get("ok") is None:
-                        raise NoReceipt(z["hash"])
+                        raise NoReceipt(z["hash"], tx_hash=z["hash"], tx_id=z.get("id"))
                     if not z.get("ok"):
                         raise SendFailed(f"resetting the allowance of {token} failed")
-            r = self.send_and_wait(to=token, data=data, kind="approve", intent_id=intent_id, position_id=position_id)
+            r = self.send_and_wait(
+                to=token, data=data, kind="approve",
+                intent_id=intent_id, position_id=position_id, liquidation=liquidation,
+            )
             if r.get("ok") is None:
-                raise NoReceipt(r["hash"])
+                raise NoReceipt(r["hash"], tx_hash=r["hash"], tx_id=r.get("id"))
             if not r.get("ok"):
                 raise SendFailed(f"approve {token} → {spender} reverted")
             return r

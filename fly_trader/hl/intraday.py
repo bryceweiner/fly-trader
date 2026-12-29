@@ -25,6 +25,7 @@ import math
 import time
 import warnings
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
@@ -109,14 +110,29 @@ def _xs_z(df_in: pd.DataFrame) -> pd.DataFrame:
     return df_in.sub(mu, axis=0).div(sd, axis=0).clip(-4.0, 4.0).fillna(0.0)
 
 
-def build_15m_mtf_panel_from_1m(df_1m: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Pivot a 1m OHLCV panel into aligned 15m base matrices plus intra-bar 1m microstructure stats."""
+def build_15m_mtf_panel_from_1m(
+    df_1m: pd.DataFrame,
+    *,
+    as_of: datetime | pd.Timestamp | None = None,
+    drop_incomplete: bool = False,
+) -> dict[str, pd.DataFrame]:
+    """Pivot a 1m OHLCV panel into aligned 15m base matrices plus intra-bar 1m microstructure stats.
+
+    When ``drop_incomplete=True``, strictly drops any still-forming 15m candle stub whose close timestamp
+    (``ts + 15min``) is after ``as_of`` (defaults to ``now_utc``) so partial candles never leak into inference.
+    """
     if df_1m.empty:
         raise RuntimeError("empty 1m Hyperliquid panel; run `fly-trader hl-backfill` first")
     work = df_1m.copy()
     work["ts"] = pd.to_datetime(work["ts"], utc=True)
     work["asset"] = work["asset"].astype(str).str.upper()
 
+    cutoff: pd.Timestamp | None = None
+    if drop_incomplete:
+        cutoff = pd.Timestamp(as_of if as_of is not None else datetime.now(timezone.utc))
+        cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+
+    bar_td = pd.Timedelta(BASE_RULE)
     parts_15 = []
     for asset, grp in work.groupby("asset"):
         g = grp.sort_values("ts").set_index("ts")
@@ -127,20 +143,30 @@ def build_15m_mtf_panel_from_1m(df_1m: pd.DataFrame) -> dict[str, pd.DataFrame]:
         tp_1m = (high_1m + low_1m + close_1m) / 3.0
         lr_sq = np.log(close_1m.clip(lower=1e-12) / close_1m.shift(1).clip(lower=1e-12)).pow(2)
 
-        rs = resample_asset_frame(grp, str(asset), resample_rule=BASE_RULE)
+        rs = resample_asset_frame(
+            grp,
+            str(asset),
+            resample_rule=BASE_RULE,
+            as_of=cutoff.to_pydatetime() if cutoff is not None else None,
+            drop_incomplete=drop_incomplete,
+        )
         if rs.empty:
             continue
         rs = rs.set_index("ts")
-        pv_15 = (tp_1m * vol_1m).resample(BASE_RULE, label="left", closed="left").sum(min_count=1)
-        vs_15 = vol_1m.resample(BASE_RULE, label="left", closed="left").sum(min_count=1).replace(0.0, np.nan)
+        if cutoff is not None:
+            rs = rs[(rs.index + bar_td) <= cutoff]
+            if rs.empty:
+                continue
+        pv_15 = (tp_1m * vol_1m).resample(BASE_RULE, label="left", closed="left", origin="epoch").sum(min_count=1)
+        vs_15 = vol_1m.resample(BASE_RULE, label="left", closed="left", origin="epoch").sum(min_count=1).replace(0.0, np.nan)
         vwap_1m_15 = (pv_15 / vs_15).reindex(rs.index)
-        rv_1m_15 = np.sqrt(lr_sq.resample(BASE_RULE, label="left", closed="left").sum(min_count=1).clip(lower=0.0)).reindex(rs.index)
+        rv_1m_15 = np.sqrt(lr_sq.resample(BASE_RULE, label="left", closed="left", origin="epoch").sum(min_count=1).clip(lower=0.0)).reindex(rs.index)
         rs["intra_vwap"] = vwap_1m_15
         rs["intra_rv"] = rv_1m_15
         parts_15.append(rs.reset_index())
 
     if not parts_15:
-        raise RuntimeError("no 15m bars produced from 1m panel")
+        raise RuntimeError("no completed 15m bars produced from 1m panel")
     p15 = pd.concat(parts_15, ignore_index=True)
     return pivot_15m_matrices(p15)
 
@@ -187,10 +213,13 @@ def _htf_ohlc_features(
     donch_w: int = 20,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Resample OHLC to ``rule`` (open-time left-labeled), compute indicators, and shift strictly past bar close."""
-    o_h = open_.resample(rule, label="left", closed="left").first()
-    h_h = high.resample(rule, label="left", closed="left").max()
-    l_h = low.resample(rule, label="left", closed="left").min()
-    c_h = close.resample(rule, label="left", closed="left").last().dropna(how="all")
+    td = pd.Timedelta(rule)
+    secs = int(td.total_seconds())
+    tick_rule = f"{secs // 3600}h" if (secs > 0 and secs % 3600 == 0) else (f"{secs // 60}min" if (secs > 0 and secs % 60 == 0) else rule)
+    o_h = open_.resample(tick_rule, label="left", closed="left", origin="epoch").first()
+    h_h = high.resample(tick_rule, label="left", closed="left", origin="epoch").max()
+    l_h = low.resample(tick_rule, label="left", closed="left", origin="epoch").min()
+    c_h = close.resample(tick_rule, label="left", closed="left", origin="epoch").last().dropna(how="all")
     o_h, h_h, l_h = o_h.reindex(c_h.index).fillna(c_h), h_h.reindex(c_h.index).fillna(c_h), l_h.reindex(c_h.index).fillna(c_h)
     a_h = atr(h_h, l_h, c_h, period=14)
     es = ema_spread(c_h, fast=ema_f, slow=ema_s, norm=a_h).fillna(0.0)
@@ -522,6 +551,7 @@ class HLV2IntradayModel:
         self,
         panel_1m: pd.DataFrame,
         *,
+        as_of: datetime | pd.Timestamp | None = None,
         prev_w: dict[str, float] | None = None,
         kelly_frac: float | None = None,
         max_asset_frac: float | None = None,
@@ -529,8 +559,9 @@ class HLV2IntradayModel:
         max_abs_beta: float | None = None,
         cvar_99_limit: float | None = None,
     ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict]:
-        """Return ``(weights, sigmas_h, mu_price_bps, risk_info)`` on the latest completed 15m bar."""
-        mats = build_15m_mtf_panel_from_1m(panel_1m)
+        """Return ``(weights, sigmas_h, mu_price_bps, risk_info)`` on the latest strictly completed 15m bar."""
+        cutoff = as_of if as_of is not None else datetime.now(timezone.utc)
+        mats = build_15m_mtf_panel_from_1m(panel_1m, as_of=cutoff, drop_incomplete=True)
         fb = compute_mtf_feature_bundle(mats)
         cols = list(fb["cols"])
         n_t, n_a = fb["close"].shape

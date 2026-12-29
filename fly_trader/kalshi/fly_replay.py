@@ -31,6 +31,7 @@ from ..train import strategies as S
 from ..train.decisions import DecisionSet, random_trades, summarize, taken_idx
 from . import decisions as KD
 from . import fly as KF
+from . import selector as kselector
 from .strategies import KALSHI, effective, hold_s as arm_hold_s, in_universe, label
 
 log = logging.getLogger(__name__)
@@ -43,25 +44,7 @@ KALSHI_PAYOFF_MAX = 99.0         # natural bounded $0/$1 binary return max at 1c
 HOUR_S, DAY_S = R.HOUR_S, R.DAY_S
 CHUNK = R.CHUNK
 
-
-def _day_clustered_ev_ci(returns: np.ndarray, days: np.ndarray, *, n_boot: int = 1000, alpha: float = 0.05, seed: int = 42) -> tuple[float | None, float | None, int]:
-    """Day-clustered bootstrap CI for mean binary contract return (never treats same-day bets as i.i.d.)."""
-    fin = np.isfinite(returns)
-    r = returns[fin]
-    d = days[fin]
-    if len(r) == 0:
-        return None, None, 0
-    uniq = np.unique(d)
-    n_days = int(len(uniq))
-    if n_days < 3:
-        m = float(np.mean(r))
-        return m, m, n_days
-    sums = np.array([float(np.sum(r[d == u])) for u in uniq], dtype=np.float64)
-    cnts = np.array([float(np.sum(d == u)) for u in uniq], dtype=np.float64)
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n_days, size=(n_boot, n_days))
-    boot = sums[idx].sum(axis=1) / np.maximum(cnts[idx].sum(axis=1), 1.0)
-    return float(np.quantile(boot, alpha / 2.0)), float(np.quantile(boot, 1.0 - alpha / 2.0)), n_days
+_day_clustered_ev_ci = kselector.day_clustered_ev_ci
 
 
 def verdict_key(segment: str | None = None) -> str:
@@ -89,11 +72,13 @@ def _recalibrate(ds, order, ts_o, res_o, upto, scores, lines, sizings, now, arms
             al = allowed_o[pos, s_]
             target = len(taken_idx(ds.ts[rows], ds.mint[rows], hs, np.flatnonzero(al)))
             cal = fly_calibrate.calibrate(ds.ts[rows], ds.mint[rows], hs, sc[has], y, prev_line=float(lines[0, s_]),
-                                          prev_sizing=sizings[0][s_], rule="match", target_trades=target, allow_unfilled=(arm == "maker"))
+                                          prev_sizing=sizings[0][s_], rule="match", target_trades=target, allow_unfilled=(arm == "maker"),
+                                          return_cap=None)
         else:
             eff_rule = rule if rule != "match" else "significance"
             cal = fly_calibrate.calibrate(ds.ts[rows], ds.mint[rows], hs, sc[has], y, prev_line=float(lines[0, s_]),
-                                          prev_sizing=sizings[0][s_], rule=eff_rule, allow_unfilled=(arm == "maker"))
+                                          prev_sizing=sizings[0][s_], rule=eff_rule, allow_unfilled=(arm == "maker"),
+                                          return_cap=None)
         for c in range(lines.shape[0]):
             key = (c, s_)
             if key not in line_log:
@@ -124,12 +109,14 @@ def _governance(ds, order, ts_o, res_o, upto, scores, lines, line_log, bank, now
             counts[(c, s_)]["any"] += bool(out["triggers"])
 
 
-def _book(ds, order, ts_o, scores, line_log, choice, boot_lines, arms, mask_pos):
+def _book(ds, order, ts_o, scores, line_log, choice, boot_lines, arms, mask_pos, *, detail: bool = False):
     """The combined book of the per-strategy choices: per row, among the strategies at/above their line in force, the
-    one with the largest margin; (pick, per-row lockup hold s, per-row return of that strategy's arm, arm name).
+    one with the largest margin; (pick, per-row lockup hold s, per-row return of that strategy's arm, arm name) and with
+    ``detail=True`` also per-row winning strategy index ``who`` (-1 elsewhere).
     Unfilled maker rows remain in ``pick`` with resting-order TTL lockup so ``taken_idx`` never uses fill hindsight."""
     N = len(ds.y); key = np.full(N, -np.inf); pick = np.zeros(N, bool)
     hold = np.zeros(N, np.float64); ret = np.full(N, np.nan, np.float32); arm_arr = np.full(N, "", dtype=object)
+    who_arr = np.full(N, -1, dtype=np.int64)
     for s_, c in enumerate(choice):
         Sf, Lf = R._arm(ds, order, ts_o, scores[c, s_], line_log, (c, s_), boot_lines[s_], mask_pos)
         lab = label(ds, arms[s_]); hs = arm_hold_s(ds, arms[s_])
@@ -139,7 +126,8 @@ def _book(ds, order, ts_o, scores, line_log, choice, boot_lines, arms, mask_pos)
         hold = np.where(take, hs, hold)
         ret = np.where(take, lab, ret)
         arm_arr = np.where(take, arms[s_], arm_arr)
-    return pick, hold, ret, arm_arr
+        who_arr = np.where(take, s_, who_arr)
+    return (pick, hold, ret, arm_arr, who_arr) if detail else (pick, hold, ret, arm_arr)
 
 
 def run(days: int | None = None, start_day: int | None = None, configs: list | None = None, stop: threading.Event | None = None, device=None,
@@ -156,6 +144,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     if ds is None:
         prog.update(f"kalshi fly replay ({ver_seg}): building decision points", 0, 1, force=True)
         ds = KD.build(days=days)
+    ds.return_cap = None
     dl = ds.days
     if start_day is None:
         start_day = max(DEFAULT_START, len(dl) - DEFAULT_REPLAY_DAYS)
@@ -293,31 +282,54 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
 
 
 def _kalshi_gate(p: dict, rb: dict, p_edge: float | None, *, weeks: int = 0, sign_ok: bool = True,
-                 frozen: dict | None = None, is_plastic: bool = False) -> tuple[bool, str]:
+                 frozen: dict | None = None, is_plastic: bool = False, holdout: dict | None = None) -> tuple[bool, str]:
+    """Kalshi promotion gate: strict **AND** requiring deploy_decision (n >= MIN_LINE_TRADES, mean > 0, beats random),
+    positive market-relative Brier skill (``brier_skill > 0`` vs market-implied probability), AND daily-clustered
+    statistical significance (``ev_ci_lo > 0`` and ``edge_p <= EDGE_P`` across >= 14 distinct days), AND market-native
+    blind holdout pass whenever a holdout dict is provided."""
     ok, why = selector.deploy_decision(p, rb)
     if not ok:
         return False, why
     ev_ci_lo = p.get("ev_ci_lo")
     brier_skill = p.get("brier_skill")
-    n_days = int(p.get("days_traded") or p.get("days") or 0)
-    # Use day-clustered EV CI / Brier-skill / HAC edge_p instead of low-power 6-week binomial sign test
-    if ev_ci_lo is not None or brier_skill is not None:
-        if n_days and n_days < 14:
-            return False, f"{why}, but traded on too few distinct days ({n_days} < 14)"
-        ev_ok = (ev_ci_lo is not None and float(ev_ci_lo) > 0.0) or (p_edge is not None and p_edge <= R.EDGE_P)
-        brier_ok = brier_skill is not None and float(brier_skill) > 0.0
-        if not (ev_ok or brier_ok):
-            return False, f"{why}, but day-clustered EV CI / Brier skill failed (ev_ci_lo={ev_ci_lo}, p={p_edge}, brier_skill={brier_skill})"
+    n_days = kselector._extract_n_days(p)
+    has_native = (ev_ci_lo is not None or brier_skill is not None or "brier_skill" in p or "ev_ci_lo" in p)
+    if has_native:
+        if n_days < kselector.HOLDOUT_MIN_DAYS:
+            return False, f"{why}, but traded on too few distinct days ({n_days} < {kselector.HOLDOUT_MIN_DAYS})"
+        brier_ok = brier_skill is not None and math.isfinite(float(brier_skill)) and float(brier_skill) > 0.0
+        has_ci = ev_ci_lo is not None and math.isfinite(float(ev_ci_lo))
+        has_ep = p_edge is not None and math.isfinite(float(p_edge))
+        if has_ci and has_ep:
+            ev_ok = (float(ev_ci_lo) > 0.0) and (float(p_edge) <= R.EDGE_P)
+        elif has_ci:
+            ev_ok = float(ev_ci_lo) > 0.0
+        elif has_ep:
+            ev_ok = float(p_edge) <= R.EDGE_P
+        else:
+            ev_ok = False
+        if not (ev_ok and brier_ok):
+            return False, (
+                f"{why}, but Kalshi AND gate failed (requires BOTH positive market-relative Brier skill AND "
+                f"daily-clustered statistical significance: ev_ci_lo={ev_ci_lo}, p={p_edge}, brier_skill={brier_skill})"
+            )
     else:
         if p_edge is not None and p_edge > R.EDGE_P:
             return False, f"{why}, but the mean is not statistically different from zero (p = {p_edge:.3f} > {R.EDGE_P:g})"
         if weeks >= 5 and not sign_ok:
             return False, f"{why}, but the weekly sign test failed ({p.get('weeks_pos')}/{weeks} positive weeks)"
+
+    eff_holdout = holdout if holdout is not None else p.get("holdout")
+    if eff_holdout is not None:
+        h_ok, h_why = kselector.holdout_passes(eff_holdout, require_native=True)
+        if not h_ok:
+            return False, f"{why}, but market-native blind holdout failed: {h_why}"
+
     if is_plastic and frozen is not None and (p.get("mean") is None or frozen.get("mean") is None or p["mean"] <= frozen["mean"]):
         fm = (frozen.get("mean") or 0.0) * 100
         return False, f"{why}, but plastic ({p['mean'] * 100:+.2f}%) did not beat the frozen bootstrap ({fm:+.2f}%)"
     tag = "frozen bootstrap" if not is_plastic else "plastic"
-    return True, f"{why} ({tag}, p = {p_edge:.4f}, ev_ci_lo = {ev_ci_lo})" if p_edge is not None else f"{why} ({tag})"
+    return True, f"{why} ({tag}, p = {p_edge:.4f}, ev_ci_lo = {ev_ci_lo}, brier_skill = {brier_skill})" if p_edge is not None else f"{why} ({tag})"
 
 
 def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_counts, boot, Sday, save_verdict, secs, fly, names, arms, learn) -> dict:
@@ -327,6 +339,10 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
     live_pos = np.arange(len(order)) >= live_from
     sel_pos = live_pos & np.isin(day_o, sel_days); ev_pos = live_pos & np.isin(day_o, ev_days)
     boot_lines = [fly.lines[k] for k in names]
+    # Explicit O(1) inverse lookup from dataset row index -> position in timestamp-sorted `order`
+    # (never np.searchsorted on timestamp-sorted `order`, which silently missed unsorted row indices!).
+    pos_of = np.full(len(ds.y), -1, dtype=np.int64)
+    pos_of[order] = np.arange(len(order), dtype=np.int64)
     per_strategy = {}; choice = []
     for s_, name in enumerate(names):
         y = label(ds, arms[s_]); hs = arm_hold_s(ds, arms[s_]); table = []
@@ -344,41 +360,38 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
                               "arm": arms[s_], "hold_min": arms[s_], "plastic": bool(best != 0)}
 
     def judge(ch):
-        pick, hold, ret, arm_arr = _book(ds, order, ts_o, scores, line_log, ch, boot_lines, arms, ev_pos)
+        pick, hold, ret, arm_arr, who_arr = _book(ds, order, ts_o, scores, line_log, ch, boot_lines, arms, ev_pos, detail=True)
         test = np.zeros(len(ds.y), bool); test[order[ev_pos]] = True
         tr = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(test & pick))
         r_raw = ret[tr]; fin = np.isfinite(r_raw); tr = tr[fin]; r = np.clip(r_raw[fin], -1.0, KALSHI_PAYOFF_MAX)
         day0 = ev_days[0] if ev_days else Sday
-        sc = S.score_trades(ds, tr, ret, day0)
+        sc = S.score_trades(ds, tr, ret, day0, return_cap=None)
         per_day = {}
         for d in sorted(set(ds.day[test].tolist())):
             per_day[str(d)] = summarize(r[ds.day[tr] == d])
         ev_ci_lo, ev_ci_hi, days_traded = _day_clustered_ev_ci(r, ds.day[tr])
-        # Compute Brier skill score on traded rows vs constant base-rate baseline
+        # Compute Brier skill score strictly against the market-implied probability baseline using exact O(1) pos_of lookup.
         brier_skill = None
         if len(tr) >= 10:
-            # Recover implied p_hat from chosen strategy edge + arm effective price
-            p_hats = []
-            for idx_r in tr:
+            p_hats = np.empty(len(tr), dtype=np.float64)
+            eff_arr = np.empty(len(tr), dtype=np.float64)
+            for k_i, idx_r in enumerate(tr):
                 a_r = str(arm_arr[idx_r])
                 eff_r = float(effective(ds.X[idx_r:idx_r + 1], ds.cols, a_r)[0]) / 100.0
-                pos_r = int(np.searchsorted(order, idx_r))
-                if pos_r < len(order) and order[pos_r] == idx_r:
-                    s_idx = arms.index(a_r) if a_r in arms else 0
-                    edge_r = float(scores[ch[s_idx], s_idx, pos_r])
-                    p_hats.append(min(1.0, max(0.0, edge_r + eff_r)))
-                else:
-                    p_hats.append(eff_r)
-            ph_arr = np.asarray(p_hats, dtype=np.float64)
+                eff_arr[k_i] = eff_r
+                pos_r = int(pos_of[idx_r])
+                s_idx = int(who_arr[idx_r]) if int(who_arr[idx_r]) >= 0 else (arms.index(a_r) if a_r in arms else 0)
+                if pos_r < 0:
+                    raise RuntimeError(f"kalshi fly_replay inverse index miss for traded row {idx_r}")
+                edge_r = float(scores[ch[s_idx], s_idx, pos_r])
+                p_hats[k_i] = min(1.0, max(0.0, edge_r + eff_r)) if math.isfinite(edge_r) else math.nan
+            p_mkt = kselector.market_implied_prob(ds.X[tr], ds.cols, fallback_eff=eff_arr)
             y_out = np.asarray(ds.outcome[tr], dtype=np.float64)
-            brier = float(np.mean((ph_arr - y_out) ** 2))
-            p_base = float(np.mean(y_out))
-            brier_ref = float(np.mean((p_base - y_out) ** 2))
-            if brier_ref > 1e-9:
-                brier_skill = round(1.0 - brier / brier_ref, 4)
+            brier_skill = kselector.market_brier_skill(p_hats, p_mkt, y_out)
         pooled = {**summarize(r), "days_positive": sum(1 for v in per_day.values() if v["mean"] is not None and v["mean"] > 0),
-                  "days": len(per_day), "days_traded": days_traded, "weeks": sc.weeks, "weeks_pos": sc.weeks_pos, "sign_ok": sc.sign_ok,
-                  "edge_p": R.edge_p(r, ds.day[tr]), "ev_ci_lo": ev_ci_lo, "ev_ci_hi": ev_ci_hi, "brier_skill": brier_skill}
+                  "days": len(per_day), "days_traded": days_traded, "n_days": days_traded, "weeks": sc.weeks, "weeks_pos": sc.weeks_pos, "sign_ok": sc.sign_ok,
+                  "edge_p": R.edge_p(r, ds.day[tr]), "ev_ci_lo": ev_ci_lo, "ev_ci_hi": ev_ci_hi,
+                  "brier_skill": brier_skill, "brier_baseline": "market_implied"}
         # Arm-matched random baseline (natural bounded $0/$1 binary payoff range [-1.0, 99.0])
         rnd_parts = []
         for a in ("taker", "maker"):
@@ -399,9 +412,11 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
     out = {"S": str(Sday), "selection_days": [str(sel_days[0]), str(sel_days[-1])] if sel_days else None, "evaluation_days": [str(ev_days[0]), str(ev_days[-1])] if ev_days else None,
            "strategies": names, "arms": arms, "per_strategy": per_strategy, "configs": per_strategy[names[0]]["configs"],
            "bootstrap": {k: boot.get(k) for k in ("lines", "calibration", "diagnostics", "gates_ok", "gate_failures")}, "data": KF.KALSHI_FLY_VERSION,
+           "gate_version": kselector.HOLDOUT_GATE_VERSION, "gate_fingerprint": kselector.GATE_FINGERPRINT,
            "secs": secs, "finished_at": datetime.now(timezone.utc).isoformat(), "learning": R._learning_series(learn or {})}
     ev0, rnd0 = judge([0] * len(names))
     out["frozen"] = {**ev0["pooled"], "random": rnd0}
+    boot_holdout = boot.get("holdout") if isinstance(boot, dict) else None
     has_sel = any(v["chosen"] is not None for v in per_strategy.values())
     if not has_sel:
         out.update(passed=False, reason="no strategy made 100 trades on the selection half", fallback_to_frozen=False)
@@ -409,12 +424,12 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         is_plastic = any(v["plastic"] for v in per_strategy.values())
         ev, rnd = judge(choice) if is_plastic else (ev0, rnd0)
         passed, why = _kalshi_gate(ev["pooled"], rnd, ev["pooled"].get("edge_p"), weeks=int(ev["pooled"].get("weeks") or 0),
-                                   sign_ok=bool(ev["pooled"].get("sign_ok")), frozen=ev0["pooled"], is_plastic=is_plastic)
+                                   sign_ok=bool(ev["pooled"].get("sign_ok")), frozen=ev0["pooled"], is_plastic=is_plastic, holdout=boot_holdout)
         p_beats_f = bool(is_plastic and (ev["pooled"]["mean"] or -1) > (ev0["pooled"]["mean"] or -1))
         fallback = False
         if is_plastic and not passed:
             p0, w0 = _kalshi_gate(ev0["pooled"], rnd0, ev0["pooled"].get("edge_p"), weeks=int(ev0["pooled"].get("weeks") or 0),
-                                  sign_ok=bool(ev0["pooled"].get("sign_ok")), frozen=ev0["pooled"], is_plastic=False)
+                                  sign_ok=bool(ev0["pooled"].get("sign_ok")), frozen=ev0["pooled"], is_plastic=False, holdout=boot_holdout)
             if p0:
                 fallback = True
                 out["plastic_attempted"] = {

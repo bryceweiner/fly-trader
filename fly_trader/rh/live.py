@@ -35,6 +35,7 @@ in ETH, through rh/exec.RhExecutor, live money first (CLAUDE.md, agent/live_firs
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -42,6 +43,7 @@ from .. import config
 from ..agent import live_first, live_mirror, rails
 from ..agent.live_mirror import GAP_MAX, GAP_TRADES, MARK_WAIT_S, SWEEP_S, LiveMirrorBase
 from ..db.connection import transaction
+from ..evm.wallet import chain_lock
 from ..execution import ledger
 from ..markets import RH, RH_CIRCUIT
 from . import accounting as A
@@ -166,9 +168,10 @@ class RhLiveMirror(LiveMirrorBase):
                 self.sweep(conn, datetime.now(timezone.utc))
         elif now - self.last_reconcile >= RECONCILE_S and self.wallet.lock.acquire(blocking=False):
             try:
-                self.last_reconcile = now
-                with transaction() as conn:
-                    self.last_reconciled = A.reconcile(conn, self.wallet)
+                with chain_lock("rh"):
+                    self.last_reconcile = now
+                    with transaction() as conn:
+                        self.last_reconciled = A.reconcile(conn, self.wallet)
             finally:
                 self.wallet.lock.release()
 
@@ -221,7 +224,15 @@ class RhLiveMirror(LiveMirrorBase):
             if lot["asset"] == A.NATIVE or lot["asset"].lower() in inflight:
                 continue
             mark, _ = A.base_mark(conn, lot["asset"])
-            value = int(lot["qty_raw"]) / 10 ** A._decimals(conn, lot["asset"]) * (mark or 0.0)
+            if mark is None or not math.isfinite(mark) or mark <= 0.0:
+                log.warning("live rh sweep: skipping lot %s (%s): missing or non-finite base mark (%r)",
+                            lot["id"], lot["asset"], mark)
+                continue
+            value = int(lot["qty_raw"]) / 10 ** A._decimals(conn, lot["asset"]) * mark
+            if not math.isfinite(value):
+                log.warning("live rh sweep: skipping lot %s (%s): non-finite lot value (%r)",
+                            lot["id"], lot["asset"], value)
+                continue
             if value < config.RH_MIN_SWEEP_ETH:
                 conn.execute("UPDATE rh_base_lots SET status = 'dust', closed_at = now() WHERE id = %s", (lot["id"],)); continue
             n += self.ex.submit(RhRequest(kind="liquidate", token=lot["asset"], amount_in=int(lot["qty_raw"]), slippage_bps=config.SLIPPAGE_EXIT_BPS,

@@ -423,7 +423,7 @@ def test_streaming_vs_batch_parity_all_strategies_with_gap_and_idempotency(monke
             if int(ts_a[i + 1]) - int(ts_a[i]) <= HOUR_MS + MIN_MS:
                 contiguous_end_ms.add((pair, int(ts_a[i]) + HOUR_MS))
 
-    hb = mr_1h.HourlyBarState(order_usd=165.0)
+    hb = mr_1h.HourlyBarState(order_usd=165.0, min_minute_coverage=1)
     ts_all = bars["UBTC/USDC"]["ts_ms"].to_numpy(dtype=np.int64)
     rows_by_pair = {p: df.reset_index(drop=True) for p, df in bars.items()}
     stream_evals: list[mr_1h.BarEvaluation] = []
@@ -529,7 +529,7 @@ def test_streaming_vs_batch_parity_all_strategies_with_gap_and_idempotency(monke
 
 def test_progressive_ws_update_exact_bar_volume_and_trades():
     """Dedicated [1B-C1] regression test: 4 progressive ticks on one minute produce exact final OHLCV+trades."""
-    hb = mr_1h.HourlyBarState(order_usd=165.0)
+    hb = mr_1h.HourlyBarState(order_usd=165.0, min_minute_coverage=1)
     t0 = BASE_TS_MS
     for vol, ntr, hi, lo, cl in (
         (1_000.0, 10, 101.0, 99.5, 100.5),
@@ -1215,7 +1215,7 @@ def test_hl_spot_mr_session_full_db_lifecycle(db_conn, tmp_path, monkeypatch):
         now_entry_ms = t0_ms + HOUR_MS + 3_500  # after grace_s=3.0
         res_en = sess.on_ws_rows([
             ("l2", {"pair": "HYPE/USDC", "bid": 18.85, "ask": 18.95, "mid": 18.90, "spread_bps": 52.9, "depth_usd": 200.0, "recv_ms": now_entry_ms}),
-            ("candles_1m", {"pair": "HYPE/USDC", "hl_coin": "@107", "ts_ms": t0_ms, "open": 21.8, "high": 21.8, "low": 18.8, "close": 18.9, "vol_usd": 15_000.0, "n_trades": 50}),
+            ("candles_1m", {"pair": "HYPE/USDC", "hl_coin": "@107", "ts_ms": t0_ms, "open": 21.8, "high": 21.8, "low": 18.8, "close": 18.9, "vol_usd": 15_000.0, "n_trades": 50, "exchange_confirmed": True}),
         ], now_ms=now_entry_ms)
         assert res_en["entered"] == 1 and res_en["open"] == 1
         h_pos = sess._open["HYPE/USDC"]
@@ -1271,7 +1271,7 @@ def test_hl_spot_mr_session_full_db_lifecycle(db_conn, tmp_path, monkeypatch):
         now_pause_ms = now_entry_ms + HOUR_MS
         res_blocked = sess_r.on_ws_rows([
             ("l2", {"pair": "PURR/USDC", "bid": 0.89, "ask": 0.90, "mid": 0.895, "spread_bps": 40.0, "depth_usd": 10_000.0, "recv_ms": now_pause_ms}),
-            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + HOUR_MS, "open": 1.09, "high": 1.09, "low": 0.88, "close": 0.89, "vol_usd": 15_000.0, "n_trades": 50}),
+            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + HOUR_MS, "open": 1.09, "high": 1.09, "low": 0.88, "close": 0.89, "vol_usd": 15_000.0, "n_trades": 50, "exchange_confirmed": True}),
         ], now_ms=now_pause_ms)
         assert res_blocked["entered"] == 0 and "PURR/USDC" not in sess_r._open
         assert rail_calls == 1
@@ -1306,7 +1306,7 @@ def test_hl_spot_mr_session_full_db_lifecycle(db_conn, tmp_path, monkeypatch):
         now_en2_ms = now_pause_ms + HOUR_MS
         res_en2 = sess_r.on_ws_rows([
             ("l2", {"pair": "PURR/USDC", "bid": 0.84, "ask": 0.85, "mid": 0.845, "spread_bps": 40.0, "depth_usd": 5_000.0, "recv_ms": now_en2_ms}),
-            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + 2 * HOUR_MS, "open": 0.89, "high": 0.89, "low": 0.83, "close": 0.84, "vol_usd": 15_000.0, "n_trades": 50}),
+            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + 2 * HOUR_MS, "open": 0.89, "high": 0.89, "low": 0.83, "close": 0.84, "vol_usd": 15_000.0, "n_trades": 50, "exchange_confirmed": True}),
         ], now_ms=now_en2_ms)
         assert res_en2["entered"] == 1
         assert set(sess_r._open.keys()) == {"PURR/USDC"}
@@ -1347,7 +1347,7 @@ def test_hl_spot_mr_session_full_db_lifecycle(db_conn, tmp_path, monkeypatch):
         now_tgt_ms = now_en2_ms + HOUR_MS
         res_tgt = sess_rebased.on_ws_rows([
             ("l2", {"pair": "PURR/USDC", "bid": 1.19, "ask": 1.21, "mid": 1.20, "spread_bps": 40.0, "depth_usd": 5_000.0, "recv_ms": now_tgt_ms}),
-            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + 3 * HOUR_MS, "open": 0.85, "high": 1.22, "low": 0.85, "close": 1.20, "vol_usd": 15_000.0, "n_trades": 50}),
+            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + 3 * HOUR_MS, "open": 0.85, "high": 1.22, "low": 0.85, "close": 1.20, "vol_usd": 15_000.0, "n_trades": 50, "exchange_confirmed": True}),
         ], now_ms=now_tgt_ms)
         assert res_tgt["exited"] == 1 and res_tgt["open"] == 0
         with transaction() as conn:
@@ -1379,7 +1379,7 @@ def test_hl_spot_mr_session_fail_closed_l2_ttl_and_rehydrate_downtime_sl(db_conn
         t_zero = t0_ms + HOUR_MS + 3_500
         res_zd = sess.on_ws_rows([
             ("l2", {"pair": "HYPE/USDC", "bid": 18.85, "ask": 18.95, "mid": 18.90, "spread_bps": 20.0, "depth_usd": 0.0, "recv_ms": t_zero}),
-            ("candles_1m", {"pair": "HYPE/USDC", "hl_coin": "@107", "ts_ms": t0_ms, "open": 21.8, "high": 21.8, "low": 18.8, "close": 18.9, "vol_usd": 15_000.0, "n_trades": 50}),
+            ("candles_1m", {"pair": "HYPE/USDC", "hl_coin": "@107", "ts_ms": t0_ms, "open": 21.8, "high": 21.8, "low": 18.8, "close": 18.9, "vol_usd": 15_000.0, "n_trades": 50, "exchange_confirmed": True}),
         ], now_ms=t_zero)
         assert res_zd["entered"] == 0 and "HYPE/USDC" not in sess._open
 
@@ -1387,7 +1387,7 @@ def test_hl_spot_mr_session_fail_closed_l2_ttl_and_rehydrate_downtime_sl(db_conn
         t_sp = t_zero + HOUR_MS
         res_sp = sess.on_ws_rows([
             ("l2", {"pair": "PURR/USDC", "bid": 0.85, "ask": 0.90, "mid": 0.875, "spread_bps": 150.0, "depth_usd": 10_000.0, "recv_ms": t_sp}),
-            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + HOUR_MS, "open": 1.09, "high": 1.09, "low": 0.86, "close": 0.87, "vol_usd": 15_000.0, "n_trades": 50}),
+            ("candles_1m", {"pair": "PURR/USDC", "hl_coin": "@0", "ts_ms": t0_ms + HOUR_MS, "open": 1.09, "high": 1.09, "low": 0.86, "close": 0.87, "vol_usd": 15_000.0, "n_trades": 50, "exchange_confirmed": True}),
         ], now_ms=t_sp)
         assert res_sp["entered"] == 0 and "PURR/USDC" not in sess._open
 

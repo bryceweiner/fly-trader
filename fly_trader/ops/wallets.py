@@ -88,25 +88,49 @@ def address(chain: str) -> str | None:
         return r["pubkey"] if r else None
 
 
-def money(spec) -> dict | None:
+def money(spec, *, book: str | None = None) -> dict | None:
     """The live book's money from its wallet, not its trades (None before the first wealth mark): ``start`` is the first
-    mark, ``realized`` is what it holds with open positions at cost plus withdrawals/payouts less ``start`` (keeping what
-    the trade ledger never sees: holder fee-shares on Solana, ETH burned or topped up outside a trade on Robinhood Chain),
-    and ``pnl_since_start`` is current wealth plus withdrawals/payouts less ``start``. Single source of truth used by
-    Overview and Trades so no page recomputes a conflicting figure."""
-    book = spec.live_book
+    mark, ``realized`` is what it holds with open positions at cost plus confirmed withdrawals/payouts less ``start`` (keeping
+    what the trade ledger never sees: holder fee-shares on Solana, ETH burned or topped up outside a trade on Robinhood Chain),
+    and ``pnl_since_start`` is current wealth plus confirmed withdrawals/payouts less ``start``. Single source of truth used by
+    Overview, Trades, and Spot so no page recomputes a conflicting figure.
+
+    Accepts a ``MarketSpec`` (optionally with ``book='live_rh_spot'``) or ``'rh_spot'`` / ``'live_rh_spot'``.
+    """
+    is_rh_spot = (
+        spec in ("rh_spot", "live_rh_spot")
+        or book == "live_rh_spot"
+        or getattr(spec, "chain", None) == "rh_spot"
+    )
+    target_book = "live_rh_spot" if is_rh_spot else (book or spec.live_book)
     with transaction() as conn:
-        m = conn.execute("SELECT wealth, positions_value, exposure FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (book,)).fetchone()
+        m = conn.execute("SELECT wealth, positions_value, exposure FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (target_book,)).fetchone()
         if m is None:
             return None
-        start = float(conn.execute("SELECT wealth FROM wealth_marks WHERE book = %s ORDER BY ts LIMIT 1", (book,)).fetchone()["wealth"])
-        if spec.chain == "sol":
-            out = float(conn.execute("SELECT COALESCE(sum((detail->>'sol')::float8), 0) AS s FROM wallet_events WHERE kind = 'withdrawal' AND detail->>'status' = 'confirmed'").fetchone()["s"])
-            held = ledger.deposits_held(conn, book)
+        start = float(conn.execute("SELECT wealth FROM wealth_marks WHERE book = %s ORDER BY ts LIMIT 1", (target_book,)).fetchone()["wealth"])
+        if is_rh_spot:
+            out = float(conn.execute(
+                "SELECT COALESCE(sum(wei), 0) AS w FROM rh_spot_wallet_flows "
+                "WHERE kind IN ('withdrawal', 'payout') AND status = 'confirmed'"
+            ).fetchone()["w"]) / rh_withdraw.WEI
+            held = float(conn.execute(
+                "SELECT COALESCE(sum(basis_eth), 0) AS s FROM rh_spot_base_lots WHERE status = 'open'"
+            ).fetchone()["s"])
+        elif spec.chain == "sol":
+            out = float(conn.execute(
+                "SELECT COALESCE(sum((detail->>'sol')::float8), 0) AS s FROM wallet_events "
+                "WHERE kind = 'withdrawal' AND detail->>'status' = 'confirmed'"
+            ).fetchone()["s"])
+            held = ledger.deposits_held(conn, target_book)
         else:
             es = evm.spec_for(spec.chain)
-            out = float(conn.execute(f"SELECT COALESCE(sum(wei), 0) AS w FROM {es.t('wallet_flows')} WHERE kind IN ('withdrawal', 'payout')").fetchone()["w"]) / rh_withdraw.WEI
-            held = float(conn.execute(f"SELECT COALESCE(sum(basis_{es.u}), 0) AS s FROM {es.t('base_lots')} WHERE status = 'open'").fetchone()["s"])
+            out = float(conn.execute(
+                f"SELECT COALESCE(sum(wei), 0) AS w FROM {es.t('wallet_flows')} "
+                "WHERE kind IN ('withdrawal', 'payout') AND status = 'confirmed'"
+            ).fetchone()["w"]) / rh_withdraw.WEI
+            held = float(conn.execute(
+                f"SELECT COALESCE(sum(basis_{es.u}), 0) AS s FROM {es.t('base_lots')} WHERE status = 'open'"
+            ).fetchone()["s"])
     wealth_now = float(m["wealth"])
     return {
         "start": start,

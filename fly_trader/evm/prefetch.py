@@ -119,6 +119,23 @@ class Prefetch:
         self._rpc, self.lo, self.hi, self.logs, self.times, self.sels, self.source = rpc, lo, hi, logs, times, sels, source
         self._blocks: dict[int, dict] = dict(blocks or {})
         self.served = 0; self.passed = 0; self.served_last = False
+        self.invalidated = False
+
+    def invalidate(self) -> None:
+        """Drop all prefetched logs/blocks/times after a detected reorg so stale fork data can never be served."""
+        self.logs = []
+        self.times = {}
+        self._blocks = {}
+        self.hi = self.lo - 1
+        self.invalidated = True
+
+    def cap_to(self, max_block: int) -> None:
+        """Trim prefetched data strictly to ``<= max_block`` so ingestion never advances past canonical RPC tip."""
+        if max_block < self.hi:
+            self.hi = max_block
+            self.logs = [g for g in self.logs if int(g["blockNumber"], 16) <= max_block]
+            self.times = {b: t for b, t in self.times.items() if b <= max_block}
+            self._blocks = {b: d for b, d in self._blocks.items() if b <= max_block}
 
     def __getattr__(self, name):
         return getattr(self._rpc, name)

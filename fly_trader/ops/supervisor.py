@@ -67,21 +67,35 @@ class Supervisor:
         self.housekeeping_thread: threading.Thread | None = None
         self.autostarted = False
         self.pid = os.getpid()
+        from . import procs
+        self.pgid = procs.proc_pgid(self.pid)
+        self.create_time = procs.proc_create_time(self.pid)
         setup("console")
-        with transaction() as conn:  # thread rows left by a previous console process are stale
-            psutil = __import__("psutil")
-            rows = conn.execute("SELECT id, pid FROM processes WHERE stopped_at IS NULL AND cmd[1] = 'thread'").fetchall()
-            others = {int(r["pid"]) for r in rows if int(r["pid"]) != self.pid}
-            for _ in range(int(REPLACE_WAIT_S / 0.5)):     # a console being replaced is still winding its workers down: wait for it,
-                if not others & {p.pid for p in psutil.process_iter()}:     # or its rows look live and the workers never start
+        # Read active thread rows in a short transaction and close the connection BEFORE any sleep.
+        with transaction() as conn:
+            rows = conn.execute(
+                "SELECT id, pid, create_time FROM processes WHERE stopped_at IS NULL AND cmd[1] = 'thread'"
+            ).fetchall()
+        other_rows = [r for r in rows if int(r["pid"]) != self.pid]
+        if other_rows:
+            deadline = time.monotonic() + float(REPLACE_WAIT_S)
+            while time.monotonic() < deadline:
+                if not any(procs.pid_matches(int(r["pid"]), r.get("create_time")) for r in other_rows):
                     break
                 time.sleep(0.5)
-            live_pids = {p.pid for p in psutil.process_iter()}
-            for r in rows:
-                # A row with our own pid is a previous console's too: this one has registered nothing yet. In a container
-                # the console is always pid 1, so without this every restart refused to register its workers.
-                if int(r["pid"]) == self.pid or int(r["pid"]) not in live_pids:
-                    conn.execute("UPDATE processes SET stopped_at = now(), exit_code = -1 WHERE id = %s", (r["id"],))
+        stale_ids = [
+            int(r["id"])
+            for r in rows
+            if int(r["pid"]) == self.pid or not procs.pid_matches(int(r["pid"]), r.get("create_time"))
+        ]
+        if stale_ids:
+            # A row with our own pid is a previous console's too: this one has registered nothing yet. In a container
+            # the console is always pid 1, so without this every restart refused to register its workers.
+            with transaction() as conn:
+                conn.execute(
+                    "UPDATE processes SET stopped_at = now(), exit_code = -1 WHERE id = ANY(%s) AND stopped_at IS NULL",
+                    (stale_ids,),
+                )
 
     # ---- queries ----
     def alive(self, name: str) -> bool:
@@ -120,8 +134,11 @@ class Supervisor:
                 raise RuntimeError(f"cannot load {name}: {type(e).__name__}: {scrub(str(e))[:200]}") from e
             try:
                 with transaction() as conn:
-                    row = conn.execute("INSERT INTO processes (name, pid, cmd, log_path, started_by) VALUES (%s,%s,%s,%s,%s) RETURNING id",
-                                       (name, self.pid, ["thread", name], f"logs/{name}.log", started_by)).fetchone()
+                    row = conn.execute(
+                        "INSERT INTO processes (name, pid, pgid, cmd, log_path, started_by, create_time) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                        (name, self.pid, self.pgid, ["thread", name], f"logs/{name}.log", started_by, self.create_time),
+                    ).fetchone()
             except Exception as e:                       # e.g. processes_live_uniq: another console (or a stale row) owns this worker
                 raise RuntimeError(f"cannot register {name}: {type(e).__name__}: {scrub(str(e))[:200]}") from e
             ev = threading.Event()
@@ -150,11 +167,31 @@ class Supervisor:
             record_event("error", "console", f"{name} thread crashed: {type(e).__name__}: {e}")
         finally:
             self.stopped_at[name] = datetime.now(timezone.utc)
-            try:
-                with transaction() as conn:
-                    conn.execute("UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s", (code, self.row_ids.get(name)))
-            except Exception:
-                pass
+            row_id = self.row_ids.get(name)
+            if row_id is not None:
+                last_err: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        with transaction() as conn:
+                            conn.execute(
+                                "UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s AND stopped_at IS NULL",
+                                (code, row_id),
+                            )
+                        last_err = None
+                        break
+                    except Exception as db_err:
+                        last_err = db_err
+                        log.warning(
+                            "%s thread: failed to mark processes row %s stopped (attempt %d/3): %s: %s",
+                            name, row_id, attempt + 1, type(db_err).__name__, scrub(str(db_err))[:200],
+                        )
+                        if attempt < 2:
+                            time.sleep(0.5 * (attempt + 1))
+                if last_err is not None:
+                    log.error(
+                        "%s thread: giving up marking processes row %s stopped after 3 attempts: %s: %s",
+                        name, row_id, type(last_err).__name__, scrub(str(last_err))[:200],
+                    )
 
     def request_stop(self, name: str, by: str = "console") -> bool:
         """Ask a worker to stop without waiting (the console's buttons); the audit row is written here."""
@@ -178,7 +215,9 @@ class Supervisor:
 
     def stop_all(self, grace_s: float = 120.0) -> None:
         deadline = time.monotonic() + max(0.0, float(grace_s))
-        self.housekeeping_stop.set()
+        hs = getattr(self, "housekeeping_stop", None)
+        if hs is not None:
+            hs.set()
         for n in WORKERS:
             if self.alive(n):
                 self.stops[n].set()
@@ -186,8 +225,9 @@ class Supervisor:
             t = self.threads.get(n)
             if t and t.is_alive():
                 t.join(max(0.0, deadline - time.monotonic()))
-        if self.housekeeping_thread and self.housekeeping_thread.is_alive():
-            self.housekeeping_thread.join(min(20.0, max(0.0, deadline - time.monotonic())))
+        ht = getattr(self, "housekeeping_thread", None)
+        if ht and ht.is_alive():
+            ht.join(min(20.0, max(0.0, deadline - time.monotonic())))
 
     def _start_housekeeping(self, *, train_active: bool) -> None:
         from . import housekeeping

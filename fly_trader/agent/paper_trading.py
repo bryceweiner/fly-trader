@@ -34,12 +34,13 @@ the most a live buy of it may pay (``MAX_ENTRY_CHASE`` above it).
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
-from . import crash_exit, rails, regime, sizing
+from . import crash_exit, handover, rails, regime, sizing
 from .. import config
 from ..execution import ledger
 from ..market.exit_cost import exit_cost_fraction
@@ -70,8 +71,18 @@ def take_profit_x(ctx, market, mint: str, price: float | None) -> float | None:
 
 def at_take_profit(p: dict, price: float | None) -> bool:
     """Whether ``price`` (a minute's close) reached open position ``p``'s take-profit line."""
-    x, entry = p.get("take_profit_x"), float(p.get("entry_price") or 0.0)
-    return bool(x) and price is not None and entry > 0 and price >= float(x) * entry
+    x = p.get("take_profit_x")
+    if x is None or price is None or isinstance(x, bool) or isinstance(price, bool):
+        return False
+    try:
+        x_f = float(x)
+        entry = float(p.get("entry_price") or 0.0)
+        px = float(price)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(x_f) and math.isfinite(entry) and math.isfinite(px)):
+        return False
+    return x_f > 0.0 and entry > 0.0 and px > 0.0 and px >= x_f * entry
 
 
 def at_stop_loss(p: dict, price: float | None) -> bool:
@@ -90,15 +101,18 @@ def at_stop_loss(p: dict, price: float | None) -> bool:
     return 0.0 < sl_f < 1.0 and entry > 0.0 and px > 0.0 and px <= entry * (1.0 - sl_f)
 
 
-def cooling(conn, book: str, market, m1, horizon_s: float) -> tuple[set, set]:
+def cooling(conn, book: str, market, m1, horizon_s: float, *, active_book: str | None = None) -> tuple[set, set]:
     """(tokens ``book`` sold at their take-profit line whose position's hold has not ended by ``m1``, tokens it sold in a crash
     exit within ``CRASH_REBUY_COOLDOWN_MIN`` of ``m1``): neither is bought again yet. A take-profit's token waits until it
     would have been sold (the walk-forward that set the rule had one position per coin per hold); the wallet's rebuys within
-    an hour of a crash sale lost 25 of 29 times (2026-11-07..18). The fly's book, which the wallet mirrors, also counts the
-    wallet's own crash sales; the race books only their own; the take-profits are always the book's own. The crash cooldown
-    only on a chain with it (``market.has('crash_rebuy_cooldown')``). One query: the minute's live entries wait on it."""
+    an hour of a crash sale lost 25 of 29 times (2026-11-07..18). The active live-seat paper book
+    (``handover.active_paper_book(conn, market.chain)`` — ``paper_selector`` or ``paper_fly``), which the wallet mirrors,
+    also counts the wallet's own crash sales; non-leading race books count only their own; take-profits are always the book's
+    own. The crash cooldown only on a chain with it (``market.has('crash_rebuy_cooldown')``)."""
     cool = float(config.CRASH_REBUY_COOLDOWN_MIN) * 60.0 if market.has("crash_rebuy_cooldown") else 0.0
-    books = [book] + ([market.live_book] if cool > 0 and book == market.fly_book else [])
+    if active_book is None and cool > 0:
+        active_book = handover.active_paper_book(conn, market.chain)
+    books = [book] + ([market.live_book] if cool > 0 and book == active_book else [])
     rows = conn.execute("""SELECT p.mint, p.forced_exit_kind AS k FROM positions p LEFT JOIN decisions d ON d.id = p.entry_decision_id
                            WHERE p.book = ANY(%(books)s) AND p.status = 'closed' AND p.forced_exit_kind IN ('take_profit', 'crash') AND p.closed_at > %(m1)s - interval '1 day'
                              AND ((p.forced_exit_kind = 'take_profit' AND p.book = %(book)s
@@ -251,8 +265,8 @@ def _entries_paused(mn):
 
 
 def _book_halted(mn):
-    """The book's own drawdown halt (``rails.check_book_drawdown``): a query, read only when nothing before it blocks."""
-    return "book halted" if rails.book_halted(mn.conn, mn.book) else None
+    """The book's own drawdown halt (``rails.check_book_drawdown``): paper-only halt never blocks ``live_only_plan``."""
+    return None if mn.live_only_plan else ("book halted" if rails.book_halted(mn.conn, mn.book) else None)
 
 
 def _held(mn, pk):
@@ -600,7 +614,10 @@ def book_minute(ctx, plan: dict) -> dict:
     ledger.mark_positions(conn, book, ctx.prices, {}, m1)
     opens = ledger.open_positions(conn, book); gross_v = 0.0; exit_cost = 0.0; exposure = 0.0
     for p in opens:
-        px = float(p.get("last_mark_price") or p["entry_price"])
+        raw_px = p.get("last_mark_price")
+        px = float(raw_px) if raw_px is not None and math.isfinite(float(raw_px)) and float(raw_px) > 0 else float(p["entry_price"] or 0.0)
+        if not math.isfinite(px) or px < 0.0:
+            px = 0.0
         d = p.get("decimals")
         gross = int(p["qty"]) / 10 ** (6 if d is None else int(d)) * px
         rq = ctx.resqs.get(p["mint"]) or ctx.last_resq(p["mint"])
@@ -611,8 +628,12 @@ def book_minute(ctx, plan: dict) -> dict:
     rebase = rails.book_rebase_at(conn, book)
     peak_row = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)", (book, rebase, rebase)).fetchone()
     peak = max(float(peak_row["pk"] or 0.0), wealth)
-    conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                 (beat, book, m1, cash, positions_net, exit_cost, wealth, peak, (1.0 - wealth / peak) if peak > 0 else 0.0, exposure, len(opens)))
+    ledger.record_wealth_mark(
+        conn, beat_id=beat, book=book, ts=m1,
+        sol_free=cash, positions_value=positions_net, exit_cost=exit_cost,
+        wealth=wealth, peak=peak, drawdown=(1.0 - wealth / peak) if peak > 0 else 0.0,
+        exposure=exposure, n_open=len(opens),
+    )
     rails.check_book_drawdown(conn, book, wealth, peak, drawdown=market.kill_drawdown(), unit=market.unit)   # the book's own kill switch
     picks = plan["picks"]
     return {"beat_id": beat, "entries": plan["entries"], "entered": plan["entered"], "added": plan.get("added", 0), "exited": n_exit, "open": len(opens), "cash": cash, "wealth": wealth,

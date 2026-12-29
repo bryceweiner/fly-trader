@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from fly_trader.evm import token_check as ETC
 from fly_trader.rh import templates as TP, token_check as T, v4_universe as U
 
 
@@ -39,7 +40,7 @@ def test_the_check_reads_a_clones_implementation_template():
     assert T.check(_Rpc(), "0x" + "cc" * 20)["template"] == TP.template_id(GOOD)
 
 
-TOKEN, CREATOR = "0xtpl0000000000000000000000000000000000001", "0xtplcreator"
+TOKEN, CREATOR = "0xtpl0000000000000000000000000000000000001", "0x" + "c1" * 20
 
 
 def _pending(conn):
@@ -65,6 +66,11 @@ class _ProbeRpc:
 
     def call(self, method, params):
         from fly_trader.chain.evm import EvmRpcError
+        if method == "eth_getStorageAt":
+            return "0x" + "00" * 32
+        q = params[0]
+        if q.get("data") in ("0x" + ETC.OWNER_SEL, "0x" + ETC.ADMIN_GETTER_SEL):
+            return "0x" + "00" * 32
         self.probed += 1
         raise EvmRpcError("eth_call", {"code": 3, "message": "execution reverted"})
 

@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import threading
 import time
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -41,8 +43,57 @@ from .. import config
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..execution import ledger
-from . import live_first, rails, regime, sizing
+from . import handover, live_first, rails, regime, sizing
 from .paper_trading import at_stop_loss, at_take_profit, cooling
+
+_mod_log = logging.getLogger(__name__)
+_SUBMIT_TLS = threading.local()
+
+
+@contextmanager
+def defer_submits_scope():
+    """Thread-local scope buffering live order submissions across any ``LiveMirrorBase`` (even one lazily created
+    mid-transaction) until Postgres commits the pre-trade decision rows and the caller calls ``flush_deferred_scope``.
+    Nested scopes (e.g. around a DB savepoint) snapshot the buffer and roll back any entries added inside the nested
+    block if an exception is raised."""
+    prev = getattr(_SUBMIT_TLS, "batches", None)
+    if prev is not None:
+        snap = {mid: (len(b["reqs"]), {tok: list(sides) for tok, sides in b["sides"].items()})
+                for mid, (_, b) in prev.items()}
+        try:
+            yield prev
+        except BaseException:
+            for mid in list(prev):
+                if mid not in snap:
+                    prev.pop(mid, None)
+                else:
+                    n_reqs, old_sides = snap[mid]
+                    _, b = prev[mid]
+                    del b["reqs"][n_reqs:]
+                    b["sides"].clear()
+                    b["sides"].update(old_sides)
+            raise
+        return
+    batches: dict[int, tuple[object, dict]] = {}
+    _SUBMIT_TLS.batches = batches
+    try:
+        yield batches
+    except BaseException:
+        batches.clear()
+        raise
+    finally:
+        _SUBMIT_TLS.batches = None
+
+
+def flush_deferred_scope(batches: dict | None) -> list[bool]:
+    """Dispatch all buffered order submissions captured inside ``defer_submits_scope()`` after DB commit."""
+    out: list[bool] = []
+    if not batches:
+        return out
+    for mirror, batch in list(batches.values()):
+        out.extend(mirror.flush_submits(batch))
+    batches.clear()
+    return out
 
 DEAD_BAG_S, OVERDUE_S, SWEEP_S = 3 * 3600.0, 600.0, 3600.0
 GAP_TRADES, GAP_MAX = 50, 0.02
@@ -55,31 +106,53 @@ ADD_WHY = {"held": HELD, "add: no such position": "the wallet holds no position 
            "v4 paper only": "a plain v4 coin: the wallet waits for the operator (RH_V4_WALLET)"}
 
 
-def gap(conn, *, book: str, mirror: str, add_kind: str, circuit: int, source: str, alert: str, trades: int, gap_max: float,
-        reconciled: bool = False, tag_circuit: bool = False) -> dict:
+def gap(conn, *, book: str, mirror: str | None = None, add_kind: str | tuple[str, ...] | list[str] = "fly_add",
+        circuit: int = 1, source: str = "fly_live", alert: str = "", trades: int = GAP_TRADES, gap_max: float = GAP_MAX,
+        reconciled: bool = False, tag_circuit: bool = False, chain: str | None = None) -> dict:
     """Live vs its paper mirror on the same decisions, over the last ``trades`` closed live trades: live trailing by more
     than ``gap_max`` per trade pauses entries on circuit ``circuit`` and raises an alert (``alert``, with the gap in points
-    and the trades). Left out, as no execution gap: an operator's Sell Now (forced 'operator': the operator's choice); a
-    trade paper added to on a re-pick (an ``add_kind`` decision, agent/paper_trading.plan_minute: the wallet's add may have
-    been sized out or skipped, and the two are then no longer the same trade); with ``reconciled`` (Robinhood Chain) a
-    position the reconciler found gone from the wallet while it was held (ANT 2026-11-03, 0x493f2e7b 11-05: the coin's
-    contract took or wiped the tokens; the reconcile pause handles those, and two of them alone read as a 3.2-point gap)."""
+    and the trades). When ``mirror`` is None, resolves the active live-seat paper book via
+    ``handover.active_paper_book(conn, chain)`` (``paper_selector`` vs ``paper_fly``). Filters out any non-finite return
+    pairs so NaN/Inf can never silently disable the gap monitor."""
+    if mirror is None:
+        mirror = handover.active_paper_book(conn, chain or "sol")
+    add_kinds = [add_kind] if isinstance(add_kind, str) else list(add_kind)
     taken = """AND NOT EXISTS (SELECT 1 FROM circuit_events e WHERE e.kind IN ('rh_reconcile', 'ely_reconcile') AND e.ts >= l.opened_at
                                               AND e.ts <= COALESCE(l.closed_at, now()) AND e.detail::text ILIKE '%%' || lower(l.mint) || '%%')""" if reconciled else ""
     rows = conn.execute(f"""SELECT l.realized_sol / NULLIF(l.cost_sol, 0) AS rl, p.realized_sol / NULLIF(p.cost_sol, 0) AS rp
                             FROM positions l JOIN positions p ON p.entry_decision_id = l.entry_decision_id AND p.book = %s AND p.status = 'closed'
                             WHERE l.book = %s AND l.status = 'closed' AND l.entry_decision_id IS NOT NULL AND COALESCE(l.forced_exit_kind, '') <> 'operator'
                               {taken}
-                              AND NOT EXISTS (SELECT 1 FROM decisions a WHERE a.kind = %s AND (a.detail->>'of_entry')::bigint = l.entry_decision_id)
-                            ORDER BY l.closed_at DESC LIMIT %s""", (mirror, book, add_kind, trades)).fetchall()
-    pairs = [(r["rl"], r["rp"]) for r in rows if r["rl"] is not None and r["rp"] is not None]
+                              AND NOT EXISTS (SELECT 1 FROM decisions a WHERE a.kind = ANY(%s) AND (a.detail->>'of_entry')::bigint = l.entry_decision_id)
+                            ORDER BY l.closed_at DESC LIMIT %s""", (mirror, book, add_kinds, trades)).fetchall()
+    pairs: list[tuple[float, float]] = []
+    skipped_nonfinite = 0
+    for r in rows:
+        rl_v, rp_v = r["rl"], r["rp"]
+        if rl_v is None or rp_v is None:
+            continue
+        try:
+            a, b = float(rl_v), float(rp_v)
+        except (TypeError, ValueError):
+            skipped_nonfinite += 1
+            continue
+        if not (math.isfinite(a) and math.isfinite(b)):
+            skipped_nonfinite += 1
+            continue
+        pairs.append((a, b))
+    if skipped_nonfinite:
+        _mod_log.error("gap(%s vs %s): skipped %d non-finite return pair(s)", book, mirror, skipped_nonfinite)
     rl = np.array([a for a, _ in pairs], dtype=np.float64); rp = np.array([b for _, b in pairs], dtype=np.float64)
-    out = {"trades": int(len(rl)), "live_mean": float(rl.mean()) if len(rl) else None, "mirror_mean": float(rp.mean()) if len(rp) else None}
-    if len(rl) >= trades and rl.mean() - rp.mean() < -gap_max:
+    live_mean = float(rl.mean()) if len(rl) else None
+    mirror_mean = float(rp.mean()) if len(rp) else None
+    out = {"trades": int(len(rl)), "mirror": mirror, "live_mean": live_mean, "mirror_mean": mirror_mean}
+    if (len(rl) >= trades and live_mean is not None and mirror_mean is not None
+            and math.isfinite(live_mean) and math.isfinite(mirror_mean)
+            and live_mean - mirror_mean < -gap_max):
         if not rails.load_circuit(conn, circuit).entries_paused:
             conn.execute("UPDATE circuit_state SET entries_paused = true, updated_at = now() WHERE id = %s", (circuit,))
             conn.execute("INSERT INTO circuit_events (kind, detail) VALUES ('gap_pause', %s)", (json.dumps({**out, "circuit": circuit} if tag_circuit else out),))
-            record_event("error", source, alert.format(gap=(rp.mean() - rl.mean()) * 100, n=len(rl)), out)
+            record_event("error", source, alert.format(gap=(mirror_mean - live_mean) * 100, n=len(rl)), out)
         out["paused"] = True
     return out
 
@@ -98,11 +171,15 @@ class LiveMirrorBase:
 
     def __init__(self, horizon_s: float | None = None):
         self.H = float(horizon_s) if horizon_s is not None else None   # the fly's longest hold, set once it runs (agent/live_first.mirror)
-        self.last_sweep = 0.0
-        self.sent: dict[int, dict] = {}       # decision id -> {"e": its paper entry, "ts": its minute, "tries": n}: a buy queued or in flight
+        self.last_sweep = -math.inf
+        self.sent: dict[int, dict] = {}       # decision id -> {"e": its paper entry, "ts": its minute, "tries": n, "mono_ts": monotonic}: a buy queued or in flight
         self.failed: dict[int, dict] = {}     # the same for a buy that failed without moving anything: sent again while it may be
         self.exit_lock = threading.Lock()     # the live clock's thread and the engine's both send exits: once per minute
         self.exits_through: datetime | None = None
+        self._last_exit_wall: datetime | None = None
+        self._raw_exit_wall: datetime | None = None
+        self._last_exit_mono: float | None = None
+        self._submit_tls = threading.local()  # deferred submission buffer so pre-trade decisions commit BEFORE swaps broadcast
         self.due_mark: tuple | None = None    # (the minute, its beat id): the wealth mark waiting for an idle queue (``idle``)
         self.mark_ctx: tuple | None = None    # the latest minute's, marked again after each order (``_after_order``)
         self.mark_lock = threading.Lock()     # the queue's thread and the engine's both mark
@@ -111,6 +188,96 @@ class LiveMirrorBase:
         self.sale_waits: dict[int, list] = {}   # decision id -> [Event, result, created_monotonic]
         self.sale_waits_lock = threading.Lock()
         self.orders.on_done = self._after_order
+
+    def active_mirror_book(self, conn) -> str:
+        """The paper book currently holding the live seat on this mirror's chain."""
+        return handover.active_paper_book(conn, self.market.chain)
+
+    @contextmanager
+    def defer_submits(self):
+        """Buffer order submissions made on the current thread inside an open DB transaction so callers commit the
+        pre-trade decision rows to Postgres FIRST and only then dispatch live swaps via ``flush_submits(batch)``."""
+        prev = getattr(self._submit_tls, "batch", None)
+        if prev is not None:
+            yield prev
+            return
+        batch = {"reqs": [], "sides": {}}
+        self._submit_tls.batch = batch
+        try:
+            yield batch
+        finally:
+            self._submit_tls.batch = None
+
+    def _active_batch(self) -> dict | None:
+        batch = getattr(self._submit_tls, "batch", None)
+        if batch is not None:
+            return batch
+        batches = getattr(_SUBMIT_TLS, "batches", None)
+        if batches is not None:
+            entry = batches.get(id(self))
+            if entry is None:
+                batch = {"reqs": [], "sides": {}}
+                batches[id(self)] = (self, batch)
+                return batch
+            return entry[1]
+        return None
+
+    def _submit_order(self, req) -> bool:
+        """Submit ``req`` immediately, or buffer it inside ``defer_submits()`` / ``defer_submits_scope()`` enforcing
+        the exact per-token queue rules."""
+        batch = self._active_batch()
+        if batch is None:
+            return self.orders.submit(req)
+        tok = self._key(self._token(req))
+        side = self._side(req)
+        live_pending = self.orders.pending()
+        live_selling = self.orders.selling() if hasattr(self.orders, "selling") else set()
+        existing = ["sell"] if tok in live_selling else (["busy"] if tok in live_pending else [])
+        combined = existing + list(batch["sides"].get(tok, []))
+        if combined and not (side == "buy" and combined == ["sell"]):
+            return False
+        batch["sides"].setdefault(tok, []).append(side)
+        batch["reqs"].append(req)
+        return True
+
+    def flush_submits(self, batch: dict | None) -> list[bool]:
+        """Dispatch buffered requests AFTER Postgres has committed the pre-trade decision rows."""
+        if not batch or not batch.get("reqs"):
+            return []
+        reqs = list(batch["reqs"])
+        batch["reqs"].clear()
+        batch["sides"].clear()
+        out: list[bool] = []
+        for req in reqs:
+            ok = bool(self.orders.submit(req))
+            if not ok:
+                did = getattr(req, "decision_id", None)
+                if self._side(req) == "buy" and did is not None:
+                    self.sent.pop(did, None)
+                _mod_log.warning("%s: deferred %s for %s was refused at flush time",
+                                 self.LOG_NAME, self._side(req), self._token(req))
+            out.append(ok)
+        return out
+
+    def _pending_tokens(self) -> set[str]:
+        p = set(self.orders.pending())
+        batch = self._active_batch()
+        if batch is not None:
+            p |= set(batch["sides"])
+        return p
+
+    def _selling_tokens(self) -> set[str]:
+        s = set(self.orders.selling()) if hasattr(self.orders, "selling") else set()
+        batch = self._active_batch()
+        if batch is not None:
+            live_pending = self.orders.pending()
+            for tok, sides in batch["sides"].items():
+                base = ["sell"] if tok in s else (["busy"] if tok in live_pending else [])
+                if base + sides == ["sell"]:
+                    s.add(tok)
+                else:
+                    s.discard(tok)
+        return s
 
     # ---- the chain's hooks
     @property
@@ -220,7 +387,9 @@ class LiveMirrorBase:
 
     def _retry_over(self, conn, ctx, did: int, f: dict) -> str | None:
         """Why a failed entry is not tried again (None: it may be)."""
-        if (ctx.m1 - f["ts"]).total_seconds() > config.ENTRY_RETRY_MIN * 60.0:
+        elapsed_wall = (ctx.m1 - f["ts"]).total_seconds()
+        elapsed_mono = time.monotonic() - f["mono_ts"] if "mono_ts" in f else 0.0
+        if max(elapsed_wall, elapsed_mono) > config.ENTRY_RETRY_MIN * 60.0:
             return f"not filled within {config.ENTRY_RETRY_MIN:g} min of its decision"
         paper_did = f["e"].get("catchup_of") or did
         if not conn.execute("SELECT 1 FROM positions WHERE book = ANY(%s) AND entry_decision_id = %s AND status = 'open'",
@@ -280,7 +449,7 @@ class LiveMirrorBase:
         unsettled = {self._key(r["mint"]) for r in conn.execute(
             """SELECT DISTINCT output_mint AS mint FROM orders
                WHERE book = %s AND side = 'buy' AND output_mint = ANY(%s)
-                 AND status IN ('ordered', 'executed', 'execute_error')""",
+                 AND status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown')""",
             (self.book, mints)).fetchall()}
         unknown |= unsettled
         tp_cool, crash_cool = cooling(conn, self.book, self.market, m1, self.H or 0.0)
@@ -309,11 +478,53 @@ class LiveMirrorBase:
 
     def _at_cost(self, opens: list, m1: datetime) -> float:
         """The open positions at cost, sized on as bankroll: not a dead-bag ``after`` writes off this minute."""
-        return sum(float(p["cost_sol"]) for p in opens if not self._dead(p, m1))
+        total = 0.0
+        for p in opens:
+            if self._dead(p, m1):
+                continue
+            c = float(p["cost_sol"] or 0.0)
+            if math.isfinite(c) and c > 0.0:
+                total += c
+        return total
 
     def _size(self, e: dict, line: float, table: list | None, bankroll: float, cash: float, resq, **kw) -> tuple[float, str]:
         return sizing.size_position(e["score"], e.get("threshold", line), e.get("table") or table or [], bankroll, cash, resq, flat=config.FLY_SIZING == "flat",
                                     market=self.market, margin=e.get("size_margin"), creator_heavy=bool(e["info"].get("creator_heavy")), **kw)
+
+    def _monotonic_exit_m1(self, m1: datetime) -> datetime:
+        """Monotonic UTC watermark for ``exits_through``: logs CRITICAL if wall clock steps backwards by > 2.0 s
+        and advances by elapsed whole monotonic minutes while wall clock lags behind the watermark so due exits
+        and kill-switch liquidations never freeze on NTP backward steps."""
+        mono = time.monotonic()
+        raw_prev = getattr(self, "_raw_exit_wall", None)
+        if raw_prev is not None:
+            step_back = (raw_prev - m1).total_seconds()
+            if step_back > live_first.CLOCK_STEP_BACK_CRIT_S:
+                self.log.critical(
+                    "%s: wall clock stepped backwards by %.3fs in exits() (prev=%s now=%s); "
+                    "clamping to monotonic UTC watermark so exits and liquidations never freeze",
+                    self.LOG_NAME, step_back, raw_prev.isoformat(), m1.isoformat(),
+                )
+        self._raw_exit_wall = m1
+        if self._last_exit_wall is not None:
+            if m1 < self._last_exit_wall:
+                base_mono = self._last_exit_mono if self._last_exit_mono is not None else mono
+                dt_mono = max(0.0, mono - base_mono)
+                step_min = math.floor(dt_mono / 60.0) * 60.0
+                if step_min >= 60.0:
+                    eff = self._last_exit_wall + timedelta(seconds=step_min)
+                    self._last_exit_wall = eff
+                    self._last_exit_mono = base_mono + step_min
+                    return eff
+                return self._last_exit_wall
+            if m1 > self._last_exit_wall:
+                self._last_exit_wall = m1
+                self._last_exit_mono = mono
+                return m1
+            return m1
+        self._last_exit_wall = m1
+        self._last_exit_mono = mono
+        return m1
 
     def exits(self, conn, *, m1: datetime, run_id: str, beat_id: int | None = None) -> dict:
         """The sales due at minute ``m1``, sent once per minute: by the live clock at the boundary (agent/live_first.py),
@@ -321,10 +532,11 @@ class LiveMirrorBase:
         genuinely unsellable (``_is_unsellable``); otherwise it keeps retrying at forced slippage."""
         n_exit = n_liq = 0
         with self.exit_lock:
+            m1 = self._monotonic_exit_m1(m1)
             if self.exits_through is not None and m1 <= self.exits_through:
                 return {"exited": 0, "liquidated": 0}
             self.exits_through = m1
-            inflight = self.orders.pending(); liquidate = self._liquidate(conn)
+            inflight = self._pending_tokens(); liquidate = self._liquidate(conn)
             for p in ledger.open_positions(conn, self.book):
                 if self._key(p["mint"]) in inflight:
                     continue
@@ -335,7 +547,7 @@ class LiveMirrorBase:
                     n_exit += self._sell(conn, p, did, config.SLIPPAGE_FORCED_BPS if overdue else config.SLIPPAGE_EXIT_BPS)
                 elif liquidate and held < H:         # the kill switch stops holding, not only entering
                     did = self._decision(conn, m1, run_id, beat_id, p, "kill switch: liquidating", True)
-                    n_liq += self._sell(conn, p, did, config.SLIPPAGE_FORCED_BPS)
+                    n_liq += self._sell(conn, p, did, config.SLIPPAGE_FORCED_BPS, "liquidation")
         if n_liq:
             record_event("error", self.SOURCE, f"kill switch: liquidating {n_liq} open {self.WHAT} position(s)", {"positions": n_liq})
         return {"exited": n_exit, "liquidated": n_liq}
@@ -346,7 +558,7 @@ class LiveMirrorBase:
         flight the queue's."""
         n = 0
         with self.exit_lock:
-            inflight = self.orders.pending()
+            inflight = self._pending_tokens()
             for p in ledger.open_positions(conn, self.book):
                 px = prices.get(p["mint"])
                 if self._key(p["mint"]) in inflight or not at_take_profit(p, px):
@@ -364,7 +576,7 @@ class LiveMirrorBase:
         sell, one in flight the queue's."""
         n = 0
         with self.exit_lock:
-            inflight = self.orders.pending()
+            inflight = self._pending_tokens()
             for p in ledger.open_positions(conn, self.book):
                 px = prices.get(p["mint"])
                 if self._key(p["mint"]) in inflight or not at_stop_loss(p, px):
@@ -392,7 +604,7 @@ class LiveMirrorBase:
             p = next((p for p in ledger.open_positions(conn, self.book) if int(p["id"]) == int(position_id)), None)
             if p is None:
                 raise ValueError("this position is no longer open")
-            if self._key(p["mint"]) in self.orders.pending():
+            if self._key(p["mint"]) in self._pending_tokens():
                 raise ValueError("an order of this token is already queued or in flight")
             did = self._decision(conn, datetime.now(timezone.utc), None, None, p, "sold now by the operator", True)
             with self.sale_waits_lock:
@@ -431,7 +643,7 @@ class LiveMirrorBase:
             self._settled(conn, ctx, run_id, beat_id, r)
         ex = self.exits(conn, m1=m1, run_id=run_id, beat_id=beat_id)
         # a token whose only order is its sale is not held: a buy queues behind the sale (paper sold and bought it again)
-        opens = ledger.open_positions(conn, self.book); inflight = self.orders.pending(); selling = self.orders.selling()
+        opens = ledger.open_positions(conn, self.book); inflight = self._pending_tokens(); selling = self._selling_tokens()
         held_mints = {self._key(p["mint"]) for p in opens if self._key(p["mint"]) not in selling} | (inflight - selling)
         c = rails.load_circuit(conn, self.market.circuit_id)
         blocked = "kill switch" if c.kill_switch else "circuit tripped" if rails.breaker_blocks(c) else "paused" if c.entries_paused else None
@@ -452,6 +664,7 @@ class LiveMirrorBase:
         if self.failed or entries or catchups:
             rot = regime.rotator_for(ctx, self.book)
             bankroll, cash = self._funds(conn, ctx, opens, m1)
+            budget = live_first.begin_tick_reserve(self.market.chain, ctx.m1_epoch, cash, self.market.gas_reserve())
             # Recompute lag right before submitting live entries in case drain/exits/_funds spent seconds.
             stale = _cur_lag() > config.ENTRY_MAX_LAG_S
             for did, f in list(self.failed.items()):     # failed entries first (older decisions), each against every rail again
@@ -468,13 +681,14 @@ class LiveMirrorBase:
                 stale = _cur_lag() > config.ENTRY_MAX_LAG_S
                 rail = (blocked or ("stale minute" if stale else None) or ("held" if mint in held_mints else None) or (None if "ref_price" in v else "no longer a buy")
                         or ("base mark stale" if self._base_stale(conn, route) else None) or rot_rail)
-                size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, ctx.resqs.get(e["mint"]) or e["info"]["resq"], rotator_mult=rot_mult)
-                if rail or size <= 0:
-                    why = rot.pause_reason(e.get("strategy")) if rail == "rotator_paused" else (v["why"] if rail == "no longer a buy" else rail or why)
+                size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, budget.remaining_cash, ctx.resqs.get(e["mint"]) or e["info"]["resq"], rotator_mult=rot_mult)
+                if rail or size <= 0 or not budget.can_approve(size):
+                    why = rot.pause_reason(e.get("strategy")) if rail == "rotator_paused" else (v["why"] if rail == "no longer a buy" else rail or (why or "gas reserve"))
                     skipped.append((mint, why)); self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", f"retry not sent: {why}", size, retry=True, **rot_detail); continue
                 if self._buy(e, size, route, retry=f["tries"]):
+                    budget.approve(size)
                     self.failed.pop(did); self.sent[did] = {**f, "e": e, "tries": f["tries"] + 1}
-                    n_enter += 1; n_retry += 1; cash -= size; held_mints.add(mint)
+                    n_enter += 1; n_retry += 1; held_mints.add(mint)
             for e in entries:
                 mint = self._key(e["mint"])
                 rot_mult = rot.multiplier(e.get("strategy")) if rot is not None else 1.0
@@ -489,12 +703,13 @@ class LiveMirrorBase:
                     rail = blocked or ("add: no such position" if p is None or p.get("entry_decision_id") != e["of_entry"] else None) \
                         or ("held" if mint in inflight else None) or ("v4 paper only" if self._v4_refused(e) else None) \
                         or ("base mark stale" if self._base_stale(conn, route) else None) or rot_rail
-                    size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, cash, e["info"]["resq"], **self._stake(e), held_cost=float(p["cost_sol"]), rotator_mult=rot_mult)
-                    if rail or size <= 0:
-                        why = rot.pause_reason(e.get("strategy")) if rail == "rotator_paused" else (self._stale_why(route) if rail == "base mark stale" else ADD_WHY.get(rail, rail or why))
+                    size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, budget.remaining_cash, e["info"]["resq"], **self._stake(e), held_cost=float(p["cost_sol"]), rotator_mult=rot_mult)
+                    if rail or size <= 0 or not budget.can_approve(size):
+                        why = rot.pause_reason(e.get("strategy")) if rail == "rotator_paused" else (self._stale_why(route) if rail == "base mark stale" else ADD_WHY.get(rail, rail or (why or "gas reserve")))
                         skipped.append((mint, rail or why)); self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", why, size, add=True, **rot_detail); continue
                     if self._buy(e, size, route):
-                        n_add += 1; cash -= size; self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1}
+                        budget.approve(size)
+                        n_add += 1; self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1, "mono_ts": time.monotonic()}
                         self._targeted(conn, e)
                     else:
                         skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size, add=True, **rot_detail)
@@ -509,11 +724,12 @@ class LiveMirrorBase:
                 if rot_rail and not blocked:
                     why = rot.pause_reason(e.get("strategy"))
                     skipped.append((mint, why)); self._blocked(conn, ctx, run_id, beat_id, e, rot_rail, why, 0.0, **rot_detail); continue
-                size, why = self._size(e, line, table, bankroll, cash, e["info"]["resq"], **self._stake(e), rotator_mult=rot_mult)
-                if blocked or size <= 0:
-                    skipped.append((mint, blocked or why)); self._blocked(conn, ctx, run_id, beat_id, e, blocked or "sizing", why, size, **rot_detail); continue
+                size, why = self._size(e, line, table, bankroll, budget.remaining_cash, e["info"]["resq"], **self._stake(e), rotator_mult=rot_mult)
+                if blocked or size <= 0 or not budget.can_approve(size):
+                    skipped.append((mint, blocked or (why or "gas reserve"))); self._blocked(conn, ctx, run_id, beat_id, e, blocked or "sizing", why or "gas reserve", size, **rot_detail); continue
                 if self._buy(e, size, route):
-                    n_enter += 1; cash -= size; held_mints.add(mint); self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1}
+                    budget.approve(size)
+                    n_enter += 1; held_mints.add(mint); self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1, "mono_ts": time.monotonic()}
                     self._targeted(conn, e)
                 else:
                     skipped.append((mint, "held")); self._blocked(conn, ctx, run_id, beat_id, e, "held", HELD, size, **rot_detail)
@@ -541,14 +757,15 @@ class LiveMirrorBase:
                 route = self._route(conn, e)
                 if self._base_stale(conn, route):
                     continue
-                size, why = self._size(e, line, table, bankroll, cash, ctx.resqs.get(m) or info["resq"], **self._stake(e), rotator_mult=rot_mult)
-                if size <= 0:
+                size, why = self._size(e, line, table, bankroll, budget.remaining_cash, ctx.resqs.get(m) or info["resq"], **self._stake(e), rotator_mult=rot_mult)
+                if size <= 0 or not budget.can_approve(size):
                     continue
                 did_cu = self._catchup_decision(conn, m1, run_id, beat_id, e, size, why)
                 e["decision_id"] = did_cu
                 if self._buy(e, size, route):
-                    n_enter += 1; n_catchup += 1; cash -= size; held_mints.add(mint)
-                    self.sent[did_cu] = {"e": e, "ts": m1, "tries": 1}
+                    budget.approve(size)
+                    n_enter += 1; n_catchup += 1; held_mints.add(mint)
+                    self.sent[did_cu] = {"e": e, "ts": m1, "tries": 1, "mono_ts": time.monotonic()}
                 else:
                     conn.execute("UPDATE decisions SET kind = 'blocked', rail = 'held', reason = %s WHERE id = %s", (HELD, did_cu))
                     skipped.append((mint, "held"))
@@ -613,11 +830,20 @@ class LiveMirrorBase:
             return None
         rebase = rails.kill_rebase_at(conn, self.market.circuit_id)
         pk = conn.execute("SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)", (self.book, rebase, rebase)).fetchone()
-        peak = max(float(pk["pk"] or 0.0), w["wealth"])
-        conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                     "ON CONFLICT (beat_id, book) DO UPDATE SET sol_free = EXCLUDED.sol_free, positions_value = EXCLUDED.positions_value, exit_cost = EXCLUDED.exit_cost, "
-                     "wealth = EXCLUDED.wealth, peak = EXCLUDED.peak, drawdown = EXCLUDED.drawdown, exposure = EXCLUDED.exposure, n_open = EXCLUDED.n_open",   # marked again after an order
-                     (beat_id, self.book, m1, w["native"], w["value"], w["exit_cost"], w["wealth"], peak, (1.0 - w["wealth"] / peak) if peak > 0 else 0.0, w["exposure"], w["n_open"]))
+        pk_raw = float(pk["pk"] or 0.0) if pk else 0.0
+        pk_val = pk_raw if math.isfinite(pk_raw) else 0.0
+        wealth_val = float(w["wealth"])
+        if not math.isfinite(wealth_val):
+            self.log.error("%s: non-finite wealth (%r) at mark %s; pausing entries", self.LOG_NAME, w["wealth"], m1.isoformat())
+            self._drawdown(conn, m1, w, pk_val, rebase)
+            return None
+        peak = max(pk_val, wealth_val)
+        ledger.record_wealth_mark(
+            conn, beat_id=beat_id, book=self.book, ts=m1,
+            sol_free=w["native"], positions_value=w["value"], exit_cost=w["exit_cost"],
+            wealth=wealth_val, peak=peak, drawdown=(1.0 - wealth_val / peak) if peak > 0 else 0.0,
+            exposure=w["exposure"], n_open=w["n_open"], upsert=True,
+        )
         killed = self._drawdown(conn, m1, w, peak, rebase)
         setattr(self, self.WALLET, w["native"])
         self.last_mark = {"minute": m1.isoformat(), "wealth": w["wealth"], self.WALLET: w["native"], "killed": bool(killed)}

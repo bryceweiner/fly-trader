@@ -1,8 +1,8 @@
 """The RH Spot executor: swap intents for ``live_rh_spot``, one at a time, on the dedicated RH Spot ETH wallet.
 
-Reuses ``rh.exec`` request/result types and exceptions, ``rh.router.plan_swap``, and ``evm.exec`` simulation/balance
-helpers, while persisting strictly into ``rh_spot_intents`` / ``rh_spot_txs`` / ``rh_spot_legs`` / ``rh_spot_base_lots``,
-accounting via ``rh.spot_accounting``, and recording outcomes strictly on Circuit 6 (``RH_SPOT_CIRCUIT``).
+Shares canonical pre-sim, pinned balance reads, independent output floor enforcement (``enforce_plan_floor``),
+confirmation-safe settlement (``settle_tx_core``), and chain-scoped locking with ``evm/exec.py``, while persisting
+strictly into ``rh_spot_*`` tables and recording outcomes strictly on Circuit 6 (``RH_SPOT_CIRCUIT``).
 """
 from __future__ import annotations
 
@@ -11,16 +11,16 @@ import logging
 import queue
 import threading
 from dataclasses import asdict, fields
-from datetime import datetime, timezone
 
 from .. import config
 from ..agent import rails
+from ..chain.evm import EvmRpcError
 from ..db.apilog import record_event
 from ..db.connection import transaction
-from ..evm.exec import pre_sim_swap, read_balances_at
+from ..evm.exec import enforce_plan_floor, pre_sim_swap, read_balances_at, settle_tx_core
+from ..evm.wallet import chain_lock
 from ..execution import ledger
 from ..markets import RH_SPOT_CIRCUIT
-from ..chain.evm import EvmRpcError
 from . import kyber as K, mr_1h, router, spot_accounting as A
 from .exec import (
     DUPLICATE,
@@ -175,7 +175,7 @@ class RhSpotExecutor:
             log.exception("rh_spot: could not record intent outcome on circuit %d", RH_SPOT_CIRCUIT)
 
     def _execute(self, req: RhRequest) -> RhResult:
-        with self.wallet.lock:
+        with self.wallet.lock, chain_lock("rh_spot"):
             if req.kind == "buy":
                 with transaction() as conn:
                     ok_live, why_live, _dep = mr_1h.can_trade_live(conn)
@@ -206,7 +206,8 @@ class RhSpotExecutor:
                         (iid,),
                     ).fetchone()["n"]
                     unsettled = conn.execute(
-                        "SELECT count(*) AS n FROM rh_spot_txs WHERE intent_id = %s AND kind IN ('approve', 'swap') AND status IN ('signed', 'sent')",
+                        "SELECT count(*) AS n FROM rh_spot_txs WHERE intent_id = %s AND kind IN ('approve', 'swap') "
+                        "AND status IN ('signed', 'sent', 'broadcast_unknown')",
                         (iid,),
                     ).fetchone()["n"]
                 if unsettled:
@@ -252,14 +253,17 @@ class RhSpotExecutor:
                 (route, state, iid),
             )
 
-    def _run_plan(self, plan, iid: int, position_id: int | None) -> dict:
+    def _run_plan(self, plan, iid: int, position_id: int | None, *, liquidation: bool = False) -> dict:
         pre_sim_swap(self.wallet, plan)
         for token, spender, amt in plan.approvals:
-            self.wallet.approve_exact(token, spender, amt, intent_id=iid, position_id=position_id)
+            self.wallet.approve_exact(token, spender, amt, intent_id=iid, position_id=position_id, liquidation=liquidation)
         for c in plan.pre_calls:
-            r = self.wallet.send_and_wait(to=c.to, data=c.data, value=c.value, kind=c.kind, intent_id=iid, position_id=position_id)
+            r = self.wallet.send_and_wait(
+                to=c.to, data=c.data, value=c.value, kind=c.kind,
+                intent_id=iid, position_id=position_id, liquidation=liquidation,
+            )
             if r.get("ok") is None:
-                raise NoReceipt(r["hash"])
+                raise NoReceipt(r["hash"], tx_hash=r["hash"], tx_id=r.get("id"))
             if not r["ok"]:
                 raise SwapReverted(f"{c.kind} before the swap reverted")
         if plan.approvals or plan.pre_calls:
@@ -270,15 +274,25 @@ class RhSpotExecutor:
         r = self.wallet.send_and_wait(
             to=plan.swap.to, data=plan.swap.data, value=plan.swap.value, kind="swap",
             intent_id=iid, position_id=position_id, router=plan.route, quote=plan.quote, build=plan.build,
+            liquidation=liquidation,
         )
         if r.get("ok") is None:
-            raise NoReceipt(r["hash"])
+            raise NoReceipt(r["hash"], tx_hash=r["hash"], tx_id=r.get("id"))
         if not r["ok"]:
             raise SwapReverted(f"swap {r['hash']} reverted")
         return r
 
     def _plan(self, token_in: str, token_out: str, amount: int, slip: float, pool: dict | None):
         return self.planner(self.wallet.address, token_in, token_out, amount, slip, rpc=self.wallet.rpc, pool=pool)
+
+    def _check_floor(self, plan, token_in: str, token_out: str, amount_in: int, slip_bps: float, req: RhRequest, pool: dict | None, *, require_floor: bool = True) -> int | None:
+        return enforce_plan_floor(
+            self.wallet, plan,
+            token_in=token_in, token_out=token_out, amount_in=amount_in,
+            max_slippage_bps=max(float(slip_bps), float(req.max_slippage_bps)),
+            req=req, book=A.BOOK, pool=pool, spec=None,
+            require_floor=require_floor, native_label="ETH",
+        )
 
     def _ladder(self, req: RhRequest) -> list[float]:
         out, s = [], float(req.slippage_bps)
@@ -310,9 +324,10 @@ class RhSpotExecutor:
                     raise
                 return self._buy_two_leg(req, iid)
             self._price_guard(req, req.amount_in, plan.expected_out)
+            self._check_floor(plan, K.NATIVE, req.token, req.amount_in, slip, req, req.pool if eth_q else None, require_floor=False)
             self._route(iid, plan.route, "leg1")
             try:
-                self._run_plan(plan, iid, None)
+                self._run_plan(plan, iid, None, liquidation=False)
                 return self._finish(req, iid, plan.route)
             except SwapReverted as e:
                 last = e
@@ -327,55 +342,82 @@ class RhSpotExecutor:
                 self._plan(req.quote_asset, req.token, p1.expected_out, req.slippage_bps, req.pool).expected_out,
             )
         self._route(iid, "two_leg", "leg1")
-        self._run_plan(p1, iid, None)
-        got = self.wallet.balance_of(req.quote_asset) - self._pre(iid).get(req.quote_asset.lower(), 0)
+        self._run_plan(p1, iid, None, liquidation=False)
+        bal_base = int(self.wallet.balance_of(req.quote_asset))
+        got = min(bal_base, bal_base - self._pre(iid).get(req.quote_asset.lower(), 0))
         self._route(iid, "two_leg", "leg2")
         err = None
-        for slip in self._ladder(req):
-            try:
-                self._run_plan(self._plan(req.quote_asset, req.token, got, slip, req.pool), iid, None)
-                return self._finish(req, iid, "two_leg")
-            except SwapReverted as e:
-                err = e
-                log.info("rh_spot two-leg buy %s: meme leg reverted at %.0f bps: %s", req.token, slip, e)
-            except (router.NoRoute, EvmRpcError) as e:
-                err = e
-                break
+        if got > 0:
+            for slip in self._ladder(req):
+                try:
+                    p2 = self._plan(req.quote_asset, req.token, got, slip, req.pool)
+                    self._check_floor(p2, req.quote_asset, req.token, got, slip, req, req.pool, require_floor=True)
+                    self._run_plan(p2, iid, None, liquidation=False)
+                    return self._finish(req, iid, "two_leg")
+                except SwapReverted as e:
+                    err = e
+                    log.info("rh_spot two-leg buy %s: meme leg reverted at %.0f bps: %s", req.token, slip, e)
+                except (router.NoRoute, EvmRpcError, K.KyberError) as e:
+                    err = e
+                    break
+        else:
+            err = SwapReverted("base leg delivered 0 quote tokens")
         log.warning("rh_spot two-leg buy of %s stopped after base leg: %s", req.token, err)
-        try:
-            self._run_plan(self._plan(req.quote_asset, K.NATIVE, got, config.SLIPPAGE_FORCED_BPS, None), iid, None)
-        except (SwapReverted, router.NoRoute, EvmRpcError) as e2:
-            log.warning("rh_spot: returning base of %s to ETH failed too (%s): stays a lot", req.token, e2)
+        if got > 0:
+            try:
+                p_ref = self._plan(req.quote_asset, K.NATIVE, got, config.SLIPPAGE_FORCED_BPS, None)
+                self._check_floor(p_ref, req.quote_asset, K.NATIVE, got, config.SLIPPAGE_FORCED_BPS, req, None, require_floor=True)
+                self._run_plan(p_ref, iid, None, liquidation=True)
+            except (SwapReverted, router.NoRoute, EvmRpcError, K.KyberError) as e2:
+                log.warning("rh_spot: returning base of %s to ETH failed too (%s): stays a lot", req.token, e2)
         return self._finish(req, iid, "two_leg")
 
     def _sell(self, req: RhRequest, iid: int) -> RhResult:
+        live_bal = int(self.wallet.balance_of(req.token))
+        sell_amt = min(int(req.amount_in), live_bal)
+        if sell_amt < int(req.amount_in):
+            log.warning("rh_spot %s %s: clamping sell qty from %d to on-chain balanceOf %d",
+                        req.kind, req.token, req.amount_in, live_bal)
+        if sell_amt <= 0:
+            raise SwapReverted(f"cannot sell {req.token}: on-chain balanceOf is 0 (requested {req.amount_in})")
         eth_q = _native(req.quote_asset) or req.kind == "liquidate"
         last = None
+        pool_use = req.pool if eth_q and req.kind != "liquidate" else None
         for slip in self._ladder(req):
             try:
-                plan = self._plan(req.token, K.NATIVE, req.amount_in, slip, req.pool if eth_q and req.kind != "liquidate" else None)
+                plan = self._plan(req.token, K.NATIVE, sell_amt, slip, pool_use)
             except router.NoRoute:
                 if eth_q:
                     raise
-                return self._sell_two_leg(req, iid)
+                return self._sell_two_leg(req, iid, sell_amt)
+            self._check_floor(plan, req.token, K.NATIVE, sell_amt, slip, req, pool_use, require_floor=True)
             self._route(iid, plan.route, "leg1")
             try:
-                self._run_plan(plan, iid, req.position_id)
+                self._run_plan(plan, iid, req.position_id, liquidation=True)
                 return self._finish(req, iid, plan.route)
             except SwapReverted as e:
                 last = e
                 log.info("rh_spot sell %s reverted at %.0f bps: %s", req.token, slip, e)
         raise last or SwapReverted("no attempt")
 
-    def _sell_two_leg(self, req: RhRequest, iid: int) -> RhResult:
+    def _sell_two_leg(self, req: RhRequest, iid: int, sell_amt: int | None = None) -> RhResult:
+        amt = int(sell_amt) if sell_amt is not None else min(int(req.amount_in), int(self.wallet.balance_of(req.token)))
+        if amt <= 0:
+            raise SwapReverted(f"cannot sell {req.token}: on-chain balanceOf is 0 (requested {req.amount_in})")
         self._route(iid, "two_leg", "leg1")
-        self._run_plan(self._plan(req.token, req.quote_asset, req.amount_in, req.max_slippage_bps, req.pool), iid, req.position_id)
-        got = self.wallet.balance_of(req.quote_asset) - self._pre(iid).get(req.quote_asset.lower(), 0)
+        p1 = self._plan(req.token, req.quote_asset, amt, req.max_slippage_bps, req.pool)
+        self._check_floor(p1, req.token, req.quote_asset, amt, req.max_slippage_bps, req, req.pool, require_floor=True)
+        self._run_plan(p1, iid, req.position_id, liquidation=True)
+        bal_base = int(self.wallet.balance_of(req.quote_asset))
+        got = min(bal_base, bal_base - self._pre(iid).get(req.quote_asset.lower(), 0))
         self._route(iid, "two_leg", "leg2")
-        try:
-            self._run_plan(self._plan(req.quote_asset, K.NATIVE, got, req.max_slippage_bps, None), iid, req.position_id)
-        except (SwapReverted, router.NoRoute, EvmRpcError) as e:
-            log.warning("rh_spot two-leg sale of %s: base leg failed (%s); kept as a lot", req.token, e)
+        if got > 0:
+            try:
+                p2 = self._plan(req.quote_asset, K.NATIVE, got, req.max_slippage_bps, None)
+                self._check_floor(p2, req.quote_asset, K.NATIVE, got, req.max_slippage_bps, req, None, require_floor=True)
+                self._run_plan(p2, iid, req.position_id, liquidation=True)
+            except (SwapReverted, router.NoRoute, EvmRpcError, K.KyberError) as e:
+                log.warning("rh_spot two-leg sale of %s: base leg failed (%s); kept as a lot", req.token, e)
         return self._finish(req, iid, "two_leg")
 
     def _pre(self, iid: int) -> dict:
@@ -394,10 +436,18 @@ class RhSpotExecutor:
                 (iid,),
             ).fetchone()
             rc_block = hex(int(blk_r["b"])) if blk_r and blk_r["b"] is not None else None
+            swap_hashes = [
+                r["hash"] for r in conn.execute(
+                    "SELECT hash FROM rh_spot_txs WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok' ORDER BY id",
+                    (iid,),
+                ).fetchall()
+            ]
+        # Perform ALL RPC reads strictly BEFORE opening the Postgres booking transaction.
         toks_read = [tok] + ([base] if base else [])
         post_native, post_bals = read_balances_at(self.wallet, toks_read, rc_block)
         post_tok = post_bals[tok]
         post_base = post_bals[base] if base else 0
+        receipts_tok = self._receipt_tokens(swap_hashes, tok)
         with transaction() as conn:
             now = A._db_now(conn)
             gas = A.intent_gas_wei(conn, iid)
@@ -466,7 +516,6 @@ class RhSpotExecutor:
                 "UPDATE rh_spot_txs SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')",
                 (iid,),
             )
-            receipts_tok = self._receipt_tokens(conn, iid, tok)
         if receipts_tok is not None and receipts_tok != tok_delta and req.kind != "liquidate":
             record_event(
                 "warning", "rh_spot_live",
@@ -478,29 +527,33 @@ class RhSpotExecutor:
             detail={"eth_delta_wei": eth_delta, "token_delta": tok_delta, "gas_wei": gas, "base_left": base_left},
         )
 
-    def _receipt_tokens(self, conn, iid: int, token: str) -> int | None:
-        rows = conn.execute(
-            "SELECT hash FROM rh_spot_txs WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'",
-            (iid,),
-        ).fetchall()
-        if not rows:
+    def _receipt_tokens(self, swap_hashes: list[str], token: str) -> int | None:
+        if not swap_hashes:
             return None
         n = 0
-        for r in rows:
-            rc = self.wallet.rpc.receipt(r["hash"])
-            if rc is None:
-                return None
-            n += A.transfer_delta(rc, token, self.wallet.address)
-        return n
+        try:
+            for h in swap_hashes:
+                rc = self.wallet.rpc.receipt(h)
+                if rc is None:
+                    return None
+                n += A.transfer_delta(rc, token, self.wallet.address)
+            return n
+        except EvmRpcError as e:
+            log.warning("rh_spot _receipt_tokens RPC error for %s: %s; proceeding with balance delta", token, e)
+            return None
 
     # ---- crash recovery
     def recover(self) -> dict:
         valid_fields = {f.name for f in fields(RhRequest)}
         out = {"txs": 0, "intents": 0}
-        with self.wallet.lock:
+        with self.wallet.lock, chain_lock("rh_spot"):
             with transaction() as conn:
+                if hasattr(self.wallet, "verify_reorgs"):
+                    self.wallet.verify_reorgs(conn)
                 txs = [dict(r) for r in conn.execute(
-                    "SELECT * FROM rh_spot_txs WHERE from_addr = %s AND applied_at IS NULL AND status IN ('signed', 'sent') ORDER BY nonce, id",
+                    "SELECT * FROM rh_spot_txs WHERE from_addr = %s AND applied_at IS NULL "
+                    "AND status IN ('signed', 'sent', 'broadcast_unknown') "
+                    "ORDER BY nonce, (CASE WHEN kind = 'cancel' THEN 1 ELSE 0 END), id",
                     (self.wallet.address,),
                 ).fetchall()]
             for tx in txs:
@@ -520,7 +573,8 @@ class RhSpotExecutor:
                         (it["id"],),
                     ).fetchone()["n"]
                     unsettled = conn.execute(
-                        "SELECT count(*) AS n FROM rh_spot_txs WHERE intent_id = %s AND kind IN ('approve', 'swap') AND status IN ('signed', 'sent')",
+                        "SELECT count(*) AS n FROM rh_spot_txs WHERE intent_id = %s AND kind IN ('approve', 'swap') "
+                        "AND status IN ('signed', 'sent', 'broadcast_unknown')",
                         (it["id"],),
                     ).fetchone()["n"]
                 if unsettled:
@@ -550,71 +604,11 @@ class RhSpotExecutor:
 
 
 def settle_tx(w, tx: dict) -> None:
-    """Settle one unconfirmed ``rh_spot_txs`` row (rebroadcast, cancel, or mark replaced safely). Under the wallet's lock."""
-    rpc = w.rpc
-    rc = rpc.receipt(tx["hash"])
-    if rc is not None and rc.get("blockNumber"):
-        with transaction() as conn:
-            w.record_receipt(conn, int(tx["id"]), rc)
-        return
-    if rpc.tx_count(w.address, "latest") > int(tx["nonce"]):
-        rc_chk = rpc.receipt(tx["hash"])
-        with transaction() as conn:
-            if rc_chk is not None and rc_chk.get("blockNumber"):
-                w.record_receipt(conn, int(tx["id"]), rc_chk)
-            else:
-                conn.execute(
-                    "UPDATE rh_spot_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s",
-                    (tx["id"],),
-                )
-        return
-    age = (datetime.now(timezone.utc) - tx["created_at"]).total_seconds()
-    if age < REBROADCAST_S:
-        try:
-            rpc.send_raw(tx["raw"])
-        except EvmRpcError as e:
-            msg = (e.message or "").lower()
-            if not any(p in msg for p in KNOWN_TX_PHRASES):
-                log.warning("rh_spot rebroadcast of %s failed: %s", tx["hash"], e)
-        rc = w.wait(tx["hash"], timeout_s=60.0)
-        if rc is not None:
-            with transaction() as conn:
-                w.record_receipt(conn, int(tx["id"]), rc)
-            return
-    try:
-        c = w.cancel(int(tx["nonce"]), int(tx["max_fee_wei"] or 0))
-    except (FeeTooHigh, SendFailed) as e:
-        log.error("rh_spot settle_tx: could not cancel %s (nonce %s): %s; staying sent", tx["hash"], tx["nonce"], e)
-        record_event(
-            "error", "rh_spot_live", f"could not cancel stuck RH Spot tx {tx['hash']}: {type(e).__name__}",
-            {"tx_id": tx["id"], "nonce": tx["nonce"], "error": str(e)[:200]},
-        )
-        return
-    with transaction() as conn:
-        conn.execute(
-            "UPDATE rh_spot_txs SET intent_id = %s, position_id = %s WHERE id = %s",
-            (tx["intent_id"], tx["position_id"], c["id"]),
-        )
-    rc_c = w.wait(c["hash"], timeout_s=120.0)
-    rc = rpc.receipt(tx["hash"])
-    with transaction() as conn:
-        if rc_c is not None and rc_c.get("blockNumber"):
-            w.record_receipt(conn, int(c["id"]), rc_c)
-        if rc is not None and rc.get("blockNumber"):
-            w.record_receipt(conn, int(tx["id"]), rc)
-        elif rc_c is not None and rc_c.get("blockNumber"):
-            conn.execute(
-                "UPDATE rh_spot_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s",
-                (tx["id"],),
-            )
-        elif rpc.tx_count(w.address, "latest") > int(tx["nonce"]):
-            rc2 = rpc.receipt(tx["hash"])
-            if rc2 is not None and rc2.get("blockNumber"):
-                w.record_receipt(conn, int(tx["id"]), rc2)
-            else:
-                conn.execute(
-                    "UPDATE rh_spot_txs SET status = 'replaced', applied_at = now(), updated_at = now() WHERE id = %s",
-                    (tx["id"],),
-                )
-        else:
-            log.warning("rh_spot settle_tx: %s cancel unconfirmed and nonce not consumed; staying sent", tx["hash"])
+    """Settle one unconfirmed ``rh_spot_txs`` row safely. Under the wallet's lock."""
+    settle_tx_core(
+        w, tx,
+        tx_table="rh_spot_txs",
+        flow_table="rh_spot_wallet_flows",
+        confirmations=config.RH_CONFIRMATIONS,
+        source="rh_spot_live",
+    )

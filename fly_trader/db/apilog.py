@@ -32,7 +32,8 @@ def record_api_call(service: str, endpoint: str, method: str = "GET", status: in
             conn.execute(
                 "INSERT INTO api_calls (service, endpoint, method, status, latency_ms, ok, error, request, response_bytes) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                (service, endpoint, method, status, latency_ms, ok, scrub(error) if error else None,
+                (service, scrub(endpoint) if endpoint is not None else None, method, status, latency_ms, ok,
+                 scrub(error) if error else None,
                  json.dumps(req_json) if req_json is not None else None, response_bytes),
             )
     except Exception as e:  # a DB hiccup must never break an API call

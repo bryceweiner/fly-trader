@@ -74,8 +74,29 @@ INFRA_DIGEST_FILES = INFRA_REBUILD_FILES + INFRA_RESTART_FILES
 UPDATING_STALE_S = 900.0
 
 
+KEY_ROTATION_PRINCIPAL = "bryce-recovery"
+
+
 class Refused(RuntimeError):
     pass
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def head_sha(repo: str = REPO) -> str | None:
@@ -96,7 +117,7 @@ def installed() -> str | None:
 
 
 def record(sha: str) -> None:
-    REV_FILE.parent.mkdir(parents=True, exist_ok=True); REV_FILE.write_text(sha + "\n")
+    _atomic_write_text(REV_FILE, sha + "\n")
 
 
 def bad() -> set[str]:
@@ -195,7 +216,52 @@ def clear_pending() -> None:
         p.unlink()
 
 
-def fetch_verified(sha: str) -> tuple[dict, Path, bytes, str]:
+def _installed_created_at(rec: dict, lags: bool) -> int | None:
+    ca = rec.get("created_at")
+    if isinstance(ca, int) and not isinstance(ca, bool) and ca >= 0:
+        return ca
+    if not lags:
+        try:
+            tree_man = json.loads((APP / "release.json").read_bytes())
+            tca = tree_man.get("created_at") if isinstance(tree_man, dict) else None
+            if isinstance(tca, int) and not isinstance(tca, bool) and tca >= 0:
+                return tca
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+    return None
+
+
+def _check_signers_rotation_local(m: dict, who: str, keys: Path, release_dir: Path | None = None) -> None:
+    installed_sha = _file_sha256(keys)
+    if installed_sha is None:
+        return
+    new_sha = next(
+        (f.get("sha256") for f in (m.get("files") or ()) if isinstance(f, dict) and f.get("path") == "release/allowed_signers" and isinstance(f.get("sha256"), str)),
+        None,
+    )
+    if new_sha is None and release_dir is not None:
+        cand = release_dir / "release" / "allowed_signers"
+        if cand.is_file() and not cand.is_symlink():
+            new_sha = _file_sha256(cand)
+    if new_sha is not None and new_sha != installed_sha and who != KEY_ROTATION_PRINCIPAL:
+        raise Refused("release modifies release/allowed_signers and must be signed by bryce-recovery")
+
+
+def _load_chain_verifier(fu):
+    if hasattr(fu, "verify_chain"):
+        return fu
+    for cand in (APP / "deploy" / "fly_update.py", Path(__file__).resolve().parents[2] / "deploy" / "fly_update.py"):
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("fly_update_chain", cand)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "verify_chain"):
+                    return mod
+    return None
+
+
+def fetch_verified(sha: str, fetch_release_fn=None) -> tuple[dict, Path, bytes, str]:
     """Download and verify the release at ``sha``; returns (manifest, directory, manifest bytes, signer)."""
     keys = signers()
     if keys is None:
@@ -206,11 +272,25 @@ def fetch_verified(sha: str) -> tuple[dict, Path, bytes, str]:
     have = int(rec.get("seq") or 0)
     want_prev = rec.get("manifest_sha256")
     lags = tree_lags()
+    want_created_at = _installed_created_at(rec, lags)
     sig = inspect.signature(fu.fetch)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs = {}
-    if "installed_seq" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+    fu_handles_chain = False
+    if "installed_seq" in params or has_varkw:
         kwargs["installed_seq"] = have
-        kwargs["installed_manifest_sha256"] = want_prev if lags else None
+    if "installed_manifest_sha256" in params or has_varkw:
+        if "allow_same_manifest" in params or has_varkw:
+            kwargs["installed_manifest_sha256"] = want_prev
+            kwargs["allow_same_manifest"] = lags
+            fu_handles_chain = True
+        else:
+            kwargs["installed_manifest_sha256"] = want_prev if lags else None
+    if "installed_created_at" in params or has_varkw:
+        kwargs["installed_created_at"] = want_created_at
+    if fetch_release_fn is not None and ("fetch_release_fn" in params or has_varkw):
+        kwargs["fetch_release_fn"] = fetch_release_fn
     try:
         m, d, raw, who = fu.fetch(c, sha, **kwargs)            # signature, manifest, paths, sizes, sha256
     except SystemExit as e:                                   # fly_update reports refusals as SystemExit
@@ -220,11 +300,38 @@ def fetch_verified(sha: str) -> tuple[dict, Path, bytes, str]:
     again = int(m["seq"]) == have and want_prev is not None and msha == want_prev and lags
     if int(m["seq"]) <= have and not again:
         raise Refused(f"release {m['seq']} is not newer than the installed {have}")
-    if not again and have > 0 and want_prev:
-        pend = load_pending()
-        chain = {want_prev, pend.get("manifest_sha256")} - {None}
-        if m.get("prev_sha256") not in chain:
-            raise Refused("release does not chain from the installed one (prev_sha256 mismatch)")
+    if not again and want_created_at is not None:
+        cur_created = m.get("created_at")
+        if not isinstance(cur_created, int) or isinstance(cur_created, bool) or cur_created < 0:
+            raise Refused("release manifest missing or invalid created_at (cannot verify monotonicity)")
+        if cur_created < want_created_at:
+            raise Refused(f"release created_at {cur_created} is older than installed {want_created_at} (rollback refused)")
+    if not fu_handles_chain:
+        _check_signers_rotation_local(m, who, keys, release_dir=d)
+        if not again and have > 0 and want_prev:
+            if m.get("prev_sha256") != want_prev:
+                if int(m["seq"]) > have + 1 and fetch_release_fn is not None:
+                    cv = _load_chain_verifier(fu)
+                    if cv is None:
+                        raise Refused("release does not chain from the installed one (prev_sha256 mismatch)")
+                    try:
+                        who, _ = cv.verify_chain(
+                            c,
+                            m,
+                            raw,
+                            None,
+                            installed_seq=have,
+                            installed_manifest_sha256=want_prev,
+                            installed_created_at=want_created_at,
+                            fetch_release_fn=fetch_release_fn,
+                            head_who=who,
+                        )
+                    except SystemExit as e:
+                        raise Refused(str(e)) from None
+                else:
+                    raise Refused("release does not chain from the installed one (prev_sha256 mismatch)")
+    elif again or have == 0 or m.get("prev_sha256") == want_prev:
+        _check_signers_rotation_local(m, who, keys, release_dir=d)
     return m, d, raw, who
 
 
@@ -245,7 +352,7 @@ def start_console() -> subprocess.Popen:
     return subprocess.Popen(["fly-trader", "ui", "--port", PORT], cwd=str(APP))
 
 
-def stop_console(p: subprocess.Popen | None, grace_s: float = 90.0) -> None:
+def stop_console(p: subprocess.Popen | None, grace_s: float = 150.0) -> None:
     if p is None or p.poll() is not None:
         return
     p.terminate()
@@ -255,16 +362,35 @@ def stop_console(p: subprocess.Popen | None, grace_s: float = 90.0) -> None:
         log.warning("console did not stop in %.0fs; killing it", grace_s); p.kill(); p.wait(30)
 
 
-def healthy(timeout_s: float = HEALTH_WAIT_S) -> bool:
-    t0 = time.time()
-    while time.time() - t0 < timeout_s:
+def healthy(timeout_s: float = HEALTH_WAIT_S, poll_s: float = 5.0) -> bool:
+    """Confirm the console API and DB are answering valid JSON at ``/api/meta`` within ``timeout_s`` monotonic seconds."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    url = f"http://127.0.0.1:{PORT}/api/meta"
+    last_err: str | None = None
+    while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
+            req = urllib.request.Request(url, headers={"User-Agent": "fly-updater-health/1"})
+            with urllib.request.urlopen(req, timeout=5) as r:
                 if r.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(5)
+                    raw = r.read(1 << 20)
+                    data = json.loads(raw.decode("utf-8"))
+                    if (
+                        isinstance(data, dict)
+                        and data.get("ok") is not False
+                        and any(k in data for k in ("pid", "version", "versions", "update", "ok", "status"))
+                    ):
+                        return True
+                    last_err = "unexpected /api/meta JSON payload"
+                else:
+                    last_err = f"HTTP {r.status}"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(max(0.0, float(poll_s)), remaining))
+    if last_err:
+        log.warning("health probe %s did not succeed: %s", url, last_err)
     return False
 
 
@@ -272,36 +398,124 @@ def _code_files() -> list[Path]:
     return [p for p in APP.iterdir() if p.name not in KEEP_OUT]
 
 
+def _copy_entry_nosymlink(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise Refused(f"refusing symlink in release tree: {src}")
+    if src.is_dir():
+        for root, dirs, files in os.walk(src, followlinks=False):
+            rpath = Path(root)
+            for name in dirs:
+                p = rpath / name
+                if p.is_symlink():
+                    raise Refused(f"refusing symlink in release tree: {p}")
+            for name in files:
+                p = rpath / name
+                if p.is_symlink():
+                    raise Refused(f"refusing symlink in release tree: {p}")
+        shutil.copytree(src, dst, symlinks=False)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _swap_tree_from(src_dir: Path, tag: str) -> None:
+    """Stage ``src_dir`` into a sibling directory on the same filesystem, verify completeness, then swap into ``APP``
+    using fast same-filesystem renames with immediate rollback on error. Existing ``APP`` files are NEVER deleted
+    before the new tree is completely staged and verified."""
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag)[:64] or "stage"
+    stage_dir = APP.with_name(f".{APP.name}.new.{safe_tag}")
+    old_dir = APP.with_name(f".{APP.name}.old.{safe_tag}")
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(old_dir, ignore_errors=True)
+
+    # Phase 1: stage complete copy beside APP without touching APP at all.
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=False)
+        expected_names: list[str] = []
+        for p in sorted(src_dir.iterdir(), key=lambda x: x.name):
+            if p.name in KEEP_OUT:
+                continue
+            _copy_entry_nosymlink(p, stage_dir / p.name)
+            expected_names.append(p.name)
+        for name in expected_names:
+            if not (stage_dir / name).exists():
+                raise RuntimeError(f"staged release missing expected entry: {name}")
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    # Phase 2: fast same-FS cutover preserving KEEP_OUT in place (safe for Docker bind-mounts) with rollback on error.
+    old_names = sorted(p.name for p in _code_files())
+    new_names = sorted(p.name for p in stage_dir.iterdir())
+    moved_out: list[str] = []
+    moved_in: list[str] = []
+    try:
+        old_dir.mkdir(parents=True, exist_ok=False)
+        for name in old_names:
+            os.rename(APP / name, old_dir / name)
+            moved_out.append(name)
+        for name in new_names:
+            os.rename(stage_dir / name, APP / name)
+            moved_in.append(name)
+    except BaseException:
+        for name in reversed(moved_in):
+            try:
+                os.rename(APP / name, stage_dir / name)
+            except OSError as rb_err:
+                log.error("rollback failed moving %s back to stage: %s", name, rb_err)
+        for name in reversed(moved_out):
+            try:
+                os.rename(old_dir / name, APP / name)
+            except OSError as rb_err:
+                log.error("rollback failed restoring %s to APP: %s", name, rb_err)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(old_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(old_dir, ignore_errors=True)
+
+
 def backup() -> None:
     """A copy of the install's code, models and seed (not its state) beside it."""
-    shutil.rmtree(PREV, ignore_errors=True); PREV.mkdir()
-    for p in _code_files():
-        (shutil.copytree if p.is_dir() else shutil.copy2)(p, PREV / p.name)
+    tmp_prev = PREV.with_name(f".{PREV.name}.tmp.{os.getpid()}")
+    old_prev = PREV.with_name(f".{PREV.name}.old.{os.getpid()}")
+    shutil.rmtree(tmp_prev, ignore_errors=True)
+    shutil.rmtree(old_prev, ignore_errors=True)
+    try:
+        tmp_prev.mkdir(parents=True, exist_ok=False)
+        for p in _code_files():
+            (shutil.copytree if p.is_dir() else shutil.copy2)(p, tmp_prev / p.name)
+        if PREV.exists():
+            os.rename(PREV, old_prev)
+        os.rename(tmp_prev, PREV)
+    except BaseException:
+        if old_prev.exists() and not PREV.exists():
+            try:
+                os.rename(old_prev, PREV)
+            except OSError:
+                pass
+        shutil.rmtree(tmp_prev, ignore_errors=True)
+        shutil.rmtree(old_prev, ignore_errors=True)
+        raise
+    shutil.rmtree(old_prev, ignore_errors=True)
 
 
 def restore() -> None:
-    for p in _code_files():
-        shutil.rmtree(p) if p.is_dir() else p.unlink()
-    for p in PREV.iterdir():
-        (shutil.copytree if p.is_dir() else shutil.copy2)(p, APP / p.name)
+    _swap_tree_from(PREV, tag=f"restore-{os.getpid()}")
 
 
-def keep_only(d: Path) -> None:
+def keep_only(d: Path, *, also_keep: set[Path] | None = None) -> None:
     """The installed release's verified copy stays on the data volume, older ones go: a recreated container reinstalls
     from it (fly_update.fetch re-verifies a matching copy and reuses it, so only the small signed manifest is fetched)."""
+    keep = {d} | (also_keep or set())
     for p in d.parent.iterdir():
-        if p != d:
+        if p not in keep:
             shutil.rmtree(p, ignore_errors=True)
 
 
 def install_tree(d: Path) -> None:
     """Replace the code, models and seed with exactly the verified release (the install's state is kept)."""
-    for p in _code_files():
-        shutil.rmtree(p) if p.is_dir() else p.unlink()
-    for p in d.iterdir():
-        if p.name in KEEP_OUT:
-            continue
-        (shutil.copytree if p.is_dir() else shutil.copy2)(p, APP / p.name)
+    _swap_tree_from(d, tag=f"{d.name}-{os.getpid()}")
 
 
 def status_path() -> Path:
@@ -632,9 +846,43 @@ def _write_settled_status(upstream_sha: str | None = None, upstream_seq: int | N
         write_status("up_to_date", f"Up to date (release {inst_seq})." if inst_seq else "Up to date.", **extra)
 
 
+def _restart_safety_block() -> str | None:
+    """Return a deferral reason if restarting the console right now would interrupt an exit or in-flight order."""
+    try:
+        from . import safety_check
+        chk = safety_check.positions_near_exit()
+    except Exception as e:
+        return f"position safety check failed ({type(e).__name__}: {e})"
+    if isinstance(chk, dict):
+        if chk.get("unknown_state"):
+            return f"position state unknown ({chk.get('error') or 'database check failed'})"
+        unsafe_live = chk.get("unsafe_live") or []
+        in_flight = chk.get("in_flight") or []
+        if unsafe_live or in_flight or (not chk.get("safe", True)):
+            reasons = []
+            if unsafe_live:
+                reasons.append(f"{len(unsafe_live)} open live position(s) within {chk.get('window_min', 60)} min of exit")
+            if in_flight:
+                reasons.append(f"{len(in_flight)} in-flight order/tx scope(s)")
+            return "; ".join(reasons) or "open position near exit or in-flight order active"
+        return None
+    if chk:
+        return f"{len(chk)} open position(s) within 60 min of exit"
+    return None
+
+
 def _apply_verified(sha: str | None, seq: int, d: Path, raw: bytes, who: str, proc: subprocess.Popen | None,
                     record_rev: bool = True) -> subprocess.Popen | None:
     label = sha[:12] if sha else f"cached-{seq}"
+    block = _restart_safety_block()
+    if block is not None:
+        log.info("deferring update to release %s (%s): %s; will retry on next poll", seq, label, block)
+        pend = load_pending()
+        if pend and pend.get("sha") == sha:
+            pend["deferred_until"] = time.time() + min(INTERVAL_S, 300.0)
+            save_pending(pend)
+        write_status("update_available", f"Release {seq} verified; deferred ({block}).", upstream_sha=sha, upstream_seq=seq)
+        return proc
     log.info("release %s (%s), signed by %s: updating", seq, label, who)
     write_status("updating", f"Installing signed release {seq} ({label})...", upstream_sha=sha, upstream_seq=seq)
     stop_console(proc); backup()
@@ -644,10 +892,26 @@ def _apply_verified(sha: str | None, seq: int, d: Path, raw: bytes, who: str, pr
         if healthy():
             if record_rev and sha:
                 record(sha)
-            RELEASE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            RELEASE_FILE.write_text(json.dumps({"seq": seq, "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
-            clear_pending()
-            keep_only(d)
+            msha = hashlib.sha256(raw).hexdigest()
+            rel_meta: dict = {"seq": seq, "manifest_sha256": msha}
+            try:
+                parsed = json.loads(raw)
+                ca = parsed.get("created_at") if isinstance(parsed, dict) else None
+                if isinstance(ca, int) and not isinstance(ca, bool) and ca >= 0:
+                    rel_meta["created_at"] = ca
+            except (ValueError, TypeError):
+                pass
+            _atomic_write_text(RELEASE_FILE, json.dumps(rel_meta, sort_keys=True) + "\n")
+            pend = load_pending()
+            also_keep: set[Path] = set()
+            if not pend or pend.get("manifest_sha256") == msha or int(pend.get("seq") or 0) <= seq:
+                clear_pending()
+            else:
+                p_seq = pend.get("seq")
+                p_msha = pend.get("manifest_sha256")
+                if isinstance(p_seq, int) and isinstance(p_msha, str) and len(p_msha) >= 12:
+                    also_keep.add(d.parent / f"{p_seq}-{p_msha[:12]}")
+            keep_only(d, also_keep=also_keep)
             log.info("updated to release %s", seq)
             _write_settled_status(upstream_sha=sha, upstream_seq=seq)
             return p
@@ -666,14 +930,14 @@ def _apply_verified(sha: str | None, seq: int, d: Path, raw: bytes, who: str, pr
     return p
 
 
-def update(sha: str, proc: subprocess.Popen | None, now: float | None = None) -> subprocess.Popen | None:
+def update(sha: str, proc: subprocess.Popen | None, now: float | None = None, fetch_release_fn=None) -> subprocess.Popen | None:
     """Verify, optionally hold for ``CODE_DELAY_S``, stop, replace, reinstall, bootstrap, start; on failure restore."""
     now = time.time() if now is None else now
     pend = load_pending()
     if CODE_DELAY_S > 0 and pend.get("sha") == sha and now < float(pend.get("due_at") or 0):
         return proc
     try:
-        m, d, raw, who = fetch_verified(sha)
+        m, d, raw, who = fetch_verified(sha, fetch_release_fn=fetch_release_fn) if fetch_release_fn is not None else fetch_verified(sha)
     except Refused as e:
         log.error("Hugging Face %s @ %s refused: %s", REPO, sha[:12], e)
         if pend.get("sha") == sha:
@@ -742,8 +1006,12 @@ def _install_cached_release() -> subprocess.Popen | None:
             if int(m["seq"]) != want_seq:
                 continue
             fu.check_manifest(m)
+            if hasattr(fu, "check_signers_rotation"):
+                fu.check_signers_rotation(m, who, keys, release_dir=d)
+            else:
+                _check_signers_rotation_local(m, who, keys, release_dir=d)
             fu.verify_dir(d, m)
-        except (SystemExit, OSError, ValueError, KeyError) as e:
+        except (SystemExit, Refused, OSError, ValueError, KeyError) as e:
             log.warning("cached release %s failed verification: %s", d.name, e)
             continue
         log.info("offline boot: reinstalling verified cached release %s from %s", want_seq, d)
@@ -759,11 +1027,16 @@ def boot() -> subprocess.Popen:
         log.warning("this tree is not release %s, which the data volume records (a recreated container): installing it again",
                     installed_release().get("seq"))
         head = head_sha()
-        if wants_update(head, None, bad()):
+        bad_set = bad()
+        pend = load_pending()
+        now = time.time()
+        pend_due = bool(pend.get("sha") == head and now >= float(pend.get("due_at") or 0))
+        hold_head = CODE_DELAY_S > 0 and head is not None and head != installed() and not pend_due
+        if wants_update(head, None, bad_set) and not hold_head:
             p = update(head, None)
             if p is not None:
                 return p
-        elif head is None:
+        if tree_lags():
             p = _install_cached_release()
             if p is not None:
                 return p
@@ -800,7 +1073,7 @@ def main(argv: list[str] | None = None) -> None:
             log.error("console exited; restarting it"); proc = start_console(); continue
         pend = load_pending()
         now = time.time()
-        if CODE_DELAY_S > 0 and pend.get("sha") and now >= float(pend.get("due_at") or 0):
+        if CODE_DELAY_S > 0 and pend.get("sha") and now >= max(float(pend.get("due_at") or 0), float(pend.get("deferred_until") or 0)):
             proc = update(pend["sha"], proc, now=now)
             continue
         if now - last < INTERVAL_S:

@@ -148,4 +148,5 @@ def build(days: int | None = None, feature_dir=None, label_thr: float = 0.0, che
     # winners — a contract bought at 95c that pays 5c when it wins needs a 1.3 % edge for PF 1.3, about all the edge the
     # literature finds left on Kalshi, and its win rate is set by its price (operator decision, 2026-10-09)
     ds.gate = "significance"
+    ds.return_cap = None
     return ds

@@ -102,7 +102,7 @@ def console(fake_sup):
     from fly_trader.ui import runtime
     hosted = runtime.HOSTS_WORKERS
     app = create_app(hosts_workers=False)
-    with TestClient(app, base_url="http://localhost") as c:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as c:
         c.act = lambda name, body=None: c.post(f"/api/action/{name}", json=body or {}, headers={"X-Fly-Console": "1"})
         c.topic = lambda topic_name, **params: c.get(f"/api/topic/{topic_name}", params={"params": _json.dumps(params)} if params else None)
         c.sup = fake_sup

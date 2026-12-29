@@ -130,6 +130,7 @@ class Planner:
 
 @pytest.fixture
 def chain(monkeypatch):
+    monkeypatch.setattr(config, "RH_LIVE_ENABLED", True)
     monkeypatch.setattr(config, "RH_CONFIRMATIONS", 3); monkeypatch.setattr(config, "RH_MAX_FEE_GWEI", 5.0)
     monkeypatch.setattr("fly_trader.rh.wallet.RECEIPT_POLL_S", 0.0)
     real_wait = RhWallet.wait

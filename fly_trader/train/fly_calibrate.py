@@ -29,8 +29,9 @@ from ..agent import sizing
 from .decisions import taken_idx
 from .. import config
 from .selector import LINE_CANDIDATES, MIN_EV, MIN_LINE_TRADES
-from .strategies import PF_MIN, SIGN_ALPHA, WIN_MIN, clip_returns
+from .strategies import PF_MIN, RANDOM_REMOVAL_CAP, SIGN_ALPHA, WIN_MIN, clip_returns
 
+_UNSET = object()
 WINDOW_DAYS = 7
 QUANTILES = (0.95, 0.98, 0.99, 0.995, 0.998, 0.999)
 RULE = config.FLY_CALIB_RULE
@@ -54,8 +55,8 @@ def candidates(scores: np.ndarray) -> list[float]:
     return sorted({float(c) for c in (*LINE_CANDIDATES, *q)})
 
 
-def _stats(r: np.ndarray, ts: np.ndarray | None = None) -> dict:
-    r = clip_returns(r)
+def _stats(r: np.ndarray, ts: np.ndarray | None = None, *, return_cap: float | None = RANDOM_REMOVAL_CAP) -> dict:
+    r = clip_returns(r, return_cap=return_cap)
     g, l = float(r[r > 0].sum()), float(-r[r <= 0].sum())
     sign_ok = False
     if ts is not None and len(r):
@@ -94,14 +95,17 @@ def match_line(ts, mint, horizon_s, scores, rows, target: int) -> float | None:
 
 def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.ndarray, rets: np.ndarray, prev_line: float | None = None,
               prev_sizing: list | None = None, min_trades: int = MIN_LINE_TRADES, rule: str | None = None,
-              target_trades: int | None = None, allow_unfilled: bool = False) -> Calibration:
+              target_trades: int | None = None, allow_unfilled: bool = False, return_cap=_UNSET) -> Calibration:
     """Line and sizing from one window of (ts, mint, score, realized net return) rows. ``rule``: see the module
     docstring (default ``total``); ``match`` needs ``target_trades`` (the teacher's trades over the window).
     ``allow_unfilled``: for resting maker orders whose unfilled rows carry NaN returns, keep unfilled rows inside
-    ``taken_idx`` so resting-order TTL lockups apply honestly, then filter to finite filled returns afterwards."""
+    ``taken_idx`` so resting-order TTL lockups apply honestly, then filter to finite filled returns afterwards.
+    ``return_cap``: market-parameterized upper cap (defaults to ``None`` for ``rule == 'significance'`` Kalshi binaries,
+    and ``RANDOM_REMOVAL_CAP`` for unbounded memecoins)."""
     rule = rule or "total"
     if rule not in RULES:
         raise ValueError(f"unknown calibration rule {rule!r}: one of {RULES}")
+    cap = (None if rule == "significance" else RANDOM_REMOVAL_CAP) if return_cap is _UNSET else return_cap
     scores = np.asarray(scores, dtype=np.float64); rets = np.asarray(rets, dtype=np.float64)
     rows = np.flatnonzero(np.isfinite(scores)) if allow_unfilled else np.flatnonzero(np.isfinite(scores) & np.isfinite(rets))
     table = []
@@ -109,7 +113,7 @@ def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.nda
         tr = taken_idx(ts, mint, horizon_s, rows[scores[rows] >= c])
         if allow_unfilled:
             tr = tr[np.isfinite(rets[tr])]
-        table.append({"line": c, **_stats(rets[tr], ts[tr])})
+        table.append({"line": c, **_stats(rets[tr], ts[tr], return_cap=cap)})
     fallback = prev_line if prev_line is not None else MIN_EV
     if rule == "match":
         if target_trades is None:
@@ -142,7 +146,7 @@ def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.nda
     if allow_unfilled:
         tr = tr[np.isfinite(rets[tr])]
     r_raw = rets[tr]
-    r = clip_returns(r_raw)
+    r = clip_returns(r_raw, return_cap=cap)
     table_s = sizing.build_table(scores[tr] - line, r) or list(prev_sizing or [])
     return Calibration(line=float(line), sizing=table_s, trades=int(len(r)), mean=float(r.mean()) if len(r) else None, total=float(r.sum()),
                        changed=prev_line is None or float(line) != float(prev_line), lines=table)

@@ -135,7 +135,10 @@ def create_app(*, hosts_workers: bool = True) -> FastAPI:
             p = loads(params) if params else {}
         except ValueError:
             return JSONResponse({"ok": False, "error": "params must be JSON"}, status_code=400)
-        return await _in_thread(request, run_topic, name, p if isinstance(p, dict) else {})
+        parsed = p if isinstance(p, dict) else {}
+        if name == "meta":
+            parsed = {"remote_restricted": is_remote_restricted(request.scope)}
+        return await _in_thread(request, run_topic, name, parsed)
 
     @app.post("/api/action/{name}")
     async def post_action(name: str, request: Request):

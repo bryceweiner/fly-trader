@@ -10,6 +10,7 @@ import json
 import math
 import os
 import stat
+import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -430,6 +431,7 @@ def test_rh_settle_tx_handles_fee_too_high_and_race_safe_replaced(monkeypatch):
 
 
 def test_rh_approve_exact_raises_no_receipt_on_timeout(monkeypatch):
+    monkeypatch.setattr(config, "RH_LIVE_ENABLED", True)
     monkeypatch.setattr("fly_trader.rh.wallet.RECEIPT_POLL_S", 0.0)
     monkeypatch.setattr(config, "RH_MAX_FEE_GWEI", 5.0)
 
@@ -529,7 +531,7 @@ def test_replay_pull_byte_cap_and_safe_ts(tmp_path):
 
 def test_pumpstream_band_does_not_poison_median_with_rejected_outliers():
     agg = pumpstream.Aggregator()
-    m = 1_800_000_000
+    m = (int(time.time()) // 60 - 5) * 60
     for k in range(3):
         agg.ingest({"action": "buy", "pool": "pump-amm", "mint": "Zpump", "timestamp": (m + k + 1) * 1000,
                     "price": 1.0, "quoteMint": pumpstream.WSOL, "quoteInPool": 50.0, "txSigner": "t1", "poolId": "P1"})

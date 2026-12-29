@@ -36,7 +36,7 @@ from ..market.exit_cost import PONS_LABEL, cost_label, exit_cost_fraction
 
 log = logging.getLogger(__name__)
 
-MR_VERSION = "rh-mr-1h-1"
+MR_VERSION = "rh-mr-1h-2"
 SNAPSHOT_KIND = "rh_mr_1h"
 ENABLED_KEY = "rh_mr_enabled"
 MR_DIR = config.BRAIN_DIR / "rh_mr"
@@ -420,20 +420,16 @@ def load_quote_classes(conn) -> tuple[dict[str, str], int]:
 
 
 def load_hourly_duckdb(files: list[str], *, min_resq_sol_eq: float | None = None):
-    """Load filtered 1m bars into an in-memory DuckDB table and aggregate causal 1h bars."""
+    """Load valid 1m bars into an in-memory DuckDB table and aggregate causal 1h bars.
+
+    Computes universe eligibility strictly causally (zero full-corpus lookahead/survivorship filter on
+    lifetime 1m bar count or future reserve counts; only drops mints that never accumulate ``MIN_HIST_BARS``
+    distinct hourly bars, which can never fire a causal signal at any timestamp).
+    """
     import duckdb
 
-    k = float(config.RH_ETH_PER_SOL)
-    min_rq = float(config.RH_MR_MIN_RESQ_SOL_EQ) if min_resq_sol_eq is None else float(min_resq_sol_eq)
-    rq_lo = min_rq * k
+    _ = min_resq_sol_eq  # causal per-bar reserve filtering happens in generate_signals at each bar <= sig_end
     con = duckdb.connect()
-    con.execute(
-        f"CREATE TEMP TABLE raw_mints AS SELECT mint FROM read_parquet(?) "
-        f"WHERE close > 0 AND open > 0 AND high > 0 AND low > 0 AND resq_sol > 0 "
-        f"GROUP BY mint HAVING count(*) >= 600 AND sum(CASE WHEN resq_sol >= {rq_lo} THEN 1 ELSE 0 END) >= 30",
-        [files],
-    )
-    n_mints = int(con.execute("SELECT count(*) FROM raw_mints").fetchone()[0])
     con.execute(
         """
         CREATE TEMP TABLE bars_1m AS
@@ -446,29 +442,37 @@ def load_hourly_duckdb(files: list[str], *, min_resq_sol_eq: float | None = None
             r.resq_sol,
             r.fee_rate
         FROM read_parquet(?) r
-        JOIN raw_mints m ON m.mint = r.mint
         WHERE r.close > 0 AND r.open > 0 AND r.high > 0 AND r.low > 0 AND r.resq_sol > 0
         ORDER BY r.mint, ts_s
         """,
         [files],
     )
     h_df = con.execute(
-        """
-        SELECT
-            mint,
-            (ts_s // 3600) * 3600 AS h_s,
-            arg_min(open, ts_s) AS open,
-            max(high) AS high,
-            min(low) AS low,
-            arg_max(close, ts_s) AS close,
-            sum(buy_sol + sell_sol) AS vol,
-            arg_max(resq_sol, ts_s) AS resq,
-            arg_max(fee_rate, ts_s) AS fee_rate
-        FROM bars_1m
-        GROUP BY mint, h_s
-        ORDER BY mint, h_s
+        f"""
+        WITH hourly AS (
+            SELECT
+                mint,
+                (ts_s // 3600) * 3600 AS h_s,
+                arg_min(open, ts_s) AS open,
+                max(high) AS high,
+                min(low) AS low,
+                arg_max(close, ts_s) AS close,
+                sum(buy_sol + sell_sol) AS vol,
+                arg_max(resq_sol, ts_s) AS resq,
+                arg_max(fee_rate, ts_s) AS fee_rate
+            FROM bars_1m
+            GROUP BY mint, h_s
+        ),
+        elig_mints AS (
+            SELECT mint FROM hourly GROUP BY mint HAVING count(*) >= {MIN_HIST_BARS}
+        )
+        SELECT h.*
+        FROM hourly h
+        JOIN elig_mints m ON m.mint = h.mint
+        ORDER BY h.mint, h.h_s
         """
     ).df()
+    n_mints = int(h_df["mint"].nunique()) if not h_df.empty else 0
     return con, h_df, n_mints
 
 
@@ -555,15 +559,18 @@ def generate_signals(
                 rt = rt_est_eth(sig_rq, sig_px, sig_fr, qcls, size_sol_eq=sz_sol)
                 if dist < mult * rt:
                     continue
-                t_max = min(n - 1, t_en_h + sp.max_hold_h)
-                ex_h_end = int(h_s[t_max]) + 3600
-                why = "timeout" if t_max == t_en_h + sp.max_hold_h else "dead_end"
-                for x in range(t_en_h, t_max + 1):
+                sig_end = int(h_s[t]) + 3600
+                max_ex_end = sig_end + int(sp.max_hold_h) * 3600
+                ex_h_end = max_ex_end
+                why = "timeout" if int(h_s[-1]) + 3600 >= max_ex_end else "dead_end"
+                for x in range(t_en_h, n):
+                    bar_end = int(h_s[x]) + 3600
+                    if bar_end > max_ex_end:
+                        break
                     if ex_arr[x]:
-                        ex_h_end = int(h_s[x]) + 3600
+                        ex_h_end = bar_end
                         why = "sig"
                         break
-                sig_end = int(h_s[t]) + 3600
                 day_str = datetime.fromtimestamp(sig_end, tz=timezone.utc).strftime("%Y-%m-%d")
                 sigs.append({
                     "strat": sname,
@@ -631,11 +638,27 @@ def simulate_trades_1m(
             continue
 
         i_ex_after = int(np.searchsorted(ts_a, s["ex_end"] + 60, side="left"))
-        if i_ex_after < n and ts_a[i_ex_after] <= s["ex_end"] + 7200:
+        if i_ex_after < n and i_ex_after > i_en and ts_a[i_ex_after] <= s["ex_end"] + 7200:
             i_base = i_ex_after
-        elif i_ex_after > i_en:
+        elif i_ex_after - 1 > i_en:
             i_base = i_ex_after - 1
         else:
+            # Zero 1m bars strictly after i_en up to ex_end + 7200 (rugged / dead token):
+            # book a total loss (-100%) instead of a zero-hold scratch at i_en.
+            ex_ts = int(s["ex_end"])
+            busy_ts[key] = ex_ts
+            trades.append({
+                "strat": s["strat"],
+                "mint": s["mint"],
+                "qcls": s["qcls"],
+                "day": s["day"],
+                "month": s["month"],
+                "en_ts": en_ts,
+                "ex_ts": ex_ts,
+                "exit_kind": "dead_rug",
+                "ret": -1.0,
+                "hold_min": (ex_ts - en_ts) / 60.0,
+            })
             continue
 
         exit_idx = i_base

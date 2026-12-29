@@ -124,6 +124,46 @@ def _pivot_ohlcv(panel: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return {"open": open_, "high": high, "low": low, "close": close, "vol": vol, "buy_vol": buy_v, "sell_vol": sell_v, "funding": fund}
 
 
+def hansen_spa(
+    returns_matrix: np.ndarray,
+    *,
+    total_evaluated_candidates: int = 1,
+    n_boot: int = 500,
+    seed: int = 42,
+    max_lag: int | None = None,
+) -> float:
+    """Hansen (2005) SPA p-value enforcing full out-of-sample candidate-matrix dimensionality.
+
+    Guards against data-snooping distortion where a caller passes a single pre-selected ``(T, 1)`` column
+    after screening ``total_evaluated_candidates > 1`` strategies.
+    """
+    R = np.asarray(returns_matrix, dtype=np.float64)
+    if R.ndim != 2:
+        raise ValueError(f"hansen_spa requires a 2D (T_oos, M_candidates) matrix, got ndim={R.ndim}")
+    tot = int(total_evaluated_candidates)
+    if tot > 1 and R.shape[1] < tot:
+        raise ValueError(
+            f"hansen_spa requires all {tot} evaluated candidate columns (got M={R.shape[1]}); "
+            "passing a pre-selected subset invalidates multiple-testing correction"
+        )
+    if R.shape[0] == 0 or R.shape[1] == 0:
+        return 1.0
+    return float(hansen_spa_pvalue(R, n_boot=n_boot, seed=seed, max_lag=max_lag))
+
+
+def _epoch_resample_rule(rule: str) -> str:
+    """Convert calendar day-based rules (e.g. ``'7D'``, ``'1D'``) to Tick-like equivalents so ``origin='epoch'`` applies."""
+    td = pd.Timedelta(rule)
+    secs = int(td.total_seconds())
+    if secs > 0 and td == pd.Timedelta(seconds=secs):
+        if secs % 3600 == 0:
+            return f"{secs // 3600}h"
+        if secs % 60 == 0:
+            return f"{secs // 60}min"
+        return f"{secs}s"
+    return rule
+
+
 def resample_panel_ohlcv(
     df: pd.DataFrame,
     rule: str,
@@ -131,15 +171,45 @@ def resample_panel_ohlcv(
     as_of: pd.Timestamp | None = None,
     drop_incomplete: bool = False,
 ) -> dict[str, pd.DataFrame]:
-    """Resample any raw 1m/4h panel cleanly (left-labeled open-time) into aligned OHLCV matrices."""
+    """Resample any raw 1m/4h panel cleanly (left-labeled open-time, epoch-anchored for multi-day rules) into OHLCV matrices."""
     if df.empty:
         raise RuntimeError(f"empty panel for resample rule {rule}")
     work = df.copy()
     work["ts"] = pd.to_datetime(work["ts"], utc=True)
     work["asset"] = work["asset"].astype(str).str.upper()
+    bar_td = pd.Timedelta(rule)
+    use_epoch_direct = bar_td > pd.Timedelta("1D")
+    tick_rule = _epoch_resample_rule(rule)
+    cutoff: pd.Timestamp | None = None
+    if drop_incomplete:
+        cutoff = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now(tz="UTC")
+        cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
     parts = []
     for asset, grp in work.groupby("asset"):
-        rs = resample_asset_frame(grp, str(asset), resample_rule=rule, as_of=as_of, drop_incomplete=drop_incomplete)
+        if use_epoch_direct:
+            g = grp.sort_values("ts").set_index("ts")
+            agg = {
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "vol_usd": lambda s: float(s.sum(min_count=1)),
+                "buy_vol_usd": lambda s: float(s.sum(min_count=1)),
+                "sell_vol_usd": lambda s: float(s.sum(min_count=1)),
+                "n_trades": lambda s: float(s.sum(min_count=1)),
+                "funding_1h": "last",
+                "premium_bps": "last",
+            }
+            rs = g.resample(tick_rule, label="left", closed="left", origin="epoch").agg(
+                {k: v for k, v in agg.items() if k in g.columns}
+            )
+            rs = rs.dropna(subset=["close"])
+            if cutoff is not None:
+                rs = rs[(rs.index + bar_td) <= cutoff]
+            rs["asset"] = str(asset).upper()
+            rs = rs.reset_index()
+        else:
+            rs = resample_asset_frame(grp, str(asset), resample_rule=rule, as_of=as_of, drop_incomplete=drop_incomplete)
         if not rs.empty:
             parts.append(rs)
     if not parts:
@@ -148,13 +218,15 @@ def resample_panel_ohlcv(
 
 
 def _htf_rsi10(close: pd.DataFrame, rule: str, base_idx: pd.DatetimeIndex) -> pd.DataFrame:
-    c_h = close.resample(rule, label="left", closed="left").last().dropna(how="all")
+    tick_rule = _epoch_resample_rule(rule)
+    c_h = close.resample(tick_rule, label="left", closed="left", origin="epoch").last().dropna(how="all")
     r_h = rsi(c_h, period=10)
     return mtf_align_asof(base_idx, r_h, rule).fillna(50.0)
 
 
 def _htf_ema_bias(close: pd.DataFrame, rule: str, base_idx: pd.DatetimeIndex, span: int = 50) -> pd.DataFrame:
-    c_h = close.resample(rule, label="left", closed="left").last().dropna(how="all")
+    tick_rule = _epoch_resample_rule(rule)
+    c_h = close.resample(tick_rule, label="left", closed="left", origin="epoch").last().dropna(how="all")
     e_h = ema(c_h, span)
     b_h = pd.DataFrame(np.where(c_h > e_h, 1.0, np.where(c_h < e_h, -1.0, 0.0)), index=c_h.index, columns=c_h.columns)
     return mtf_align_asof(base_idx, b_h, rule).fillna(0.0)
@@ -1024,7 +1096,7 @@ def _evaluate_tf_candidates(
     min_d = min((len(r.daily_returns) for r in dev_reps), default=0)
     R_mat = np.column_stack([np.asarray(r.daily_returns[-min_d:], dtype=np.float64) for r in dev_reps]) if min_d >= 5 else np.zeros((0, len(cand_specs)))
     neff = effective_trial_count(R_mat) if R_mat.size else float(len(cand_specs))
-    spa_p = hansen_spa_pvalue(R_mat) if R_mat.size else 1.0
+    spa_p = hansen_spa(R_mat, total_evaluated_candidates=len(cand_specs)) if R_mat.size else 1.0
     rw_surv = romano_wolf_stepdown(R_mat) if R_mat.size else []
     best_idx = int(np.argmax([r.sharpe if r.n_trades >= 10 else -99.0 for r in dev_reps]))
 
@@ -1096,6 +1168,7 @@ def _evaluate_tf_candidates(
     if pbo_val >= 0.50: fails.append(f"PBO {pbo_val:.2f} >= 0.50")
     if r_hld.net_pnl_usd <= 0: fails.append(f"blind {holdout_days}d PnL ${r_hld.net_pnl_usd:.2f} <= 0")
     if r_hld_2x.net_pnl_usd <= 0: fails.append(f"blind {holdout_days}d 2x-friction PnL ${r_hld_2x.net_pnl_usd:.2f} <= 0")
+    if d_dev["conservation_err_usd"] >= 1e-6: fails.append(f"conservation_err ${d_dev['conservation_err_usd']:.2e} >= 1e-6")
 
     deployable = len(fails) == 0
     reason = f"passed all {RULES_FAMILY} [{tf}:{best_nm}] dev + blind gates" if deployable else "; ".join(fails)
@@ -1238,8 +1311,71 @@ def train_and_validate_rules(
     best_tf = max(tf_results, key=lambda t: tf_results[t]["metrics"]["sharpe"] if tf_results[t]["metrics"]["dev_n_trades"] >= 30 else -99.0)
     win = tf_results[best_tf]
     win_metrics = dict(win["metrics"])
+    win_deployable = bool(win["deployable"])
+    win_reason = str(win["reason"])
+
+    # When multiple timeframes were evaluated, re-run Hansen SPA / Romano-Wolf / Neff / DSR across the COMPLETE
+    # multi-timeframe OOS candidate matrix (T_oos, M_all_candidates) so multi-timeframe selection never bypasses FWER.
+    if len(tf_results) > 1:
+        all_reps: list[ReplayResult] = []
+        global_win_idx = -1
+        for tf_k, res_t in tf_results.items():
+            for j, rj in enumerate(res_t["dev_reps"]):
+                if tf_k == best_tf and j == res_t["best_idx"]:
+                    global_win_idx = len(all_reps)
+                all_reps.append(rj)
+        total_evaluated = len(all_reps)
+        min_d_all = min((len(r.daily_returns) for r in all_reps), default=0)
+        if min_d_all >= 5 and total_evaluated > 1:
+            R_all = np.column_stack([np.asarray(r.daily_returns[-min_d_all:], dtype=np.float64) for r in all_reps])
+            neff_all = effective_trial_count(R_all)
+            spa_p_all = hansen_spa(R_all, total_evaluated_candidates=total_evaluated)
+            rw_surv_all = romano_wolf_stepdown(R_all)
+            splits_all = (
+                purged_cpcv_splits(np.arange(min_d_all, dtype=float), np.arange(min_d_all, dtype=float) + 2.0, n_groups=6, n_test_groups=2, embargo_s=2.0)
+                if min_d_all >= 30 else []
+            )
+            if splits_all:
+                is_all = np.zeros((len(splits_all), total_evaluated))
+                oos_all = np.zeros((len(splits_all), total_evaluated))
+                for si, (tr_s, va_s) in enumerate(splits_all):
+                    for j in range(total_evaluated):
+                        xt, xv = R_all[tr_s, j], R_all[va_s, j]
+                        is_all[si, j] = (float(xt.mean()) / max(float(xt.std()), 1e-9)) * math.sqrt(365.0)
+                        oos_all[si, j] = (float(xv.mean()) / max(float(xv.std()), 1e-9)) * math.sqrt(365.0)
+                pbo_all = float(compute_pbo(is_all, oos_all)["pbo"])
+            else:
+                pbo_all = float(win["pbo"])
+        else:
+            neff_all, spa_p_all, rw_surv_all, pbo_all = float(total_evaluated), 1.0, [], 0.5
+
+        win_r = win["dev_reps"][win["best_idx"]]
+        sr_all = psr_dsr(np.asarray(win_r.daily_returns, dtype=np.float64), n_eff=max(neff_all, float(win["neff"])))
+        global_fails: list[str] = []
+        if not win_deployable and win_reason:
+            global_fails.append(win_reason)
+        if sr_all["dsr"] < 0.90:
+            global_fails.append(f"global DSR {sr_all['dsr']:.3f} < 0.90 (M={total_evaluated})")
+        if spa_p_all > 0.05:
+            global_fails.append(f"global SPA p={spa_p_all:.3f} > 0.05 (M={total_evaluated})")
+        if global_win_idx not in rw_surv_all:
+            global_fails.append(f"did not survive global Romano-Wolf FWER 5% (M={total_evaluated})")
+        if pbo_all >= 0.50:
+            global_fails.append(f"global PBO {pbo_all:.2f} >= 0.50 (M={total_evaluated})")
+        win_deployable = len(global_fails) == 0
+        if not win_deployable:
+            win_reason = "; ".join(global_fails)
+        win_metrics["neff"] = round(max(neff_all, float(win["neff"])), 2)
+        win_metrics["n_trials"] = total_evaluated
+        win_metrics["dsr"] = round(float(sr_all["dsr"]), 4)
+        win_metrics["spa_p"] = round(float(spa_p_all), 4)
+        win_metrics["pbo"] = round(float(pbo_all), 4)
+        win_metrics["rw_survivors_global"] = rw_surv_all
+        win_metrics["deployable"] = win_deployable
+        win_metrics["reason"] = win_reason
+
     win_metrics["all_timeframes"] = {tf: dict(r["metrics"]) for tf, r in tf_results.items()}
-    win = {**win, "metrics": win_metrics}
+    win = {**win, "deployable": win_deployable, "reason": win_reason, "metrics": win_metrics}
 
     if persist_trials:
         with transaction() as conn:

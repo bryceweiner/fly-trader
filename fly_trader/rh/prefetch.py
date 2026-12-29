@@ -123,7 +123,7 @@ def selections(conn) -> list[dict]:
         if prices._is_id(h["pool"]):
             managers.setdefault(h["emitter"].lower(), set()).add(h["pool"].lower())
     for em, ids in sorted(managers.items()):
-        sels.append(H.selection([em], [None, sorted(ids)]))
+        sels.append(H.selection([em], [[prices.V4_SWAP_TOPIC0], sorted(ids)]))
     return sels
 
 
@@ -135,12 +135,32 @@ class Prefetch:
         self._rpc, self.lo, self.hi, self.logs, self.times, self.sels, self.source = rpc, lo, hi, logs, times, sels, source
         self._blocks: dict[int, dict] = dict(blocks or {})
         self.served = 0; self.passed = 0; self.served_last = False
+        self.invalidated = False
+
+    def invalidate(self) -> None:
+        """Discard all buffered logs/timestamps/headers (e.g. after a reorg or fork mismatch)."""
+        self.invalidated = True
+        self.logs = []
+        self.times = {}
+        self._blocks = {}
+        self.sels = []
+        self.hi = self.lo - 1
+
+    def cap_to(self, max_block: int) -> None:
+        """Restrict buffered logs/timestamps/headers to blocks <= ``max_block``."""
+        cap = int(max_block)
+        if cap >= self.hi:
+            return
+        self.hi = cap
+        self.logs = [g for g in self.logs if int(g["blockNumber"], 16) <= cap]
+        self.times = {b: t for b, t in self.times.items() if b <= cap}
+        self._blocks = {b: h for b, h in self._blocks.items() if b <= cap}
 
     def __getattr__(self, name):
         return getattr(self._rpc, name)
 
     def block(self, tag, full: bool = False):
-        if isinstance(tag, int) and not full:
+        if isinstance(tag, int) and not full and not self.invalidated:
             if tag in self._blocks:
                 return dict(self._blocks[tag])
             if tag in self.times:
@@ -151,12 +171,12 @@ class Prefetch:
                 b = blk_src.block(tag, full)
                 if b is not None:
                     return b
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning("prefetch block(%s) via blocks endpoint failed: %s", tag, str(e)[:120])
         return self._rpc.block(tag, full)
 
     def get_logs_multi(self, addresses, from_block: int, to_block: int, topics=None) -> list[dict]:
-        if self.lo <= from_block and to_block <= self.hi and covered(addresses, topics, self.sels):
+        if not self.invalidated and self.lo <= from_block and to_block <= self.hi and covered(addresses, topics, self.sels):
             want_a = {a.lower() for a in addresses}; want_t = _sets(topics)
             self.served += 1; self.served_last = True
             return [g for g in self.logs if from_block <= int(g["blockNumber"], 16) <= to_block and matches(g, want_a, want_t)]

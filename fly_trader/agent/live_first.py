@@ -40,14 +40,151 @@ log = logging.getLogger(__name__)
 MARK_QUIET_S = 3.0            # no wallet read for a mark this close to a minute boundary: the clock's sales must not wait for it
 MID_MINUTE = (20.0, 40.0)     # seconds into a minute when slow wallet bookkeeping may start
 BALANCE_PREFETCH_TIMEOUT_S = 10.0
+CLOCK_STEP_BACK_CRIT_S = 2.0  # emit CRITICAL log if wall clock steps backwards by more than this
+EST_SWAP_FEE_SOL = 0.0025     # conservative per-buy SOL fee + priority fee + ATA rent reserve for in-tick budget protection
 _MIRRORS: dict[str, object] = {}
 _MIRRORS_LOCK = threading.Lock()
+_TICK_RESERVES: dict[tuple[str, float], "TickReserve"] = {}
+_TICK_RESERVES_LOCK = threading.Lock()
 _LISTENERS: list = []
 _PUB_COND = threading.Condition()
 _PUB_SEQ = 0
 _CONSUMED_SEQ = 0
 _PREFETCH = ThreadPoolExecutor(max_workers=max(3, len(markets.MARKETS)), thread_name_prefix="runner-prefetch")   # one worker per market minimum
 _CLOCK = ThreadPoolExecutor(max_workers=max(4, len(markets.MARKETS)), thread_name_prefix="runner-live-clock")    # every chain's boundary sales at once
+
+
+class MonotonicUtcClock:
+    """Monotonic UTC wall-clock watermark: never steps backwards on NTP adjustments (clamps to
+    ``max(wall_now, watermark + dt_mono)``) and emits a ``CRITICAL`` log when wall clock steps backwards
+    by more than ``CLOCK_STEP_BACK_CRIT_S`` (2.0 s) so scheduled exits and kill-switch liquidations never freeze."""
+
+    def __init__(self, *, step_crit_s: float = CLOCK_STEP_BACK_CRIT_S):
+        self._lock = threading.Lock()
+        self._step_crit_s = float(step_crit_s)
+        self._last_wall: float | None = None
+        self._last_mono: float | None = None
+        self._watermark: float | None = None
+
+    def now(self) -> float:
+        wall = time.time()
+        mono = time.monotonic()
+        with self._lock:
+            if self._last_wall is None:
+                self._last_wall = wall
+                self._last_mono = mono
+                self._watermark = wall
+                return wall
+            step_back = self._last_wall - wall
+            if step_back > self._step_crit_s:
+                log.critical(
+                    "wall clock stepped backwards by %.3fs (prev=%.3f now=%.3f); "
+                    "clamping UTC schedule to monotonic watermark so exits never freeze",
+                    step_back, self._last_wall, wall,
+                )
+            dt_mono = max(0.0, mono - self._last_mono)
+            advanced = self._watermark + dt_mono
+            self._watermark = max(wall, self._watermark, advanced)
+            self._last_wall = wall
+            self._last_mono = mono
+            return self._watermark
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_wall = None
+            self._last_mono = None
+            self._watermark = None
+
+
+def est_buy_fee(chain: str) -> float:
+    """Conservative per-buy transaction/rent fee reserve in the chain's native unit."""
+    if chain == "sol":
+        return float(EST_SWAP_FEE_SOL)
+    if chain in ("rh", "rh_spot"):
+        return float(config.RH_TX_FEE_MULTIHOP_ETH)
+    if chain == "ely":
+        return float(config.ELY_TX_FEE_MULTIHOP_HYPE)
+    return 0.0
+
+
+class TickReserve:
+    """Running in-tick budget accumulator subtracting each approved buy's ``size_sol + est_fee_sol`` before
+    approving subsequent buys in the same minute so ``free_sol - reserved_sol >= gas_reserve_sol`` holds strictly."""
+
+    def __init__(self, free_sol: float, gas_reserve_sol: float, est_fee_sol: float = EST_SWAP_FEE_SOL):
+        self.free_sol = max(0.0, float(free_sol)) if math.isfinite(float(free_sol)) else 0.0
+        self.gas_reserve_sol = max(0.0, float(gas_reserve_sol)) if math.isfinite(float(gas_reserve_sol)) else 0.0
+        self.est_fee_sol = max(0.0, float(est_fee_sol)) if math.isfinite(float(est_fee_sol)) else 0.0
+        self.reserved_sol = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def remaining_cash(self) -> float:
+        """Effective cash passed to ``sizing.size_position`` so the next approved buy + its estimated fee
+        can never breach ``gas_reserve_sol``."""
+        with self._lock:
+            return max(0.0, self.free_sol - self.reserved_sol - self.est_fee_sol)
+
+    @property
+    def free_after_reserved(self) -> float:
+        with self._lock:
+            return self.free_sol - self.reserved_sol
+
+    def can_approve(self, size_sol: float, est_fee_sol: float | None = None) -> bool:
+        fee = self.est_fee_sol if est_fee_sol is None else max(0.0, float(est_fee_sol))
+        try:
+            sz = float(size_sol)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(sz) and sz > 0.0 and math.isfinite(fee)):
+            return False
+        with self._lock:
+            return (self.free_sol - (self.reserved_sol + sz + fee)) >= self.gas_reserve_sol - 1e-12
+
+    def approve(self, size_sol: float, est_fee_sol: float | None = None) -> bool:
+        """Reserve ``size_sol + est_fee_sol`` iff ``free_sol - reserved_sol >= gas_reserve_sol`` holds strictly."""
+        fee = self.est_fee_sol if est_fee_sol is None else max(0.0, float(est_fee_sol))
+        try:
+            sz = float(size_sol)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(sz) and sz > 0.0 and math.isfinite(fee)):
+            return False
+        with self._lock:
+            if (self.free_sol - (self.reserved_sol + sz + fee)) < self.gas_reserve_sol - 1e-12:
+                return False
+            self.reserved_sol += sz + fee
+            return True
+
+
+def begin_tick_reserve(chain: str, m1_epoch: float, free_sol: float, gas_reserve_sol: float,
+                       est_fee_sol: float | None = None) -> TickReserve:
+    """Create (or reuse for the same ``(chain, m1_epoch)``) the running in-tick reserve accumulator."""
+    fee = est_buy_fee(chain) if est_fee_sol is None else float(est_fee_sol)
+    key = (chain, float(m1_epoch))
+    with _TICK_RESERVES_LOCK:
+        # Evict older ticks for this chain so memory stays O(chains)
+        for k in [k for k in _TICK_RESERVES if k[0] == chain and k != key]:
+            _TICK_RESERVES.pop(k, None)
+        tr = _TICK_RESERVES.get(key)
+        if tr is None:
+            tr = TickReserve(free_sol, gas_reserve_sol, fee)
+            _TICK_RESERVES[key] = tr
+        else:
+            # Refresh free_sol downward if a fresh balance read shows less free funds, preserving reserved_sol
+            with tr._lock:
+                f = max(0.0, float(free_sol)) if math.isfinite(float(free_sol)) else 0.0
+                tr.free_sol = min(tr.free_sol, f)
+        return tr
+
+
+def clear_tick_reserve(chain: str | None = None) -> None:
+    with _TICK_RESERVES_LOCK:
+        if chain is None:
+            _TICK_RESERVES.clear()
+        else:
+            for k in [k for k in _TICK_RESERVES if k[0] == chain]:
+                _TICK_RESERVES.pop(k, None)
 
 
 def published_seq() -> int:
@@ -193,7 +330,7 @@ def has_open_rh_spot(conn=None) -> bool:
         if c.execute("SELECT 1 FROM positions WHERE book = 'live_rh_spot' AND status = 'open' LIMIT 1").fetchone():
             return True
         if c.execute("SELECT to_regclass('rh_spot_txs') AS t").fetchone()["t"] is not None:
-            if c.execute("SELECT 1 FROM rh_spot_txs WHERE applied_at IS NULL AND status IN ('signed', 'sent') LIMIT 1").fetchone():
+            if c.execute("SELECT 1 FROM rh_spot_txs WHERE applied_at IS NULL AND status IN ('signed', 'sent', 'broadcast_unknown') LIMIT 1").fetchone():
                 return True
         if c.execute("SELECT to_regclass('rh_spot_intents') AS t").fetchone()["t"] is not None:
             if c.execute("SELECT 1 FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted') LIMIT 1").fetchone():
@@ -211,6 +348,19 @@ def has_open_rh_spot(conn=None) -> bool:
         return True
 
 
+def _call_commit_then_flush(m, fn):
+    """Run ``fn(conn)`` inside a DB transaction with deferred order submission if ``m`` supports it, then flush
+    live swap submissions ONLY AFTER Postgres commits the pre-trade decision rows (zero uncommitted txn during swaps)."""
+    if hasattr(m, "defer_submits") and hasattr(m, "flush_submits"):
+        with m.defer_submits() as batch:
+            with transaction() as conn:
+                res = fn(conn)
+        m.flush_submits(batch)
+        return res
+    with transaction() as conn:
+        return fn(conn)
+
+
 def chain_exits(chain: str, m1_epoch: float, live: bool, run_id: str | None = None) -> dict | None:
     """The chain's live sales due at the minute boundary ``m1_epoch``, while its wallet trades, from the chain's mirror
     (made now when the fly has not run a live minute yet: its book may still be loading). For ``rh_spot``, skips
@@ -222,7 +372,8 @@ def chain_exits(chain: str, m1_epoch: float, live: bool, run_id: str | None = No
             return None
         if chain == "rh_spot" and mirror_of("rh_spot") is None and not has_open_rh_spot(conn):
             return None
-        return mirror(chain).exits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), run_id=run_id)
+    m = mirror(chain)
+    return _call_commit_then_flush(m, lambda conn: m.exits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), run_id=run_id))
 
 
 def chain_take_profits(chain: str, m1_epoch: float, prices: dict, live: bool, run_id: str | None = None) -> int:
@@ -234,10 +385,11 @@ def chain_take_profits(chain: str, m1_epoch: float, prices: dict, live: bool, ru
     m = mirror_of(chain)
     if m is None:
         return 0
-    with transaction() as conn:
+    def _run(conn):
         if not trades_live(conn, chain, live):
             return 0
         return m.take_profits(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), prices=prices, run_id=run_id)
+    return _call_commit_then_flush(m, _run)
 
 
 def chain_stop_losses(chain: str, m1_epoch: float, prices: dict, live: bool, run_id: str | None = None) -> int:
@@ -248,10 +400,11 @@ def chain_stop_losses(chain: str, m1_epoch: float, prices: dict, live: bool, run
     m = mirror_of(chain)
     if m is None or not hasattr(m, "stop_losses"):
         return 0
-    with transaction() as conn:
+    def _run(conn):
         if not trades_live(conn, chain, live):
             return 0
         return m.stop_losses(conn, m1=datetime.fromtimestamp(m1_epoch, timezone.utc), prices=prices, run_id=run_id)
+    return _call_commit_then_flush(m, _run)
 
 
 SELL_NOW_WAIT_S = 90.0        # how long the operator's Sell Now waits for its sale to be booked (an RH sale can take a minute)
@@ -267,8 +420,7 @@ def sell_now(chain: str, position_id: int, wait_s: float = SELL_NOW_WAIT_S) -> d
     why = signing_refused(chain)
     if why:
         raise ValueError(f"its wallet may not sign: {why}")
-    with transaction() as conn:
-        did = m.sell_now(conn, position_id)
+    did = _call_commit_then_flush(m, lambda conn: m.sell_now(conn, position_id))
     res = m.sale_result(did, wait_s)
     with transaction() as conn:
         p = conn.execute("SELECT status, realized_sol, cost_sol FROM positions WHERE id = %s", (position_id,)).fetchone()
@@ -286,8 +438,7 @@ def crash_sale(chain: str, mint: str, why: str) -> int:
     m = mirror_of(chain)
     if m is None or signing_refused(chain):
         return 0
-    with transaction() as conn:
-        return m.crash_exit(conn, mint, why)
+    return _call_commit_then_flush(m, lambda conn: m.crash_exit(conn, mint, why))
 
 def idle_mirrors() -> None:
     """Between minutes: each mirror's bookkeeping that waits for an idle wallet (the wealth mark, sweeps, the reconcile)."""
@@ -314,11 +465,14 @@ class LiveClock:
     """Sends every live chain's sales due at each minute boundary (``chain_exits``). ``books``: the runner's list; a
     chain's live book lends its run id to the sales once it has loaded."""
 
-    def __init__(self, books: list, chains: list[str], live: bool, stop_event: threading.Event | None = None):
+    def __init__(self, books: list, chains: list[str], live: bool, stop_event: threading.Event | None = None,
+                 check_lock=None):
         self.books, self.chains, self.live = books, list(chains), bool(live)
         self.outer, self.stop_flag = stop_event, threading.Event()
+        self.check_lock = check_lock
         self._inflight: set[str] = set()
         self._inflight_lock = threading.Lock()
+        self._clock = MonotonicUtcClock()
         self.thread = threading.Thread(target=self._loop, name="runner-live-clock", daemon=True)   # routed to the runner's log
 
     def start(self) -> "LiveClock":
@@ -329,15 +483,22 @@ class LiveClock:
         return self.stop_flag.is_set() or (self.outer is not None and self.outer.is_set())
 
     def _loop(self) -> None:
-        self.tick(math.floor(time.time() / 60.0) * 60.0)               # the boundary a restart may have straddled
+        now = self._clock.now()
+        self.tick(math.floor(now / 60.0) * 60.0)               # the boundary a restart may have straddled
         while not self.stopped():
-            nxt = math.floor(time.time() / 60.0) * 60.0 + 60.0
-            while not self.stopped() and time.time() < nxt:
-                # Poll in short slices so setting self.outer wakes _loop promptly instead of sleeping up to 60 s.
-                self.stop_flag.wait(min(0.25, max(0.0, nxt - time.time())))
+            now = self._clock.now()
+            nxt = math.floor(now / 60.0) * 60.0 + 60.0
+            mono_deadline = time.monotonic() + max(0.0, nxt - now)
+            while not self.stopped() and time.monotonic() < mono_deadline:
+                # Poll in short slices on time.monotonic() so NTP backward steps never stall boundary exits
+                # and setting self.outer wakes _loop promptly.
+                rem = mono_deadline - time.monotonic()
+                self.stop_flag.wait(min(0.25, max(0.0, rem)))
+                if self._clock.now() >= nxt:
+                    break
             if self.stopped():
                 break
-            self.tick(math.floor(time.time() / 60.0) * 60.0)        # the boundary just passed (a late wake takes the newest)
+            self.tick(math.floor(self._clock.now() / 60.0) * 60.0)        # the boundary just passed (monotonic watermark)
 
     def _run_tick(self, chain: str, m1_epoch: float) -> None:
         try:
@@ -349,6 +510,17 @@ class LiveClock:
     def tick(self, m1_epoch: float) -> None:
         """Dispatch each live chain's boundary sales non-blockingly with a per-chain in-flight guard so a slow chain
         never blocks another chain or stalls the next minute's boundary."""
+        if self.check_lock is not None:
+            from .runner import RunnerLockLost
+            try:
+                self.check_lock()
+            except RunnerLockLost as e:
+                log.critical("live-clock: runner advisory lock lost; stopping boundary exits immediately: %s", e)
+                self.stop_flag.set()
+                return
+            except Exception as e:
+                log.warning("live-clock: could not verify runner lock (%s: %s); skipping boundary exit tick", type(e).__name__, e)
+                return
         for chain in self.chains:
             with self._inflight_lock:
                 if chain in self._inflight:

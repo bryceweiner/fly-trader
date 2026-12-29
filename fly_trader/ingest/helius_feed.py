@@ -36,6 +36,7 @@ import websockets
 from solders.pubkey import Pubkey
 
 from .. import config
+from ..logging_setup import scrub
 
 log = logging.getLogger(__name__)
 PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"          # pump.fun bonding curves
@@ -112,8 +113,10 @@ def log_events(logs: list[str]) -> list[tuple[str, bytes]]:
 
 def cpi_events(tx: dict) -> list[tuple[str, bytes]]:
     """The same from a whole transaction (getTransaction, json): the events' self-CPI copies in its inner instructions,
-    which the 10 KB log limit never cuts."""
+    which the 10 KB log limit never cuts. Failed transactions (``meta.err is not None``) are rejected."""
     meta = tx.get("meta") or {}
+    if meta.get("err") is not None:
+        return []
     la = meta.get("loadedAddresses") or {}
     raw_keys = list(tx["transaction"]["message"]["accountKeys"]) + list(la.get("writable") or []) + list(la.get("readonly") or [])
     keys = [k.get("pubkey") if isinstance(k, dict) else k for k in raw_keys]
@@ -265,11 +268,11 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
                     "breakdown": [{"action": t["side"], "trader": t["user"], "quoteAmount": t["q"] / 1e9} for t in legs]})
     for c in cpools:
         if mig is not None and mig["pool"] == c["pool"]:
-            out.append({"action": "migrate", "pool": "pump-amm", "mint": mig["mint"], "timestamp": _ms(mig["ts"]), "signature": sig, "poolId": c["pool"],
+            out.append({"action": "migrate", "pool": "pump-amm", "mint": mig["mint"], "quoteMint": c["quote"], "timestamp": _ms(mig["ts"]), "signature": sig, "poolId": c["pool"],
                         "txSigner": payer or mig["user"], "block": slot,
                         "quoteInPool": (boost["real_quote_after"] if boost and boost["pool"] == c["pool"] else c["pool_quote"]) / 1e9})
         else:                                            # created directly, not by a pump.fun migration: the owner can pull it
-            out.append({"action": "createPool", "pool": "pump-amm", "poolId": c["pool"], "mint": c["base"], "poolCreatedBy": c["creator"],
+            out.append({"action": "createPool", "pool": "pump-amm", "poolId": c["pool"], "mint": c["base"], "quoteMint": c["quote"], "poolCreatedBy": c["creator"],
                         "timestamp": _ms(c["ts"]), "signature": sig})
     return out, set()
 
@@ -354,21 +357,27 @@ class HeliusFeed:
         return self._rpc
 
     def up(self, now: float | None = None) -> bool:
-        now = time.time() if now is None else now
-        return self.connected.get(AMM, False) and now - self.last_amm < STALE_S
+        if not self.connected.get(AMM, False) or self.last_amm <= 0.0:
+            return False
+        now_m = time.monotonic() if (now is None or now >= 1_000_000_000.0) else now
+        return now_m - self.last_amm < STALE_S
 
     # ---- one transaction ----
-    def _deliver(self, sig: str, slot: int, evs: list, payer: str | None, minute: int | None) -> bool:
+    def _deliver(self, sig: str, slot: int, evs: list, payer: str | None, minute: int | None,
+                 commitment: str | None = None) -> bool:
         """Build and emit, once per transaction; False (kept back) while a pool's mints are unknown."""
         if sig in self.delivered:
             return True
         out, unknown = build(sig, slot, evs, self.pools.map, payer, self.pumpfun)
         if unknown:
             return False
-        now = time.time(); self.delivered[sig] = now
+        now = time.monotonic(); self.delivered[sig] = now
         if len(self.delivered) > 200_000:
             self.delivered = {s: t for s, t in self.delivered.items() if now - t < 600}
         if out:
+            if commitment:
+                for e in out:
+                    e.setdefault("commitment", commitment)
             self.emit(out, "helius")
             for e in out:
                 if e["pool"] == "pump-amm" and e["action"] in ("buy", "sell"):
@@ -378,7 +387,7 @@ class HeliusFeed:
     def on_logs(self, program: str, msg: dict) -> None:
         r = msg["params"]["result"]; v = r["value"]; slot = int(r["context"]["slot"])
         if program == AMM:
-            self.last_amm = time.time()
+            self.last_amm = time.monotonic()
         self.stats["msgs"] += 1
         if v.get("err") is not None:
             return
@@ -393,7 +402,7 @@ class HeliusFeed:
                         self.pending[old_f["minute"]] -= 1
                     self.stats["fetch_dropped"] += 1
                 m = minute_of(evs)
-                self.fetching[sig] = {"slot": slot, "minute": m, "first": time.time(), "n": 0}
+                self.fetching[sig] = {"slot": slot, "minute": m, "first": time.monotonic(), "n": 0}
                 if m is not None:
                     self.pending[m] += 1
                 self.stats["truncated"] += 1
@@ -401,13 +410,14 @@ class HeliusFeed:
         if not evs:
             return
         m = minute_of(evs)
-        if not self._deliver(sig, slot, evs, None, m):
+        comm = config.HELIUS_FEED_COMMITMENT
+        if not self._deliver(sig, slot, evs, None, m, commitment=comm):
             if len(self.waiting) >= MAX_WAITING:
                 dropped = self.waiting.pop(0)
                 if dropped.get("minute") is not None:
                     self.pending[dropped["minute"]] -= 1
                 self.stats["waiting_dropped"] += 1
-            self.waiting.append({"sig": sig, "slot": slot, "evs": evs, "payer": None, "minute": m})
+            self.waiting.append({"sig": sig, "slot": slot, "evs": evs, "payer": None, "minute": m, "commitment": comm})
             if m is not None:
                 self.pending[m] += 1
 
@@ -419,7 +429,8 @@ class HeliusFeed:
 
     async def _fetch_round(self) -> None:
         """Cut-off transactions, fetched whole in batches once confirmed; given up ``BACKFILL_GIVE_UP_S`` after first seen
-        (a processed transaction whose fork was dropped never confirms)."""
+        (a processed transaction whose fork was dropped never confirms). Transactions with ``meta.err is not None`` are
+        strictly rejected."""
         todo = list(self.fetching.items())[:BACKFILL_BATCH]
         if not todo:
             return
@@ -430,21 +441,29 @@ class HeliusFeed:
             self.stats["fetch_errors"] += 1
             log.warning("helius backfill batch failed: %s", type(e).__name__)
             res = [None] * len(todo)
-        now = time.time()
+        now = time.monotonic()
         for (sig, f), tx in zip(todo, res):
             if tx:
                 self.fetching.pop(sig, None)
-                evs = cpi_events(tx); payer = tx["transaction"]["message"]["accountKeys"][0]
+                if (tx.get("meta") or {}).get("err") is not None:
+                    if f["minute"] is not None:
+                        self.pending[f["minute"]] -= 1
+                    self.stats["backfill_failed_tx"] += 1
+                    continue
+                evs = cpi_events(tx)
+                ak = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+                raw_payer = ak[0] if ak else None
+                payer = raw_payer.get("pubkey") if isinstance(raw_payer, dict) else raw_payer
                 m = f["minute"] if f["minute"] is not None else minute_of(evs)
                 if f["minute"] is not None:
                     self.pending[f["minute"]] -= 1
-                if evs and not self._deliver(sig, int(tx.get("slot") or f["slot"]), evs, payer, m):
+                if evs and not self._deliver(sig, int(tx.get("slot") or f["slot"]), evs, payer, m, commitment="confirmed"):
                     if len(self.waiting) >= MAX_WAITING:
                         dropped = self.waiting.pop(0)
                         if dropped.get("minute") is not None:
                             self.pending[dropped["minute"]] -= 1
                         self.stats["waiting_dropped"] += 1
-                    self.waiting.append({"sig": sig, "slot": int(tx.get("slot") or f["slot"]), "evs": evs, "payer": payer, "minute": m})
+                    self.waiting.append({"sig": sig, "slot": int(tx.get("slot") or f["slot"]), "evs": evs, "payer": payer, "minute": m, "commitment": "confirmed"})
                     if m is not None:
                         self.pending[m] += 1
                 self.stats["backfilled"] += 1
@@ -484,7 +503,7 @@ class HeliusFeed:
                 return
         still = []
         for w in self.waiting:
-            if self._deliver(w["sig"], w["slot"], w["evs"], w["payer"], w["minute"]):
+            if self._deliver(w["sig"], w["slot"], w["evs"], w["payer"], w["minute"], commitment=w.get("commitment")):
                 if w["minute"] is not None:
                     self.pending[w["minute"]] -= 1
             else:
@@ -519,7 +538,7 @@ class HeliusFeed:
                             raise RuntimeError(f"logsSubscribe refused: {m['error']}")
             except Exception as e:
                 self.stats["reconnects"] += 1
-                log.warning("helius feed (%s): %s; reconnecting in %.1fs", program[:4], str(e)[:200], backoff)
+                log.warning("helius feed (%s): %s; reconnecting in %.1fs", program[:4], scrub(str(e))[:200], backoff)
             finally:
                 self.connected[program] = False
             if stop is not None and stop.is_set():
@@ -534,4 +553,5 @@ class HeliusFeed:
     def status(self) -> dict:
         return {**{k: int(v) for k, v in self.stats.items()}, "up": self.up(), "connected": {k[:4]: v for k, v in self.connected.items()},
                 "fetching": len(self.fetching), "waiting": len(self.waiting), "pools": len(self.pools.map), "watermark": self.wm,
+                "amm_age_s": round(time.monotonic() - self.last_amm, 2) if self.last_amm > 0.0 else None,
                 "lag_s": round(time.time() - self.wm, 2) if self.wm else None}

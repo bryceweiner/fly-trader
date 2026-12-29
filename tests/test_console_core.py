@@ -9,8 +9,8 @@ from fly_trader.ui import hub, runtime, security
 from fly_trader.ui.hub import ActionError
 
 
-def _scope(kind="http", method="GET", **headers):
-    return {"type": kind, "method": method, "headers": [(k.replace("_", "-").encode(), v.encode()) for k, v in headers.items()]}
+def _scope(kind="http", method="GET", client=("127.0.0.1", 50000), **headers):
+    return {"type": kind, "method": method, "client": client, "headers": [(k.replace("_", "-").encode(), v.encode()) for k, v in headers.items()]}
 
 
 @pytest.mark.parametrize("host,ok", [("localhost:8501", True), ("127.0.0.1:8501", True), ("[::1]:8501", True), ("localhost", True),
@@ -191,7 +191,7 @@ def test_an_observer_refuses_every_action(monkeypatch):
         app = create_app(hosts_workers=False)                       # no fake supervisor: runtime.sup() is the Observer
         ran = []
         monkeypatch.setattr(hub, "ACTIONS", {n: hub.Action(n, lambda body, n=n: ran.append(n) or {}) for n in hub.ACTIONS})
-        with TestClient(app, base_url="http://localhost") as c:
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as c:
             for name in hub.ACTIONS:
                 r = c.post(f"/api/action/{name}", json={}, headers={"X-Fly-Console": "1"})
                 assert r.status_code == 409 and "only observes" in r.json()["error"], name
@@ -238,7 +238,7 @@ def test_runs_elsewhere_sees_another_consoles_thread_and_cli_processes(db_conn, 
         assert "another console" in state.runs_elsewhere("replay")
         with transaction() as conn:
             conn.execute("UPDATE processes SET cmd = %s WHERE id = %s", (["python", "-m", "fly_trader"], rid))
-        monkeypatch.setattr(procs, "_is_ours", lambda pid, name: True)
+        monkeypatch.setattr(procs, "_is_ours", lambda pid, name, **_kw: True)
         assert "outside the console" in state.runs_elsewhere("replay")
         with transaction() as conn:
             conn.execute("UPDATE processes SET pid = %s WHERE id = %s", (os.getpid(), rid))
@@ -257,7 +257,7 @@ def test_the_workers_stop_in_the_apps_shutdown(monkeypatch):
     monkeypatch.setattr(supervisor, "_SUP", type("S", (), {"stop_all": lambda self: stopped.append(True)})())
     hosted = runtime.HOSTS_WORKERS
     try:
-        with TestClient(create_app(hosts_workers=True), base_url="http://localhost"):
+        with TestClient(create_app(hosts_workers=True), base_url="http://localhost", client=("127.0.0.1", 50000)):
             assert stopped == []
         assert stopped == [True]
     finally:
