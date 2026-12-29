@@ -8,22 +8,6 @@ from pathlib import Path
 
 from .policy import PolicyError
 
-DDL = """
-CREATE TABLE IF NOT EXISTS swaps (
-    ts REAL NOT NULL,
-    direction TEXT NOT NULL,
-    in_mint TEXT,
-    out_mint TEXT,
-    in_amount INTEGER,
-    sol_spent INTEGER,
-    signature TEXT,
-    status TEXT NOT NULL DEFAULT 'finalized',
-    expires_at REAL
-);
-CREATE INDEX IF NOT EXISTS swaps_ts ON swaps(ts);
-CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
-"""
-
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -206,26 +190,9 @@ class Ledger:
                 self.db.execute("ROLLBACK")
                 raise
 
-    # backward-compatible swaps helpers
     def swaps_since(self, since: float) -> list[sqlite3.Row]:
         with self._lock:
             return self.db.execute(
                 "SELECT * FROM swaps WHERE ts >= ? AND status = 'finalized'",
                 (since,),
             ).fetchall()
-
-    def record_swap(self, direction: str, in_mint: str, out_mint: str, in_amount: int, sol_spent: int, signature: str) -> None:
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute(
-                    "INSERT INTO swaps (ts, direction, in_mint, out_mint, in_amount, sol_spent, signature, status, expires_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'finalized', NULL)",
-                    (time.time(), direction, in_mint, out_mint, in_amount, sol_spent, signature),
-                )
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
-
-    record = record_swap

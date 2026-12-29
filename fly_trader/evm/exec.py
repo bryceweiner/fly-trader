@@ -251,11 +251,27 @@ def compute_independent_ref_out(
                     ref = int((amount_in / (10 ** dec_in)) * mark * A.WEI)
                     if ref > 0:
                         return ref, "db_base_mark"
-            px, dec_in = _db_token_native_price(conn, minutes_tbl=minutes_tbl, book=book, mint=tin, req=req)
-            if px is not None and math.isfinite(px) and px > 0.0:
-                ref = int((amount_in / (10 ** dec_in)) * px * A.WEI)
-                if ref > 0:
-                    return ref, "db_mark"
+            else:
+                px, dec_in = _db_token_native_price(conn, minutes_tbl=minutes_tbl, book=book, mint=tin, req=req)
+                if px is not None and math.isfinite(px) and px > 0.0:
+                    ref = int((amount_in / (10 ** dec_in)) * px * A.WEI)
+                    if ref > 0:
+                        return ref, "db_mark"
+        elif tin == ZERO and tout != ZERO:
+            is_base = not _native(req_qa) and tout == req_qa
+            if is_base:
+                mark, _ = base_mark_fn(conn, tout)
+                if mark is not None and math.isfinite(mark) and mark > 0.0:
+                    dec_out = dec_fn(conn, tout)
+                    ref = int(((amount_in / A.WEI) / mark) * (10 ** dec_out))
+                    if ref > 0:
+                        return ref, "db_base_mark"
+            else:
+                px, dec_out = _db_token_native_price(conn, minutes_tbl=minutes_tbl, book=book, mint=tout, req=req)
+                if px is not None and math.isfinite(px) and px > 0.0:
+                    ref = int(((amount_in / A.WEI) / px) * (10 ** dec_out))
+                    if ref > 0:
+                        return ref, "db_mark"
         elif tin != ZERO and tout != ZERO:
             if tin == req_tok:
                 px_tok, dec_in = _db_token_native_price(conn, minutes_tbl=minutes_tbl, book=book, mint=tin, req=req)
@@ -393,35 +409,105 @@ def settle_tx_core(
         log.warning("%s settle_tx: replaced check failed for %s: %s; leaving unsettled", source, tx_hash, e)
         return
 
-    # 3. Never insert a second active cancel row for (from_addr, nonce): settle/rebroadcast the existing one
+    # 3. Never insert a duplicate cancel row while fresh; when an active cancel is older than REBROADCAST_S and still
+    #    unmined, perform a bounded fee-bump replacement (capped by EVM_CANCEL_CAP_MULT in compute_cancel_fees).
     if tx_kind == "cancel" or active_cancel is not None:
         c_row = tx if tx_kind == "cancel" else active_cancel
         c_id = int(c_row["id"])
         c_hash = c_row["hash"]
-        rc_c, c_conf = confirmed_receipt(rpc, c_hash, confirmations)
-        if not c_conf and rc_c is None:
-            in_pool = False
-            if hasattr(rpc, "tx_by_hash"):
-                try:
-                    in_pool = rpc.tx_by_hash(c_hash) is not None
-                except EvmRpcError:
-                    in_pool = False
-            if not in_pool and c_row.get("raw"):
-                try:
-                    rpc.send_raw(c_row["raw"])
-                except EvmRpcError as e:
-                    msg = (e.message or "").lower()
-                    if not any(p in msg for p in KNOWN_TX_PHRASES):
-                        log.warning("%s rebroadcast of cancel %s failed: %s", source, c_hash, e)
-            rc_c = w.wait(c_hash, timeout_s=60.0, confirmations=confirmations)
-            c_conf = rc_c is not None
-        elif not c_conf and rc_c is not None:
-            rc_c = w.wait(c_hash, timeout_s=60.0, confirmations=confirmations)
-            c_conf = rc_c is not None
-        rc_orig2, orig_conf2 = confirmed_receipt(rpc, tx_hash, confirmations) if tx_kind != "cancel" else (None, False)
-        if not orig_conf2 and rc_orig2 is not None:
-            rc_orig2 = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
-            orig_conf2 = rc_orig2 is not None
+        try:
+            rc_c, c_conf = confirmed_receipt(rpc, c_hash, confirmations)
+        except EvmRpcError as e:
+            log.warning("%s settle_tx: cancel receipt check failed for %s: %s; leaving unsettled", source, c_hash, e)
+            return
+        c_created = c_row.get("created_at")
+        c_age = (datetime.now(timezone.utc) - c_created).total_seconds() if c_created is not None else 0.0
+        if not c_conf and rc_c is None and c_age >= REBROADCAST_S:
+            # Active cancel is stuck past REBROADCAST_S: bounded fee-bump replacement
+            prev_max = max(int(c_row.get("max_fee_wei") or 0), int(tx.get("max_fee_wei") or 0))
+            prev_prio = max(int(c_row.get("max_prio_wei") or 0), int(tx.get("max_prio_wei") or 0))
+            try:
+                c_new = w.cancel(
+                    nonce,
+                    prev_max,
+                    prev_prio,
+                    intent_id=c_row.get("intent_id") or tx.get("intent_id"),
+                    position_id=c_row.get("position_id") or tx.get("position_id"),
+                )
+            except (FeeTooHigh, SendFailed, NoReceipt, EvmRpcError) as e:
+                log.error("%s settle_tx: could not fee-bump stuck cancel %s (nonce %s): %s; leaving unsettled", source, c_hash, nonce, e)
+                record_event("error", source, f"could not fee-bump stuck cancel {c_hash}: {type(e).__name__}",
+                             {"tx_id": c_id, "nonce": nonce, "error": str(e)[:200]})
+                return
+            try:
+                rc_new = w.wait(c_new["hash"], timeout_s=60.0, confirmations=confirmations)
+                rc_old, old_conf = confirmed_receipt(rpc, c_hash, confirmations)
+                if not old_conf and rc_old is not None:
+                    rc_old = w.wait(c_hash, timeout_s=60.0, confirmations=confirmations)
+                    old_conf = rc_old is not None
+                rc_orig2, orig_conf2 = confirmed_receipt(rpc, tx_hash, confirmations) if tx_kind != "cancel" else (None, False)
+                if not orig_conf2 and rc_orig2 is not None:
+                    rc_orig2 = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
+                    orig_conf2 = rc_orig2 is not None
+            except EvmRpcError as e:
+                log.warning("%s settle_tx: transient RPC error awaiting bumped cancel %s: %s; superseding old cancel", source, c_new["hash"], e)
+                with transaction() as conn:
+                    if int(c_new["id"]) != c_id:
+                        _mark_tx_replaced(conn, tx_table, flow_table, c_id, c_hash, "cancel")
+                return
+            with transaction() as conn:
+                if rc_new is not None and rc_new.get("blockNumber"):
+                    w.record_receipt(conn, int(c_new["id"]), rc_new)
+                    if int(c_new["id"]) != c_id:
+                        _mark_tx_replaced(conn, tx_table, flow_table, c_id, c_hash, "cancel")
+                    if orig_conf2 and rc_orig2 is not None:
+                        w.record_receipt(conn, tx_id, rc_orig2)
+                    elif tx_kind != "cancel":
+                        _mark_tx_replaced(conn, tx_table, flow_table, tx_id, tx_hash, tx_kind)
+                elif old_conf and rc_old is not None:
+                    w.record_receipt(conn, c_id, rc_old)
+                    if int(c_new["id"]) != c_id:
+                        _mark_tx_replaced(conn, tx_table, flow_table, int(c_new["id"]), c_new["hash"], "cancel")
+                    if orig_conf2 and rc_orig2 is not None:
+                        w.record_receipt(conn, tx_id, rc_orig2)
+                    elif tx_kind != "cancel":
+                        _mark_tx_replaced(conn, tx_table, flow_table, tx_id, tx_hash, tx_kind)
+                elif orig_conf2 and rc_orig2 is not None:
+                    w.record_receipt(conn, tx_id, rc_orig2)
+                    _mark_tx_replaced(conn, tx_table, flow_table, c_id, c_hash, "cancel")
+                    if int(c_new["id"]) != c_id:
+                        _mark_tx_replaced(conn, tx_table, flow_table, int(c_new["id"]), c_new["hash"], "cancel")
+                else:
+                    if int(c_new["id"]) != c_id:
+                        _mark_tx_replaced(conn, tx_table, flow_table, c_id, c_hash, "cancel")
+            return
+        try:
+            if not c_conf and rc_c is None:
+                in_pool = False
+                if hasattr(rpc, "tx_by_hash"):
+                    try:
+                        in_pool = rpc.tx_by_hash(c_hash) is not None
+                    except EvmRpcError:
+                        in_pool = False
+                if not in_pool and c_row.get("raw"):
+                    try:
+                        rpc.send_raw(c_row["raw"])
+                    except EvmRpcError as e:
+                        msg = (e.message or "").lower()
+                        if not any(p in msg for p in KNOWN_TX_PHRASES):
+                            log.warning("%s rebroadcast of cancel %s failed: %s", source, c_hash, e)
+                rc_c = w.wait(c_hash, timeout_s=60.0, confirmations=confirmations)
+                c_conf = rc_c is not None
+            elif not c_conf and rc_c is not None:
+                rc_c = w.wait(c_hash, timeout_s=60.0, confirmations=confirmations)
+                c_conf = rc_c is not None
+            rc_orig2, orig_conf2 = confirmed_receipt(rpc, tx_hash, confirmations) if tx_kind != "cancel" else (None, False)
+            if not orig_conf2 and rc_orig2 is not None:
+                rc_orig2 = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
+                orig_conf2 = rc_orig2 is not None
+        except EvmRpcError as e:
+            log.warning("%s settle_tx: transient RPC error settling cancel %s: %s; leaving unsettled", source, c_hash, e)
+            return
         with transaction() as conn:
             if c_conf and rc_c is not None:
                 w.record_receipt(conn, c_id, rc_c)
@@ -462,14 +548,22 @@ def settle_tx_core(
                         )
                 else:
                     log.warning("%s rebroadcast of %s failed: %s", source, tx_hash, e)
-        rc_w = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
+        try:
+            rc_w = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
+        except EvmRpcError as e:
+            log.warning("%s settle_tx: wait(%s) RPC error: %s; leaving unsettled", source, tx_hash, e)
+            return
         if rc_w is not None:
             with transaction() as conn:
                 w.record_receipt(conn, tx_id, rc_w)
             return
 
     # 5. Re-check receipt before cancelling (may have mined during wait)
-    rc_pre, ok_pre = confirmed_receipt(rpc, tx_hash, confirmations)
+    try:
+        rc_pre, ok_pre = confirmed_receipt(rpc, tx_hash, confirmations)
+    except EvmRpcError as e:
+        log.warning("%s settle_tx: pre-cancel receipt check failed for %s: %s; leaving unsettled", source, tx_hash, e)
+        return
     if ok_pre and rc_pre is not None:
         with transaction() as conn:
             w.record_receipt(conn, tx_id, rc_pre)
@@ -486,16 +580,20 @@ def settle_tx_core(
             intent_id=tx.get("intent_id"),
             position_id=tx.get("position_id"),
         )
-    except (FeeTooHigh, SendFailed, NoReceipt) as e:
+    except (FeeTooHigh, SendFailed, NoReceipt, EvmRpcError) as e:
         log.error("%s settle_tx: could not cancel %s (nonce %s): %s; leaving unsettled", source, tx_hash, nonce, e)
         record_event("error", source, f"could not cancel stuck tx {tx_hash}: {type(e).__name__}",
                      {"tx_id": tx_id, "nonce": nonce, "error": str(e)[:200]})
         return
-    rc_c = w.wait(c["hash"], timeout_s=120.0, confirmations=confirmations)
-    rc_orig, orig_conf = confirmed_receipt(rpc, tx_hash, confirmations)
-    if not orig_conf and rc_orig is not None:
-        rc_orig = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
-        orig_conf = rc_orig is not None
+    try:
+        rc_c = w.wait(c["hash"], timeout_s=120.0, confirmations=confirmations)
+        rc_orig, orig_conf = confirmed_receipt(rpc, tx_hash, confirmations)
+        if not orig_conf and rc_orig is not None:
+            rc_orig = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
+            orig_conf = rc_orig is not None
+    except EvmRpcError as e:
+        log.warning("%s settle_tx: transient RPC error awaiting cancel %s for %s: %s; leaving unsettled", source, c["hash"], tx_hash, e)
+        return
     with transaction() as conn:
         if rc_c is not None and rc_c.get("blockNumber"):
             w.record_receipt(conn, int(c["id"]), rc_c)
@@ -504,7 +602,11 @@ def settle_tx_core(
         elif rc_c is not None and rc_c.get("blockNumber"):
             _mark_tx_replaced(conn, tx_table, flow_table, tx_id, tx_hash, tx_kind)
         else:
-            replaced2, rc_orig2 = is_confirmed_replaced(conn, rpc, tx_table, w.address, tx_hash, nonce, confirmations)
+            try:
+                replaced2, rc_orig2 = is_confirmed_replaced(conn, rpc, tx_table, w.address, tx_hash, nonce, confirmations)
+            except EvmRpcError as e:
+                log.warning("%s settle_tx: post-cancel replaced check failed for %s: %s; staying unsettled", source, tx_hash, e)
+                return
             if rc_orig2 is not None:
                 w.record_receipt(conn, tx_id, rc_orig2)
             elif replaced2:
@@ -520,27 +622,77 @@ def settle_tx(spec: EvmChainSpec, w: EvmWallet, tx: dict) -> None:
         tx_table=spec.t("txs"),
         flow_table=spec.t("wallet_flows"),
         confirmations=spec.confirmations(),
-        source=f"{spec.chain}_live",
+        source=f"{spec.scope}_live",
     )
 
 
 class EvmExecutor:
-    def __init__(self, spec: EvmChainSpec, wallet: EvmWallet, *, planner=None, start: bool = True, recover: bool = True):
+    def __init__(
+        self,
+        spec: EvmChainSpec,
+        wallet: EvmWallet,
+        *,
+        planner=None,
+        start: bool = True,
+        recover: bool = True,
+        pre_buy_gate=None,
+        request_cls=EvmRequest,
+        result_cls=EvmResult,
+        native_label: str | None = None,
+        extra_refused: tuple[str, ...] = (),
+        thread_name: str | None = None,
+        settle_tx_fn=None,
+    ):
         self.spec = spec
         self.wallet = wallet
         self.planner = planner or (lambda account, tin, tout, amt, slip, rpc=None, pool=None: router.plan_swap(spec, account, tin, tout, amt, slip, rpc=rpc, pool=pool))
-        self._q: queue.Queue[EvmRequest | None] = queue.Queue()
-        self._done: queue.Queue[EvmResult] = queue.Queue()
-        self._pending: dict[str, list[EvmRequest]] = {}
+        self._pre_buy_gate = pre_buy_gate
+        self._request_cls = request_cls
+        self._result_cls = result_cls
+        self._native_label = native_label or spec.market.unit
+        self._refused = (*REFUSED, *extra_refused)
+        self._settle_tx_fn = settle_tx_fn
+        self._q: queue.Queue = queue.Queue()
+        self.q = self._q
+        self.results: list = []
+        self._pending: dict[str, list] = {}
         self._mu = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_recovered: list = []
         self.on_done = None
         if recover:
             self.recover()
         if start:
-            self._thread = threading.Thread(target=self._loop, name=f"{spec.chain}_exec", daemon=True)
+            self._thread = threading.Thread(target=self._loop, name=thread_name or f"{spec.scope}_exec", daemon=True)
             self._thread.start()
+
+    @property
+    def thread(self) -> threading.Thread | None:
+        return self._thread
+
+    def _make_result(
+        self,
+        req,
+        ok: bool,
+        *,
+        intent_id: int | None = None,
+        position_id: int | None = None,
+        route: str | None = None,
+        realized: float | None = None,
+        error: str | None = None,
+        retryable: bool = False,
+        detail: dict | None = None,
+    ):
+        if self._result_cls is EvmResult:
+            return EvmResult(
+                ok, intent_id=intent_id, position_id=position_id, route=route, realized=realized,
+                error=error, request=req, retryable=retryable, detail=detail,
+            )
+        return self._result_cls(
+            req, ok, error=error, position_id=position_id, realized=realized, route=route,
+            detail=detail if detail is not None else {}, retryable=retryable,
+        )
 
     def submit(self, req: EvmRequest) -> bool:
         key = req.token.lower()
@@ -560,13 +712,10 @@ class EvmExecutor:
         with self._mu:
             return {k for k, q in self._pending.items() if [r.kind for r in q] == ["sell"]}
 
-    def drain(self) -> list[EvmResult]:
-        out = []
-        while True:
-            try:
-                out.append(self._done.get_nowait())
-            except queue.Empty:
-                return out
+    def drain(self) -> list:
+        with self._mu:
+            out, self.results = self.results, []
+        return out
 
     def inflight(self) -> int:
         with self._mu:
@@ -576,7 +725,7 @@ class EvmExecutor:
         with self._mu:
             return sum(int(r.amount_in) for q in self._pending.values() for r in q if r.kind == "buy")
 
-    def _unqueue(self, req: EvmRequest) -> None:
+    def _unqueue(self, req) -> None:
         key = req.token.lower(); q = self._pending.get(key) or []
         i = next((i for i, r in enumerate(q) if r.kind == req.kind), None)
         if i is not None:
@@ -584,7 +733,7 @@ class EvmExecutor:
         if not q:
             self._pending.pop(key, None)
 
-    def _release(self, req: EvmRequest) -> None:
+    def _release(self, req) -> None:
         with self._mu:
             self._unqueue(req)
 
@@ -597,9 +746,18 @@ class EvmExecutor:
                 break
             if item is not None:
                 self._release(item)
-        self._q.put(None)
         if self._thread is not None and self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._q.put(None)
             self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                log.error("%s executor: intent in flight did not finish within %.0f s of stop", self.spec.scope, timeout)
+
+    def _notify_done(self, res) -> None:
+        if self.on_done is not None:
+            try:
+                self.on_done(res)
+            except Exception:
+                log.exception("%s: the after-intent hook failed (the intent stands)", self.spec.scope)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -615,27 +773,41 @@ class EvmExecutor:
             try:
                 res = self.execute(req)
             except Exception as e:
-                log.exception("%s executor error on %s %s", self.spec.chain, req.kind, req.token)
-                res = EvmResult(False, error=str(e)[:200], request=req, retryable=False)
+                log.exception("%s executor error on %s %s", self.spec.scope, req.kind, req.token)
+                res = self._make_result(req, False, error=f"not started: {type(e).__name__}: {str(e)[:200]}", retryable=False)
+            hook_res = res
+            extra_done: list = []
             if (res.error or "").startswith("no receipt"):
                 try:
-                    self.recover()
+                    self.recover(_invoke_on_done=False)
+                    recovered = list(self._last_recovered)
+                    want_iid = getattr(res, "intent_id", None) or (res.detail or {}).get("intent")
+                    matched = None
+                    for r in recovered:
+                        r_iid = getattr(r, "intent_id", None) or (r.detail or {}).get("intent")
+                        if want_iid is not None and r_iid == want_iid:
+                            matched = r
+                        elif matched is None and want_iid is None and r.request is not None and r.request.token.lower() == req.token.lower() and r.request.kind == req.kind:
+                            matched = r
+                        else:
+                            extra_done.append(r)
+                    if matched is not None:
+                        self._release(req)
+                        hook_res = matched
                 except Exception:
-                    log.exception("%s recovery after missing receipt failed; intent remains open", self.spec.chain)
+                    log.exception("%s recovery after missing receipt failed; intent remains open", self.spec.scope)
             else:
-                self._release(req)
-                self._done.put(res)
-            if self.on_done is not None:
-                try:
-                    self.on_done(res)
-                except Exception:
-                    log.exception("%s: the after-intent hook failed (the intent stands)", self.spec.chain)
+                with self._mu:
+                    self.results.append(res); self._unqueue(req)
+            for other in extra_done:
+                self._notify_done(other)
+            self._notify_done(hook_res)
 
-    def _circuit(self, res: EvmResult) -> None:
+    def _circuit(self, res) -> None:
         req = res.request
         if req is None or req.kind not in ("buy", "sell") or (res.error or "").startswith("no receipt"):
             return
-        if not res.ok and ((res.error or "").startswith(REFUSED) or req.retry):
+        if not res.ok and ((res.error or "").startswith(self._refused) or req.retry):
             return
         try:
             cid = self.spec.market.circuit_id
@@ -643,37 +815,41 @@ class EvmExecutor:
                 if res.ok:
                     rails.record_success(conn, cid)
                 else:
-                    rails.record_failure(conn, f"{self.spec.chain} {req.kind}: {res.error or 'failed'}"[:300], cid)
+                    rails.record_failure(conn, f"{self.spec.scope} {req.kind}: {res.error or 'failed'}"[:300], cid)
         except Exception:
-            log.exception("%s: the intent's outcome could not be recorded on circuit %s", self.spec.chain, self.spec.market.circuit_id)
+            log.exception("%s: the intent's outcome could not be recorded on circuit %s", self.spec.scope, self.spec.market.circuit_id)
 
-    def execute(self, req: EvmRequest) -> EvmResult:
+    def execute(self, req):
         res = self._execute(req)
         self._circuit(res)
         return res
 
-    def _execute(self, req: EvmRequest) -> EvmResult:
+    def _execute(self, req):
         spec = self.spec; book = spec.market.live_book; i_tbl = spec.t("intents"); t_tbl = spec.t("txs")
-        with self.wallet.lock, chain_lock(spec.chain):
+        with self.wallet.lock, chain_lock(spec.scope):
             if req.kind == "buy":
                 with transaction() as conn:
+                    if self._pre_buy_gate is not None:
+                        refuse_msg = self._pre_buy_gate(conn, req)
+                        if refuse_msg:
+                            return self._make_result(req, False, error=refuse_msg, retryable=False)
                     held = conn.execute("SELECT 1 FROM positions WHERE book = %s AND mint = %s AND status = 'open'",
                                         (book, req.token.lower())).fetchone()
                 if held and not req.add:
-                    return EvmResult(False, error="held: the live book still holds this token", request=req, retryable=True)
+                    return self._make_result(req, False, error="held: the live book still holds this token", retryable=True)
                 if req.add and not held:
-                    return EvmResult(False, error="held: the position this add was for is closed", request=req, retryable=False)
+                    return self._make_result(req, False, error="held: the position this add was for is closed", retryable=False)
             iid = self._open_intent(req)
             if iid is None:
-                return EvmResult(False, error=DUPLICATE, request=req)
+                return self._make_result(req, False, error=DUPLICATE)
             try:
                 if req.kind == "buy":
                     return self._buy(req, iid)
                 return self._sell(req, iid)
             except NoReceipt as e:
-                return EvmResult(False, intent_id=iid, error=f"no receipt: {e}", request=req, detail={"intent": iid})
+                return self._make_result(req, False, intent_id=iid, error=f"no receipt: {e}", detail={"intent": iid})
             except Exception as e:
-                log.warning("%s %s %s failed: %s", spec.chain, req.kind, req.token, e)
+                log.warning("%s %s %s failed: %s", spec.scope, req.kind, req.token, e)
                 with transaction() as conn:
                     mined = conn.execute(f"SELECT count(*) AS n FROM {t_tbl} WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'", (iid,)).fetchone()["n"]
                     unsettled = conn.execute(
@@ -681,7 +857,7 @@ class EvmExecutor:
                         (iid,),
                     ).fetchone()["n"]
                 if unsettled:
-                    return EvmResult(False, intent_id=iid, error=f"no receipt: {str(e)[:250]}", request=req, detail={"intent": iid})
+                    return self._make_result(req, False, intent_id=iid, error=f"no receipt: {str(e)[:250]}", detail={"intent": iid})
                 if mined:
                     res = self._finish(req, iid, "partial")
                     res.error = res.error or str(e)[:300]
@@ -690,8 +866,8 @@ class EvmExecutor:
                     conn.execute(f"UPDATE {i_tbl} SET state = 'failed', error = %s, updated_at = now() WHERE id = %s", (str(e)[:300], iid))
                     gas = A.charge_gas(conn, spec, iid, req.position_id if req.kind == "sell" else None)
                     conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (iid,))
-                return EvmResult(False, intent_id=iid, position_id=req.position_id, error=str(e)[:300], request=req,
-                                 detail={f"gas_{spec.u}": gas}, retryable=req.kind == "buy")
+                return self._make_result(req, False, intent_id=iid, position_id=req.position_id, error=str(e)[:300],
+                                         detail={f"gas_{spec.u}": gas}, retryable=req.kind == "buy")
 
     def _open_intent(self, req: EvmRequest) -> int | None:
         spec = self.spec; i_tbl = spec.t("intents"); book = spec.market.live_book
@@ -753,13 +929,13 @@ class EvmExecutor:
     def _plan(self, token_in: str, token_out: str, amount: int, slip: float, pool: dict | None):
         return self.planner(self.wallet.address, token_in, token_out, amount, slip, rpc=self.wallet.rpc, pool=pool)
 
-    def _check_floor(self, plan, token_in: str, token_out: str, amount_in: int, slip_bps: float, req: EvmRequest, pool: dict | None, *, require_floor: bool = True) -> int | None:
+    def _check_floor(self, plan, token_in: str, token_out: str, amount_in: int, slip_bps: float, req, pool: dict | None, *, require_floor: bool = True) -> int | None:
         return enforce_plan_floor(
             self.wallet, plan,
             token_in=token_in, token_out=token_out, amount_in=amount_in,
             max_slippage_bps=max(float(slip_bps), float(req.max_slippage_bps)),
             req=req, book=self.spec.market.live_book, pool=pool, spec=self.spec,
-            require_floor=require_floor,
+            require_floor=require_floor, native_label=self._native_label,
         )
 
     def _ladder(self, req: EvmRequest) -> list[float]:
@@ -771,8 +947,10 @@ class EvmExecutor:
             s += config.SLIPPAGE_STEP_BPS
         return out + [float(req.max_slippage_bps)]
 
-    def _price_guard(self, req: EvmRequest, amount_in: int, tokens_out: int) -> None:
-        ref_price = req.ref_price if req.ref_price is not None else req.expected_price
+    def _price_guard(self, req, amount_in: int, tokens_out: int) -> None:
+        ref_price = getattr(req, "ref_price", None)
+        if ref_price is None:
+            ref_price = getattr(req, "expected_price", None)
         if not ref_price:
             return
         px = (amount_in / A.WEI) / (tokens_out / 10 ** int(req.decimals or 18)) if tokens_out > 0 else float("inf")
@@ -798,11 +976,14 @@ class EvmExecutor:
                 last = e; log.info("%s buy %s reverted at %.0f bps: %s", self.spec.chain, req.token, slip, e)
         raise last or SwapReverted("no attempt")
 
-    def _buy_two_leg(self, req: EvmRequest, iid: int) -> EvmResult:
+    def _buy_two_leg(self, req, iid: int):
         p1 = self._plan(K.NATIVE, req.quote_asset, req.amount_in, req.slippage_bps, None)
-        ref_price = req.ref_price if req.ref_price is not None else req.expected_price
+        ref_price = getattr(req, "ref_price", None)
+        if ref_price is None:
+            ref_price = getattr(req, "expected_price", None)
         if ref_price:
             self._price_guard(req, req.amount_in, self._plan(req.quote_asset, req.token, p1.expected_out, req.slippage_bps, req.pool).expected_out)
+        self._check_floor(p1, K.NATIVE, req.quote_asset, req.amount_in, req.slippage_bps, req, None, require_floor=True)
         self._route(iid, "two_leg", "leg1")
         self._run_plan(p1, iid, None, liquidation=False)
         bal_base = int(self.wallet.balance_of(req.quote_asset))
@@ -951,11 +1132,12 @@ class EvmExecutor:
                          ("done" if ok else "aborted", route, pid, iid))
             conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (iid,))
         if receipts_tok is not None and receipts_tok != tok_delta and req.kind != "liquidate":
-            record_event("warning", f"{spec.chain}_live",
+            record_event("warning", f"{spec.scope}_live",
                          f"{tok}: balance moved {tok_delta} but receipts' Transfer logs say {receipts_tok}", {"intent": iid})
-        return EvmResult(ok, intent_id=iid, position_id=pid, route=route, realized=realized,
-                         error=None if ok else "no tokens moved", request=req,
-                         detail={"native_delta_wei": nat_delta, "token_delta": tok_delta, "gas_wei": gas, "base_left": base_left})
+        det = {f"{spec.u}_delta_wei": nat_delta, "native_delta_wei": nat_delta, "token_delta": tok_delta,
+               "gas_wei": gas, "base_left": base_left, "intent": iid}
+        return self._make_result(req, ok, intent_id=iid, position_id=pid, route=route, realized=realized,
+                                 error=None if ok else "no tokens moved", detail=det)
 
     def _receipt_tokens(self, swap_hashes: list[str], token: str) -> int | None:
         if not swap_hashes:
@@ -969,16 +1151,24 @@ class EvmExecutor:
                 n += A.transfer_delta(rc, token, self.wallet.address)
             return n
         except EvmRpcError as e:
-            log.warning("%s _receipt_tokens RPC error for %s: %s; proceeding with balance delta", self.spec.chain, token, e)
+            log.warning("%s _receipt_tokens RPC error for %s: %s; proceeding with balance delta", self.spec.scope, token, e)
             return None
 
-    def recover(self) -> dict:
+    def _settle_tx(self, tx: dict) -> None:
+        if self._settle_tx_fn is not None:
+            self._settle_tx_fn(self.wallet, tx)
+        else:
+            settle_tx(self.spec, self.wallet, tx)
+
+    def recover(self, *, _invoke_on_done: bool = True) -> dict:
         spec = self.spec; t_tbl = spec.t("txs"); i_tbl = spec.t("intents"); book = spec.market.live_book
-        valid_fields = {f.name for f in fields(EvmRequest)}
+        valid_fields = {f.name for f in fields(self._request_cls)}
         out = {"txs": 0, "intents": 0}
-        with self.wallet.lock, chain_lock(spec.chain):
+        recovered_results: list = []
+        with self.wallet.lock, chain_lock(spec.scope):
             with transaction() as conn:
-                self.wallet.verify_reorgs(conn)
+                if hasattr(self.wallet, "verify_reorgs"):
+                    self.wallet.verify_reorgs(conn)
                 txs = [dict(r) for r in conn.execute(
                     f"SELECT * FROM {t_tbl} WHERE from_addr = %s AND applied_at IS NULL "
                     "AND status IN ('signed', 'sent', 'broadcast_unknown') "
@@ -986,35 +1176,80 @@ class EvmExecutor:
                     (self.wallet.address,),
                 ).fetchall()]
             for tx in txs:
-                settle_tx(spec, self.wallet, tx); out["txs"] += 1
+                self._settle_tx(tx); out["txs"] += 1
             with transaction() as conn:
                 intents = [dict(r) for r in conn.execute(
                     f"SELECT * FROM {i_tbl} WHERE book = %s AND state NOT IN ('done', 'failed', 'aborted') ORDER BY id",
                     (book,),
                 ).fetchall()]
             for it in intents:
-                saved = (it["plan"] or {}).get("req") or {"kind": it["kind"], "token": it["token"]}
-                req = EvmRequest(**{k: v for k, v in saved.items() if k in valid_fields})
+                plan_obj = it["plan"] or {}
+                saved = plan_obj.get("req") or {"kind": it["kind"], "token": it["token"]}
+                req = self._request_cls(**{k: v for k, v in saved.items() if k in valid_fields})
+                iid = int(it["id"])
                 with transaction() as conn:
-                    mined = conn.execute(f"SELECT count(*) AS n FROM {t_tbl} WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'", (it["id"],)).fetchone()["n"]
+                    mined = conn.execute(f"SELECT count(*) AS n FROM {t_tbl} WHERE intent_id = %s AND kind = 'swap' AND status = 'mined_ok'", (iid,)).fetchone()["n"]
                     unsettled = conn.execute(
                         f"SELECT count(*) AS n FROM {t_tbl} WHERE intent_id = %s AND kind IN ('approve', 'swap') AND status IN ('signed', 'sent', 'broadcast_unknown')",
-                        (it["id"],),
+                        (iid,),
                     ).fetchone()["n"]
                 if unsettled:
-                    log.warning("%s recover: intent %s still has %d unsettled tx(s); keeping open", spec.chain, it["id"], unsettled)
+                    log.warning("%s recover: intent %s still has %d unsettled tx(s); keeping open", spec.scope, iid, unsettled)
                     continue
-                if mined:
-                    res = self._finish(req, int(it["id"]), it.get("route"))
+                if plan_obj.get("reorged_out") and it.get("position_id") is not None:
+                    pid_existing = int(it["position_id"])
+                    if mined:
+                        with transaction() as conn:
+                            conn.execute(f"UPDATE {i_tbl} SET state = 'done', error = NULL, updated_at = now() WHERE id = %s", (iid,))
+                            conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (iid,))
+                        res = self._make_result(req, True, intent_id=iid, position_id=pid_existing, route=it.get("route"), detail={"intent": iid, "remined": True})
+                    else:
+                        reopened = False
+                        if it["kind"] == "sell":
+                            try:
+                                bal_tok = int(self.wallet.balance_of(req.token))
+                            except EvmRpcError:
+                                bal_tok = 1
+                            with transaction() as conn:
+                                if bal_tok > 0:
+                                    r_op = conn.execute(
+                                        "UPDATE positions SET status = 'open', closed_at = NULL, exit_price = NULL, "
+                                        "realized_sol = 0, forced_exit_kind = NULL WHERE id = %s AND status = 'closed' RETURNING id",
+                                        (pid_existing,),
+                                    ).fetchone()
+                                    reopened = r_op is not None
+                                conn.execute(
+                                    f"UPDATE {i_tbl} SET state = 'failed', error = %s, updated_at = now() WHERE id = %s",
+                                    ("reorged_out: sell did not re-mine; position reopened" if reopened else "reorged_out: sell did not re-mine", iid),
+                                )
+                                A.charge_gas(conn, spec, iid, pid_existing)
+                                conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (iid,))
+                        else:
+                            with transaction() as conn:
+                                conn.execute(f"UPDATE {i_tbl} SET state = 'failed', error = 'reorged_out: buy did not re-mine; reconcile required', updated_at = now() WHERE id = %s", (iid,))
+                                A.charge_gas(conn, spec, iid, pid_existing)
+                                conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (iid,))
+                            record_event("error", f"{spec.scope}_live", f"reorged_out buy intent #{iid} (position #{pid_existing}) did not re-mine; reconciliation required",
+                                         {"intent_id": iid, "position_id": pid_existing, "token": req.token})
+                        res = self._make_result(req, False, intent_id=iid, position_id=pid_existing, error="reorged_out: no swap mined",
+                                                detail={"intent": iid, "position_reopened": reopened})
+                elif mined:
+                    res = self._finish(req, iid, it.get("route"))
                 else:
                     with transaction() as conn:
-                        conn.execute(f"UPDATE {i_tbl} SET state = 'failed', error = 'recovered: no swap mined', updated_at = now() WHERE id = %s", (it["id"],))
-                        A.charge_gas(conn, spec, int(it["id"]), req.position_id if req.kind == "sell" else None)
-                        conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (it["id"],))
-                    res = EvmResult(False, intent_id=int(it["id"]), error="recovered: no swap mined", request=req)
+                        conn.execute(f"UPDATE {i_tbl} SET state = 'failed', error = 'recovered: no swap mined', updated_at = now() WHERE id = %s", (iid,))
+                        A.charge_gas(conn, spec, iid, req.position_id if req.kind == "sell" else None)
+                        conn.execute(f"UPDATE {t_tbl} SET applied_at = now() WHERE intent_id = %s AND applied_at IS NULL AND status IN ('mined_ok', 'reverted')", (iid,))
+                    res = self._make_result(req, False, intent_id=iid, error="recovered: no swap mined", detail={"intent": iid})
                 with self._mu:
-                    self._done.put(res); self._unqueue(req)
+                    self.results.append(res); self._unqueue(req)
+                recovered_results.append(res)
                 out["intents"] += 1
+        self._last_recovered = recovered_results
+        for res in recovered_results:
+            self._circuit(res)
+            if _invoke_on_done:
+                self._notify_done(res)
         if out["txs"] or out["intents"]:
-            record_event("warning", f"{spec.chain}_live", f"recovered unfinished {spec.market.name} transactions/intents", out)
+            record_event("warning", f"{spec.scope}_live", f"recovered unfinished {spec.market.name} transactions/intents", out)
         return out

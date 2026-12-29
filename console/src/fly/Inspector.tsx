@@ -355,7 +355,7 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
               ]} />
             </Card>
 
-            <PathwaysCard p={d.pathways} mode={mode} setMode={setMode} />
+            <PathwaysCard p={d.pathways} chainName={d.chain_name} mode={mode} setMode={setMode} />
           </>
         )
       }}
@@ -363,13 +363,13 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
   )
 }
 
-function PathwaysCard({ p, mode, setMode }: { p: Pathways; mode: PMode; setMode: (m: PMode) => void }) {
+function PathwaysCard({ p, chainName, mode, setMode }: { p: Pathways; chainName: string; mode: PMode; setMode: (m: PMode) => void }) {
   const max = Math.max(1e-12, ...p.items.map((i) => Math.abs(i.ratio)))
   return (
     <Card title="What its mushroom body learned" icon="neurology"
       sub="the largest learned changes of Kenyon cell → output neuron (KC→MBON) synapses, relative to each synapse's bootstrap weight; dopamine teaches them from realized returns"
       actions={<Segmented options={['bootstrap', '24h'] as const} value={mode} onChange={setMode} labels={{ bootstrap: 'since bootstrap', '24h': 'last 24 h' }} />}>
-      <Callout kind="info">These pathways are fly-wide: one mushroom body learns from every token on both chains, and per-token Kenyon-cell activity is not recorded, so this cannot say which of them this token lit.</Callout>
+      <Callout kind="info">These pathways are fly-wide for {chainName}: its independent mushroom body learns from every token it scores on {chainName}, and per-token Kenyon-cell activity is not recorded, so this cannot say which of them this token lit.</Callout>
       <div className="row g-3 align-items-start">
         <div className="col-12 col-md-4">
           <KVList items={[

@@ -506,11 +506,13 @@ def test_struct11_safety_check_partial_hl_intents_and_hl_spot_stream_when_enable
     assert any(x["kind"] == "hl_open_intents" for x in res_hl["in_flight"])
     hl_sql = [s for s in seen_sql if "hl_order_intents" in s][0]
     assert "'partial'" in hl_sql
+    assert "book like 'live%'" in hl_sql.lower()
 
-    # hl_spot_stream: non-trading when HL_SPOT_MR_ENABLED=False, trading when True
+    # hl_spot_stream is unconditionally checked even when static HL_SPOT_MR_ENABLED=False
+    # (runtime ui_settings['hl_spot_mr_enabled'] may enable it; empty table check is cheap)
     monkeypatch.setattr(config, "HL_SPOT_MR_ENABLED", False)
-    assert safety_check.is_trading_worker("hl_spot_stream") is False
-    assert safety_check.scoped_chains(["hl_spot_stream"]) == set()
+    assert safety_check.is_trading_worker("hl_spot_stream") is True
+    assert safety_check.scoped_chains(["hl_spot_stream"]) == {"hl_spot"}
 
     monkeypatch.setattr(config, "HL_SPOT_MR_ENABLED", True)
     assert safety_check.is_trading_worker("hl_spot_stream") is True

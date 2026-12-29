@@ -27,6 +27,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -43,6 +44,7 @@ warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta 
 warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled")
 
 from .. import config
+from ..train import model_io
 from . import populations as P
 
 CONNECTIONS_CSV = P.RAW_DIR / "connections.csv.gz"
@@ -55,6 +57,23 @@ POWER_ITER_MAX = 5000
 POWER_ITER_TOL = 1e-9
 SOURCE_FILES = ["connections.csv.gz", "neurons.csv.gz", "classification.csv.gz",
                 "Supplemental_file1_neuron_annotations.tsv", "consolidated_cell_types.csv.gz", "neuron_meta.json"]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically via a same-directory temp file, fsync, and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        model_io._fsync_dir(path.parent)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def sha256_file(path: Path) -> str:
@@ -327,11 +346,13 @@ def main(annotations: str | None = None, nt_sign_mode: str | None = None, source
             build_config=np.array(json.dumps(build_cfg)), content_sha256=np.array(chash),
             canonical_index=pops.canonical_index,
         )
+        model_io._fsync_file(tmp)
         os.replace(tmp, path)
+        model_io._fsync_dir(path.parent)
     file_sha = sha256_file(path)
-    CURRENT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path.with_name(path.name + ".sha256"), file_sha + "\n")
     if out_dir == CONNECTOME_DIR:
-        CURRENT_FILE.write_text(fname + "\n")
+        _atomic_write_text(CURRENT_FILE, fname + "\n")
     metrics["build_seconds"] = round(time.perf_counter() - t0, 1)
     metrics["file_sha256"] = file_sha
 

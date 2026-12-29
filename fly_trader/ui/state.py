@@ -25,7 +25,7 @@ WORKER_INFO = {   # name → (title, icon, what it does, role)
     "rh_stream": ("Robinhood Chain feed", "sensors", "Indexes Pons launches, graduations and Uniswap v4 swaps from Robinhood Chain into 1-minute rows in ETH (backfill from Pons V2, then live). The engine's Robinhood books read these.", "trade"),
     "ely_stream": ("Elysium feed", "sensors", "Indexes Montra launches, graduations and Uniswap v4 swaps from Elysium L2 into 1-minute rows in HYPE (backfill from Montra launch, then live). The engine's Elysium books read these.", "trade"),
     "hl_engine": ("Hyperliquid v2", "bx-line-chart", "Unified Hyperliquid Perpetuals v2.0 contract engine (WS feed, Parquet recorder, alpha/edge/risk, WAL cloid router, markouts, drift monitor & reconciler).", "trade"),
-    "hl_spot_stream": ("Hyperliquid — Spot feed", "sensors", "Streams native Hyperliquid Spot candles, trades, and L2 order books into daily Parquet shards and refreshes spot universe snapshots.", "train"),
+    "hl_spot_stream": ("Hyperliquid — Spot feed", "sensors", "Streams native Hyperliquid Spot candles, trades, and L2 order books into daily Parquet shards and refreshes spot universe snapshots.", "trade"),
 }
 WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins",
                "hl_engine": "perps", "hl_spot_stream": "spot"}
@@ -37,6 +37,17 @@ KALSHI_BOOKS = {"paper_kalshi_taker": "Taker · paper", "paper_kalshi_maker": "M
 
 def hl_enabled() -> bool:
     return bool(config.HL_ENABLED)
+
+
+def hl_has_account() -> bool:
+    """Whether a Hyperliquid wallet address is configured."""
+    return bool(str(config.HL_WALLET_ADDRESS or "").strip())
+
+
+def rh_spot_visible() -> bool:
+    """True when RH Spot is enabled OR any open live RH Spot position/unsettled tx/intent exists."""
+    from ..agent import live_first
+    return bool(config.RH_SPOT_ENABLED or live_first.has_open_rh_spot())
 
 
 def kalshi_enabled() -> bool:
@@ -220,6 +231,13 @@ ENGINE_LOCKS = {
 }
 
 
+def sup_alive(sup, name: str) -> bool:
+    """Whether ``sup`` reports worker ``name`` alive locally (tolerates minimal test stubs implementing only ``status()``)."""
+    if hasattr(sup, "alive"):
+        return bool(sup.alive(name))
+    return bool((sup.status().get(name) or {}).get("alive", False))
+
+
 def runs_elsewhere(name: str) -> str | None:
     """Why ``name`` counts as running outside THIS console, read fresh (the guards of resets and withdrawals use it): a CLI
     process of it, another live console's thread, or — for an engine — its one-per-database advisory lock held while this
@@ -238,7 +256,7 @@ def runs_elsewhere(name: str) -> str | None:
         elif procs._is_ours(pid, name, expected_cmd=r.get("cmd"), expected_create_time=r.get("create_time")):
             return f"it runs outside the console (pid {pid})"
     lock = ENGINE_LOCKS.get(name)
-    if lock and not runtime.sup().alive(name):
+    if lock and not sup_alive(runtime.sup(), name):
         key = int(getattr(importlib.import_module(f"fly_trader.{lock[0]}"), lock[1]))
         held = q1("SELECT 1 AS held FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND classid = %s::oid AND objid = %s::oid "
                   "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",     # pg_locks spans every database
@@ -391,9 +409,10 @@ def memecoin_widgets() -> list[dict]:
             out.append(widget("money", "Money", "Live · engine down", "red", "payments", sub,
                               "The trading engine is stopped: open live positions are NOT monitored or exited automatically until it is started again."))
         elif not s.get("signing", True):
+            miss = config.live_prerequisites_missing()
             sub = f"{n_open} open · signing disabled" if n_open > 0 else "wallet funded · signing disabled"
             out.append(widget("money", "Money", "Live · read-only", "orange", "payments", sub,
-                              "Live signing is disabled (LIVE_ENABLED=0); the funded wallet and any open live positions remain visible here."))
+                              f"Live signing is disabled ({', '.join(miss) if miss else 'LIVE_ENABLED=0'}); the funded wallet and any open live positions remain visible here."))
         elif s.get("selector_warming"):
             out.append(widget("money", "Money", "Live · warming up", "orange", "payments",
                               f"selector #{s['model']['id']} warming up" if s.get("model") else "warming up on 24h history",
@@ -479,9 +498,10 @@ def _evm_widgets(market: markets.MarketSpec) -> list[dict]:
             out.append(widget("money", "Money", "Live · engine down", "red", "payments", sub,
                               f"The trading engine is stopped: open {market.name} live positions are NOT monitored or exited automatically until it is started again."))
         elif not s.get("signing", True):
+            miss = es.live_prerequisites_missing()
             sub = f"{n_open} open · signing disabled" if n_open > 0 else "wallet funded · signing disabled"
             out.append(widget("money", "Money", "Live · read-only", "orange", "payments", sub,
-                              "Live signing is disabled (LIVE_ENABLED=0); the funded wallet and any open live positions remain visible here."))
+                              f"Live signing is disabled ({', '.join(miss) if miss else f'{tag}_LIVE_ENABLED=0'}); the funded wallet and any open live positions remain visible here."))
         elif s.get("selector_warming"):
             out.append(widget("money", "Money", "Live · warming up", "orange", "payments",
                               f"selector #{s['model']['id']} warming up" if s.get("model") else "warming up on 24h history",
@@ -567,14 +587,23 @@ def rh_spot_widgets() -> list[dict]:
         live_open = int((conn.execute("SELECT count(*) AS n FROM positions WHERE book = 'live_rh_spot' AND status = 'open'").fetchone() or {}).get("n") or 0)
     circuit = q1("SELECT kill_switch, entries_paused FROM circuit_state WHERE id = 6") or {}
     out = []
-    if dep is None:
-        out.append(widget("mode", "Mode", "Training wheels", "orange", "shield", "paper only",
-                          "No deployable rh_mr_1h model yet; RH 1h MR runs paper-only until validation passes."))
-    elif enabled and not config.rh_spot_live_prerequisites_missing():
+    miss = config.rh_spot_live_prerequisites_missing()
+    if config.RH_SPOT_ENABLED and dep is not None and enabled and not miss:
         out.append(widget("mode", "Mode", "Live", "red", "payments", f"live_rh_spot · {live_open} open",
                           "Dedicated RH Spot ETH wallet trades live 1h mean reversion."))
+    elif live_open > 0:
+        why_exits = (
+            "RH_SPOT_ENABLED=0" if not config.RH_SPOT_ENABLED
+            else "no deployable rh_mr_1h model" if dep is None
+            else ", ".join(miss) if miss
+            else "RH 1h MR toggle is off on Safety (Circuit 6)"
+        )
+        out.append(widget("mode", "Mode", "Live · exits only", "orange", "payments", f"live_rh_spot · {live_open} open",
+                          f"Open live RH Spot positions remain visible and exit on schedule; new live entries paused ({why_exits})."))
+    elif dep is None:
+        out.append(widget("mode", "Mode", "Training wheels", "orange", "shield", "paper only",
+                          "No deployable rh_mr_1h model yet; RH 1h MR runs paper-only until validation passes."))
     else:
-        miss = config.rh_spot_live_prerequisites_missing()
         out.append(widget("mode", "Mode", "Paper", "blue", "receipt", f"paper_rh_mr · {paper_open} open",
                           "Live gated: " + (", ".join(miss) if miss else "RH 1h MR toggle is off on Safety (Circuit 6).")))
     if circuit.get("kill_switch"):
@@ -654,7 +683,7 @@ def status_rows() -> list[dict]:
     rows = []
     for key, label, fn, on in (("sol", "Solana", memecoin_widgets, True), ("rh", "Robinhood Chain", rh_widgets, config.RH_ENABLED),
                                ("ely", "Elysium", ely_widgets, config.ELY_ENABLED),
-                               ("spot_rh", "RH Spot", rh_spot_widgets, bool(config.RH_SPOT_ENABLED)),
+                               ("spot_rh", "RH Spot", rh_spot_widgets, rh_spot_visible()),
                                ("spot_hl", "HL Spot", hl_spot_widgets, bool(config.HL_SPOT_ENABLED))):
         if not on:
             continue

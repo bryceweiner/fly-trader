@@ -5,14 +5,14 @@
 # waits until it exits, then starts a fresh console detached under logs/console.log.
 #
 # Usage:
-#   ./tools/restart_console.sh [--port 8501] [--wait 60] [--restart-feeds | --no-feeds] [--allow-proxy] [--force-unsafe-restart]
+#   ./tools/restart_console.sh [--port 8501] [--wait 60] [--restart-feeds | --restart-all | --no-feeds] [--allow-proxy] [--force-unsafe-restart]
 set -euo pipefail
 
 PORT=8501
 WAIT_S=60
 ALLOW_PROXY=0
 ENSURE_FEEDS=1
-RESTART_FEEDS=0
+RESTART_MODE="default"
 FORCE_UNSAFE=0
 
 validate_int() {
@@ -34,7 +34,8 @@ while [[ $# -gt 0 ]]; do
       validate_int --wait "$2" 1 3600
       WAIT_S="$2"; shift 2 ;;
     --no-feeds) ENSURE_FEEDS=0; shift ;;
-    --restart-feeds) ENSURE_FEEDS=1; RESTART_FEEDS=1; shift ;;
+    --restart-feeds) ENSURE_FEEDS=1; RESTART_MODE="feeds"; shift ;;
+    --restart-all) ENSURE_FEEDS=1; RESTART_MODE="all"; shift ;;
     --allow-proxy) ALLOW_PROXY=1; shift ;;
     --force-unsafe-restart) FORCE_UNSAFE=1; shift ;;
     -h|--help)
@@ -165,24 +166,38 @@ if [[ "$ENSURE_FEEDS" -eq 1 ]]; then
   if grep -qiE '^PERPS_ENABLED=(1|true|yes|on)[[:space:]]*$' "$REPO_ROOT/.env" 2>/dev/null; then
     FEED_NAMES+=(hl_engine)
   fi
-  "${PY[@]}" - "$RESTART_FEEDS" ${FEED_NAMES[@]+"${FEED_NAMES[@]}"} <<'PY'
+  "${PY[@]}" - "$RESTART_MODE" ${FEED_NAMES[@]+"${FEED_NAMES[@]}"} <<'PY'
 import json
 import sys
 from fly_trader.db.connection import transaction
 from fly_trader.ops import procs
 
-restart_all_ext = sys.argv[1] == "1"
-feeds = sys.argv[2:]
+mode = sys.argv[1]
+feeds = list(dict.fromkeys(sys.argv[2:]))
+restart_all_ext = mode == "all"
+feed_workers = ["pumpstream", "rh_stream", "ely_stream", "hl_engine", "hl_spot_stream"]
+if restart_all_ext:
+    check_names = list(procs.WORKERS)
+elif mode == "feeds":
+    check_names = list(dict.fromkeys([*feeds, *feed_workers]))
+else:
+    check_names = list(feeds)
+
 stopped = []
-check_names = list(procs.WORKERS) if restart_all_ext else list(dict.fromkeys(feeds + list(procs.WORKERS)))
+systemd_workers = set()
 for w in check_names:
     a = procs.alive(w)
-    if a is not None:
-        if procs.stop(w):
-            stopped.append(w)
-            print(f"Stopped external {w} (pid {a.get('pid')}) so the console hosts it inside.")
+    if a is None:
+        continue
+    if a.get("started_by") == "systemd":
+        systemd_workers.add(w)
+        print(f"Skipping systemd-managed {w} (pid {a.get('pid')}); managed outside console.")
+        continue
+    if procs.stop(w):
+        stopped.append(w)
+        print(f"Stopped external {w} (pid {a.get('pid')}) so the console hosts it inside.")
 
-enable = list(dict.fromkeys(feeds + stopped))
+enable = [w for w in dict.fromkeys([*feeds, *stopped]) if w not in systemd_workers]
 with transaction() as conn:
     r = conn.execute("SELECT value FROM ui_settings WHERE key = 'autostart'").fetchone()
     val = r["value"] if r and isinstance(r["value"], dict) else json.loads((r["value"] if r else "{}") or "{}")

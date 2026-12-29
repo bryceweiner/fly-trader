@@ -95,6 +95,18 @@ def _token_accounts(res, program: str) -> list[dict]:
     return out
 
 
+class _SingleUrlRpc:
+    """Single-URL view over ``HttpSolanaRpc`` used by lazy genesis verification so probing never fails over."""
+
+    def __init__(self, parent: "HttpSolanaRpc", url: str):
+        self._parent = parent
+        self._url = url
+
+    def call(self, method: str, params: list | None = None):
+        payload = {"jsonrpc": "2.0", "id": self._parent._next_id(), "method": method, "params": params or []}
+        return self._parent._post(payload, method, None, url=self._url)
+
+
 class HttpSolanaRpc:
     def __init__(self, url: str | None = None, timeout_s: float = RPC_TIMEOUT_S, *,
                  fallback_urls: list[str] | tuple[str, ...] | None = None,
@@ -151,8 +163,34 @@ class HttpSolanaRpc:
                                key=lambda u: self._unhealthy_until[u])
         return healthy + unhealthy
 
+    def close(self) -> None:
+        for attr in ("_client", "_tx_client"):
+            c = getattr(self, attr, None)
+            if c is not None and callable(getattr(c, "close", None)):
+                c.close()
+
+    def __enter__(self) -> "HttpSolanaRpc":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def _verify_url_genesis(self, url: str) -> None:
+        from .cluster_guard import GENESIS_HASHES, RpcGenesisUnreachable, verify_rpc_genesis
+        cluster = config.SOLANA_CLUSTER
+        if cluster not in GENESIS_HASHES:
+            return
+        try:
+            verify_rpc_genesis(url, cluster, rpc=_SingleUrlRpc(self, url))
+        except RpcGenesisUnreachable as e:
+            if isinstance(e.cause, (RpcTransportError, RpcError)):
+                raise e.cause from None
+            raise
+
     def _post(self, payload: dict | list, endpoint: str, summary: dict | None, *, url: str | None = None):
         target_url = url or self._url
+        if endpoint not in ("getGenesisHash", "batch:getGenesisHash"):
+            self._verify_url_genesis(target_url)
         svc = "helius" if "helius-rpc.com" in target_url.lower() else "solana_rpc"
         t0 = time.monotonic()
         status: int | None = None

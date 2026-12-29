@@ -35,6 +35,7 @@ from ..agent import rails
 from ..db.connection import transaction
 from . import mr_1h
 from .backfill import safe_pair_name
+from .venue import SpotPairSpec, round_spot_size
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ _MAX_GROSS_FRAC = 0.85
 _L2_DEPTH_CAP_FRAC = 0.15
 _NO_L2_VOL1H_CAP_FRAC = 0.05
 _MIN_ATR_PCT = 0.005
+_DEFAULT_ATR_PCT = 0.02
 
 
 def _finite_float(val) -> float | None:
@@ -104,6 +106,21 @@ def _resolve_stop_loss_frac(sel: dict) -> float | None:
     return raw if (0.0 < raw < 1.0) else None
 
 
+def _sl_trigger_price(pos: dict) -> float | None:
+    """Fee-inclusive stop-loss trigger price matching ``mr_1h.simulate_trades`` (``en_fill_px * (1 - sl)``)."""
+    sl = _pos_float(pos.get("stop_loss_frac"))
+    if sl is None or not (0.0 < sl < 1.0):
+        return None
+    entry_px = _pos_float(pos.get("entry_px"))
+    if entry_px is None:
+        return None
+    notional = _pos_float(pos.get("notional_usd"))
+    entry_fee = _nonneg_float(pos.get("entry_fee_usd"), default=-1.0)
+    fee_rate = (entry_fee / notional) if (notional is not None and entry_fee > 0.0) else mr_1h.TAKER_FEE
+    en_fill_px = entry_px * (1.0 + fee_rate)
+    return float(en_fill_px * (1.0 - sl))
+
+
 def _max_hold_bars_for(spec: mr_1h.MrStrategySpec, tf_spec: mr_1h.TimeframeSpec) -> int:
     if spec.name == "xs_momentum_top":
         return int(tf_spec.rebal_bars * 4)
@@ -146,6 +163,8 @@ class HlSpotMrSession:
         capital_usd: float | None = None,
         max_positions: int | None = None,
         risk_budget: float | None = None,
+        quantize_qty: bool = False,
+        sz_decimals: dict[str, int] | None = None,
     ):
         self._lock = threading.Lock()
         self.history_dir = Path(history_dir) if history_dir is not None else (config.DATA_DIR / "hl_spot_history" / "v1")
@@ -154,6 +173,10 @@ class HlSpotMrSession:
         self._risk_budget_override: float | None = float(risk_budget) if risk_budget is not None else None
         self.max_positions = max(1, int(config.HL_SPOT_MR_MAX_POSITIONS if max_positions is None else max_positions))
         self.risk_budget = max(0.0, float(config.HL_SPOT_MR_RISK_BUDGET if risk_budget is None else risk_budget))
+        self.quantize_qty: bool = bool(quantize_qty)
+        self._sz_decimals: dict[str, int] = {
+            str(k): max(0, int(v)) for k, v in (sz_decimals or {}).items()
+        }
         if not (math.isfinite(self.capital_usd) and self.capital_usd > 0.0):
             raise ValueError(f"invalid capital_usd: {self.capital_usd!r}")
 
@@ -219,8 +242,41 @@ class HlSpotMrSession:
                 if pos.get("hl_coin")
             }
 
+    def update_pair_specs(self, specs: dict[str, SpotPairSpec]) -> None:
+        """Cache latest ``SpotPairSpec.sz_decimals`` per pair for quantized size preparation."""
+        with self._lock:
+            for pair, spec in (specs or {}).items():
+                try:
+                    self._sz_decimals[str(pair)] = max(0, int(spec.sz_decimals))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+
+    def prepare_entry_qty(
+        self,
+        pair: str,
+        target_notional: float,
+        entry_px: float,
+        *,
+        quantize: bool | None = None,
+    ) -> tuple[float, float, int | None]:
+        """Compute ``(qty, effective_notional_usd, sz_decimals)`` for an entry.
+
+        When ``quantize`` is enabled and ``sz_decimals`` is known for ``pair``, floors ``qty`` via
+        ``round_spot_size`` and recomputes ``effective_notional_usd = qty * entry_px`` to preserve
+        exact cash/equity conservation.
+        """
+        raw_qty = target_notional / entry_px
+        sz_dec = self._sz_decimals.get(pair)
+        do_q = self.quantize_qty if quantize is None else bool(quantize)
+        if do_q and sz_dec is not None:
+            q_qty = round_spot_size(raw_qty, sz_dec, reduce_only=False)
+            if not (math.isfinite(q_qty) and q_qty > 0.0):
+                return 0.0, 0.0, sz_dec
+            return float(q_qty), float(q_qty * entry_px), sz_dec
+        return float(raw_qty), float(target_notional), sz_dec
+
     def rehydrate_after_gap(self) -> None:
-        """Re-hydrate closed 1h and forming-hour 1m Parquet bars after a prolonged WS disconnect."""
+        """Re-hydrate closed active-TF and forming-bar 1m Parquet bars after a prolonged WS disconnect."""
         with self._lock:
             self._hydrate_history_locked()
 
@@ -400,7 +456,23 @@ class HlSpotMrSession:
         )
         return True
 
+    def _load_sz_decimals_locked(self, conn) -> None:
+        """Populate missing per-pair ``sz_decimals`` from latest ``hl_spot_universe_snapshots``."""
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT ON (pair) pair, sz_decimals "
+                "FROM hl_spot_universe_snapshots "
+                "ORDER BY pair, ts DESC, id DESC"
+            ).fetchall()
+            for r in rows:
+                pair = str(r["pair"])
+                if pair not in self._sz_decimals and r.get("sz_decimals") is not None:
+                    self._sz_decimals[pair] = max(0, int(r["sz_decimals"]))
+        except Exception as e:
+            log.debug("hl_spot_mr_session could not load sz_decimals from universe snapshots: %s", e)
+
     def _restore_positions_locked(self, conn) -> None:
+        self._load_sz_decimals_locked(conn)
         self._open.clear()
         open_rows = conn.execute(
             "SELECT * FROM hl_spot_positions WHERE book = %s AND status = 'open' ORDER BY id",
@@ -464,6 +536,44 @@ class HlSpotMrSession:
         pk_db = float(peak_row["pk"] or 0.0) if peak_row else 0.0
         eq_now = self._equity_usd_locked()
         self.peak_usd = max(pk_db, eq_now) if rebase is not None else max(self.capital_usd, pk_db, eq_now)
+
+        # Repopulate unexpired post-stop-loss cooldowns across restarts to prevent falling-knife re-entry.
+        self._sl_cooldown_until_ms.clear()
+        if self.sl_cooldown_bars > 0:
+            now_ms = int(time.time() * 1000)
+            sl_rows = conn.execute(
+                "SELECT p.pair, p.strategy, m.last_closed_at, p.detail "
+                "FROM ("
+                "    SELECT pair, strategy, MAX(closed_at) AS last_closed_at "
+                "    FROM hl_spot_positions "
+                "    WHERE book = %s AND status = 'closed' AND exit_kind = 'stop_loss' AND closed_at IS NOT NULL "
+                "    GROUP BY pair, strategy"
+                ") m "
+                "JOIN hl_spot_positions p "
+                "  ON p.book = %s AND p.status = 'closed' AND p.exit_kind = 'stop_loss' "
+                " AND p.pair = m.pair AND p.strategy = m.strategy AND p.closed_at = m.last_closed_at "
+                "ORDER BY p.id DESC",
+                (BOOK, BOOK),
+            ).fetchall()
+            for r in sl_rows:
+                closed_at = r.get("last_closed_at")
+                if closed_at is None:
+                    continue
+                detail = _json_dict(r.get("detail"))
+                pos_tf_name = str(detail.get("timeframe") or self.timeframe)
+                pos_tf = mr_1h.TIMEFRAME_SPECS.get(pos_tf_name, self.tf_spec)
+                closed_at_ms = int(closed_at.timestamp() * 1000.0)
+                until_ms = closed_at_ms + self.sl_cooldown_bars * int(pos_tf.iv_ms)
+                if until_ms > now_ms:
+                    key = (str(r["pair"]), str(r["strategy"]))
+                    prev_until = self._sl_cooldown_until_ms.get(key, 0)
+                    if until_ms > prev_until:
+                        self._sl_cooldown_until_ms[key] = until_ms
+            if self._sl_cooldown_until_ms:
+                log.info(
+                    "hl_spot_mr_session restored %d active stop-loss cooldown(s) across restart",
+                    len(self._sl_cooldown_until_ms),
+                )
 
         if self._open:
             log.info(
@@ -555,18 +665,16 @@ class HlSpotMrSession:
                 if pos is not None and int(ts_a[i]) + 60_000 - 1 >= int(pos["opened_at_ms"]):
                     pos["mark_px"] = float(c_a[i])
                 if not sl_triggered and pos is not None and int(ts_a[i]) >= int(pos["opened_at_ms"]):
-                    sl = pos.get("stop_loss_frac")
-                    if sl is not None and 0.0 < sl < 1.0:
-                        sl_lvl = pos["entry_px"] * (1.0 - sl)
-                        if l_a[i] <= sl_lvl:
-                            breach_ref = min(float(c_a[i]), sl_lvl)
-                            self.pending_sl_exit[pair] = breach_ref
-                            sl_triggered = True
-                            log.warning(
-                                "hl_spot_mr_session detected forming-bar 1m downtime SL breach for %s "
-                                "(minute ts=%d low=%.6g <= sl=%.6g)",
-                                pair, int(ts_a[i]), float(l_a[i]), sl_lvl,
-                            )
+                    sl_lvl = _sl_trigger_price(pos)
+                    if sl_lvl is not None and l_a[i] <= sl_lvl:
+                        breach_ref = min(float(c_a[i]), sl_lvl)
+                        self.pending_sl_exit[pair] = breach_ref
+                        sl_triggered = True
+                        log.warning(
+                            "hl_spot_mr_session detected forming-bar 1m downtime SL breach for %s "
+                            "(minute ts=%d low=%.6g <= sl=%.6g)",
+                            pair, int(ts_a[i]), float(l_a[i]), sl_lvl,
+                        )
                 replayed += 1
 
         return replayed
@@ -585,9 +693,9 @@ class HlSpotMrSession:
         breaches = 0
         for pair, pos in sorted(self._open.items()):
             opened_at_ms = int(pos["opened_at_ms"])
-            sl = pos.get("stop_loss_frac")
-            has_sl = sl is not None and 0.0 < float(sl) < 1.0
-            sl_lvl = float(pos["entry_px"]) * (1.0 - float(sl)) if has_sl else float("nan")
+            sl_lvl_opt = _sl_trigger_price(pos)
+            has_sl = sl_lvl_opt is not None
+            sl_lvl = float(sl_lvl_opt) if has_sl else float("nan")
             entry_min_start = (opened_at_ms // 60_000) * 60_000
             try:
                 fp = dir_1m / f"{safe_pair_name(pair)}.parquet"
@@ -658,19 +766,36 @@ class HlSpotMrSession:
         return breaches
 
     def _hydrate_history_locked(self) -> None:
-        # Always load 1h bars: hydrate_all_hourly_bars resamples 1h -> 4h/1d via resample_from_1h.
-        bars_by_pair = mr_1h.load_hourly_parquet(history_dir=self.history_dir)
+        if self.timeframe == "1h":
+            bars_by_pair = mr_1h.load_hourly_parquet(history_dir=self.history_dir)
+            already_native = False
+        elif self.timeframe == "4h":
+            bars_by_pair = mr_1h.load_4h_parquet(history_dir=self.history_dir)
+            already_native = True
+        elif self.timeframe == "1d":
+            bars_by_pair = mr_1h.load_daily_parquet(history_dir=self.history_dir)
+            if not bars_by_pair:
+                bars_1h = mr_1h.load_hourly_parquet(history_dir=self.history_dir)
+                bars_by_pair = mr_1h.resample_from_1h(bars_1h, "1d") if bars_1h else {}
+            already_native = True
+        else:
+            bars_by_pair = mr_1h.load_hourly_parquet(history_dir=self.history_dir)
+            already_native = False
+
         if not bars_by_pair:
             n_sl = self._recover_entry_hour_sl_from_1m_locked()
             self._needs_rehydrate = False
             log.info(
-                "hl_spot_mr_session no historical 1h parquet bars found in %s (tf=%s, 1m_sl_breaches=%d)",
-                self.history_dir, self.timeframe, n_sl,
+                "hl_spot_mr_session no historical %s parquet bars found in %s (1m_sl_breaches=%d)",
+                self.timeframe, self.history_dir, n_sl,
             )
             return
 
-        hours_per_bar = max(1, int(self.tf_spec.iv_ms // mr_1h.HOUR_MS))
-        raw_1h_keep = _HYDRATE_MAX_BARS * hours_per_bar + (2 * hours_per_bar if hours_per_bar > 1 else 0)
+        if already_native:
+            keep_rows = _HYDRATE_MAX_BARS
+        else:
+            hours_per_bar = max(1, int(self.tf_spec.iv_ms // mr_1h.HOUR_MS))
+            keep_rows = _HYDRATE_MAX_BARS * hours_per_bar + (2 * hours_per_bar if hours_per_bar > 1 else 0)
 
         # Synchronized multi-pair hydration (UBTC/USDC and cross-sectional Top-K aligned at each bar ts).
         ordered = sorted(bars_by_pair.keys(), key=lambda p: (0 if p == mr_1h.UBTC_PAIR else 1, p))
@@ -679,13 +804,20 @@ class HlSpotMrSession:
             df = bars_by_pair[pair]
             if df is None or df.empty:
                 continue
-            bars_map[pair] = df.iloc[-raw_1h_keep:].reset_index(drop=True)
+            bars_map[pair] = df.iloc[-keep_rows:].reset_index(drop=True)
 
         if not bars_map:
             self._recover_entry_hour_sl_from_1m_locked()
             self._needs_rehydrate = False
             return
-        evals_by_pair = self.hourly.hydrate_all_hourly_bars(bars_map, max_bars=_HYDRATE_MAX_BARS)
+        if already_native:
+            evals_by_pair = self.hourly.hydrate_all_hourly_bars(
+                bars_map, max_bars=_HYDRATE_MAX_BARS, already_native=True,
+            )
+        else:
+            evals_by_pair = self.hourly.hydrate_all_hourly_bars(
+                bars_map, max_bars=_HYDRATE_MAX_BARS,
+            )
         for pair in ordered:
             tail = bars_map.get(pair)
             if tail is None or tail.empty:
@@ -725,9 +857,8 @@ class HlSpotMrSession:
                             self.pending_exits[pair] = int(ev.sig_end_ms)
                             break
 
-                sl = pos.get("stop_loss_frac")
-                if sl is not None and 0.0 < sl < 1.0:
-                    sl_lvl = pos["entry_px"] * (1.0 - sl)
+                sl_lvl = _sl_trigger_price(pos)
+                if sl_lvl is not None:
                     ts_a = tail["ts_ms"].to_numpy(dtype=np.int64)
                     lo_a = tail["low"].to_numpy(dtype=np.float64)
                     c_a = tail["close"].to_numpy(dtype=np.float64)
@@ -1043,16 +1174,28 @@ class HlSpotMrSession:
                 log.warning("hl_spot_mr_session flush_mark failed: %s", e)
 
     # ------------------------------------------------------------ core processing
-    def on_ws_rows(self, rows: list[tuple[str, dict]], *, now_ms: int | None = None) -> dict:
-        """Process a batch of ``(stream, row)`` tuples from ``hl_spot.stream`` (supports empty heartbeat calls)."""
+    def on_ws_rows(
+        self,
+        rows: list[tuple[str, dict]],
+        *,
+        now_ms: int | None = None,
+        exits_only: bool = False,
+    ) -> dict:
+        """Process a batch of ``(stream, row)`` tuples from ``hl_spot.stream`` (supports empty heartbeat calls).
+
+        When ``exits_only=True`` (e.g. while gap recovery/rehydration is pending after a prolonged WS disconnect),
+        live marks, intrabar stop-losses, pending target exits, and hold-timeout exits STILL execute normally
+        while bar accumulation/finalization and new entries are strictly suppressed.
+        """
         with self._lock:
             now_mono = time.monotonic()
             reloaded = False
-            if (now_mono - self._last_reload_mono) >= _RELOAD_INTERVAL_S:
+            if not exits_only and (now_mono - self._last_reload_mono) >= _RELOAD_INTERVAL_S:
                 self._last_reload_mono = now_mono
                 try:
                     with transaction() as conn:
                         reloaded = self._load_snapshot_locked(conn, is_reload=True)
+                        self._load_sz_decimals_locked(conn)
                     if self._needs_rehydrate:
                         self._hydrate_history_locked()
                 except Exception as e:
@@ -1127,20 +1270,21 @@ class HlSpotMrSession:
                         else (ts_ms + 60_000 - 1)
                     )
 
-                    ev = self.hourly.update_minute(
-                        pair,
-                        hl_coin,
-                        ts_ms,
-                        open_px=o_px,
-                        high_px=h_px,
-                        low_px=l_px,
-                        close_px=c_px,
-                        vol_usd=vol_usd,
-                        n_trades=n_trades,
-                        exchange_confirmed=bool(row.get("exchange_confirmed")),
-                    )
-                    if ev is not None:
-                        evals.append(ev)
+                    if not exits_only:
+                        ev = self.hourly.update_minute(
+                            pair,
+                            hl_coin,
+                            ts_ms,
+                            open_px=o_px,
+                            high_px=h_px,
+                            low_px=l_px,
+                            close_px=c_px,
+                            vol_usd=vol_usd,
+                            n_trades=n_trades,
+                            exchange_confirmed=bool(row.get("exchange_confirmed")),
+                        )
+                        if ev is not None:
+                            evals.append(ev)
 
                     self._last_close[pair] = float(c_px)
                     if pair in self._open and close_ts_ms >= self._open[pair]["opened_at_ms"]:
@@ -1153,7 +1297,10 @@ class HlSpotMrSession:
                         "close_ts_ms": close_ts_ms,
                     })
 
-                elif stream_name in ("candles_1h", "candles_closed", f"candles_{self.timeframe}"):
+                elif stream_name in ("candles_closed", f"candles_{self.timeframe}"):
+                    row_iv = str(row.get("interval") or "").strip()
+                    if row_iv and row_iv != self.timeframe:
+                        continue
                     try:
                         ts_ms = int(row["ts_ms"])
                     except (KeyError, TypeError, ValueError):
@@ -1175,25 +1322,33 @@ class HlSpotMrSession:
                     except (TypeError, ValueError):
                         n_trades = 0
                     hl_coin = str(row.get("hl_coin") or pair).strip()
-                    self.hourly.push_official_closed_bar(
-                        pair,
-                        hl_coin,
-                        ts_ms,
-                        open_px=o_px,
-                        high_px=h_px,
-                        low_px=l_px,
-                        close_px=c_px,
-                        vol_usd=vol_usd,
-                        n_trades=n_trades,
-                    )
+                    if not exits_only:
+                        self.hourly.push_official_closed_bar(
+                            pair,
+                            hl_coin,
+                            ts_ms,
+                            open_px=o_px,
+                            high_px=h_px,
+                            low_px=l_px,
+                            close_px=c_px,
+                            vol_usd=vol_usd,
+                            n_trades=n_trades,
+                        )
                     self._last_close[pair] = float(c_px)
-                    if pair in self._open and (ts_ms + int(self.tf_spec.iv_ms) - 1) >= self._open[pair]["opened_at_ms"]:
+                    close_ts_raw = row.get("close_ts_ms")
+                    close_ts_ms = (
+                        int(close_ts_raw)
+                        if (close_ts_raw is not None and not isinstance(close_ts_raw, bool))
+                        else (ts_ms + int(self.tf_spec.iv_ms) - 1)
+                    )
+                    if pair in self._open and close_ts_ms >= self._open[pair]["opened_at_ms"]:
                         self._open[pair]["mark_px"] = float(c_px)
 
-            # Finalize any UTC hour bars completed by eff_now_ms (grace_s=3.0 so :59 updates land; UBTC first).
-            evals.extend(self.hourly.finalize_due(float(eff_now_ms) / 1000.0, grace_s=_GRACE_S))
-            for ev in evals:
-                self._record_eval_locked(ev)
+            # Finalize any UTC bars completed by eff_now_ms (suppressed while exits_only=True).
+            if not exits_only:
+                evals.extend(self.hourly.finalize_due(float(eff_now_ms) / 1000.0, grace_s=_GRACE_S))
+                for ev in evals:
+                    self._record_eval_locked(ev)
 
             # Drop stale or already-open pending entries (2-minute TTL).
             for p_drop in [
@@ -1216,7 +1371,7 @@ class HlSpotMrSession:
             needs_mark = (now_mono - self._last_mark_mono) >= _MARK_INTERVAL_S
             needs_status = reloaded or (now_mono - self._last_status_mono) >= _STATUS_INTERVAL_S
 
-            # Decide which exits to run (always, even when Circuit 7 paused or training wheels on).
+            # Decide which exits to run (always, even when Circuit 7 paused, training wheels on, or exits_only=True).
             exits_to_run: list[tuple[str, str, float, float]] = []
             gap_frac = max(0.0, float(config.HL_SPOT_MR_SL_GAP_PENALTY_BPS)) / 1e4
             for pair in sorted(list(self._open)):
@@ -1235,20 +1390,19 @@ class HlSpotMrSession:
 
                 live_bid = _pos_float(l2.get("bid")) if l2 is not None else None
                 held_s = max(0.0, (eff_now_ms - pos["opened_at_ms"]) / 1000.0)
-                sl = pos.get("stop_loss_frac")
+                sl_lvl = _sl_trigger_price(pos)
                 exit_kind: str | None = None
                 exit_ref_px = cur_px
 
                 # 1. Downtime SL breach recovered during hydration.
                 if pair in self.pending_sl_exit:
                     breach_px = float(self.pending_sl_exit[pair])
-                    sl_lvl = pos["entry_px"] * (1.0 - sl) if (sl is not None and 0.0 < sl < 1.0) else breach_px
+                    ref_sl = sl_lvl if sl_lvl is not None else breach_px
                     exit_kind = "stop_loss"
-                    exit_ref_px = min(cur_px, breach_px, sl_lvl) * (1.0 - gap_frac)
+                    exit_ref_px = min(cur_px, breach_px, ref_sl) * (1.0 - gap_frac)
 
                 # 2. Intrabar stop-loss check (candle low ONLY when candle ts_ms >= opened_at_ms!).
-                if exit_kind is None and sl is not None and 0.0 < sl < 1.0:
-                    sl_lvl = pos["entry_px"] * (1.0 - sl)
+                if exit_kind is None and sl_lvl is not None:
                     post_low = min(c["low"] for c in post_entry) if post_entry else None
                     if post_low is not None and post_low <= sl_lvl:
                         exit_kind = "stop_loss"
@@ -1273,32 +1427,37 @@ class HlSpotMrSession:
                 if exit_kind is not None:
                     exits_to_run.append((pair, exit_kind, float(exit_ref_px), float(held_s)))
 
-            # Prune ready pending entries that cannot be acted on without touching DB (max_positions, cooldown, rail throttle).
-            ready_pairs = [
-                p for p, pe in self.pending_entries.items()
-                if eff_now_ms >= int(pe["sig_end_ms"]) and p not in self._open
-            ]
-            if self.strategy is not None and ready_pairs:
-                for p in list(ready_pairs):
-                    cd_until = self._sl_cooldown_until_ms.get((p, self.strategy), 0)
-                    if eff_now_ms < cd_until:
-                        self.pending_entries.pop(p, None)
-                        ready_pairs.remove(p)
+            # Suppress all new entries while exits_only=True (gap rehydration pending).
+            if exits_only:
+                ready_pairs: list[str] = []
+                should_check_entries = False
+            else:
+                # Prune ready pending entries that cannot be acted on without touching DB (max_positions, cooldown, rail throttle).
+                ready_pairs = [
+                    p for p, pe in self.pending_entries.items()
+                    if eff_now_ms >= int(pe["sig_end_ms"]) and p not in self._open
+                ]
+                if self.strategy is not None and ready_pairs:
+                    for p in list(ready_pairs):
+                        cd_until = self._sl_cooldown_until_ms.get((p, self.strategy), 0)
+                        if eff_now_ms < cd_until:
+                            self.pending_entries.pop(p, None)
+                            ready_pairs.remove(p)
 
-            if ready_pairs and not exits_to_run and len(self._open) >= self.max_positions:
-                for p in ready_pairs:
-                    self.pending_entries.pop(p, None)
-                ready_pairs.clear()
-
-            # Throttle DB rail/halt checks to at most once every _RAIL_CHECK_INTERVAL_S when blocked.
-            should_check_entries = False
-            if self.snapshot is not None and self.strategy is not None and ready_pairs:
-                if self._rails_blocked and now_mono < self._rails_blocked_until_mono:
+                if ready_pairs and not exits_to_run and len(self._open) >= self.max_positions:
                     for p in ready_pairs:
                         self.pending_entries.pop(p, None)
                     ready_pairs.clear()
-                else:
-                    should_check_entries = True
+
+                # Throttle DB rail/halt checks to at most once every _RAIL_CHECK_INTERVAL_S when blocked.
+                should_check_entries = False
+                if self.snapshot is not None and self.strategy is not None and ready_pairs:
+                    if self._rails_blocked and now_mono < self._rails_blocked_until_mono:
+                        for p in ready_pairs:
+                            self.pending_entries.pop(p, None)
+                        ready_pairs.clear()
+                    else:
+                        should_check_entries = True
 
             if exits_to_run or should_check_entries or needs_mark or needs_status:
                 snap_open = {k: dict(v) for k, v in self._open.items()}
@@ -1396,6 +1555,7 @@ class HlSpotMrSession:
                 "equity_usd": self._equity_usd_locked(),
                 "cash_usd": self.cash_usd,
                 "evals": len(evals),
+                "exits_only": bool(exits_only),
             }
 
     def _execute_exit_locked(
@@ -1502,7 +1662,7 @@ class HlSpotMrSession:
 
         atr_val = _finite_float(pe.get("atr14_pct"))
         atr_for_cost = atr_val if (atr_val is not None and atr_val >= 0.0) else float("nan")
-        atr_for_size = max(atr_val, _MIN_ATR_PCT) if (atr_val is not None and atr_val >= 0.0) else _MIN_ATR_PCT
+        atr_for_size = max(atr_val, _MIN_ATR_PCT) if (atr_val is not None and atr_val >= 0.0) else _DEFAULT_ATR_PCT
         vol24_usd = _nonneg_float(pe.get("vol24_usd"), 0.0)
         eff_vol1h_usd = max(100.0, _nonneg_float(pe.get("med_vol1h_usd"), 100.0))
 
@@ -1572,9 +1732,12 @@ class HlSpotMrSession:
                 )
                 return False
 
-        qty = target_notional / entry_px
+        qty, eff_notional, sz_dec = self.prepare_entry_qty(pair, target_notional, entry_px)
+        if not (math.isfinite(qty) and qty > 0.0 and math.isfinite(eff_notional) and eff_notional >= _MIN_NOTIONAL_USD):
+            return False
+        target_notional = eff_notional
         entry_fee_usd = target_notional * mr_1h.TAKER_FEE
-        if not (math.isfinite(qty) and qty > 0.0 and math.isfinite(entry_fee_usd) and entry_fee_usd >= 0.0):
+        if not (math.isfinite(entry_fee_usd) and entry_fee_usd >= 0.0):
             return False
 
         mark_px = (
@@ -1598,6 +1761,8 @@ class HlSpotMrSession:
             "timeframe": pe_tf_name,
             "max_hold_bars": max_hold_bars,
             "hold_s": pos_hold_s,
+            "sz_decimals": sz_dec,
+            "quantized_qty": round_spot_size(qty, sz_dec, reduce_only=False) if sz_dec is not None else None,
             "deployable": bool(self.deployable),
         }
 

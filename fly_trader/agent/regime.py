@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 OLD_H = 20.4                     # hours past graduation: the rule's old coin, and the young coins its trigger counts are younger
 SHORT_D, LONG_D, MIN_LONG_D = 3, 30, 14
 QUIET_LOG = -0.230               # the lowest fifth of the study's history before 10-02 (the book's own young picks)
+QUIET_FRESH_S = 6 * 3600.0       # require recent Solana rows in fly_scored before trusting the quiet-bar trigger
 ENTRY_S = 240 * 60.0             # one buy per coin per hold, as the book trades the selector's picks
 REFRESH_S = 600
 
@@ -71,11 +72,19 @@ class QuietBar:
         self.at = now
         try:
             with conn.transaction():                     # a savepoint: a failed read never aborts the minute's transaction
-                rows = conn.execute("""SELECT f.mint, extract(epoch from f.ts)::float8 AS t, extract(epoch from cm.graduated_at)::float8 AS g
-                                       FROM fly_scored f JOIN corpus_meta cm ON cm.mint = f.mint
-                                       WHERE f.chain = 'sol' AND f.teacher_allow AND f.ts > to_timestamp(%s) AND f.ts <= to_timestamp(%s)""",
-                                    (now - (LONG_D + 1) * 86400.0, now)).fetchall()
-            r = pass_rates([(x["mint"], x["t"], x["g"]) for x in rows], now)
+                latest = conn.execute(
+                    "SELECT extract(epoch from max(ts))::float8 AS max_t FROM fly_scored WHERE chain = 'sol' AND ts <= to_timestamp(%s)",
+                    (now,),
+                ).fetchone()
+                max_t = float(latest["max_t"]) if latest and latest["max_t"] is not None else None
+                if max_t is None or not math.isfinite(max_t) or (now - max_t) > QUIET_FRESH_S:
+                    r = None
+                else:
+                    rows = conn.execute("""SELECT f.mint, extract(epoch from f.ts)::float8 AS t, extract(epoch from cm.graduated_at)::float8 AS g
+                                           FROM fly_scored f JOIN corpus_meta cm ON cm.mint = f.mint
+                                           WHERE f.chain = 'sol' AND f.teacher_allow AND f.ts > to_timestamp(%s) AND f.ts <= to_timestamp(%s)""",
+                                        (now - (LONG_D + 1) * 86400.0, now)).fetchall()
+                    r = pass_rates([(x["mint"], x["t"], x["g"]) for x in rows], now)
         except Exception:
             log.exception("quiet-bar trigger: read failed; the rule stands aside")
             r = None
@@ -392,12 +401,13 @@ class StrategyRotator:
             self._paused = {}
             return
         try:
+            from ..ops.book_stats import CLOSED_FILTER
             with conn.transaction():                     # a savepoint: a failed read never aborts the minute's transaction
                 rows = conn.execute(
-                    """SELECT strategy, extract(epoch from closed_at)::float8 AS closed_s, cost_sol, realized_sol
-                       FROM positions
-                       WHERE book = %s AND status = 'closed' AND closed_at IS NOT NULL AND closed_at < to_timestamp(%s)
-                         AND cost_sol > 0 AND realized_sol IS NOT NULL AND strategy IS NOT NULL""",
+                    f"""SELECT strategy, extract(epoch from closed_at)::float8 AS closed_s, cost_sol, realized_sol
+                        FROM positions
+                        WHERE book = %s AND {CLOSED_FILTER} AND closed_at IS NOT NULL AND closed_at < to_timestamp(%s)
+                          AND cost_sol > 0 AND realized_sol IS NOT NULL AND strategy IS NOT NULL""",
                     (self.book, now),
                 ).fetchall()
             stats = rotator_stats(

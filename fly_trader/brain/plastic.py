@@ -189,6 +189,7 @@ class PlasticBank:
         # [S, J] each strategy's fill pathway (choose_fill; all False: none, every own column learns outcomes as before)
         self.fill = torch.as_tensor(np.zeros(tuple(self.learn.shape), bool) if fill is None else fill, device=dev) & self.learn
         self.nu_fill = torch.ones(self.learn.shape[0], device=dev)                                          # [S] the fill pathways' ν
+        self._fill_rate_x = torch.ones(self.learn.shape[0], device=dev)                                     # [S] choose_fill's outcome alpha multiplier
         self.alpha = torch.tensor([a for a, _ in self.configs], device=dev)[:, None].repeat(1, J)            # [C, J]: per-channel rates
         self.half_life_s = torch.tensor([h * DAY_S if math.isfinite(h) else float("inf") for _, h in self.configs], device=dev)[:, None].repeat(1, J)
         self.D = torch.zeros(C, *self.w0.shape, device=dev)
@@ -268,9 +269,12 @@ class PlasticBank:
         it gave up, so an update moves a row's outcome prediction as far as the whole channel's did; the fill pathway
         gets its own ν. The chosen columns start from the bootstrap. Returns per strategy what was chosen."""
         S, J = self.learn.shape
+        if bool(self.fill.any()):
+            self.drop_fill()
         comp = np.asarray(comp, int) if comp is not None and len(comp) == J else np.arange(J)
         per = self._row_energy(u0, k); approach = self.c > 0; B = len(u0); zero = torch.zeros(B, device=self.dev)
         fill = torch.zeros_like(self.fill); out = {}
+        self._fill_rate_x = torch.ones(S, device=self.dev)
         for s_ in range(S):
             own = self.learn[s_].cpu().numpy(); ids = sorted(set(comp[own & (comp >= 0)].tolist()))
             if len(ids) < 2:
@@ -288,6 +292,7 @@ class PlasticBank:
             fill[s_] = cols; rest = self.learn[s_] & ~cols
             e_rest = float(per[:, rest].sum(1).median()); rho = e_own / e_rest if e_rest > 0 else 1.0
             self.alpha[:, rest] *= rho
+            self._fill_rate_x[s_] = float(rho)
             out[s_] = {"compartment": int(kk), "lowers_by": reach, "energy_share": share, "outcome_rate_x": rho}
         self.fill = fill
         self.reset_columns(fill.any(0))
@@ -399,11 +404,11 @@ class PlasticBank:
         m = self.mask.bool()
         return {"D": self.D[:, m].cpu(), "t_last": self.t_last, "configs": self.configs, "nu": self.nu, "beta_pot": self.beta_pot, "step_cap": self.step_cap,
                 "alpha": self.alpha.cpu(), "half_life_s": self.half_life_s.cpu(), "learn": self.learn.cpu(), "read": self.read.cpu(),
-                "fill": self.fill.cpu(), "nu_fill": self.nu_fill.cpu()}
+                "fill": self.fill.cpu(), "nu_fill": self.nu_fill.cpu(), "fill_rate_x": self._fill_rate_x.cpu()}
 
     def load_state(self, s: dict) -> None:
         """Restore a saved state, its fill pathways included (``choose_fill`` chose them once; a state from before them
-        has none and leaves this bank's)."""
+        has no ``fill`` key and leaves this bank's; a state with ``fill`` restores it even when all-False)."""
         if not isinstance(s, dict):
             raise ValueError("plastic state must be a dict")
         if [tuple(c) for c in s["configs"]] != self.configs:
@@ -441,29 +446,63 @@ class PlasticBank:
             if learn_new.dim() != 2 or learn_new.shape[1] != J or tuple(read_new.shape) != tuple(learn_new.shape):
                 raise ValueError(f"plastic state learn/read shapes invalid: {tuple(learn_new.shape)}, {tuple(read_new.shape)}")
         fill_new, nu_fill_new = self.fill, self.nu_fill
-        if "fill" in s and bool(s["fill"].any()):
-            fill_new = s["fill"].to(self.dev).bool()
-            nu_fill_new = s["nu_fill"].to(self.dev).float()
-            if tuple(fill_new.shape) != tuple(learn_new.shape):
-                raise ValueError(f"plastic state fill shape {tuple(fill_new.shape)} does not match learn shape {tuple(learn_new.shape)}")
-            if tuple(nu_fill_new.shape) != (learn_new.shape[0],) or not bool((torch.isfinite(nu_fill_new) & (nu_fill_new > 0.0)).all()):
-                raise ValueError(f"plastic state nu_fill invalid (shape {tuple(nu_fill_new.shape)})")
+        if "fill" in s:
+            fill_raw = s["fill"].to(self.dev).bool()
+            if tuple(fill_raw.shape) != tuple(learn_new.shape):
+                raise ValueError(f"plastic state fill shape {tuple(fill_raw.shape)} does not match learn shape {tuple(learn_new.shape)}")
+            fill_new = fill_raw & learn_new
+            if "nu_fill" in s:
+                nu_fill_new = s["nu_fill"].to(self.dev).float()
+                if tuple(nu_fill_new.shape) != (learn_new.shape[0],) or not bool((torch.isfinite(nu_fill_new) & (nu_fill_new > 0.0)).all()):
+                    raise ValueError(f"plastic state nu_fill invalid (shape {tuple(nu_fill_new.shape)})")
+            else:
+                nu_fill_new = torch.ones(learn_new.shape[0], device=self.dev)
+        elif tuple(fill_new.shape) != tuple(learn_new.shape):
+            fill_new = torch.zeros(tuple(learn_new.shape), dtype=torch.bool, device=self.dev)
+            nu_fill_new = torch.ones(learn_new.shape[0], device=self.dev)
+        rate_x_new = torch.ones(learn_new.shape[0], device=self.dev)
+        if "fill_rate_x" in s:
+            rx = s["fill_rate_x"].to(self.dev).float()
+            if tuple(rx.shape) != (learn_new.shape[0],) or not bool((torch.isfinite(rx) & (rx > 0.0)).all()):
+                raise ValueError(f"plastic state fill_rate_x invalid (shape {tuple(rx.shape)})")
+            rate_x_new = rx
         D = torch.zeros_like(self.D)
         D[:, m] = d_flat
         self.D, self.t_last, self.nu = D, None if t_last is None else float(t_last), nu
         self.alpha, self.half_life_s, self.learn, self.read = alpha_new, hl_new, learn_new, read_new
-        self.fill, self.nu_fill = fill_new, nu_fill_new
+        self.fill, self.nu_fill, self._fill_rate_x = fill_new, nu_fill_new, rate_x_new
         self.beta_pot, self.step_cap = beta_pot, step_cap
 
     def drop_fill(self) -> None:
-        """No fill pathways: their columns back to the bootstrap (what they learned was fills) and to the outcome."""
-        self.reset_columns(self.fill.any(0)); self.fill = torch.zeros_like(self.fill)
+        """No fill pathways: their columns back to the bootstrap (what they learned was fills) and to the outcome,
+        restoring the outcome channel's unscaled learning rate."""
+        if bool(self.fill.any()):
+            base_cfg = torch.tensor([a for a, _ in self.configs], device=self.dev)[:, None]
+            for s_ in range(self.fill.shape[0]):
+                fc = self.fill[s_]
+                if not bool(fc.any()):
+                    continue
+                rest = self.learn[s_] & ~fc
+                rho = float(self._fill_rate_x[s_].item()) if s_ < len(self._fill_rate_x) else 1.0
+                if bool(rest.any()) and math.isfinite(rho) and rho > 0.0 and rho != 1.0:
+                    self.alpha[:, rest] = self.alpha[:, rest] / rho
+                    self.alpha[:, fc] = self.alpha[:, rest][:, 0:1]
+                    self.half_life_s[:, fc] = self.half_life_s[:, rest][:, 0:1]
+                else:
+                    self.alpha[:, self.learn[s_]] = base_cfg
+                    if bool(rest.any()):
+                        self.half_life_s[:, fc] = self.half_life_s[:, rest][:, 0:1]
+        self.reset_columns(self.fill.any(0))
+        self.fill = torch.zeros_like(self.fill)
+        self._fill_rate_x = torch.ones(self.learn.shape[0], device=self.dev)
 
     def select(self, i: int) -> "PlasticBank":
         """A single-configuration bank holding configuration ``i``'s current ``D`` (the replay's winner, going live)."""
         b = PlasticBank(self.net, [self.configs[i]], self.scale, self.nu, self.beta_pot, self.step_cap, self.learn.cpu().numpy(), self.read.cpu().numpy(),
                         self.fill.cpu().numpy())
         b.D = self.D[i:i + 1].clone(); b.t_last = self.t_last; b.nu_fill = self.nu_fill.clone()
+        b.alpha = self.alpha[i:i + 1].clone(); b.half_life_s = self.half_life_s[i:i + 1].clone()
+        b._fill_rate_x = self._fill_rate_x.clone()
         return b
 
     def select_per_strategy(self, best: list[int]) -> "PlasticBank":

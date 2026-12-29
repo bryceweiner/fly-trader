@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from . import docker_ctl, env_file, probes, theme
 from .qr import QrWidget
-from .widgets import PrerequisitesDialog, SecretLineEdit, WorkerThread
+from .widgets import PrerequisitesDialog, RestartSafetyDialog, SecretLineEdit, WorkerThread
 
 
 class SetupWizard(QWizard):
@@ -252,10 +252,12 @@ class _KeysPage(QWizardPage):
         vals = dict(self.wiz.values)
         vals["HELIUS_API_KEY"] = self.helius.text().strip()
         vals["JUPITER_API_KEY"] = self.jupiter.text().strip()
-        if self.signer_rpc.text().strip():
-            vals["SIGNER_RPC_URL"] = self.signer_rpc.text().strip()
-        if self.envio.text().strip():
-            vals["ENVIO_API_TOKEN"] = self.envio.text().strip()
+        for key, widget in (("SIGNER_RPC_URL", self.signer_rpc), ("ENVIO_API_TOKEN", self.envio)):
+            v = widget.text().strip()
+            if v:
+                vals[key] = v
+            elif key in vals:
+                vals[key] = ""
         return vals
 
     def _test_keys(self) -> None:
@@ -279,6 +281,10 @@ class _KeysPage(QWizardPage):
             return False
         if (vals.get("RH_ENABLED") == "1" or vals.get("ELY_ENABLED") == "1") and not vals.get("ENVIO_API_TOKEN"):
             QMessageBox.warning(self, "Missing Envio token", "Robinhood Chain and Elysium require ENVIO_API_TOKEN for fast indexing.")
+            return False
+        errs = env_file.validate_settings(vals)
+        if errs:
+            QMessageBox.warning(self, "Invalid settings", "\n".join(f"- {e}" for e in errs))
             return False
         self.wiz.values = vals
         ok, msg = self.wiz.save_env_values()
@@ -340,7 +346,7 @@ class _WalletsPage(QWizardPage):
             if err:
                 QMessageBox.warning(self, f"Invalid {k}", err)
                 return False
-            if txt:
+            if txt or k in self.wiz.values:
                 self.wiz.values[k] = txt
         self.wiz.save_env_values()
         return True
@@ -384,9 +390,48 @@ class _LaunchPage(QWizardPage):
         lay.addLayout(addr_row)
         self._sol_addr = ""
 
+    def _check_setup_safety(self) -> dict:
+        st = docker_ctl.container_status(self.wiz.repo_dir)
+        if st.status == "unknown" or st.error is not None:
+            return {
+                "safe": False, "all_safe": False, "not_running": False, "unknown_state": True,
+                "window_min": 60, "unsafe_live": [], "paper_within_window": [], "in_flight": [],
+                "error": st.error or "could not determine container status",
+            }
+        if not st.running:
+            return {
+                "safe": True, "all_safe": True, "not_running": True, "unknown_state": False,
+                "window_min": 60, "unsafe_live": [], "paper_within_window": [], "in_flight": [],
+                "error": None,
+            }
+        return docker_ctl.check_restart_safety(self.wiz.repo_dir, window_min=60)
+
     def _run_setup(self) -> None:
         self.start_btn.setEnabled(False)
-        self.log.setPlainText("Saving .env and starting docker compose up -d --build ...\n")
+        self.log.setPlainText("Checking container status and restart safety...\n")
+
+        def _on_safety(safety: dict) -> None:
+            if not (safety.get("safe", False) and not safety.get("unknown_state", False)):
+                dlg = RestartSafetyDialog("Build & Start Trader", safety, self)
+                if dlg.exec() != RestartSafetyDialog.DialogCode.Accepted:
+                    self.log.appendPlainText("Cancelled: restart safety check blocked Build & Start.")
+                    self.start_btn.setEnabled(True)
+                    return
+            self._start_setup_job()
+
+        def _on_safety_err(err: str) -> None:
+            _on_safety({
+                "safe": False, "all_safe": False, "unknown_state": True, "window_min": 60,
+                "unsafe_live": [], "paper_within_window": [], "in_flight": [], "error": err,
+            })
+
+        w = WorkerThread(self._check_setup_safety, self)
+        w.finished_ok.connect(_on_safety)
+        w.failed.connect(_on_safety_err)
+        self.wiz.track(w)
+
+    def _start_setup_job(self) -> None:
+        self.log.appendPlainText("Saving .env and starting docker compose up -d --build ...\n")
         ok, msg = self.wiz.save_env_values()
         self.log.appendPlainText(msg)
 

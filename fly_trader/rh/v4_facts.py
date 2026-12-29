@@ -269,10 +269,16 @@ def _minute_written(end: int) -> bool:
     return bool(r and r["ft"]) and datetime.fromisoformat(r["ft"]).timestamp() + 60.0 >= end
 
 
-def _slot(clock=time.time, sleep=time.sleep) -> None:
+def _slot(live: bool = False, clock=time.time, sleep=time.sleep) -> None:
     """Each HyperSync call of a run waits here (in place of hypersync._pace, in this process only): ``SLOT_S`` into a
     minute, once the stream has written the minute that ended, ``SLOT_CALLS`` a minute at most. A 429's retry waits here
     too, so for a later slot."""
+    if callable(live):
+        if clock is not time.time:
+            sleep = clock
+        clock = live
+        live = False
+    _ = live
     t0 = clock()
     while True:
         t = clock(); m = int(t // 60); s = t - m * 60
@@ -325,6 +331,8 @@ def run_once(limit: int = MAX_COINS) -> dict:
 
 def run_locked(limit: int = MAX_COINS) -> dict:
     """``run_once`` under a file lock, one run at a time (``fly-trader rh-v4-facts``)."""
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(LOCK, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

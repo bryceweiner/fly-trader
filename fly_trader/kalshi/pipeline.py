@@ -79,24 +79,26 @@ def run(stop_event: threading.Event | None = None) -> dict:
     if not ok:
         raise NotReady(why)
     st = state()
+    seg = (st.get("segment") or "").strip().lower() or None
     _save(stage="training the Kalshi selector", started_at=_now().isoformat(), run_requested=False, retry_after=None, last_error=None, waiting=None)
-    wf = selector.main(stop_event=stop_event)
+    wf = selector.main(stop_event=stop_event, segment=seg)
     if stop_event is not None and stop_event.is_set():
         return _save(stage="stopped")
     _save(selector_snapshot=wf.get("snapshot_id"), selector_deployable=wf.get("deployable"), selector_reason=wf.get("deploy_reason"))
     fly_snapshot = st.get("fly_snapshot")
     with transaction() as conn:
         have = KF.latest_current(conn)
-    if st.get("fly_requested") or have is None:
+    if st.get("fly_requested") or have is None or (seg is not None and seg != "all"):
         _save(stage="bootstrapping the Kalshi fly (the selector teaches it once)")
-        boot = KF.main(stop_event=stop_event)
+        boot = KF.main(stop_event=stop_event, segment=seg)
         if stop_event is not None and stop_event.is_set():
             return _save(stage="stopped")
         fly_snapshot = boot.get("snapshot_id")
     now = _now()
     out = _save(stage="done", last_run_at=now.isoformat(), next_run_at=(now + timedelta(days=INTERVAL_DAYS)).isoformat(), fly_snapshot=fly_snapshot,
-                fly_requested=False, fly_reason=None)
-    record_event("info", "kalshi_pipeline", "kalshi training pipeline finished", {k: out.get(k) for k in ("selector_snapshot", "selector_deployable", "fly_snapshot")})
+                fly_requested=False, fly_reason=None, last_segment=seg or "all", segment=None)
+    record_event("info", "kalshi_pipeline", "kalshi training pipeline finished",
+                 {k: out.get(k) for k in ("selector_snapshot", "selector_deployable", "fly_snapshot", "last_segment")})
     return out
 
 

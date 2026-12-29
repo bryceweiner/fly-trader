@@ -68,8 +68,9 @@ INFRA_REBUILD_FILES = (
     "docker-compose.cuda.yml",
     "docker-compose.rocm.yml",
     "docker/compose.volumes.yml",
+    "docker/entrypoint.sh",
 )
-INFRA_RESTART_FILES = ("docker/entrypoint.sh",)
+INFRA_RESTART_FILES: tuple[str, ...] = ()
 INFRA_DIGEST_FILES = INFRA_REBUILD_FILES + INFRA_RESTART_FILES
 UPDATING_STALE_S = 900.0
 
@@ -239,11 +240,13 @@ def _check_signers_rotation_local(m: dict, who: str, keys: Path, release_dir: Pa
         (f.get("sha256") for f in (m.get("files") or ()) if isinstance(f, dict) and f.get("path") == "release/allowed_signers" and isinstance(f.get("sha256"), str)),
         None,
     )
-    if new_sha is None and release_dir is not None:
+    if new_sha is None:
+        raise Refused("release manifest omits release/allowed_signers (refusing to delete or bypass trusted signers)")
+    if release_dir is not None:
         cand = release_dir / "release" / "allowed_signers"
-        if cand.is_file() and not cand.is_symlink():
-            new_sha = _file_sha256(cand)
-    if new_sha is not None and new_sha != installed_sha and who != KEY_ROTATION_PRINCIPAL:
+        if cand.is_symlink() or (cand.exists() and _file_sha256(cand) != new_sha):
+            raise Refused("release/allowed_signers missing or sha256 mismatch in release directory")
+    if new_sha != installed_sha and who != KEY_ROTATION_PRINCIPAL:
         raise Refused("release modifies release/allowed_signers and must be signed by bryce-recovery")
 
 
@@ -261,7 +264,7 @@ def _load_chain_verifier(fu):
     return None
 
 
-def fetch_verified(sha: str, fetch_release_fn=None) -> tuple[dict, Path, bytes, str]:
+def fetch_verified(sha: str, fetch_release_fn=None, fetch_signers_fn=None) -> tuple[dict, Path, bytes, str]:
     """Download and verify the release at ``sha``; returns (manifest, directory, manifest bytes, signer)."""
     keys = signers()
     if keys is None:
@@ -291,6 +294,8 @@ def fetch_verified(sha: str, fetch_release_fn=None) -> tuple[dict, Path, bytes, 
         kwargs["installed_created_at"] = want_created_at
     if fetch_release_fn is not None and ("fetch_release_fn" in params or has_varkw):
         kwargs["fetch_release_fn"] = fetch_release_fn
+    if fetch_signers_fn is not None and ("fetch_signers_fn" in params or has_varkw):
+        kwargs["fetch_signers_fn"] = fetch_signers_fn
     try:
         m, d, raw, who = fu.fetch(c, sha, **kwargs)            # signature, manifest, paths, sizes, sha256
     except SystemExit as e:                                   # fly_update reports refusals as SystemExit
@@ -324,6 +329,7 @@ def fetch_verified(sha: str, fetch_release_fn=None) -> tuple[dict, Path, bytes, 
                             installed_manifest_sha256=want_prev,
                             installed_created_at=want_created_at,
                             fetch_release_fn=fetch_release_fn,
+                            fetch_signers_fn=fetch_signers_fn,
                             head_who=who,
                         )
                     except SystemExit as e:
@@ -871,20 +877,28 @@ def _restart_safety_block() -> str | None:
     return None
 
 
+def _reexec_self() -> None:
+    """Replace the current updater process (PID 1) with the newly installed ``fly_trader.ops.autoupdate``."""
+    os.execv(sys.executable, [sys.executable, "-m", "fly_trader.ops.autoupdate"])
+
+
 def _apply_verified(sha: str | None, seq: int, d: Path, raw: bytes, who: str, proc: subprocess.Popen | None,
                     record_rev: bool = True) -> subprocess.Popen | None:
     label = sha[:12] if sha else f"cached-{seq}"
-    block = _restart_safety_block()
-    if block is not None:
-        log.info("deferring update to release %s (%s): %s; will retry on next poll", seq, label, block)
-        pend = load_pending()
-        if pend and pend.get("sha") == sha:
-            pend["deferred_until"] = time.time() + min(INTERVAL_S, 300.0)
-            save_pending(pend)
-        write_status("update_available", f"Release {seq} verified; deferred ({block}).", upstream_sha=sha, upstream_seq=seq)
-        return proc
+    if proc is not None:
+        block = _restart_safety_block()
+        if block is not None:
+            log.info("deferring update to release %s (%s): %s; will retry on next poll", seq, label, block)
+            pend = load_pending()
+            if pend and pend.get("sha") == sha:
+                pend["deferred_until"] = time.time() + min(INTERVAL_S, 300.0)
+                save_pending(pend)
+            write_status("update_available", f"Release {seq} verified; deferred ({block}).", upstream_sha=sha, upstream_seq=seq)
+            return proc
     log.info("release %s (%s), signed by %s: updating", seq, label, who)
     write_status("updating", f"Installing signed release {seq} ({label})...", upstream_sha=sha, upstream_seq=seq)
+    self_file = APP / "fly_trader" / "ops" / "autoupdate.py"
+    pre_self_sha = _file_sha256(self_file)
     stop_console(proc); backup()
     try:
         install_tree(d); reinstall(); bootstrap()
@@ -914,6 +928,15 @@ def _apply_verified(sha: str | None, seq: int, d: Path, raw: bytes, who: str, pr
             keep_only(d, also_keep=also_keep)
             log.info("updated to release %s", seq)
             _write_settled_status(upstream_sha=sha, upstream_seq=seq)
+            post_self_sha = _file_sha256(self_file)
+            if pre_self_sha is not None and post_self_sha is not None and post_self_sha != pre_self_sha:
+                log.info(
+                    "fly_trader/ops/autoupdate.py changed (%s -> %s); stopping console and re-execing updater",
+                    pre_self_sha[:12],
+                    post_self_sha[:12],
+                )
+                stop_console(p)
+                _reexec_self()
             return p
         log.error("the new console did not answer within %.0fs", HEALTH_WAIT_S); stop_console(p)
         last_err = f"new console did not answer within {HEALTH_WAIT_S:.0f}s"
@@ -947,6 +970,9 @@ def update(sha: str, proc: subprocess.Popen | None, now: float | None = None, fe
         return proc
     except Exception as e:
         log.exception("could not fetch %s; will retry", sha[:12])
+        if pend.get("sha") == sha:
+            pend["deferred_until"] = now + min(INTERVAL_S, 300.0)
+            save_pending(pend)
         write_status("update_failed", f"Could not fetch update {sha[:12]}: {type(e).__name__}. Will retry.", failed_for_seq=int(installed_release().get("seq") or 0), upstream_sha=sha, last_error=f"{type(e).__name__}"[:300])
         return proc
     seq = int(m["seq"])

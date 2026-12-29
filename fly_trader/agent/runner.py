@@ -118,7 +118,12 @@ def main(stop_event=None) -> None:
 
 
 def _main(stop_event=None) -> None:
-    live = bool(config.LIVE_ENABLED or (config.RH_ENABLED and config.RH_LIVE_ENABLED) or (config.ELY_ENABLED and config.ELY_LIVE_ENABLED))
+    live = bool(
+        config.LIVE_ENABLED
+        or (config.RH_ENABLED and config.RH_LIVE_ENABLED)
+        or (config.RH_ENABLED and config.RH_SPOT_ENABLED and config.RH_SPOT_LIVE_ENABLED)
+        or (config.ELY_ENABLED and config.ELY_LIVE_ENABLED)
+    )
     if config.LIVE_ENABLED:
         from ..chain.cluster_guard import SigningRefused, assert_signing_allowed
         try:

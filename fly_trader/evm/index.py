@@ -773,6 +773,8 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
                         )
                 elif is_rh:
                     conn.execute(f"UPDATE {p_tbl} SET hook_fee = NULL, hook_fee_v = NULL WHERE pool_id = %s AND is_pons", (pid,))
+                else:
+                    conn.execute(f"UPDATE {p_tbl} SET hook_fee = NULL, hook_fee_v = NULL WHERE pool_id = %s AND is_launchpad", (pid,))
             else:
                 conn.execute(
                     f"UPDATE {p_tbl} SET updated_block = CASE WHEN init_block IS NOT NULL AND init_block <= %s THEN init_block ELSE NULL END, "
@@ -781,6 +783,8 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
                 )
                 if is_rh:
                     conn.execute(f"UPDATE {p_tbl} SET hook_fee = NULL, hook_fee_v = NULL WHERE pool_id = %s AND is_pons", (pid,))
+                else:
+                    conn.execute(f"UPDATE {p_tbl} SET hook_fee = NULL, hook_fee_v = NULL WHERE pool_id = %s AND is_launchpad", (pid,))
 
     # Reset/delete orphaned tokens (launch_block > fork_block, grad_block > fork_block, dev_quote_in_raw)
     if t_tbl:
@@ -789,13 +793,42 @@ def reorg_check(conn, rpc, *, scan_tbl: str, swaps_tbl: str, liq_tbl: str, minut
             conn.execute(f"DELETE FROM {i_tbl} WHERE mint = ANY(%s)", (orphan_toks,))
         if orphan_toks:
             conn.execute(f"DELETE FROM {t_tbl} WHERE launch_block > %s", (fork_block,))
-        conn.execute(
-            f"UPDATE {t_tbl} SET status = 'curve', graduated_at = NULL, grad_block = NULL, pool_id = NULL, "
-            "grad_position_id = NULL, grad_quote_raw = NULL, grad_token_raw = NULL, "
-            "curve_until = CASE WHEN curve_until > %s THEN NULL ELSE curve_until END, updated_at = now() "
-            "WHERE grad_block > %s",
-            (fork_block, fork_block),
-        )
+        if chain == "ely":
+            # Montra launches its v4 pool at TokenLaunched (init_block) and graduates in-place at grad_block:
+            # when init_block <= fork_block < grad_block, preserve ely_tokens.pool_id so a re-emitted Graduated
+            # event still matches, and reset ely_pools.indexed = false (excluding grad_from_birth pools).
+            ungrad_pids: list[str] = []
+            if p_tbl:
+                ungrad_pids = [
+                    r["pool_id"]
+                    for r in conn.execute(
+                        f"SELECT t.pool_id FROM {t_tbl} t JOIN {p_tbl} p ON p.pool_id = t.pool_id "
+                        "WHERE t.grad_block > %s AND p.init_block IS NOT NULL AND p.init_block <= %s "
+                        "AND (t.launch_block IS NULL OR t.grad_block > t.launch_block)",
+                        (fork_block, fork_block),
+                    ).fetchall()
+                    if r["pool_id"]
+                ]
+            conn.execute(
+                f"UPDATE {t_tbl} SET status = 'curve', graduated_at = NULL, grad_block = NULL, "
+                "grad_position_id = NULL, grad_quote_raw = NULL, grad_token_raw = NULL, "
+                "curve_until = CASE WHEN curve_until > %s THEN NULL ELSE curve_until END, updated_at = now() "
+                "WHERE grad_block > %s",
+                (fork_block, fork_block),
+            )
+            if ungrad_pids and p_tbl:
+                conn.execute(
+                    f"UPDATE {p_tbl} SET indexed = false WHERE pool_id = ANY(%s) AND is_launchpad",
+                    (ungrad_pids,),
+                )
+        else:
+            conn.execute(
+                f"UPDATE {t_tbl} SET status = 'curve', graduated_at = NULL, grad_block = NULL, pool_id = NULL, "
+                "grad_position_id = NULL, grad_quote_raw = NULL, grad_token_raw = NULL, "
+                "curve_until = CASE WHEN curve_until > %s THEN NULL ELSE curve_until END, updated_at = now() "
+                "WHERE grad_block > %s",
+                (fork_block, fork_block),
+            )
         if deleted_pids:
             conn.execute(
                 f"UPDATE {t_tbl} SET pool_id = NULL, status = CASE WHEN grad_block IS NULL OR grad_block > %s THEN 'curve' ELSE status END, "

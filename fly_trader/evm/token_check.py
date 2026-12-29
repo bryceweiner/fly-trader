@@ -325,9 +325,24 @@ def creator_can_move(rpc, token: str, creator: str | None, holder: str, *, deplo
     return False
 
 
+def probe_amount_for_decimals(quote_decimals: int | None) -> int:
+    """Small non-impactful quote probe amount in raw units scaled to ``quote_decimals``:
+    - 18-dec native/stocks (ETH/HYPE/TSLA): ``10**15`` (0.001 units)
+    - 8-dec BTC (cbBTC/WBTC/UBTC): ``10**4`` (0.0001 BTC)
+    - 6-dec stables (USDG/USDC/USDT): ``10**6`` ($1.00)
+    """
+    d = 18 if quote_decimals is None else max(0, int(quote_decimals))
+    if d >= 12:
+        return 10 ** (d - 3)
+    if d >= 8:
+        return 10 ** (d - 4)
+    return 10 ** d
+
+
 def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quoter: str | None = None,
                         quote_asset: str | None = None, holder: str | None = None, seller: str | None = None,
-                        sell_target: str | None = None, amount_in: int = 10 ** 15,
+                        sell_target: str | None = None, amount_in: int | None = None,
+                        quote_decimals: int | None = None,
                         max_tax_bps: int | None = None) -> dict:
     """Dynamic ``eth_call`` honeypot & transfer-tax check:
     1. When ``pool_key``, ``quoter``, and ``quote_asset`` are provided: simulates buy -> sell via V4Quoter and flags
@@ -339,6 +354,9 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
     if rpc is None or not hasattr(rpc, "call"):
         return {"ok": True, "skipped": True, "reason": "no rpc for simulation", "revert_on_buy": False, "revert_on_sell": False, "tax_bps": None}
 
+    probe_in = int(amount_in) if amount_in is not None else probe_amount_for_decimals(quote_decimals)
+    if probe_in <= 0:
+        probe_in = 1
     limit_bps = MAX_TOKEN_TAX_BPS if max_tax_bps is None else int(max_tax_bps)
     t = token.lower()
     target = (sell_target or holder or ("0x" + DEAD_ADDR)).lower()
@@ -350,7 +368,7 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
     if pool_key is not None and quoter and quote_asset is not None:
         from . import univ4
         q_addr = quoter.lower()
-        buy_cd = "0x" + univ4.quote_calldata(pool_key, quote_asset, amount_in).hex()
+        buy_cd = "0x" + univ4.quote_calldata(pool_key, quote_asset, probe_in).hex()
         try:
             raw_buy = rpc.call("eth_call", [{"to": q_addr, "data": buy_cd}, "latest"])
         except Exception as e:
@@ -386,7 +404,7 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
             return {"ok": False, "skipped": False, "reason": "honeypot: zero sell quote output",
                     "revert_on_buy": False, "revert_on_sell": True, "tax_bps": None}
 
-        rt_loss_bps = max(0.0, (1.0 - (sell_out / float(amount_in))) * 10_000.0)
+        rt_loss_bps = max(0.0, (1.0 - (sell_out / float(probe_in))) * 10_000.0)
         lp_fee_raw = int(pool_key[2])
         lp_rt_bps = (2.0 * (lp_fee_raw / 100.0)) if lp_fee_raw < 0x800000 else 0.0
         tax_bps = round(max(0.0, rt_loss_bps - lp_rt_bps), 2)
@@ -397,7 +415,7 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
                     "buy_out": buy_out, "sell_out": sell_out}
 
     # 2. ERC-20 approve() feasibility check from a non-exempt probe buyer
-    approve_cd = "0x" + APPROVE_SEL + "0" * 24 + target[2:] + format(amount_in, "064x")
+    approve_cd = "0x" + APPROVE_SEL + "0" * 24 + target[2:] + format(probe_in, "064x")
     try:
         app_out = rpc.call("eth_call", [{"from": PROBE_BUYER, "to": t, "data": approve_cd}, "latest"])
     except Exception as e:
@@ -422,7 +440,7 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
             return {"ok": False, "skipped": False, "reason": f"honeypot: balanceOf read failed ({str(e)[:120]})",
                     "revert_on_buy": False, "revert_on_sell": False, "tax_bps": tax_bps}
         if bal > 0:
-            xfer_amt = min(int(amount_in), max(1, bal // 100))
+            xfer_amt = min(probe_in, max(1, bal // 100))
             buy_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + PROBE_BUYER[2:] + format(xfer_amt, "064x")
             try:
                 bx_out = rpc.call("eth_call", [{"from": h_addr, "to": t, "data": buy_x_cd}, "latest"])
@@ -457,6 +475,7 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
 def check(rpc, token: str, *, extra_majors: tuple[str, ...] = (), templates_mod=None,
           pool_key: tuple | None = None, quoter: str | None = None, quote_asset: str | None = None,
           holder: str | None = None, seller: str | None = None, sell_target: str | None = None,
+          amount_in: int | None = None, quote_decimals: int | None = None,
           max_tax_bps: int | None = None, simulate: bool = True) -> dict:
     tpl_mod = templates if templates_mod is None else templates_mod
     t = token.lower()
@@ -508,6 +527,7 @@ def check(rpc, token: str, *, extra_majors: tuple[str, ...] = (), templates_mod=
             raise RuntimeError(f"owner() returned unexpected value for {t}: {type(r[7]).__name__}")
     elif isinstance(r[7], str) and _is_hex_word(r[7]) and int(r[7][2:26], 16) == 0:
         owner = "0x" + r[7][-40:].lower()
+        owner_live = int(owner, 16) not in DEAD
 
     supply = int(r[6], 16) if isinstance(r[6], str) and r[6] not in ("0x", "") else None
     sym, nm = _str(r[4]), _str(r[5])
@@ -523,7 +543,8 @@ def check(rpc, token: str, *, extra_majors: tuple[str, ...] = (), templates_mod=
     if accepted and simulate and hasattr(rpc, "call") and (pool_key is not None or holder is not None or seller is not None):
         sim = simulate_round_trip(
             rpc, t, pool_key=pool_key, quoter=quoter, quote_asset=quote_asset,
-            holder=holder, seller=seller, sell_target=sell_target, max_tax_bps=max_tax_bps,
+            holder=holder, seller=seller, sell_target=sell_target,
+            amount_in=amount_in, quote_decimals=quote_decimals, max_tax_bps=max_tax_bps,
         )
         if not sim["ok"]:
             accepted = False

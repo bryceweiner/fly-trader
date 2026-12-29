@@ -8,11 +8,13 @@ One frozen ``EvmChainSpec`` per EVM memecoin chain (Robinhood Chain, Elysium L2,
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 from .. import config, markets
+
+_WALLET_TABLES = frozenset({"txs", "intents", "legs", "base_lots", "wallet_flows", "wallet_marks"})
 
 
 class LaunchpadAdapter(Protocol):
@@ -81,18 +83,30 @@ class EvmChainSpec:
     _funding_addresses: str
     _max_fee_rate: str | None = None            # optional buy gate config name (ELY_MAX_FEE_RATE)
     _v4_require_template: str | None = None     # optional config bool (default True if None)
+    _v4_state_view: str | None = None           # optional Uniswap v4 StateView address config attr
     ur_has_hop_price: bool = False              # True on Elysium Universal Router (minHopPriceX36 field)
     hop_fee_by_class: dict[str, str] = field(default_factory=dict)   # quote_class -> config attr name
     extra_majors: tuple[str, ...] = ()          # chain-specific non-memecoin symbols for plain v4 check
     known_quote_classes: dict[str, str] = field(default_factory=dict)  # lowercase symbol -> asset class
     adapter: LaunchpadAdapter | None = None
+    wallet_prefix: str | None = None            # optional override prefix for wallet ledger tables (e.g. 'rh_spot_')
+    wallet_scope: str | None = None             # optional scope for chain_lock / events / logs (e.g. 'rh_spot')
+    _market_override: markets.MarketSpec | None = None
+    dust_native: float = 1e-5                   # native reconciliation tolerance
 
     @property
     def market(self) -> markets.MarketSpec:
-        return markets.MARKETS[self.chain]
+        return self._market_override if self._market_override is not None else markets.MARKETS[self.chain]
+
+    @property
+    def scope(self) -> str:
+        """Execution/wallet scope name (``'rh'``, ``'rh_spot'``, ``'ely'``)."""
+        return self.wallet_scope or self.chain
 
     def t(self, suffix: str) -> str:
         """Table name for this chain (e.g. ``spec.t('swaps')`` -> ``'ely_swaps'``)."""
+        if self.wallet_prefix and suffix in _WALLET_TABLES:
+            return f"{self.wallet_prefix}{suffix}"
         return f"{self.prefix}{suffix}"
 
     @property
@@ -127,6 +141,11 @@ class EvmChainSpec:
     def pool_manager(self) -> str: return str(getattr(config, self._pool_manager)).lower()
     def universal_router(self) -> str: return str(getattr(config, self._universal_router)).lower()
     def v4_quoter(self) -> str: return str(getattr(config, self._v4_quoter)).lower()
+    def v4_state_view(self) -> str | None:
+        if not self._v4_state_view:
+            return None
+        val = getattr(config, self._v4_state_view, None)
+        return str(val).strip().lower() if val and str(val).strip() else None
     def permit2(self) -> str: return str(getattr(config, self._permit2)).lower()
     def wrapped_native(self) -> str: return str(getattr(config, self._wrapped_native)).lower()
     def v4_enabled(self) -> bool: return bool(getattr(config, self._v4_enabled))
@@ -193,8 +212,43 @@ def _register_rh_spec() -> EvmChainSpec:
         _v4_enabled="RH_V4_ENABLED", _v4_quotes="RH_V4_QUOTES", _v4_hooks="RH_V4_HOOKS", _v4_checks_per_slot="RH_V4_CHECKS_PER_SLOT",
         _v4_wallet="RH_V4_WALLET", _v4_backfill_rpm="RH_V4_BACKFILL_RPM", _kyber_api="KYBER_API", _kyber_router="KYBER_ROUTER",
         _bot_key_env="RH_BOT_PRIVATE_KEY", _bot_address="RH_BOT_ADDRESS", _funding_addresses="RH_FUNDING_ADDRESSES",
+        _v4_state_view="V4_STATE_VIEW",
         ur_has_hop_price=False,
+        dust_native=1e-6,
     ))
+
+
+_RH_SPOT_MARKET = replace(
+    markets.RH,
+    circuit_id=markets.RH_SPOT_CIRCUIT,
+    selector_book="paper_rh_mr",
+    fly_book="paper_rh_mr",
+    live_book="live_rh_spot",
+    handover_key="rh_spot_handover",
+    fly_status_key="rh_mr_status",
+    selector_status_key="rh_mr_status",
+    _capital="RH_SPOT_CAPITAL_ETH",
+    _kill_drawdown="RH_SPOT_KILL_SWITCH_DRAWDOWN",
+)
+_RH_SPOT_SPEC: EvmChainSpec | None = None
+
+
+def rh_spot_spec() -> EvmChainSpec:
+    """Isolated wallet-ledger ``EvmChainSpec`` for the dedicated RH Spot wallet (never registered in ``SPECS``)."""
+    global _RH_SPOT_SPEC
+    if _RH_SPOT_SPEC is None:
+        _RH_SPOT_SPEC = replace(
+            spec_for("rh"),
+            _live_enabled="RH_SPOT_LIVE_ENABLED",
+            _bot_key_env="RH_SPOT_BOT_PRIVATE_KEY",
+            _bot_address="RH_SPOT_BOT_ADDRESS",
+            _funding_addresses="RH_SPOT_FUNDING_ADDRESSES",
+            wallet_prefix="rh_spot_",
+            wallet_scope="rh_spot",
+            _market_override=_RH_SPOT_MARKET,
+            dust_native=1e-6,
+        )
+    return _RH_SPOT_SPEC
 
 
 def spec_for(chain: str) -> EvmChainSpec:

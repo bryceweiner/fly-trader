@@ -462,6 +462,54 @@ def _exec_compose(repo_dir: Path, args: tuple[str, ...], run: Runner = _default_
         return False, scrub_text(f"{type(e).__name__}: {e}", env_vals)
 
 
+def sync_repo_ff(
+    repo_dir: Path,
+    branch: str = DEFAULT_REPO_BRANCH,
+    remote: str = "origin",
+    run: Runner = _default_run,
+) -> tuple[bool, str]:
+    """Fast-forward a clean host git checkout to ``<remote>/<branch>`` before rebuilding Docker images."""
+    env_vals = EnvDocument.load(repo_dir / ".env").values if (repo_dir / ".env").is_file() else {}
+    if branch.startswith("-") or remote.startswith("-"):
+        return False, "Invalid git remote or branch name."
+    if not (repo_dir / ".git").exists():
+        return False, f"{repo_dir} is not a git repository; cannot sync {branch} before rebuild."
+    try:
+        st = run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo_dir, timeout=30)
+        if st.returncode != 0:
+            out = ((st.stdout or "") + ("\n" + st.stderr if st.stderr else "")).strip()
+            return False, scrub_text(f"git status failed: {out}", env_vals)
+        if (st.stdout or "").strip():
+            return False, (
+                f"Refusing to pull into dirty working tree at {repo_dir}. "
+                "Commit, stash, or revert tracked local changes, then retry Rebuild & Restart."
+            )
+        ft = run(["git", "fetch", remote, branch], cwd=repo_dir, timeout=120)
+        if ft.returncode != 0:
+            out = ((ft.stdout or "") + ("\n" + ft.stderr if ft.stderr else "")).strip()
+            return False, scrub_text(f"git fetch {remote} {branch} failed: {out}", env_vals)
+        pl = run(["git", "pull", "--ff-only", remote, branch], cwd=repo_dir, timeout=120)
+        out = ((pl.stdout or "") + ("\n" + pl.stderr if pl.stderr else "")).strip()
+        if pl.returncode != 0:
+            return False, scrub_text(
+                f"git pull --ff-only {remote} {branch} failed (branch may have diverged): {out}",
+                env_vals,
+            )
+        return True, scrub_text(out or f"Repository fast-forwarded to {remote}/{branch}.", env_vals)
+    except Exception as e:
+        return False, scrub_text(f"{type(e).__name__}: {e}", env_vals)
+
+
+def sync_and_build(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    """Fast-forward the host repository on ``distribution``, then run ``docker compose up -d --build``."""
+    ok_sync, out_sync = sync_repo_ff(repo_dir, run=run)
+    if not ok_sync:
+        return False, out_sync
+    ok_build, out_build = build_and_start(repo_dir, run=run)
+    combined = "\n".join(part for part in (out_sync, out_build) if part)
+    return ok_build, combined
+
+
 def build_and_start(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
     return _exec_compose(repo_dir, ("up", "-d", "--build"), run=run, timeout=1800)
 
@@ -625,17 +673,21 @@ def clone_repository(
 
 def wait_healthy(repo_dir: Path, timeout_s: float = 600.0, poll_s: float = 5.0, run: Runner = _default_run) -> tuple[bool, str]:
     """Wait until the ``fly`` container reports Docker health ``healthy`` (or exits/fails)."""
-    import time
     deadline = time.monotonic() + timeout_s
     last = ""
+    base_restarts: int | None = None
     while time.monotonic() < deadline:
         st = container_status(repo_dir, run=run)
         if st.health == "healthy":
             return True, "Container is healthy."
         if st.status in ("exited", "dead"):
             return False, f"Container stopped unexpectedly ({st.status})."
-        if st.restarts >= 3:
-            return False, f"Container restarted {st.restarts} times without becoming healthy."
+        if st.exists:
+            if base_restarts is None or st.restarts < base_restarts:
+                base_restarts = st.restarts
+            delta_restarts = st.restarts - base_restarts
+            if delta_restarts >= 3:
+                return False, f"Container restarted {delta_restarts} times without becoming healthy."
         last = f"status={st.status} health={st.health}"
         time.sleep(poll_s)
     return False, f"Timed out waiting for healthy container ({last})."

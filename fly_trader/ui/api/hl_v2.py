@@ -9,7 +9,6 @@ import functools
 import json
 import logging
 import math
-import os
 import threading
 from datetime import datetime, timezone
 
@@ -23,7 +22,7 @@ from ...hl import FLY_SHADOW_BOOK, HL_BOOKS, HL_VERSION, INTRADAY_SHADOW_BOOK, L
 from ...logging_setup import scrub
 from .. import runtime
 from ..hub import ActionError, action, topic
-from ..state import hl_enabled, runs_elsewhere, setting
+from ..state import hl_enabled, hl_has_account, runs_elsewhere, setting
 
 log = logging.getLogger(__name__)
 _HL_BACKFILL_LOCK = threading.Lock()
@@ -73,15 +72,20 @@ def _active_book(params: dict | None = None) -> str:
     b = (params or {}).get("book")
     if isinstance(b, str) and b in HL_BOOKS:
         return b
-    has_acct = bool(str(config.HL_WALLET_ADDRESS or "").strip() or os.getenv("HL_VAULT_ADDRESS", "").strip())
-    return LIVE_BOOK if (config.HL_LIVE_ENABLED and has_acct and config.HL_PRIVATE_KEY) else SHADOW_BOOK
+    return LIVE_BOOK if (config.HL_LIVE_ENABLED and hl_has_account() and config.HL_PRIVATE_KEY) else SHADOW_BOOK
 
 
 def _book_status(book: str) -> tuple[dict, str | None]:
     st, upd = setting(f"hl_v2_status_{book}")
-    if st is None and book in (SHADOW_BOOK, LIVE_BOOK):
+    if not st and book in (SHADOW_BOOK, LIVE_BOOK):
         st, upd = setting("hl_v2_status")
     return (st if isinstance(st, dict) else {}), (upd.isoformat() if upd else None)
+
+
+def _open_pos_count(book: str) -> int:
+    """Authoritative live/paper open position count straight from ``hl_positions`` (never lagged ``hl_equity``)."""
+    row = q1("SELECT count(*) AS n FROM hl_positions WHERE book = %s AND status = 'open'", (book,)) or {}
+    return int(row.get("n") or 0)
 
 
 def _book_equity_summary(book: str) -> dict:
@@ -114,7 +118,7 @@ def _book_equity_summary(book: str) -> dict:
         "gross_leverage": _fin(eq_row.get("gross_leverage")) or 0.0,
         "net_beta": _fin(eq_row.get("net_beta")) or 0.0,
         "cvar_99_usd": _fin(eq_row.get("cvar_99_usd")) or 0.0,
-        "n_open": int(eq_row.get("n_open") or 0),
+        "n_open": _open_pos_count(book),
         "kill_tier": int(eq_row.get("kill_tier") or 0),
         "quota_util": _fin(eq_row.get("quota_util")) or 0.0,
         "spark": spark,
@@ -126,9 +130,10 @@ def overview(params: dict) -> dict:
     book = _active_book(params)
     st, updated = _book_status(book)
     eq_sum = _book_equity_summary(book)
+    live_open = _open_pos_count(LIVE_BOOK)
     book_summaries = []
     for bk, label in HL_BOOKS.items():
-        if bk == LIVE_BOOK and not config.HL_LIVE_ENABLED:
+        if bk == LIVE_BOOK and not config.HL_LIVE_ENABLED and live_open == 0:
             continue
         b_st, b_upd = _book_status(bk)
         b_eq = _book_equity_summary(bk)
@@ -159,7 +164,8 @@ def overview(params: dict) -> dict:
         "books": HL_BOOKS,
         "book_summaries": book_summaries,
         "live_enabled": bool(config.HL_LIVE_ENABLED),
-        "wallet_set": bool(config.HL_WALLET_ADDRESS),
+        "live_open": live_open,
+        "wallet_set": hl_has_account(),
         "agent_key_set": bool(config.HL_PRIVATE_KEY),
         "capital_usd": float(config.HL_CAPITAL_USD),
         "kelly_frac": float(config.HL_KELLY_FRAC),
@@ -238,6 +244,8 @@ def trades(params: dict) -> dict:
     return {
         "book": book,
         "books": HL_BOOKS,
+        "live_enabled": bool(config.HL_LIVE_ENABLED),
+        "live_open": _open_pos_count(LIVE_BOOK),
         "open_positions": open_pos,
         "closed_positions": closed_pos,
         "intents": intents,
@@ -382,10 +390,9 @@ def act_flatten(params: dict) -> dict:
             return _queue_flatten("operator_flatten")
 
         if require_live_exchange:
-            eff_acct = (os.getenv("HL_VAULT_ADDRESS", "").strip() or str(config.HL_WALLET_ADDRESS or "").strip())
-            if not (eff_acct and str(config.HL_PRIVATE_KEY or "").strip()):
+            if not (hl_has_account() and str(config.HL_PRIVATE_KEY or "").strip()):
                 raise ActionError(
-                    "HL_LIVE_ENABLED=1 requires HL_WALLET_ADDRESS (or HL_VAULT_ADDRESS) and HL_PRIVATE_KEY "
+                    "HL_LIVE_ENABLED=1 requires HL_WALLET_ADDRESS and HL_PRIVATE_KEY "
                     "to cancel and flatten live Hyperliquid exchange positions; refusing paper-only DB flatten.",
                     503,
                 )

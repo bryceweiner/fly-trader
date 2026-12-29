@@ -23,7 +23,7 @@ _SELL_INFLIGHT: set[tuple[str, int]] = set()
 from .. import runtime
 from ..cache import ttl_cache
 from ..hub import ActionError, action, topic
-from ..state import ago, backtest_line, labels, market_info, market_param, pct, setting, system_state
+from ..state import ago, backtest_line, labels, market_info, market_param, pct, runs_elsewhere, setting, system_state
 
 MAX_POINTS = 1500             # a 240 px line chart cannot show more; a month of minute marks is ~45,000 per book
 
@@ -107,8 +107,9 @@ def summary(params: dict) -> dict:
     history, realized P&L cumulative over the last 180 trades). A live book's capital and realized P&L are its wallet's
     (ops/wallets.money), so they hold what the trade ledger never sees."""
     mk = market_param(params); s = system_state(mk); live = bool(s.get("live_wallet", s["live_money"])); BOOK = s["money_book"]; u = mk.unit
+    wm = wallets.money(mk) if live else None
     with transaction() as conn:
-        ms = book_stats.money_summary(conn, mk, BOOK, live=live)
+        ms = book_stats.money_summary(conn, mk, BOOK, live=live, wallet_money=wm)
     cap = ms["capital"]
     spark = [float(r["wealth"]) for r in marks([BOOK], points=180) if r["wealth"] is not None]      # the book since it started, thinned
     peak, dd_spark = 0.0, []
@@ -321,29 +322,52 @@ def book(params: dict) -> dict:
     """The money's book — live while live money trades, else the paper book in the seat: its whole wealth history and
     its open positions (held, exits in, cost, gross return). A live position can be sold now (``sell_now``) at the exit's
     slippage stepping up to the forced one (``sell``, in percent)."""
+    from ...agent import live_first
     mk = market_param(params); s = system_state(mk); live = bool(s.get("live_wallet", s["live_money"])); BOOK = s["money_book"]; u = mk.unit
     hist = _series(marks([BOOK]), [BOOK])
-    rows = q("""SELECT p.id, p.mint, p.opened_at, p.cost_sol, p.entry_price, p.last_mark_price, p.hold_s, p.strategy,
+    rows = q("""SELECT p.id, p.mint, p.opened_at, COALESCE(d.ts, p.opened_at) AS exit_anchor, p.cost_sol, p.entry_price, p.last_mark_price, p.hold_s, p.strategy,
                        (d.detail->>'correctness')::float AS correctness
                 FROM positions p LEFT JOIN decisions d ON d.id = p.entry_decision_id
                 WHERE p.book = %s AND p.status = 'open' ORDER BY p.opened_at""", (BOOK,))
     out = []
     if rows:
-        hold = int((system_state(mk).get("model") or {}).get("run", {}).get("horizon_min") or 30)
+        hold = int((s.get("model") or {}).get("run", {}).get("horizon_min") or 30)
         now = datetime.now(timezone.utc); names = labels([r["mint"] for r in rows])
         for r in rows:
             held = (now - r["opened_at"]).total_seconds() / 60
+            anchor = r.get("exit_anchor") or r["opened_at"]
+            hold_min = float(r["hold_s"]) / 60 if r["hold_s"] else hold
+            exits_in = max(0.0, hold_min - (now - anchor).total_seconds() / 60)
             out.append({"id": int(r["id"]), "mint": r["mint"], "token": names.get(r["mint"], r["mint"][:6]), "strategy": r["strategy"] or "—", "held_min": held,
-                        "exits_in_min": max(0.0, (float(r["hold_s"]) / 60 if r["hold_s"] else hold) - held), "cost": float(r["cost_sol"]),
+                        "exits_in_min": exits_in, "cost": float(r["cost_sol"]),
                         "correctness": float(r["correctness"]) if r["correctness"] is not None else None,
                         "ret": (float(r["last_mark_price"]) / float(r["entry_price"]) - 1) * 100 if r["entry_price"] and r["last_mark_price"] else None})
-    can_sell = bool(s["runner"] and s.get("signing", True))
-    sell_why = (None if can_sell
-                else "The trading engine is stopped: start it on Processes to sell." if not s["runner"]
-                else "Live signing is disabled (LIVE_ENABLED=0).")
+    sup = runtime.sup()
+    observer = isinstance(sup, runtime.Observer)
+    runner_local = (not observer) and bool(
+        sup.alive("runner") if hasattr(sup, "alive") else (sup.status().get("runner") or {}).get("alive", False)
+    )
+    signing_why = live_first.signing_refused(mk.chain)
+    if signing_why and mk.chain == "sol":
+        miss = config.live_prerequisites_missing()
+        if miss:
+            signing_why = ", ".join(miss)
+    can_sell = bool(runner_local and signing_why is None)
+    if can_sell:
+        sell_why = None
+    elif observer:
+        sell_why = "This console only observes: sell from the console that hosts the trading engine."
+    elif not runner_local:
+        elsewhere = runs_elsewhere("runner")
+        if elsewhere:
+            sell_why = f"The trading engine runs outside this console ({elsewhere}): stop it and start it inside this console to sell."
+        else:
+            sell_why = "The trading engine is stopped: start it on Processes to sell."
+    else:
+        sell_why = f"Live signing is unavailable on {mk.name}: {signing_why}."
     return {"unit": u, "history": hist[0]["data"] if hist else [], "positions": out, "live": live, "book": BOOK,
             "title": "Live wealth" if live else "Paper wealth", "sub": "the bot wallet since it started trading" if live else ("the fly's paper book since it started" if BOOK == mk.fly_book else "the selector book since it started"),
-            "observer": isinstance(runtime.sup(), runtime.Observer), "can_sell": can_sell, "sell_disabled_why": sell_why,
+            "observer": observer, "can_sell": can_sell, "sell_disabled_why": sell_why,
             "sell": {"from_pct": config.SLIPPAGE_EXIT_BPS / 100, "to_pct": config.SLIPPAGE_FORCED_BPS / 100}}
 
 
@@ -351,6 +375,8 @@ def book(params: dict) -> dict:
 def sell_now(body: dict) -> dict:
     """The operator's Sell Now on the open positions: one open position of the chain's live book sold at once and booked
     (agent/live_first.sell_now), waiting for the sale; the message says what it brought, or why it was not sold."""
+    if isinstance(runtime.sup(), runtime.Observer):
+        raise runtime.ObserverMode("this console only observes (fly-trader ui --observe): sell from the console that hosts the trading engine")
     mk = market_param(body)
     try:
         pid = int(body.get("position_id"))
@@ -362,6 +388,9 @@ def sell_now(body: dict) -> dict:
     if pos["status"] != "open":
         raise ActionError("This position is no longer open.")
     from ...agent import live_first
+    if live_first.mirror_of(mk.chain) is None and not runtime.sup().alive("runner"):
+        if elsewhere := runs_elsewhere("runner"):
+            raise ActionError(f"The trading engine runs outside this console ({elsewhere}): stop it and start it inside this console to sell.")
     name = labels([pos["mint"]]).get(pos["mint"], pos["mint"][:6])
     key = (mk.chain, pid)
     with _SELL_LOCK:

@@ -26,12 +26,37 @@ from ..db.connection import transaction
 from ..execution import ledger
 from ..execution.broker_paper import PaperBroker
 from ..rh import mr_1h
-from . import live_first, paper_trading, rails
+from . import live_first, live_mirror, paper_trading, rails
 
 log = logging.getLogger(__name__)
 BOOK = "paper_rh_mr"
 LIVE_BOOK = "live_rh_spot"
 WARMUP_HOURS = 72
+
+
+def _mr_take_profit_x(ctx, mint: str, price: float | None) -> float | None:
+    """Deterministic RH MR take-profit line matching ``rh/mr_1h.simulate_trades_1m``:
+    ``config.TAKE_PROFIT_X`` gated strictly by ``price <= high_since_grad * (1 - config.TAKE_PROFIT_DIP)``
+    (never overridden by memecoin ``ctx.engine.exits``)."""
+    if config.TAKE_PROFIT_X <= 0 or not markets.RH.has("take_profit") or price is None or isinstance(price, bool):
+        return None
+    try:
+        px = float(price)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and px > 0.0):
+        return None
+    high = getattr(ctx, "high", None)
+    hi = high(mint) if high is not None else None
+    if hi is None or isinstance(hi, bool):
+        return None
+    try:
+        hi_f = float(hi)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(hi_f) and hi_f > 0.0):
+        return None
+    return float(config.TAKE_PROFIT_X) if px <= hi_f * (1.0 - config.TAKE_PROFIT_DIP) else None
 
 
 class NoMrModel(RuntimeError):
@@ -282,7 +307,8 @@ class RhMrBook:
         if not ctx.trade:
             return {"entered": 0, "exited": 0, "warm": True}
 
-        # 2. Exits: shared EXIT_RULES (hold, stop_loss, take_profit) + hourly MR target exit
+        # 2. Live exits FIRST under nested defer_submits_scope() + savepoint so live swaps are never broadcast
+        # from an uncommitted/rolled-back transaction.
         live_target_mints: set[str] = set()
         for lp in live_opens:
             lm = lp["mint"]
@@ -298,17 +324,25 @@ class RhMrBook:
         elif m_live is not None and self.hold_s:
             m_live.H = float(self.hold_s)
 
+        outer_defer = live_mirror.has_deferred_scope()
         if live_ok_prereq and m_live is not None and live_opens:
             try:
-                m_live.stop_losses(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
-                m_live.take_profits(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
-                if live_target_mints:
-                    m_live.mr_target_exits(conn, m1=m1, targets=live_target_mints, run_id=self.run_id, beat_id=beat_id)
-                m_live.exits(conn, m1=m1, run_id=self.run_id, beat_id=beat_id)
+                with live_mirror.defer_submits_scope() as sub_def:
+                    with conn.transaction():
+                        m_live.stop_losses(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
+                        m_live.take_profits(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
+                        if live_target_mints:
+                            m_live.mr_target_exits(conn, m1=m1, targets=live_target_mints, run_id=self.run_id, beat_id=beat_id)
+                        m_live.exits(conn, m1=m1, run_id=self.run_id, beat_id=beat_id)
+                if not outer_defer:
+                    live_mirror.flush_deferred_scope(sub_def)
             except Exception:
                 log.exception("rh_spot: live exits failed on %s", m1.isoformat())
 
-        n_exit = 0
+        # 3. Plan paper exits (no booking yet) so open_mints & paper cash reflect exits before quoting entries.
+        planned_paper_exits: list[tuple[dict, float, str, float | None, float | None, str | None, str | None, float]] = []
+        leaving_paper_mints: set[str] = set()
+        expected_exit_proceeds = 0.0
         for p in list(opens):
             m = p["mint"]
             held = (m1 - p["opened_at"]).total_seconds()
@@ -333,6 +367,138 @@ class RhMrBook:
                 if (rq_exit and rq_exit > 0 and px > 0)
                 else 0.0
             )
+            expected_exit_proceeds += self.broker.quote_sell(
+                position=p, price=sell_px, res_quote_sol=rq_exit, mcap_sol=ctx.mcap(m, px),
+                program_label=lbl, pool_fee=ctx.fee(m), quote_class=qc,
+            )
+            planned_paper_exits.append((p, held, why, sell_px, rq_exit, qc, lbl, mr_exit_cost))
+            leaving_paper_mints.add(m)
+
+        paper_open_after = open_mints - leaving_paper_mints
+
+        # 4. Plan & quote entries AHEAD of paper fills.
+        # Live RH Spot entries are decoupled from paper-only book_halted(paper_rh_mr) (live has Circuit 6 rails).
+        n_enter = 0
+        live_entries: list[dict] = []
+        planned_paper_buys: list[tuple[int, str, dict, float, float, float, str | None, str | None, float | None, float | None]] = []
+        paper_on = bool(config.RH_SPOT_ENABLED)
+        circuit = rails.load_circuit(conn, rails.RH_SPOT_CIRCUIT)
+        paper_halted = rails.book_halted(conn, BOOK)
+        lag_now = ctx.current_lag_s() if hasattr(ctx, "current_lag_s") else ctx.lag_s
+        stale = lag_now > config.ENTRY_MAX_LAG_S
+        base_sz_eth = self.size_sol_eq * float(config.RH_ETH_PER_SOL)
+        cash = ledger.paper_cash(conn, BOOK) + expected_exit_proceeds
+        if not paper_on:
+            self.pending_entries.clear()
+        paper_can_enter = paper_on and not stale and not circuit.kill_switch and not circuit.entries_paused and not paper_halted
+        live_can_enter = bool(live_ok_prereq and m_live is not None and paper_on and not stale and not circuit.kill_switch and not circuit.entries_paused)
+        planned_live_open = len(live_open_mints)
+        if paper_can_enter or (live_can_enter and can_live_now):
+            for m in sorted(list(self.pending_entries)):
+                pe = self.pending_entries[m]
+                if ts_s < pe["sig_end"] + 60 or m not in ctx.agg:
+                    continue
+                a = ctx.agg[m]
+                px = float(a["close"])
+                rq = a.get("resq")
+                if not (px > 0.0 and rq and float(rq) > 0.0):
+                    continue
+                sz_eth = min(base_sz_eth, float(config.MAX_POOL_SHARE) * float(rq))
+                if sz_eth < float(config.RH_MIN_POSITION_ETH) or sz_eth <= 0.0:
+                    continue
+                take_paper = (
+                    paper_can_enter
+                    and m not in paper_open_after
+                    and (self.max_positions <= 0 or len(paper_open_after) < self.max_positions)
+                    and cash >= sz_eth
+                )
+                take_live = (
+                    live_can_enter
+                    and (take_paper or (can_live_now and m not in live_open_mints and (self.max_positions <= 0 or planned_live_open < self.max_positions)))
+                )
+                if not (take_paper or take_live):
+                    continue
+                qc = pe["quote_class"] if pe["quote_class"] is not None else (ctx.quote_class(m) if hasattr(ctx, "quote_class") else None)
+                lbl = ctx.cost_label(m, a.get("program_label") or self.market.program_label)
+                fee = ctx.fee(m)
+                mcap = ctx.mcap(m, px)
+                tp_k = _mr_take_profit_x(ctx, m, px)
+                q = self.broker.quote_buy(
+                    size_sol=sz_eth, price=px, res_quote_sol=float(rq), mcap_sol=mcap,
+                    decimals=18, program_label=lbl, pool_fee=fee, quote_class=qc,
+                )
+                self.pending_entries.pop(m, None)
+                if not q.ok:
+                    if take_paper:
+                        conn.execute(
+                            "INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, rail, reason, detail) "
+                            "VALUES (%s,%s,%s,%s,%s,'rh_mr_enter',%s,%s,false,'paper_fill',%s,%s)",
+                            (beat_id, self.run_id, m1, m, a.get("pool"), float(pe["dist"]), sz_eth, q.reason,
+                             json.dumps({"book": BOOK, "strategy": self.strategy, "quote_class": qc})),
+                        )
+                    continue
+                ref_price = (sz_eth / (q.token_delta / 1e18)) if (q.token_delta and q.token_delta > 0) else float(q.price)
+                live_only = not take_paper
+                did = int(conn.execute(
+                    "INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) "
+                    "VALUES (%s,%s,%s,%s,%s,'rh_mr_enter',%s,%s,false,%s,%s,%s) RETURNING id",
+                    (beat_id, self.run_id, m1, m, a.get("pool"), float(pe["dist"]), sz_eth,
+                     f"{self.strategy}: dist {pe['dist']*100:.2f}% >= {config.RH_MR_FEE_HURDLE_MULT:g}x RT ({pe['rt_est']*100:.2f}%)",
+                     None if live_only else [BOOK],
+                     json.dumps({
+                         "book": LIVE_BOOK if live_only else BOOK,
+                         **({"live_only": True} if live_only else {}),
+                         "strategy": self.strategy, "hold_s": self.hold_s,
+                         "stop_loss_frac": self.stop_loss_frac, "take_profit_x": tp_k,
+                         "quote_class": qc, "dist": pe["dist"], "rt_est": pe["rt_est"],
+                         "sig_end": pe["sig_end"], "mr_snapshot_id": self.snapshot_id,
+                         "deployable": self.deployable, "entry_fee_eth": q.fee_sol,
+                     })),
+                ).fetchone()["id"])
+                if take_paper:
+                    cash -= sz_eth
+                    paper_open_after.add(m)
+                    planned_paper_buys.append((did, m, a, sz_eth, px, float(rq), lbl, qc, mcap, fee))
+                if take_live:
+                    if m not in live_open_mints:
+                        planned_live_open += 1
+                    live_entries.append({
+                        "decision_id": did,
+                        "mint": m,
+                        "score": float(pe["dist"]),
+                        "threshold": float(config.RH_MR_FEE_HURDLE_MULT) * float(pe["rt_est"]),
+                        "hold_s": self.hold_s,
+                        "strategy": self.strategy,
+                        "ref_price": ref_price,
+                        "take_profit_x": tp_k,
+                        "stop_loss_frac": self.stop_loss_frac,
+                        "quote_class": qc,
+                        **({"live_only": True} if live_only else {}),
+                        "info": {
+                            "pool": a.get("pool"),
+                            "decimals": 18,
+                            "resq": float(rq),
+                            "source": (ctx.engine._meta(conn, m) or {}).get("source") if hasattr(ctx, "engine") else None,
+                        },
+                    })
+
+        # 5. Forward new entries (and keep draining/retrying/marking on active minutes) to live_rh_spot AHEAD of paper fills,
+        # wrapped in nested defer_submits_scope() + savepoint so failed/rolled-back transactions never leak live orders.
+        if live_ok_prereq and m_live is not None and (live_entries or m_live.failed or m_live.sent or live_opens):
+            try:
+                with live_mirror.defer_submits_scope() as sub_def:
+                    with conn.transaction():
+                        m_live.submit_entries(conn, ctx, run_id=self.run_id, beat_id=beat_id, entries=live_entries)
+                if not outer_defer:
+                    live_mirror.flush_deferred_scope(sub_def)
+            except Exception:
+                log.exception("rh_spot: live entry submission failed on %s", m1.isoformat())
+
+        # 6. Book paper exits and paper fills AFTER live decisions/submits.
+        n_exit = 0
+        for p, held, why, sell_px, rq_exit, qc, lbl, mr_exit_cost in planned_paper_exits:
+            m = p["mint"]
+            px = sell_px or float(p.get("last_mark_price") or p["entry_price"])
             reason = (
                 f"stop loss: {px / float(p['entry_price']) - 1:+.0%} (its -{float(p['stop_loss_frac']):.0%} stop)" if why == "stop_loss"
                 else f"took profit: {px / float(p['entry_price']) - 1:+.0%} (its ×{float(p['take_profit_x']):g} line)" if why == "take_profit"
@@ -358,94 +524,21 @@ class RhMrBook:
             open_mints.discard(m)
             n_exit += 1
 
-        # 3. Entries: first traded 1m bar >= sig_end + 60, respecting Circuit 6 rails, stale guard, and max_positions.
-        # Paper trading runs whenever config.RH_SPOT_ENABLED is True (even when deployable=False / training wheels on).
-        n_enter = 0
-        live_entries: list[dict] = []
-        paper_on = bool(config.RH_SPOT_ENABLED)
-        circuit = rails.load_circuit(conn, rails.RH_SPOT_CIRCUIT)
-        halted = rails.book_halted(conn, BOOK)
-        stale = ctx.lag_s > config.ENTRY_MAX_LAG_S
-        base_sz_eth = self.size_sol_eq * float(config.RH_ETH_PER_SOL)
-        cash = ledger.paper_cash(conn, BOOK)
-        if not paper_on:
-            self.pending_entries.clear()
-        if paper_on and not stale and not circuit.kill_switch and not circuit.entries_paused and not halted:
-            for m in sorted(list(self.pending_entries)):
-                if self.max_positions > 0 and len(open_mints) >= self.max_positions:
-                    break
-                pe = self.pending_entries[m]
-                if ts_s < pe["sig_end"] + 60 or m not in ctx.agg or m in open_mints:
-                    continue
-                a = ctx.agg[m]
-                px = float(a["close"])
-                rq = a.get("resq")
-                if not (px > 0.0 and rq and float(rq) > 0.0):
-                    continue
-                sz_eth = min(base_sz_eth, float(config.MAX_POOL_SHARE) * float(rq))
-                if sz_eth < float(config.RH_MIN_POSITION_ETH) or cash < sz_eth or sz_eth <= 0.0:
-                    continue
-                qc = pe["quote_class"] if pe["quote_class"] is not None else (ctx.quote_class(m) if hasattr(ctx, "quote_class") else None)
-                lbl = ctx.cost_label(m, a.get("program_label") or self.market.program_label)
-                fee = ctx.fee(m)
-                mcap = ctx.mcap(m, px)
-                tp_k = paper_trading.take_profit_x(ctx, self.market, m, px)
-                did = int(conn.execute(
-                    "INSERT INTO decisions (beat_id, run_id, ts, mint, pool, kind, m_hat, size_sol, forced, reason, book_targets, detail) "
-                    "VALUES (%s,%s,%s,%s,%s,'rh_mr_enter',%s,%s,false,%s,%s,%s) RETURNING id",
-                    (beat_id, self.run_id, m1, m, a.get("pool"), float(pe["dist"]), sz_eth,
-                     f"{self.strategy}: dist {pe['dist']*100:.2f}% >= {config.RH_MR_FEE_HURDLE_MULT:g}x RT ({pe['rt_est']*100:.2f}%)",
-                     [BOOK],
-                     json.dumps({
-                         "book": BOOK, "strategy": self.strategy, "hold_s": self.hold_s,
-                         "stop_loss_frac": self.stop_loss_frac, "take_profit_x": tp_k,
-                         "quote_class": qc, "dist": pe["dist"], "rt_est": pe["rt_est"],
-                         "sig_end": pe["sig_end"], "mr_snapshot_id": self.snapshot_id,
-                         "deployable": self.deployable,
-                     })),
-                ).fetchone()["id"])
-                fill = self.broker.buy(
-                    conn, decision_id=did, mint=m, pool=a.get("pool"), size_sol=sz_eth, price=px,
-                    res_quote_sol=float(rq), mcap_sol=mcap, decimals=18, program_label=lbl,
-                    pool_fee=fee, quote_class=qc, ts=m1, hold_s=self.hold_s, strategy=self.strategy,
-                )
-                self.pending_entries.pop(m, None)
-                if not fill.ok:
-                    conn.execute("UPDATE decisions SET rail = 'paper_fill', reason = %s WHERE id = %s", (fill.reason, did))
-                    continue
-                conn.execute(
-                    "UPDATE decisions SET detail = COALESCE(detail, '{}'::jsonb) || %s::jsonb WHERE id = %s",
-                    (json.dumps({"entry_fee_eth": fill.fee_sol, "quote_class": qc}), did),
-                )
-                cash -= sz_eth
-                open_mints.add(m)
-                n_enter += 1
-                live_entries.append({
-                    "decision_id": did,
-                    "mint": m,
-                    "score": float(pe["dist"]),
-                    "threshold": float(config.RH_MR_FEE_HURDLE_MULT) * float(pe["rt_est"]),
-                    "hold_s": self.hold_s,
-                    "strategy": self.strategy,
-                    "ref_price": float(fill.price),
-                    "take_profit_x": tp_k,
-                    "stop_loss_frac": self.stop_loss_frac,
-                    "quote_class": qc,
-                    "info": {
-                        "pool": a.get("pool"),
-                        "decimals": 18,
-                        "resq": float(rq),
-                        "source": (ctx.engine._meta(conn, m) or {}).get("source") if hasattr(ctx, "engine") else None,
-                    },
-                })
-
-        # Forward new entries (and keep draining/retrying/marking on active minutes) to live_rh_spot.
-        # RhSpotLiveMirror enforces mr_1h.can_trade_live hard gate on every buy and retry.
-        if live_ok_prereq and m_live is not None and (live_entries or m_live.failed or m_live.sent or live_opens):
-            try:
-                m_live.submit_entries(conn, ctx, run_id=self.run_id, beat_id=beat_id, entries=live_entries)
-            except Exception:
-                log.exception("rh_spot: live entry submission failed on %s", m1.isoformat())
+        for did, m, a, sz_eth, px, rq_val, lbl, qc, mcap, fee in planned_paper_buys:
+            fill = self.broker.buy(
+                conn, decision_id=did, mint=m, pool=a.get("pool"), size_sol=sz_eth, price=px,
+                res_quote_sol=rq_val, mcap_sol=mcap, decimals=18, program_label=lbl,
+                pool_fee=fee, quote_class=qc, ts=m1, hold_s=self.hold_s, strategy=self.strategy,
+            )
+            if not fill.ok:
+                conn.execute("UPDATE decisions SET rail = 'paper_fill', reason = %s WHERE id = %s", (fill.reason, did))
+                continue
+            conn.execute(
+                "UPDATE decisions SET detail = COALESCE(detail, '{}'::jsonb) || %s::jsonb WHERE id = %s",
+                (json.dumps({"entry_fee_eth": fill.fee_sol, "quote_class": qc}), did),
+            )
+            open_mints.add(m)
+            n_enter += 1
 
         # Wire live_rh_spot bar-close bookkeeping (dead-bag write-offs + Circuit 6 gap pause) in its own savepoint.
         live_after: dict | None = None

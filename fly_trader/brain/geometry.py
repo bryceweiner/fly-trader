@@ -71,8 +71,9 @@ def build_geometry(out_dir: Path, connectome_path: str | Path | None = None, ann
     with np.load(path, allow_pickle=False) as z:
         sha = str(z["content_sha256"]); n = int(z["N"]); pop_ranges = {k: tuple(v) for k, v in json.loads(str(z["pop_ranges"])).items()}
         root_ids = np.asarray(z["root_ids"]); cell_type = np.asarray(z["cell_type"]); pop_order = [str(p) for p in z["pop_order"]]
-    meta = read_meta(out_dir)
-    if meta and meta.get("connectome_sha256") == sha and meta.get("version") == VERSION and bpath.exists():
+    meta = read_meta_named(out_dir, names[1])
+    if (meta and meta.get("connectome_sha256") == sha and meta.get("version") == VERSION
+            and meta.get("excluded") == list(exclude) and bpath.exists()):
         return meta
     keep = keep_mask(pop_ranges, n, exclude); sub = sub_ranges(pop_ranges, keep, exclude); order = [p for p in pop_order if p in sub]
     rid = root_ids[keep].astype(np.int64); ct = cell_type[keep].astype(str)
@@ -116,8 +117,9 @@ def build_full_geometry(out_dir: Path, connectome_path: str | Path | None = None
     path = Path(connectome_path) if connectome_path else current_connectome_path()
     with np.load(path, allow_pickle=False) as z:
         sha = str(z["content_sha256"]); n = int(z["N"]); pop_ranges = {k: tuple(v) for k, v in json.loads(str(z["pop_ranges"])).items()}
-    if meta and meta.get("connectome_sha256") == sha and meta.get("version") == VERSION and meta.get("flies") and (out_dir / FULL_BIN).exists() \
-            and all((out_dir / f["index"]).exists() for f in meta["flies"].values()):
+    if (meta and meta.get("connectome_sha256") == sha and meta.get("version") == VERSION
+            and meta.get("excluded") == [] and meta.get("flies") and (out_dir / FULL_BIN).exists()
+            and all((out_dir / f["index"]).exists() for f in meta["flies"].values())):
         return meta
     meta = build_geometry(out_dir, path, annotations, exclude=(), names=(FULL_BIN, FULL_META))
     flies = {}

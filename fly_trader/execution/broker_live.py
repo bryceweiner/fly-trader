@@ -71,7 +71,8 @@ NEAR_EXPIRY_BLOCKS = 10          # also switch to searchTransactionHistory=True 
 FINALIZED_EXPIRY_BUFFER = 5      # require finalized_height > lvbh + 5 before declaring a tx expired
 PROCESSED_MAX_BLOCKS = 64     # bound processed-only polling past lastValidBlockHeight
 PROCESSED_MAX_WAIT_S = 180.0  # monotonic ceiling while waiting on a processed signature
-SELL_QUOTE_MIN_RATIO = 0.25   # refuse sell quotes implied below 25% of recent mark price unless forced_kind == 'liquidation'
+SELL_QUOTE_MIN_RATIO = 0.25   # refuse non-forced sell quotes implied below 25% of recent mark price
+SELL_QUOTE_EXEMPT_KINDS = frozenset({"liquidation", "operator", "crash", "stop_loss"})
 CLOSE_ATA_BATCH = 10
 BASE_FEE_LAMPORTS = 5_000       # one signature, no priority fee: what the signer's close transaction pays
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
@@ -351,7 +352,8 @@ class LiveBroker:
              decimals: int | None = None, forced_kind: str | None = None) -> FillResult:
         """Buy (lamports in -> ``mint``) or sell (raw token units in -> SOL) with balance verification. ``ref_price``:
         on a buy, the decision's paper fill price (checked against ``MAX_ENTRY_CHASE``); on a sell, the recent mark
-        price (checked against ``SELL_QUOTE_MIN_RATIO`` unless ``forced_kind == 'liquidation'``)."""
+        price (checked against ``SELL_QUOTE_MIN_RATIO`` unless ``forced_kind`` is in ``SELL_QUOTE_EXEMPT_KINDS`` or an
+        overdue hold exit at ``>= SLIPPAGE_FORCED_BPS``)."""
         assert_signing_allowed()
         if side not in ("buy", "sell"):
             raise ValueError(f"side must be 'buy' or 'sell', got {side!r}")
@@ -471,10 +473,17 @@ class LiveBroker:
                     return fail("order_error", "sell ref_price provided without token decimals", None, order)
                 scale = 10 ** int(sell_dec)
                 quoted_px = (out_amt / config.LAMPORTS_PER_SOL) / (amount_in / scale)
-                if not math.isfinite(quoted_px) or quoted_px <= 0 or quoted_px < mark_px * SELL_QUOTE_MIN_RATIO:
-                    if forced_kind == "liquidation":
-                        log.warning("sell %s liquidation proceeding despite degraded quote %.6g vs mark %.6g",
-                                    mint, quoted_px, mark_px)
+                if not math.isfinite(quoted_px) or quoted_px <= 0:
+                    return fail("quote_degraded", f"sell quote invalid: quoted {quoted_px!r} SOL per token", None, order)
+                if quoted_px < mark_px * SELL_QUOTE_MIN_RATIO:
+                    overdue_hold = (
+                        forced_kind is None
+                        and slippage_bps is not None
+                        and int(slippage_bps) >= int(config.SLIPPAGE_FORCED_BPS)
+                    )
+                    if forced_kind in SELL_QUOTE_EXEMPT_KINDS or overdue_hold:
+                        log.warning("sell %s %s proceeding despite degraded quote %.6g vs mark %.6g",
+                                    mint, forced_kind or "overdue_hold", quoted_px, mark_px)
                     else:
                         return fail("quote_degraded",
                                     f"sell quote degraded: quoted {quoted_px:.6g} SOL per token vs recent mark {mark_px:.6g} "
@@ -972,19 +981,27 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
             close = {"owner": owner_s, "last_valid_block_height": int(built[0]["last_valid_block_height"]),
                      "accounts": [{"address": a["address"], "mint": a["mint"], "lamports": int(a.get("lamports") or 0)} for a in chunk]}
             pre_sig = _extract_tx_signature(built[0].get("tx"), built[0].get("signature"))
+            persisted = False
             if pre_sig is not None:
-                # Commit (signature, last_valid_block_height, status='submitted') BEFORE broadcasting over HTTP
-                _persist_ata_close(pre_sig, close, url=url, status="submitted")
-                with _UNSETTLED_LOCK:
-                    _UNSETTLED[pre_sig] = close
+                # Commit (signature, last_valid_block_height, status='submitted') BEFORE broadcasting over HTTP.
+                # Only fall back to in-memory _UNSETTLED if persisting the DB row itself fails.
+                try:
+                    _persist_ata_close(pre_sig, close, url=url, status="submitted")
+                    persisted = True
+                except Exception:
+                    log.warning("close_empty_atas: failed persisting ata_closes for %s; falling back to _UNSETTLED",
+                                pre_sig[:12], exc_info=True)
+                    with _UNSETTLED_LOCK:
+                        _UNSETTLED[pre_sig] = close
             try:
                 sent_sig = rpc.send_transaction(built[0]["tx"])
             except RpcError as e:
                 err = f"{type(e).__name__}: {scrub(str(e))}"
                 if pre_sig is not None:
-                    with transaction(url) as c:
-                        c.execute("UPDATE ata_closes SET status = 'rejected', settling = false, settling_at = NULL, "
-                                  "error = %s, updated_at = now() WHERE signature = %s", (err[:300], pre_sig))
+                    if persisted:
+                        with transaction(url) as c:
+                            c.execute("UPDATE ata_closes SET status = 'rejected', settling = false, settling_at = NULL, "
+                                      "error = %s, updated_at = now() WHERE signature = %s", (err[:300], pre_sig))
                     with _UNSETTLED_LOCK:
                         _UNSETTLED.pop(pre_sig, None)
                 result["failed"].append({"accounts": accounts, "error": err})
@@ -994,7 +1011,8 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
                 err = f"{type(e).__name__}: {scrub(str(e))}"
                 if pre_sig is not None:
                     # Transport error: tx may have been broadcast; keep persisted 'submitted' row for settle_closes
-                    _release_close_claim(pre_sig, url=url)
+                    if persisted:
+                        _release_close_claim(pre_sig, url=url)
                     result["pending"].append(pre_sig)
                     log.warning("close_empty_atas: send transport error for %s (%s); kept submitted in ata_closes", pre_sig[:12], err)
                     break
@@ -1003,22 +1021,42 @@ def close_empty_atas(rpc=None, signer=None, url: str | None = None, batch: int =
                 continue
             sig = pre_sig or sent_sig
             if pre_sig is None:
-                _persist_ata_close(sig, close, url=url, status="submitted")
-                with _UNSETTLED_LOCK:
-                    _UNSETTLED[sig] = close
+                try:
+                    _persist_ata_close(sig, close, url=url, status="submitted")
+                    persisted = True
+                except Exception:
+                    log.warning("close_empty_atas: failed persisting ata_closes for %s; falling back to _UNSETTLED",
+                                str(sig)[:12], exc_info=True)
+                    with _UNSETTLED_LOCK:
+                        _UNSETTLED[sig] = close
             elif sent_sig and sent_sig != pre_sig:
                 log.warning("close_empty_atas: sendTransaction returned %s != precomputed %s", sent_sig, pre_sig)
-            status, st = await_confirmation(rpc, sig, close["last_valid_block_height"], until=until)
+            try:
+                status, st = await_confirmation(rpc, sig, close["last_valid_block_height"], until=until)
+            except Exception as e:
+                if persisted:
+                    _release_close_claim(sig, url=url)
+                result["pending"].append(sig)
+                log.warning("close_empty_atas: await_confirmation failed for %s (%s: %s); released claim for settle_closes",
+                            str(sig)[:12], type(e).__name__, scrub(str(e)))
+                break
             if status in ("pending", "unknown"):
-                _release_close_claim(sig, url=url)
+                if persisted:
+                    _release_close_claim(sig, url=url)
                 result["pending"].append(sig)
                 log.info("close_empty_atas: %s status=%s; persisted in ata_closes for later settlement", sig, status)
                 break
         finally:
             lock_ctx.__exit__(None, None, None)
-        n, credited = _book_close(rpc, sig, close, status, st, url=url, book_lock=book_lock, from_db=True)
-        with _UNSETTLED_LOCK:
-            _UNSETTLED.pop(sig, None)
+        try:
+            n, credited = _book_close(rpc, sig, close, status, st, url=url, book_lock=book_lock, from_db=persisted)
+        except Exception:
+            if persisted:
+                _release_close_claim(sig, url=url)
+            raise
+        if not persisted:
+            with _UNSETTLED_LOCK:
+                _UNSETTLED.pop(sig, None)
         result["closed"] += n; result["credited"] += credited
         if status == "confirmed":
             result["signatures"].append(sig)
@@ -1104,21 +1142,22 @@ def settle_closes(rpc, conn=None, url: str | None = None, book_lock=None) -> int
                 if from_db:
                     _release_close_claim(sig, url=url)
                 continue
+            _book_close(rpc, sig, close, status, st, conn=conn, url=url, book_lock=book_lock, from_db=from_db)
         except Exception:
             if from_db:
                 _release_close_claim(sig, url=url)
             raise
-        _book_close(rpc, sig, close, status, st, conn=conn, url=url, book_lock=book_lock, from_db=from_db)
         with _UNSETTLED_LOCK:
             _UNSETTLED.pop(sig, None)
     with _UNSETTLED_LOCK:
-        mem_left = len(_UNSETTLED)
+        mem_sigs = set(_UNSETTLED)
     try:
         with transaction(url) as c:
-            db_left = int(c.execute("SELECT count(*) AS n FROM ata_closes WHERE status IN ('pending', 'submitted')").fetchone()["n"])
+            db_sigs = {r["signature"] for r in c.execute("SELECT signature FROM ata_closes WHERE status IN ('pending', 'submitted')").fetchall()}
     except Exception:
-        db_left = 0
-    return max(mem_left, db_left)
+        log.warning("failed counting remaining pending ata_closes rows", exc_info=True)
+        db_sigs = set()
+    return len(mem_sigs | db_sigs)
 
 
 def _refunds(tx: dict | None, close: dict, status: str) -> tuple[dict[str, int], int]:
@@ -1159,15 +1198,14 @@ def _book_close(rpc, sig: str, close: dict, status: str, st: dict | None, conn=N
 
 def _book_guarded(conn, sig: str, close: dict, status: str, st: dict | None, refunds: dict[str, int], fee: int,
                   *, from_db: bool = False) -> tuple[int, float]:
-    if from_db:
-        row = conn.execute(
-            "SELECT status FROM ata_closes WHERE signature = %s FOR UPDATE",
-            (sig,),
-        ).fetchone()
-        if row is not None and row["status"] not in ("pending", "submitted"):
-            return 0, 0.0
+    row = conn.execute(
+        "SELECT status FROM ata_closes WHERE signature = %s FOR UPDATE",
+        (sig,),
+    ).fetchone()
+    if row is not None and row["status"] not in ("pending", "submitted"):
+        return 0, 0.0
     res = _book(conn, sig, close, status, st, refunds, fee)
-    if from_db:
+    if row is not None or from_db:
         conn.execute(
             "UPDATE ata_closes SET status = %s, settling = false, settling_at = NULL, slot = %s, updated_at = now() "
             "WHERE signature = %s",

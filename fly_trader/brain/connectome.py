@@ -295,9 +295,7 @@ class Connectome:
         self.pathway_gains = dict((scale or {}).get("pathway_gains") or {})
         raw_i = torch.from_numpy(np.ascontiguousarray(z["indices"])).to(torch.int64); raw_v = torch.from_numpy(np.ascontiguousarray(z["values_raw"])).to(torch.float32)
         self.mbon_compartment, self.compartment_names = mbon_compartments(raw_i, raw_v, self.pop_ranges, z["cell_type"] if "cell_type" in z else None)
-        self.indices, self.values_raw = apply_pathway_gains(torch.from_numpy(np.ascontiguousarray(z["indices"])).to(torch.int64),
-                                                            torch.from_numpy(np.ascontiguousarray(z["values_raw"])).to(torch.float32),
-                                                            self.pop_ranges, self.pathway_gains)
+        self.indices, self.values_raw = apply_pathway_gains(raw_i, raw_v, self.pop_ranges, self.pathway_gains)
         self.W_KM0 = torch.from_numpy(np.ascontiguousarray(z["W_KM0"])).to(torch.float32)
         self.M_KM = torch.from_numpy(np.ascontiguousarray(z["M_KM"])).to(torch.bool)
         # FlyBrain's finer annotation per neuron (VIS_R1R6, VIS_ME, LPTC, ...): the Kalshi fly finds its photoreceptors by it
@@ -380,7 +378,7 @@ def photoreceptor_rows(graph) -> torch.Tensor:
     fg = getattr(graph, "flybrain_group", None); names = list(getattr(graph, "flybrain_group_names", []) or [])
     lo, hi = graph.pop_ranges["VISUAL"]
     if fg is None or not names:
-        raise ValueError("the connectome artifact carries no flybrain_group annotation; rebuild it (brain/build.py)")
+        raise ValueError("the connectome artifact carries no flybrain_group annotation; rebuild it (brain/connectome_build.py)")
     want = [i for i, n in enumerate(names) if n in PHOTORECEPTOR_GROUPS]
     rows = np.flatnonzero(np.isin(fg[lo:hi], want)) + lo
     if not len(rows):

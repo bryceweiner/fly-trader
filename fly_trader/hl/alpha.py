@@ -22,6 +22,8 @@ import io
 import json
 import logging
 import math
+import os
+import tempfile
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -30,6 +32,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+import skops.io as sio
 from sklearn.covariance import LedoitWolf
 from sklearn.linear_model import LogisticRegression, Ridge
 
@@ -70,6 +73,14 @@ PBO_MAX = 0.50
 DSR_MIN = 0.90
 SPA_P_MAX = 0.05
 PRIOR_HAIRCUT = 0.74  # McLean & Pontiff (2016) ~26% conservative OOS anomaly decay prior
+HL_TRUSTED_TYPES: tuple[str, ...] = (
+    "fly_trader.hl.alpha.HLV2AlphaModel",
+    "fly_trader.hl.ensemble.HLV3EnsembleModel",
+    "fly_trader.hl.rules_engine.HLV2RulesModel",
+    "fly_trader.hl.intraday.HLV2IntradayModel",
+    "fly_trader.hl.features.RobustZScaler",
+    "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
+)
 
 
 def bar_minutes_from_rule(rule: str) -> int:
@@ -90,21 +101,29 @@ def default_horizon_bars(resample_rule: str) -> int:
 
 
 # ---------------------------------------------------------------- Panel preparation & causal signal matrix
-def prepare_matrices(panel: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Pivot a resampled asset panel into aligned ``close``, ``vol``, ``funding``, ``premium`` DataFrames."""
+def prepare_matrices(panel: pd.DataFrame, *, min_obs: int = 12) -> dict[str, pd.DataFrame]:
+    """Pivot a resampled asset panel into aligned ``close``, ``vol``, ``funding``, ``premium`` & causal ``eligible`` masks.
+
+    Uses strictly causal per-bar asset eligibility (zero full-sample survivorship drop) and mean aggregation for
+    hourly funding and premium across resampled intervals.
+    """
     if panel.empty:
         raise RuntimeError("empty Hyperliquid history panel; run `fly-trader hl-backfill` first")
-    close = panel.pivot_table(index="ts", columns="asset", values="close", aggfunc="last").sort_index()
+    close_raw = panel.pivot_table(index="ts", columns="asset", values="close", aggfunc="last").sort_index()
+    ok_cols = close_raw.columns[close_raw.notna().any()]
+    close_raw = close_raw[ok_cols]
+    obs_count = close_raw.notna().cumsum()
+    close = close_raw.ffill(limit=4)
+    eligible = (obs_count >= max(1, int(min_obs))) & close.notna()
     vol = panel.pivot_table(index="ts", columns="asset", values="vol_usd", aggfunc="sum").reindex_like(close).fillna(0.0)
-    fund = panel.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
-    prem = panel.pivot_table(index="ts", columns="asset", values="premium_bps", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
-    ok_cols = close.columns[close.notna().mean() >= 0.60]
-    close = close[ok_cols].ffill(limit=4)
+    fund = panel.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="mean").reindex_like(close).ffill().fillna(0.0)
+    prem = panel.pivot_table(index="ts", columns="asset", values="premium_bps", aggfunc="mean").reindex_like(close).ffill().fillna(0.0)
     return {
         "close": close,
-        "vol": vol[ok_cols],
-        "funding": fund[ok_cols],
-        "premium": prem[ok_cols],
+        "vol": vol,
+        "funding": fund,
+        "premium": prem,
+        "eligible": eligible,
     }
 
 
@@ -263,19 +282,56 @@ class HLV2AlphaModel:
         return mu_bps, side, p_meta
 
 
+def save_hl_artifact(obj: object, path: Path) -> str:
+    """Atomically serialize an HL model artifact as pickle-free ``.skops`` and return its SHA-256 hex digest."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".skops")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        sio.dump(obj, tmp)
+        untrusted = set(sio.get_untrusted_types(file=tmp)) - set(HL_TRUSTED_TYPES)
+        if untrusted:
+            raise model_io.UnsafeModel(f"HL artifact holds untrusted types outside HL_TRUSTED_TYPES: {sorted(untrusted)}")
+        sha = hashlib.sha256(tmp.read_bytes()).hexdigest()
+        model_io._fsync_file(tmp)
+        os.replace(tmp, p)
+        model_io._fsync_dir(p.parent)
+        return sha
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def load_verified_hl_artifact(row: dict, expected_type: type) -> object | None:
     """Verify ``O_NOFOLLOW`` ``BRAIN_DIR`` containment and DB ``sha256`` from one open fd (zero symlink bypass,
-    zero TOCTOU) BEFORE deserializing from in-memory verified bytes."""
+    zero TOCTOU) BEFORE deserializing from in-memory verified bytes.
+
+    Prefers pickle-free ``.skops`` with strict ``HL_TRUSTED_TYPES`` allowlist; retains verified read fallback
+    only for legacy ``.joblib`` artifacts.
+    """
     raw_path = row.get("artifact_path") or ""
     want_sha = str(row.get("sha256") or "").strip().lower()
     if not raw_path or not want_sha:
         log.warning("hl_model #%s missing artifact_path or sha256; refusing unsafe load", row.get("id"))
         return None
+    suffix = Path(raw_path).suffix.lower()
+    if suffix not in (".skops", ".joblib"):
+        log.warning("hl_model #%s unsupported artifact suffix %r; refusing load", row.get("id"), suffix)
+        return None
     try:
         raw, _actual_sha = model_io.load_verified_bytes(
             raw_path, allow_root=config.BRAIN_DIR, expected_sha256=want_sha,
         )
-        obj = joblib.load(io.BytesIO(raw))
+        if suffix == ".skops":
+            untrusted = set(sio.get_untrusted_types(data=raw)) - set(HL_TRUSTED_TYPES)
+            if untrusted:
+                log.warning("hl_model #%s holds untrusted skops types %s; refusing load", row.get("id"), sorted(untrusted))
+                return None
+            obj = sio.load(io.BytesIO(raw), trusted=list(HL_TRUSTED_TYPES))
+        else:
+            obj = joblib.load(io.BytesIO(raw))
         if not isinstance(obj, expected_type):
             log.warning("hl_model #%s unexpected type %s (expected %s)", row.get("id"), type(obj).__name__, expected_type.__name__)
             return None
@@ -350,6 +406,51 @@ def _fit_orthogonal_ridge(X_tr: np.ndarray, y_tr: np.ndarray, ridge_lambda: floa
         return sc, reg.coef_, 0.0
 
 
+def _fit_fold_meta_model(
+    close: pd.DataFrame,
+    stacked: np.ndarray,
+    indices: np.ndarray,
+    sc: RobustZScaler,
+    coef: np.ndarray,
+    b0: float,
+    *,
+    horizon_bars: int,
+    haircut: float = PRIOR_HAIRCUT,
+    eligible_arr: np.ndarray | None = None,
+) -> tuple[LogisticRegression | None, float]:
+    """Fit triple-barrier meta-labeler strictly inside contiguous segments of ``indices`` with ``PRIOR_HAIRCUT`` aligned to live inference."""
+    segs = _contiguous_segments(indices)
+    if not segs:
+        return None, 0.52
+    ctx_parts: list[np.ndarray] = []
+    y_parts: list[np.ndarray] = []
+    n_k = stacked.shape[2]
+    for seg in segs:
+        if len(seg) <= horizon_bars + 18:
+            continue
+        c_seg = close.iloc[seg]
+        st_seg = stacked[seg]
+        n_s, n_a, _ = st_seg.shape
+        Z_seg = sc.transform(st_seg.reshape(-1, n_k))
+        pred_seg = (Z_seg @ coef + b0).reshape(n_s, n_a)
+        hit_tp, _rr, _ei = triple_barrier_labels(c_seg, np.sign(pred_seg), horizon_bars=horizon_bars)
+        ok_m = np.isfinite(hit_tp.reshape(-1)) & np.all(np.isfinite(Z_seg), axis=1)
+        if eligible_arr is not None:
+            ok_m &= eligible_arr[seg].reshape(-1)
+        if ok_m.sum() < 10:
+            continue
+        mu_bps_abs = np.abs(pred_seg.reshape(-1)[ok_m]) * float(haircut) * 1e4
+        ctx_parts.append(np.column_stack([np.abs(Z_seg[ok_m]), mu_bps_abs / 100.0]))
+        y_parts.append(hit_tp.reshape(-1)[ok_m].astype(int))
+    if not ctx_parts:
+        return None, 0.52
+    ctx_m = np.vstack(ctx_parts)
+    y_m = np.concatenate(y_parts)
+    if len(y_m) < 120 or len(np.unique(y_m)) < 2:
+        return None, 0.52
+    return _oof_meta_p_min(ctx_m, y_m, lo=0.50, hi=0.65, q_lvl=0.45)
+
+
 def _build_target_weights(
     stacked: np.ndarray,
     idx: pd.DatetimeIndex,
@@ -365,8 +466,11 @@ def _build_target_weights(
     entry_bps: float = 16.0,
     exit_ratio: float = 0.25,
     rebal_band: float = 0.05,
+    meta_model: LogisticRegression | None = None,
+    p_min: float = 0.0,
+    eligible_arr: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Convert pure-price forecasts + funding carry into hysteresis-banded target weights (curbs micro-churn).
+    """Convert pure-price forecasts + funding carry + optional OOF meta-labeler into hysteresis-banded target weights.
 
     Score sign check: positive ``funding_1h`` charges longs and credits shorts, so net long score is
     ``demeaned(mu_price_bps) - funding_1h * horizon_hours * 1e4``.
@@ -375,7 +479,21 @@ def _build_target_weights(
     W = np.zeros((n_t, n_a), dtype=np.float64)
     flat_Z = scaler.transform(stacked.reshape(-1, n_k))
     mu_price_bps = (flat_Z @ coef + intercept).reshape(n_t, n_a) * haircut * 1e4
-    mu_price_cs = mu_price_bps - np.mean(mu_price_bps, axis=1, keepdims=True)
+    if eligible_arr is not None:
+        elig = np.asarray(eligible_arr, dtype=bool)
+        mu_for_mean = np.where(elig, mu_price_bps, np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            row_mu = np.nanmean(mu_for_mean, axis=1, keepdims=True)
+        mu_price_cs = np.where(elig, mu_price_bps - np.where(np.isfinite(row_mu), row_mu, 0.0), 0.0)
+    else:
+        elig = None
+        mu_price_cs = mu_price_bps - np.mean(mu_price_bps, axis=1, keepdims=True)
+    if meta_model is not None:
+        ctx = np.column_stack([np.abs(flat_Z), np.abs(mu_price_bps.reshape(-1)) / 100.0])
+        p_meta = meta_model.predict_proba(ctx)[:, 1].reshape(n_t, n_a)
+    else:
+        p_meta = None
     fund_carry_bps = np.nan_to_num(fund_arr, nan=0.0) * horizon_hours * 1e4
     score_bps = mu_price_cs - fund_carry_bps
     exit_bps = entry_bps * exit_ratio
@@ -385,7 +503,11 @@ def _build_target_weights(
         sc_row = score_bps[i]
         keep = (prev_w != 0.0) & (np.sign(sc_row) == np.sign(prev_w)) & (np.abs(sc_row) >= exit_bps)
         enter = np.abs(sc_row) >= entry_bps
+        if p_meta is not None:
+            enter &= (p_meta[i] >= p_min)
         active = keep | enter
+        if elig is not None:
+            active &= elig[i]
         if not np.any(active):
             prev_w = np.zeros(n_a, dtype=np.float64)
             continue
@@ -424,6 +546,9 @@ def _score_segments_sharpe(
     entry_bps: float,
     maker_fee: float,
     taker_fee: float,
+    meta_model: LogisticRegression | None = None,
+    p_min: float = 0.0,
+    eligible_arr: np.ndarray | None = None,
 ) -> float:
     """Compute exact risk-adjusted net Sharpe across contiguous CPCV segments using ``replay_portfolio``."""
     segs = _contiguous_segments(indices)
@@ -434,6 +559,8 @@ def _score_segments_sharpe(
         w_seg = _build_target_weights(
             stacked[seg], close.index[seg], close.columns, fund_arr[seg], coef, b0, sc,
             horizon_hours=horizon_hours, haircut=PRIOR_HAIRCUT, gross_cap=1.0, entry_bps=entry_bps,
+            meta_model=meta_model, p_min=p_min,
+            eligible_arr=eligible_arr[seg] if eligible_arr is not None else None,
         )
         rep = replay_portfolio(
             close.iloc[seg], vol.iloc[seg], fund.iloc[seg], w_seg,
@@ -503,9 +630,10 @@ def train_and_validate(
     if not splits:
         raise RuntimeError("failed to form purged CPCV splits")
 
-    # Forward pure-price returns, cross-sectionally demeaned so market drift cannot bias dollar-neutral weights
+    # Forward pure-price returns, cross-sectionally demeaned over causally eligible assets
+    elig_arr = mats["eligible"].to_numpy(dtype=bool) if "eligible" in mats else close.notna().to_numpy(dtype=bool)
     raw_fwd = (close.shift(-horizon_bars - 1) / close.shift(-1) - 1.0).to_numpy(dtype=np.float64)
-    raw_fwd = np.where(np.isfinite(raw_fwd), np.clip(raw_fwd, -0.5, 0.5), np.nan)
+    raw_fwd = np.where(np.isfinite(raw_fwd) & elig_arr, np.clip(raw_fwd, -0.5, 0.5), np.nan)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
         row_mu = np.nanmean(raw_fwd, axis=1, keepdims=True)
@@ -527,32 +655,59 @@ def train_and_validate(
 
     half = max(120, n_dev)
     cut = min(len(close) - 1, half + horizon_bars + 2)
+    # Cache per-(pca_window, rev_window, ridge_lambda, split_or_holdout) Ridge + OOF meta-model fits so entry_bps
+    # grid sweeps reuse the exact same strictly-in-fold Ridge + OOF meta-labeler without redundant refits.
+    fold_fit_cache: dict[tuple, tuple[RobustZScaler, np.ndarray, float, LogisticRegression | None, float]] = {}
     for j, p in enumerate(grid):
         _sp, stacked = sig_cache[(p["pca_window"], p["rev_window"])]
+        base_key = (p["pca_window"], p["rev_window"], p["ridge_lambda"])
         for s_idx, (tr_t, va_t) in enumerate(splits):
-            X_tr = stacked[tr_t].reshape(-1, len(SIGNAL_NAMES))
-            y_tr = fwd_ret_cs[tr_t].reshape(-1)
-            ok = np.isfinite(y_tr) & np.all(np.isfinite(X_tr), axis=1)
-            if ok.sum() < 50:
+            fk = (*base_key, "split", s_idx)
+            if fk not in fold_fit_cache:
+                X_tr = stacked[tr_t].reshape(-1, len(SIGNAL_NAMES))
+                y_tr = fwd_ret_cs[tr_t].reshape(-1)
+                ok = np.isfinite(y_tr) & np.all(np.isfinite(X_tr), axis=1) & elig_arr[tr_t].reshape(-1)
+                if ok.sum() < 50:
+                    fold_fit_cache[fk] = None  # type: ignore[assignment]
+                else:
+                    sc, coef, b0 = _fit_orthogonal_ridge(X_tr[ok], y_tr[ok], ridge_lambda=p["ridge_lambda"])
+                    meta_s, pmin_s = _fit_fold_meta_model(
+                        close, stacked, tr_t, sc, coef, b0,
+                        horizon_bars=horizon_bars, haircut=PRIOR_HAIRCUT, eligible_arr=elig_arr,
+                    )
+                    fold_fit_cache[fk] = (sc, coef, b0, meta_s, pmin_s)
+            fit_s = fold_fit_cache[fk]
+            if fit_s is None:
                 continue
-            sc, coef, b0 = _fit_orthogonal_ridge(X_tr[ok], y_tr[ok], ridge_lambda=p["ridge_lambda"])
+            sc, coef, b0, meta_s, pmin_s = fit_s
             is_scores[s_idx, j] = _score_segments_sharpe(
                 close, vol, fund, stacked, fund_arr, tr_t, sc, coef, b0,
                 horizon_hours=horizon_hours, entry_bps=p["entry_bps"], maker_fee=maker_fee, taker_fee=taker_fee,
+                meta_model=meta_s, p_min=pmin_s, eligible_arr=elig_arr,
             )
             oos_scores[s_idx, j] = _score_segments_sharpe(
                 close, vol, fund, stacked, fund_arr, va_t, sc, coef, b0,
                 horizon_hours=horizon_hours, entry_bps=p["entry_bps"], maker_fee=maker_fee, taker_fee=taker_fee,
+                meta_model=meta_s, p_min=pmin_s, eligible_arr=elig_arr,
             )
 
-        # Untouched chronological holdout replay (strictly after n_dev + purge!)
-        X_f = stacked[:half].reshape(-1, len(SIGNAL_NAMES))
-        y_f = fwd_ret_cs[:half].reshape(-1)
-        ok_f = np.isfinite(y_f) & np.all(np.isfinite(X_f), axis=1)
-        sc_f, coef_f, b0_f = _fit_orthogonal_ridge(X_f[ok_f], y_f[ok_f], ridge_lambda=p["ridge_lambda"])
+        # Untouched chronological holdout replay (strictly after n_dev + purge, WITH OOF meta_model!)
+        hk = (*base_key, "holdout")
+        if hk not in fold_fit_cache:
+            X_f = stacked[:half].reshape(-1, len(SIGNAL_NAMES))
+            y_f = fwd_ret_cs[:half].reshape(-1)
+            ok_f = np.isfinite(y_f) & np.all(np.isfinite(X_f), axis=1) & elig_arr[:half].reshape(-1)
+            sc_f, coef_f, b0_f = _fit_orthogonal_ridge(X_f[ok_f], y_f[ok_f], ridge_lambda=p["ridge_lambda"])
+            meta_f, pmin_f = _fit_fold_meta_model(
+                close, stacked, np.arange(half), sc_f, coef_f, b0_f,
+                horizon_bars=horizon_bars, haircut=PRIOR_HAIRCUT, eligible_arr=elig_arr,
+            )
+            fold_fit_cache[hk] = (sc_f, coef_f, b0_f, meta_f, pmin_f)
+        sc_f, coef_f, b0_f, meta_f, pmin_f = fold_fit_cache[hk]
         w_oos = _build_target_weights(
             stacked[cut:], close.index[cut:], close.columns, fund_arr[cut:], coef_f, b0_f, sc_f,
             horizon_hours=horizon_hours, haircut=PRIOR_HAIRCUT, gross_cap=1.0, entry_bps=p["entry_bps"],
+            meta_model=meta_f, p_min=pmin_f, eligible_arr=elig_arr[cut:],
         )
         rep = replay_portfolio(
             close.iloc[cut:], vol.iloc[cut:], fund.iloc[cut:], w_oos,
@@ -623,23 +778,16 @@ def train_and_validate(
     deployable = len(fails) == 0
     reason = "passed all Hyperliquid v2 CPCV/PBO/DSR/SPA/bootstrap/2x-friction gates" if deployable else "; ".join(fails)
 
-    # Fit final model + triple-barrier meta-labeler on full panel for shadow/live inference
+    # Fit final model + triple-barrier meta-labeler on full panel (applying PRIOR_HAIRCUT identically to inference!)
     _sp_best, stacked_b = sig_cache[(best_p["pca_window"], best_p["rev_window"])]
     X_all = stacked_b.reshape(-1, len(SIGNAL_NAMES))
     y_all = fwd_ret_cs.reshape(-1)
-    ok_all = np.isfinite(y_all) & np.all(np.isfinite(X_all), axis=1)
+    ok_all = np.isfinite(y_all) & np.all(np.isfinite(X_all), axis=1) & elig_arr.reshape(-1)
     final_sc, final_coef, final_b0 = _fit_orthogonal_ridge(X_all[ok_all], y_all[ok_all], ridge_lambda=best_p["ridge_lambda"])
-    pred_all = (final_sc.transform(X_all) @ final_coef + final_b0).reshape(len(close), close.shape[1])
-    side_all = np.sign(pred_all)
-    hit_tp, _rr, _ei = triple_barrier_labels(close, side_all, horizon_bars=horizon_bars)
-    ok_m = np.isfinite(hit_tp.reshape(-1)) & np.all(np.isfinite(X_all), axis=1)
-    meta_model = None
-    p_min = 0.52
-    if ok_m.sum() >= 200 and len(np.unique(hit_tp.reshape(-1)[ok_m])) == 2:
-        Z_m = final_sc.transform(X_all[ok_m])
-        ctx_m = np.column_stack([np.abs(Z_m), np.abs(pred_all.reshape(-1)[ok_m]) * 1e2])
-        y_m = hit_tp.reshape(-1)[ok_m].astype(int)
-        meta_model, p_min = _oof_meta_p_min(ctx_m, y_m, lo=0.50, hi=0.65, q_lvl=0.45)
+    meta_model, p_min = _fit_fold_meta_model(
+        close, stacked_b, np.arange(len(close)), final_sc, final_coef, final_b0,
+        horizon_bars=horizon_bars, haircut=PRIOR_HAIRCUT, eligible_arr=elig_arr,
+    )
 
     gross_price_pnl = best_rep.net_pnl_usd + best_rep.fee_usd + best_rep.impact_usd - best_rep.funding_usd
     metrics = {
@@ -715,9 +863,8 @@ def train_and_validate(
     path = None
     if save_artifact:
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        path = MODEL_DIR / f"hl_v2_{resample_rule}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.joblib"
-        joblib.dump(model, path)
-        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        path = MODEL_DIR / f"hl_v2_{resample_rule}_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.skops"
+        sha = save_hl_artifact(model, path)
         with transaction() as conn:
             row = conn.execute(
                 """INSERT INTO hl_models (family, artifact_path, sha256, data_version, gate_fingerprint, deployable, reason, metrics)

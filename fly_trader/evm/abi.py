@@ -118,7 +118,13 @@ def encode_single(t: str, v) -> bytes:
         b = v.encode()
         return len(b).to_bytes(WORD, "big") + _pad_right(b)
     if t.startswith("bytes"):
-        n = int(t[5:]); b = bytes(v)
+        try:
+            n = int(t[5:])
+        except ValueError:
+            raise ValueError(f"unsupported ABI type {t!r}") from None
+        if not 1 <= n <= WORD:
+            raise ValueError(f"invalid fixed bytes type {t!r}: size must be 1..{WORD}")
+        b = bytes(v)
         if len(b) != n:
             raise ValueError(f"{t} needs {n} bytes, got {len(b)}")
         return _pad_right(b)
@@ -151,19 +157,6 @@ def signature_types(signature: str) -> list[str]:
 
 def encode_call(signature: str, *values) -> bytes:
     return selector(signature) + encode(signature_types(signature), list(values))
-
-
-def encode_packed_path(parts: list[tuple[str, object]]) -> bytes:
-    """``abi.encodePacked`` for (type, value) pairs of static types (a Uniswap v3 path: address, uint24, address, …)."""
-    out = b""
-    for t, v in parts:
-        if t == "address":
-            out += bytes.fromhex(v[2:])
-        elif t.startswith("uint"):
-            out += int(v).to_bytes(int(t[4:]) // 8, "big")
-        else:
-            raise ValueError(f"unsupported packed type {t!r}")
-    return out
 
 
 # ---------------------------------------------------------------- decoding
@@ -220,7 +213,15 @@ def _decode_at(t: str, data: bytes, pos: int):
         b = data[pos + WORD:pos + WORD + n]
         return b.decode() if t == "string" else b
     if t.startswith("bytes"):
-        return w[:int(t[5:])]
+        try:
+            n = int(t[5:])
+        except ValueError:
+            raise ValueError(f"unsupported ABI type {t!r}") from None
+        if not 1 <= n <= WORD:
+            raise ValueError(f"invalid fixed bytes type {t!r}: size must be 1..{WORD}")
+        if any(w[n:]):
+            raise ValueError(f"dirty {t} word")
+        return w[:n]
     raise ValueError(f"unsupported ABI type {t!r}")
 
 

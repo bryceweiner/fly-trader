@@ -194,7 +194,12 @@ def main(spec: EvmChainSpec, stop_event: threading.Event | None = None) -> None:
 def status(spec: EvmChainSpec) -> dict:
     with transaction() as conn:
         r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (spec.market.stream_status_key,)).fetchone()
-        scans = [dict(x) for x in conn.execute(f"SELECT name, block, range_blocks, updated_at FROM {spec.t('scan')} ORDER BY name").fetchall()]
+        scans = [
+            dict(x) for x in conn.execute(
+                f"SELECT name, block, range_blocks, updated_at FROM {spec.t('scan')} "
+                "WHERE name NOT LIKE 'montra_reg:%%' ORDER BY name"
+            ).fetchall()
+        ]
         tbls = tuple(spec.t(x) for x in ("tokens", "pools", "swaps", "minutes", "base_prices", "meta"))
         counts = {t: conn.execute(f"SELECT count(*) AS n FROM {t}").fetchone()["n"] for t in tbls}
     return {"status": (r["value"] if r else None), "cursors": scans, "rows": counts}

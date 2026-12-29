@@ -370,6 +370,16 @@ def _sum_min1(s: pd.Series) -> float:
     return float(s.sum(min_count=1))
 
 
+def _agg_source(s: pd.Series) -> str | float:
+    """Preserve homogeneous venue ``source`` across resampling; tag seam-straddling bars ``'mixed'``."""
+    vals = s.dropna().astype(str)
+    if vals.empty:
+        return float("nan")
+    if vals.nunique() == 1:
+        return str(vals.iloc[-1])
+    return "mixed"
+
+
 def resample_asset_frame(
     df: pd.DataFrame,
     asset: str,
@@ -392,7 +402,8 @@ def resample_asset_frame(
         agg = {
             "open": "first", "high": "max", "low": "min", "close": "last",
             "vol_usd": _sum_min1, "buy_vol_usd": _sum_min1, "sell_vol_usd": _sum_min1,
-            "n_trades": _sum_min1, "funding_1h": "last", "premium_bps": "last",
+            "n_trades": _sum_min1, "funding_1h": "mean", "premium_bps": "mean",
+            "source": _agg_source,
         }
         rs = work.resample(resample_rule, label="left", closed="left").agg({k: v for k, v in agg.items() if k in work.columns})
         rs = rs.dropna(subset=["close"])

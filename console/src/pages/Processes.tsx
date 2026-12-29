@@ -286,12 +286,13 @@ function ExternalBanner({ ext, observer, restricted }: { ext: External[]; observ
 
 function StopExternal({ name, title, pid, observer, restricted }: { name: string; title: string; pid: number | null; observer: boolean; restricted: boolean }) {
   return (
-    <ActionButton label="Stop external" icon="stop" name="processes.stop_external" body={{ name }} disabled={observer || restricted} variant="light"
+    <RestartSafeButton label="Stop external" icon="stop" actionName="processes.stop_external" body={{ name }} worker={name}
+      disabled={observer || restricted} restricted={restricted} variant="light"
       help={restricted ? REMOTE_RESTRICTED_HELP : undefined}
-      confirm={{
-        title: `Stop the external ${name} process?`, danger: true, confirmLabel: 'Stop external',
-        body: <p className="mb-0">Sends SIGTERM to pid {pid ?? '?'}, waits up to 30 s for it to finish, then kills it (SIGKILL). The console can then run {title} as one of its threads.</p>,
-      }} />
+      title={`Stop the external ${name} process?`} confirmLabel="Stop external" danger
+      description={(
+        <p className="mb-0">Sends SIGTERM to pid {pid ?? '?'}, waits up to 30 s for it to finish, then kills it (SIGKILL). The console can then run {title} as one of its threads.</p>
+      )} />
   )
 }
 
@@ -366,7 +367,7 @@ function WorkerCard({ w, observer, restricted }: { w: Worker; observer: boolean;
             }} />
           {w.state === 'external'
             ? <StopExternal name={w.name} title={w.title} pid={w.ext_pid} observer={observer} restricted={restricted} />
-            : (w.role === 'trade'
+            : (w.role === 'trade' || w.name === 'hl_spot_stream'
               ? (
                 <RestartSafeButton label="Stop" icon="stop" actionName="processes.stop" body={{ name: w.name }} worker={w.name}
                   disabled={!w.alive || w.stopping || observer} restricted={restricted} variant="light"

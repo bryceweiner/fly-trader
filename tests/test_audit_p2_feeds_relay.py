@@ -397,9 +397,11 @@ def test_helius_backfill_skips_meta_err_populates_migrate_quote_mint_and_uses_mo
     assert len(emitted) == 1 and emitted[0]["signature"] == "sigOk" and emitted[0]["quoteMint"] == WSOL
     assert emitted[0]["commitment"] == "confirmed"
 
-    # Monotonic staleness & give-up timers immune to wall-clock jump
+    # Monotonic staleness & give-up timers immune to wall-clock jump (MED-06: requires valid AMM trade)
     feed.connected[hf.AMM] = True
     feed.last_amm = mono[0]
+    assert feed.up() is False
+    feed.last_amm_trade = mono[0]
     assert feed.up() is True
     wall[0] -= 3600.0
     assert feed.up() is True

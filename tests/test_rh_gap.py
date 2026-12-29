@@ -28,19 +28,24 @@ def _clear(conn):
     conn.commit()
 
 
+def _rh_gap(conn):
+    m = L.RhLiveMirror.__new__(L.RhLiveMirror)
+    return m.gap(conn)
+
+
 def test_a_position_taken_from_the_wallet_is_not_an_execution_gap(db_conn):
     _clear(db_conn)
     stolen = {3, 17}                                                  # live -100 %, paper -8 %: alone a ~3.7-point gap over 50
     _pairs(db_conn, L.GAP_TRADES + 2, lambda k: -1.0 if k in stolen else 0.02, lambda k: -0.08 if k in stolen else 0.02)
     try:
-        before = L.RhLiveMirror.gap(None, db_conn); db_conn.commit()
+        before = _rh_gap(db_conn); db_conn.commit()
         assert before.get("paused")                                   # the write-offs read as execution
         db_conn.execute("UPDATE circuit_state SET entries_paused = false WHERE id = %s", (L.RH_CIRCUIT,))
         for k in stolen:
             db_conn.execute("INSERT INTO circuit_events (ts, kind, detail) VALUES (%s, 'rh_reconcile', %s)",
                             (T0 + timedelta(hours=k, minutes=10), json.dumps({"token_gaps": [{"token": f"0xgap{k:04d}", "books": 1, "chain": 0}]})))
         db_conn.commit()
-        after = L.RhLiveMirror.gap(None, db_conn); db_conn.commit()
+        after = _rh_gap(db_conn); db_conn.commit()
         assert not after.get("paused") and after["trades"] == L.GAP_TRADES and abs(after["live_mean"] - after["mirror_mean"]) < 1e-9
     finally:
         _clear(db_conn)
@@ -50,6 +55,6 @@ def test_a_real_execution_gap_still_pauses(db_conn):
     _clear(db_conn)
     _pairs(db_conn, L.GAP_TRADES, lambda k: -0.01, lambda k: 0.02)  # live 3 points behind on every trade
     try:
-        assert L.RhLiveMirror.gap(None, db_conn).get("paused")
+        assert _rh_gap(db_conn).get("paused")
     finally:
         db_conn.rollback(); _clear(db_conn)

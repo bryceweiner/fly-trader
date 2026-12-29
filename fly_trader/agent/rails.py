@@ -386,6 +386,7 @@ def pause_entries(conn, reason: str, circuit_id: int = SOLANA_CIRCUIT) -> bool:
 
 def set_entries_paused(paused: bool, circuit_id: int = SOLANA_CIRCUIT) -> None:
     with transaction() as conn:
+        conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (circuit_id,))
         conn.execute("UPDATE circuit_state SET entries_paused = %s, updated_at = now() WHERE id = %s", (paused, circuit_id))
         _event(conn, "paused" if paused else "resumed", {}, circuit_id)
     record_event("info", "rails", "entries paused" if paused else "entries resumed", {"circuit": circuit_id})

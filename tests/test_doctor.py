@@ -51,7 +51,7 @@ class _FakeConn:
             return _FakeCursor([{"n": self.counts.get("workers", 3)}])
         if "from brain_snapshots" in s:
             return _FakeCursor([{"n": self.counts.get("snapshots", 2)}])
-        for tbl in ("orders", "rh_intents", "rh_txs", "ely_intents", "ely_txs", "hl_order_intents"):
+        for tbl in ("orders", "wallet_events", "ata_closes", "rh_intents", "rh_txs", "ely_intents", "ely_txs", "hl_order_intents"):
             if f"from {tbl}" in s:
                 return _FakeCursor([{"n": self.counts.get(tbl, 0)}])
         raise AssertionError(f"unexpected SQL: {sql}")
@@ -247,7 +247,7 @@ def test_live_money_status_requires_zero_open_live_and_zero_inflight_and_fails_c
                     if r["book"] in live_set:
                         grouped[r["book"]] = grouped.get(r["book"], 0) + 1
                 return _FakeCursor([{"book": b, "n": n} for b, n in grouped.items()])
-            for tbl in ("orders", "rh_intents", "rh_txs", "ely_intents", "ely_txs", "hl_order_intents"):
+            for tbl in ("orders", "wallet_events", "ata_closes", "rh_intents", "rh_txs", "ely_intents", "ely_txs", "hl_order_intents"):
                 if f"from {tbl}" in s:
                     return _FakeCursor([{"n": self.counts.get(tbl, 0)}])
             raise AssertionError(f"unexpected SQL: {sql}")

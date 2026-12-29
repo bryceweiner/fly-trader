@@ -12,7 +12,7 @@ import logging
 import math
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import torch
@@ -207,12 +207,13 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     next_gov = (ts_o[live_from] + HOUR_S) if live_from < n else None
     gov_counts = {(c, s): {"shadow": 0, "ic": 0, "drift": 0, "any": 0, "checks": 0} for c in range(C) for s in range(NS)}
     learn: dict = {}
+    X_fly = ds.X if list(fly.cols) == list(ds.cols) else ds.X[:, [ds.cols.index(c) for c in fly.cols]]
     pinit = getattr(fly, "plastic_init", None) or {}
     if pinit.get("nu") is not None:
         bank.nu = torch.tensor(pinit["nu"], dtype=torch.float32, device=bank.dev)
     elif n > 0:
         n0 = min(n, chunk)
-        Y0, u00, k0 = fly.parts_all(ds.X[order[:n0]])
+        Y0, u00, k0 = fly.parts_all(X_fly[order[:n0]])
         bank.estimate_nu(Y0[:, 0], u00, k0)
     g_ = 0; n_updates = 0; done_active = 0; max_raw = max(chunk * 32, 65536); t_loop = time.time()
     fly.net.eval()
@@ -226,7 +227,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
         a, b = starts[g_], ends[g1 - 1]
         act = np.flatnonzero(any_trig[a:b])
         if len(act):
-            Y, u0, k = fly.parts_all(ds.X[order[a + act]])
+            Y, u0, k = fly.parts_all(X_fly[order[a + act]])
             pos_map = np.full(b - a, -1, dtype=np.int64)
             pos_map[act] = np.arange(len(act), dtype=np.int64)
             done_active += len(act)
@@ -244,7 +245,9 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                     if fill_ok.any():
                         sub_tags = tags if fill_ok.all() else tags.subset(fill_ok)
                         r = torch.tensor([float(outcome[row]) for row, _ in sub_tags.keys], dtype=torch.float32)
-                        R._learn_add(learn, now, bank.update(sub_tags, r, now)); n_updates += len(sub_tags)
+                        bank.decay_to(now)
+                        y_pred = R._eval_tags_e2e(fly, bank, X_fly, sub_tags, teacher_mode=False)
+                        R._learn_add(learn, now, R._bank_update(bank, sub_tags, r, now, y_pred=y_pred)); n_updates += len(sub_tags)
                     else:
                         bank.decay_to(now)
                 if day_done is not None and R._day_start(now) > day_done:
@@ -255,13 +258,33 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                     _governance(ds, order, ts_o, res_o, s0, scores, lines, line_log, bank, now, arms, gov_counts)
             if Y is None:
                 continue
+            # Propagate active plastic KC->MBON weights D end-to-end through FlyNet._propagate once per minute
+            # (matching docs/CONNECTOME_FLY_ARCHITECTURE.md §3 and live KalshiFlyBook); readout uses D=None.
+            prop_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            min_map = None
+            active_cfg = [c for c in range(bank.C) if bank.configs[c][0] > 0.0 and bool((bank.D[c] != 0).any())]
+            if active_cfg:
+                act_min = np.flatnonzero(any_trig[s0:s1])
+                if len(act_min):
+                    min_map = np.full(s1 - s0, -1, dtype=np.int64)
+                    min_map[act_min] = np.arange(len(act_min), dtype=np.int64)
+                    X_min = X_fly[order[s0 + act_min]]
+                    for c in active_cfg:
+                        Y_c, u_c, _k_c = fly.parts_all(X_min, D=bank.D[c])
+                        prop_cache[c] = (Y_c, u_c)
             for s_ in range(NS):
                 loc = np.flatnonzero(trig_all[s0:s1, s_])
                 if not len(loc):
                     continue
                 li = torch.as_tensor(pos_map[lo + loc], device=Y.device)
+                sv = np.full(len(loc), s_)
                 with torch.no_grad():
-                    p, _ = bank.predict(Y[li, s_], u0[li], k[li], s=np.full(len(loc), s_))
+                    fr = bank.frozen(Y[li, s_], u0[li], s=sv)
+                    p = fr[None].repeat(bank.C, 1)
+                    if prop_cache:
+                        mi = torch.as_tensor(min_map[loc], device=Y.device)
+                        for c, (Y_c, u_c) in prop_cache.items():
+                            p[c] = bank.frozen(Y_c[mi, s_], u_c[mi], s=sv)
                     edge = p.clamp(0.0, 1.0) - torch.as_tensor(eff_o[s_, s0 + loc], device=p.device)[None]
                 scores[:, s_, s0 + loc] = edge.float().cpu().numpy()
                 if s0 >= live_from:
@@ -334,10 +357,28 @@ def _kalshi_gate(p: dict, rb: dict, p_edge: float | None, *, weeks: int = 0, sig
 
 def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_counts, boot, Sday, save_verdict, secs, fly, names, arms, learn) -> dict:
     days_r = sorted(set(ds.day[order[live_from:]].tolist()))
-    sel_days, ev_days = days_r[: len(days_r) // 2], days_r[len(days_r) // 2:]
+    mid = len(days_r) // 2
+    ev_days = days_r[mid:]
+    # Enforce a settlement-horizon purge gap between selection and evaluation so unsettled contracts never leak across splits.
+    max_hold_days = int(math.ceil(float(config.KALSHI_MAX_DAYS_TO_CLOSE)))
+    if live_from < len(order) and hasattr(ds, "hold_s"):
+        obs_max = float(np.nanmax(ds.hold_s[order[live_from:]]))
+        if math.isfinite(obs_max) and obs_max > 0.0:
+            max_hold_days = max(max_hold_days, int(math.ceil(obs_max / DAY_S)))
+    purge_days = max(1, max_hold_days)
+    if ev_days:
+        ev_start_day = ev_days[0]
+        sel_cutoff = ev_start_day - timedelta(days=purge_days)
+        sel_days = [d for d in days_r[:mid] if d < sel_cutoff]
+        ev_start_ts = datetime(ev_start_day.year, ev_start_day.month, ev_start_day.day, tzinfo=timezone.utc).timestamp()
+    else:
+        sel_days = []
+        ev_start_ts = math.inf
     day_o = ds.day[order]
     live_pos = np.arange(len(order)) >= live_from
-    sel_pos = live_pos & np.isin(day_o, sel_days); ev_pos = live_pos & np.isin(day_o, ev_days)
+    res_o = ts_o + ds.hold_s[order] + LABEL_LAG_S
+    sel_pos = live_pos & np.isin(day_o, sel_days) & (res_o <= ev_start_ts)
+    ev_pos = live_pos & np.isin(day_o, ev_days)
     boot_lines = [fly.lines[k] for k in names]
     # Explicit O(1) inverse lookup from dataset row index -> position in timestamp-sorted `order`
     # (never np.searchsorted on timestamp-sorted `order`, which silently missed unsorted row indices!).
@@ -410,6 +451,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         return {"pooled": pooled, "per_day": per_day}, rnd
 
     out = {"S": str(Sday), "selection_days": [str(sel_days[0]), str(sel_days[-1])] if sel_days else None, "evaluation_days": [str(ev_days[0]), str(ev_days[-1])] if ev_days else None,
+           "purge_days": purge_days,
            "strategies": names, "arms": arms, "per_strategy": per_strategy, "configs": per_strategy[names[0]]["configs"],
            "bootstrap": {k: boot.get(k) for k in ("lines", "calibration", "diagnostics", "gates_ok", "gate_failures")}, "data": KF.KALSHI_FLY_VERSION,
            "gate_version": kselector.HOLDOUT_GATE_VERSION, "gate_fingerprint": kselector.GATE_FINGERPRINT,

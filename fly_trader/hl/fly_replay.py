@@ -840,10 +840,29 @@ def run_hl_fly_replay(
     for b_i in order_bars:
         pos_by_bar[b_i] = np.flatnonzero(rep_t == b_i)
 
-    # Use default initial line to gate tags until sel half completes; recalibrate theta_exec after sel half!
-    init_line = torch.full((C,), DEFAULT_THETA_EXEC, device=dev)
+    # Gate tags using the full Sweet/Bitter/cost-floor decision rules; recalibrate per-config
+    # (theta_exec, bitter_max) strictly from purged selection-half exits once b_i >= sel_end!
+    cur_theta: list[dict[str, float]] = [{c: DEFAULT_THETA_EXEC for c in CHANNELS} for _ in range(C)]
+    cur_bmax: list[dict[str, float]] = [{c: DEFAULT_BITTER_MAX for c in CHANNELS} for _ in range(C)]
+    sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end) & (ds["trig_a"][replay_idx] | ds["trig_b"][replay_idx]))
+    if len(sel_purged_pos) < 30:
+        sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end))
+    calibrated_after_sel = False
+    calibrated_details: list[dict] = [{} for _ in range(C)]
 
     for b_i in order_bars:
+        if (not calibrated_after_sel) and (b_i >= sel_end):
+            for c_i in range(C):
+                th_c, bm_c, th_det = _select_threshold_grid(
+                    net_mat[c_i, sel_purged_pos], sw_mat[c_i, sel_purged_pos], bt_mat[c_i, sel_purged_pos],
+                    ds["veto"][replay_idx[sel_purged_pos]], labels["r_net"][replay_idx[sel_purged_pos]],
+                    ds["sl_frac"][replay_idx[sel_purged_pos]], xr_ch[sel_purged_pos], cost_floor_bps=cost_floor_bps,
+                    sweet_min=SWEET_MIN_DEFAULT, min_trades=15,
+                )
+                cur_theta[c_i] = th_c
+                cur_bmax[c_i] = bm_c
+                calibrated_details[c_i] = th_det
+            calibrated_after_sel = True
         now_s = float(bar_ts_np[b_i])
         # Capture dopamine rewards/punishments for trades whose exit bar <= b_i (zero future leakage!)
         tags = pending.pop_due(now_s, device=dev)
@@ -877,14 +896,35 @@ def run_hl_fly_replay(
             sw_mat[:, loc] = torch.sigmoid(3.0 * sw_raw).float().cpu().numpy()
             bt_mat[:, loc] = torch.sigmoid(3.0 * bt_raw).float().cpu().numpy()
 
-        # Tag ONLY teacher-triggered non-vetoed A+B rows above line whose trade closes in the future
+        # Tag ONLY teacher-triggered non-vetoed A+B rows passing the calibrated Sweet/Bitter/cost-floor decision gates
         row_glob = replay_idx[loc]
         has_t_loc = ds["trig_a"][row_glob] | ds["trig_b"][row_glob]
         ok_tag = has_t_loc & (~ds["veto"][row_glob]) & fin_lbl[row_glob] & (eg_arr[row_glob] > b_i)
         if np.any(ok_tag):
-            w_tag = plastic.row_weights(y_pred_cb, init_line)
-            keep_pos = np.flatnonzero(ok_tag & ((w_tag > 0).any(0).cpu().numpy()))
+            n_loc = len(loc)
+            w_tag_np = np.zeros((C, n_loc), dtype=np.float32)
+            slf_loc = ds["sl_frac"][row_glob]
+            for c_i in range(C):
+                th_map = cur_theta[c_i]
+                bm_map = cur_bmax[c_i]
+                thr_v = np.array([th_map[CHANNELS[int(ch_b[p])]] for p in range(n_loc)], dtype=np.float32)
+                bmax_v = np.array([bm_map[CHANNELS[int(ch_b[p])]] for p in range(n_loc)], dtype=np.float32)
+                nv = net_mat[c_i, loc]
+                sv = sw_mat[c_i, loc]
+                bv = bt_mat[c_i, loc]
+                exp_bps = nv * R_LABEL_SCALE * slf_loc * 1e4
+                gate_ok = (
+                    ok_tag
+                    & (sv >= SWEET_MIN_DEFAULT)
+                    & (bv <= bmax_v)
+                    & (sv > bv)
+                    & (nv >= thr_v)
+                    & (exp_bps >= cost_floor_bps)
+                )
+                w_tag_np[c_i, gate_ok] = 1.0
+            keep_pos = np.flatnonzero((w_tag_np > 0).any(axis=0))
             if len(keep_pos):
+                w_tag = torch.as_tensor(w_tag_np, dtype=torch.float32, device=dev)
                 due_arr = eg_arr[row_glob[keep_pos]]
                 for d_gi in np.unique(due_arr):
                     sub = np.flatnonzero(due_arr == d_gi)
@@ -898,20 +938,20 @@ def run_hl_fly_replay(
 
     # Select threshold + winning config strictly on teacher-triggered SELECTION half (purged: exits strictly < sel_end!)
     sel_pos = np.flatnonzero(sel_sub_mask)
-    sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end) & (ds["trig_a"][replay_idx] | ds["trig_b"][replay_idx]))
-    if len(sel_purged_pos) < 30:
-        sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end))
     eval_pos = np.flatnonzero(eval_sub_mask)
     blind_pos = np.flatnonzero(blind_sub_mask)
     cfg_eval_table = []
     sel_reps = []
     for c_i, (alpha, hl) in enumerate(PLASTIC_CONFIGS):
-        th_c, bm_c, th_det = _select_threshold_grid(
-            net_mat[c_i, sel_purged_pos], sw_mat[c_i, sel_purged_pos], bt_mat[c_i, sel_purged_pos],
-            ds["veto"][replay_idx[sel_purged_pos]], labels["r_net"][replay_idx[sel_purged_pos]],
-            ds["sl_frac"][replay_idx[sel_purged_pos]], xr_ch[sel_purged_pos], cost_floor_bps=cost_floor_bps,
-            sweet_min=SWEET_MIN_DEFAULT, min_trades=15,
-        )
+        if calibrated_after_sel:
+            th_c, bm_c, th_det = cur_theta[c_i], cur_bmax[c_i], calibrated_details[c_i]
+        else:
+            th_c, bm_c, th_det = _select_threshold_grid(
+                net_mat[c_i, sel_purged_pos], sw_mat[c_i, sel_purged_pos], bt_mat[c_i, sel_purged_pos],
+                ds["veto"][replay_idx[sel_purged_pos]], labels["r_net"][replay_idx[sel_purged_pos]],
+                ds["sl_frac"][replay_idx[sel_purged_pos]], xr_ch[sel_purged_pos], cost_floor_bps=cost_floor_bps,
+                sweet_min=SWEET_MIN_DEFAULT, min_trades=15,
+            )
         dmap_sel = _decisions_map_for_config(b, ds, replay_idx[sel_pos], net_mat[c_i, sel_pos], sw_mat[c_i, sel_pos], bt_mat[c_i, sel_pos], th_c, bm_c, SWEET_MIN_DEFAULT, cost_floor_bps)
         r_sel, _ = _replay_hl_fly_portfolio(b, replay_start, sel_end, dmap_sel, use_aoc=use_aoc, use_maker=use_maker, maker_fee=maker_fee, taker_fee=taker_fee, adv_sel_bps=adv_sel_bps)
         sel_reps.append(r_sel)

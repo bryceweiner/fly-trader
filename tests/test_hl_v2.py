@@ -23,13 +23,9 @@ from fly_trader.hl.features import (
     adf_tstat,
     amihud_illiquidity,
     bipower_jump_ratio,
-    build_dollar_bars,
-    compute_multi_level_ofi,
     frac_diff,
-    hayashi_yoshida_corr,
     is_macro_window,
     kyle_lambda,
-    refresh_time_align,
     roll_spread,
     rolling_pca_residuals,
     select_min_d_adf,
@@ -45,8 +41,6 @@ from fly_trader.hl.monitor import (
 )
 from fly_trader.hl.reconciler import reconcile_live_account
 from fly_trader.hl.risk import (
-    almgren_chriss_schedule,
-    avellaneda_stoikov_quote,
     blended_covariance,
     check_order_risk,
     fractional_kelly_weights,
@@ -64,7 +58,6 @@ from fly_trader.hl.signing import (
 )
 from fly_trader.hl.validation import (
     compute_pbo,
-    diebold_mariano,
     effective_trial_count,
     hansen_spa_pvalue,
     model_confidence_set,
@@ -182,28 +175,12 @@ def test_causal_features():
     ts = pd.date_range("2026-01-01", periods=120, freq="1min", tz="UTC")
     rng = np.random.default_rng(0)
     px = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.002, len(ts))))
-    df = pd.DataFrame({
-        "ts": ts, "open": px, "high": px * 1.001, "low": px * 0.999, "close": px,
-        "vol_usd": np.full(len(ts), 500.0), "buy_vol_usd": np.full(len(ts), 300.0),
-        "sell_vol_usd": np.full(len(ts), 200.0), "funding_1h": np.full(len(ts), 0.0001),
-    })
-    bars = build_dollar_bars(df, 2000.0)
-    assert 20 <= len(bars) <= 35
-    assert math.isnan(compute_multi_level_ofi([], [], [(100.0, 1.0)], [(101.0, 1.0)]))
-    ofi = compute_multi_level_ofi([(100.0, 1.0)], [(101.0, 2.0)], [(100.0, 3.0)], [(101.0, 1.0)])
-    assert ofi > 0  # bid added, ask pulled -> positive OFI
 
     fd = frac_diff(np.log(px), 0.4, max_len=20)
     assert np.isfinite(fd[25:]).all()
     assert adf_tstat(rng.normal(0, 1, 200)) < -2.86
     assert 0.1 <= select_min_d_adf(np.cumsum(rng.normal(0, 1, 200))) <= 1.0
 
-    t1 = np.array([1.0, 3.0, 6.0, 9.0])
-    t2 = np.array([2.0, 4.0, 7.0, 10.0])
-    p1 = np.array([100.0, 101.0, 102.0, 103.0])
-    p2 = np.array([200.0, 202.0, 204.0, 206.0])
-    rt, a1, a2 = refresh_time_align(t1, p1, t2, p2)
-    assert len(rt) >= 2 and hayashi_yoshida_corr(t1, p1, t2, p2) > 0.5
     assert roll_spread(np.array([100.0, 101.0, 100.0, 101.0, 100.0, 101.0])) > 0
     assert kyle_lambda(rng.normal(0, 0.001, 50), rng.normal(0, 1e5, 50)) is not None
     assert amihud_illiquidity(rng.normal(0, 0.002, 20), np.full(20, 1e5)) > 0
@@ -259,7 +236,6 @@ def test_validation_suite_and_funding_replay():
     assert hansen_spa_pvalue(np.column_stack([pos, rng.normal(-0.005, 0.01, 200)]), n_boot=200) < 0.05
     assert 0 in romano_wolf_stepdown(np.column_stack([pos, rng.normal(-0.005, 0.01, 200)]), n_boot=200)
     assert 0 in model_confidence_set(np.column_stack([pos, rng.normal(-0.01, 0.01, 200)]), n_boot=200)
-    assert diebold_mariano(np.full(50, 2.0), np.full(50, 1.0))[0] > 0
 
     # Replay: long pays positive funding, short receives; 2x friction strictly worse than 1x
     idx = pd.date_range("2026-01-01", periods=20, freq="1h", tz="UTC")
@@ -316,9 +292,6 @@ def test_risk_kelly_no_martingale_and_quotes():
     rv_l = check_order_risk(asset="BTC", target_weight=0.2, cur_signed_qty=0.0, entry_px=50000.0, mark_px=50000.0,
                             liq_px=49000.0, sigma_jump=0.02, daily_pnl_pct=0.0, k_liq=4.0)
     assert not rv_l.allowed and "liq buffer" in rv_l.reason
-    assert sum(almgren_chriss_schedule(10.0, 5, 0.02, 1e-3)) == pytest.approx(10.0)
-    b, a = avellaneda_stoikov_quote(100.0, 0.5, best_bid=99.9, best_ask=100.1, sz_decimals=2)
-    assert b < 100.1 and a > 99.9 and b < a
 
 
 # ---------------------------------------------------------------- WAL Router, Orphan SLA, Monitor, Reconciler
@@ -342,11 +315,6 @@ def test_wal_router_idempotency_stp_and_orphan_unwind(monkeypatch):
         stp = router.submit(OrderIntent(SHADOW_BOOK, run_id, "BTC", 0, 5, -1, 0.01, 49800.0, "Ioc", False, "test", 1700000000002, seq=3),
                             best_bid=49900.0, best_ask=50000.0)
         assert stp["state"] == "rejected" and "STP" in stp["reason"]
-        # Atomic pair: Leg A (Ioc) fills, Leg B (Alo crossed) rejects -> Leg A unwound reduceOnly!
-        leg_a = OrderIntent(SHADOW_BOOK, run_id, "ETH", 1, 4, 1, 0.1, 2005.0, "Ioc", False, "pair", 1700000000003, seq=4)
-        leg_b = OrderIntent(SHADOW_BOOK, run_id, "SOL", 2, 2, -1, 1.0, 99.0, "Alo", False, "pair", 1700000000003, leg_idx=1, seq=5)
-        pair = router.execute_pair_atomic(leg_a, leg_b, best_bid=100.0, best_ask=2000.0)
-        assert not pair["ok"] and pair["orphan_unwound"] is True and pair["unwind"]["state"] == "filled"
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM hl_order_intents WHERE run_id = %s", (run_id,))
@@ -461,12 +429,14 @@ def test_rails_pause_reconcile_drift_and_console_actions(console, monkeypatch):
         max_dr = int(conn.execute("SELECT COALESCE(max(id), 0) AS m FROM hl_drift_events").fetchone()["m"])
         max_rc = int(conn.execute("SELECT COALESCE(max(id), 0) AS m FROM hl_reconcile_events").fetchone()["m"])
     try:
-        # Tier-2 drift pauses circuit 5 cleanly inside caller's transaction (no AttributeError, no duplicate events)
+        # Tier-2 drift on SHADOW_BOOK never pauses Circuit 5; LIVE_BOOK pauses cleanly (no duplicate events)
         with transaction() as conn:
             conn.execute("INSERT INTO circuit_state (id) VALUES (%s) ON CONFLICT DO NOTHING", (rails.HYPERLIQUID_CIRCUIT,))
             conn.execute("UPDATE circuit_state SET entries_paused = false, kill_switch = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
-            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "test sustained outage")
-            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "test duplicate outage")
+            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "shadow outage must not pause live circuit")
+            assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is False
+            persist_drift_event(conn, LIVE_BOOK, "ws_gap", 2, 1.0, 0.0, "test sustained outage")
+            persist_drift_event(conn, LIVE_BOOK, "ws_gap", 2, 1.0, 0.0, "test duplicate outage")
             assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
             n_pause_ev = int(conn.execute(
                 "SELECT count(*) AS n FROM circuit_events WHERE id > %s AND kind = 'paused' AND COALESCE((detail->>'circuit')::int, 1) = %s",
@@ -512,21 +482,22 @@ def test_rails_pause_reconcile_drift_and_console_actions(console, monkeypatch):
         # Permanent financial breach stays latched even after WS recovers
         assert len(ks.evaluate(daily_loss_pct=-0.05, ws_degraded=False)) == 1
         assert ks.tier == 3 and ks.ws_hold is False
-        # maybe_auto_resume_ws_pause resumes pure ws_gap pause, refuses operator pause or subsequent non-ws_gap breach
+        # maybe_auto_resume_ws_pause resumes pure live ws_gap pause (ignoring shadow events), refuses operator pause or live non-ws_gap breach
         with transaction() as conn:
             conn.execute("UPDATE circuit_state SET entries_paused = false, kill_switch = false, tripped = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
-            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "WebSocket feed degraded or sequence gap")
+            persist_drift_event(conn, LIVE_BOOK, "ws_gap", 2, 1.0, 0.0, "WebSocket feed degraded or sequence gap")
+            persist_drift_event(conn, SHADOW_BOOK, "e_value", 2, 25.0, 20.0, "shadow drift must not block live auto-resume")
             assert maybe_auto_resume_ws_pause(conn) is True
             assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is False
             # Operator pause must NOT be auto-resumed
             rails.pause_entries(conn, "manual operator pause", circuit_id=rails.HYPERLIQUID_CIRCUIT)
             assert maybe_auto_resume_ws_pause(conn) is False
             assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
-            # ws_gap pause followed by real e_value drift must NOT be auto-resumed
+            # ws_gap pause followed by real live e_value drift must NOT be auto-resumed
             conn.execute("UPDATE circuit_state SET entries_paused = false WHERE id = %s", (rails.HYPERLIQUID_CIRCUIT,))
             conn.execute("INSERT INTO circuit_events (kind, detail) VALUES ('resumed', %s)", (json.dumps({"circuit": rails.HYPERLIQUID_CIRCUIT}),))
-            persist_drift_event(conn, SHADOW_BOOK, "ws_gap", 2, 1.0, 0.0, "WebSocket feed degraded or sequence gap")
-            persist_drift_event(conn, SHADOW_BOOK, "e_value", 2, 25.0, 20.0, "anytime-valid e-value breach")
+            persist_drift_event(conn, LIVE_BOOK, "ws_gap", 2, 1.0, 0.0, "WebSocket feed degraded or sequence gap")
+            persist_drift_event(conn, LIVE_BOOK, "e_value", 2, 25.0, 20.0, "anytime-valid e-value breach")
             assert maybe_auto_resume_ws_pause(conn) is False
             assert rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT).entries_paused is True
         # restore() clears stale ws_gap-only kill_tier=2 but keeps real e_value kill_tier=2 latched
@@ -654,7 +625,7 @@ def test_engine_ws_startup_grace_and_reset_restore():
     c2, idle2, rec2 = _run_watchdog_case(pong_only=True)
     assert c2 >= 2 and idle2 >= 1 and rec2 >= 1
 
-    # Reconnect reset clears on a valid full WS l2Book snapshot, while seq regression stays degraded until REST rebuild
+    # Full WS l2Book snapshots clear degraded state on valid newer uncrossed snapshot AND superseded REST rebuild
     st_r = f_pong.states["BTC"]
     st_r.reset_for_reconnect()
     assert st_r.degraded is True
@@ -662,10 +633,14 @@ def test_engine_ws_startup_grace_and_reset_restore():
     assert st_r.degraded is False and st_r.degraded_reason is None
     assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 4999.0, 5001.0) is False
     assert st_r.degraded is True
+    # Valid newer full WS l2Book snapshot recovers degraded state immediately (no REST-rebuild latch)
     assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 5002.0, 5002.0) is True
-    assert st_r.degraded is True  # seq regression still requires REST rebuild
-    assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 5003.0, 5003.0, is_rest_rebuild=True) is True
-    assert st_r.degraded is False
+    assert st_r.degraded is False and st_r.degraded_reason is None
+    # Superseded REST rebuild arriving after a newer valid uncrossed L2 snapshot also clears degraded
+    st_r.degraded = True
+    st_r.degraded_reason = "bbo seq regression"
+    assert st_r.update_l2([(50000.0, 1.0)], [(50001.0, 1.0)], 5001.0, 5003.0, is_rest_rebuild=True) is True
+    assert st_r.degraded is False and st_r.degraded_reason is None
 
     # restore() skips stale pre-reset kill_tier in hl_equity when circuit 5 was reset afterwards
     book = f"shadow_test_{uuid.uuid4().hex[:6]}"
@@ -1704,7 +1679,7 @@ def test_rules_engine_double_fric_separates_latency_and_uses_signal_close():
     # At identical latency_bars=1, doubling friction on the dev window strictly reduces PnL whenever trades occur
     if m["dev_n_trades"] > 0:
         assert m["double_fric_pnl_usd"] < m["net_pnl_usd"]
-    # Signal-close anchor check: maker limit at latency_bars=2 uses bar sig_gi (gi - 2), not gi - 1
+    # Arrival-quote anchor check: maker limit at latency_bars=2 uses arrival quote c_np[gi - 1] and preserves conservation
     from fly_trader.hl.rules_engine import _pivot_ohlcv
     b = compute_rules_bundle(_pivot_ohlcv(panel), timeframe="4h")
     r1, d1 = replay_rules_slice(b, 60, len(ts), playbooks=ALL_PLAYBOOKS, use_maker=True, latency_bars=1, friction_mult=1.0)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from contextlib import contextmanager
 
@@ -9,6 +10,7 @@ import psycopg
 
 from .connection import connect
 
+log = logging.getLogger(__name__)
 _tls = threading.local()
 
 
@@ -20,7 +22,12 @@ def reuse_connection_in_this_thread() -> None:
 
 def _reused():
     conn = getattr(_tls, "conn", None)
-    if conn is None or conn.closed:
+    if conn is None or conn.closed or getattr(conn, "broken", False):
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                log.debug("failed closing stale reused read connection", exc_info=True)
         conn = _tls.conn = connect(autocommit=True)
     return conn
 
@@ -29,7 +36,17 @@ def _reused():
 def read_connection():
     """A connection for reads that need one (functions taking ``conn``): this thread's reused one when it keeps one."""
     if getattr(_tls, "reuse", False):
-        yield _reused()
+        conn = _reused()
+        try:
+            yield conn
+        except psycopg.OperationalError:
+            try:
+                conn.close()
+            except Exception:
+                log.debug("failed closing reused read connection after OperationalError", exc_info=True)
+            if getattr(_tls, "conn", None) is conn:
+                _tls.conn = None
+            raise
         return
     with connect() as conn:
         yield conn
@@ -42,12 +59,13 @@ def q(sql: str, params=None) -> list[dict]:
                 return [dict(r) for r in _reused().execute(sql, params).fetchall()]
             except psycopg.OperationalError:
                 conn = getattr(_tls, "conn", None)
-                if attempt or (conn is not None and not conn.closed and not conn.broken):
+                if attempt or (conn is not None and not conn.closed and not getattr(conn, "broken", False)):
                     raise                             # a cancelled query, a deadlock, a lock timeout: the connection is fine
-                try:                                  # the server dropped the idle connection: open a new one once
-                    conn.close()
-                except Exception:
-                    pass
+                if conn is not None:
+                    try:                              # the server dropped the idle connection: open a new one once
+                        conn.close()
+                    except Exception:
+                        log.debug("failed closing dropped reused read connection", exc_info=True)
                 _tls.conn = None
     with connect() as conn:
         return [dict(r) for r in conn.execute(sql, params).fetchall()]

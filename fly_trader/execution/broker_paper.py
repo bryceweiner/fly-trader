@@ -45,12 +45,68 @@ def finite_pos(val) -> float | None:
 _valid_price = finite_pos
 
 
+def _default_decimals(position: dict, program_label: str | None = None, *, book: str | None = None, market=None) -> int:
+    """Fallback token decimals when ``position['decimals']`` is missing: 18 for EVM markets (rh, ely, ...), 6 for Solana."""
+    from ..markets import MARKETS, for_book
+
+    if market is not None:
+        ch = getattr(market, "chain", market)
+        if ch and str(ch).lower() != "sol":
+            return 18
+    pos_chain = position.get("chain")
+    if pos_chain and str(pos_chain).lower() != "sol":
+        return 18
+    b = position.get("book") or book
+    if b and for_book(str(b)).chain != "sol":
+        return 18
+    lbl = program_label or position.get("program_label")
+    if lbl:
+        lbl_s = str(lbl)
+        for m in MARKETS.values():
+            if m.chain != "sol" and m.program_label and lbl_s.startswith(m.program_label):
+                return 18
+    return 6
+
+
+def _resolve_decimals(position: dict, program_label: str | None = None, *, book: str | None = None, market=None) -> int | None:
+    d = position.get("decimals")
+    if d is None:
+        return _default_decimals(position, program_label, book=book, market=market)
+    if isinstance(d, bool):
+        return None
+    try:
+        df = float(d)
+        dec = int(d)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(df) or dec < 0:
+        return None
+    return dec
+
+
+class _QuoteSell:
+    """Supports both ``PaperBroker.quote_sell(...)`` (class call) and ``broker.quote_sell(...)`` (instance call inheriting ``self.market``)."""
+
+    def __get__(self, inst, owner=None):
+        def _call(*, position: dict, price: float | None, res_quote_sol: float | None, mcap_sol: float | None,
+                  program_label: str | None, pool_fee: float | None = None, quote_class: str | None = None,
+                  market=None) -> float:
+            return PaperBroker._quote_sell_impl(
+                position=position, price=price, res_quote_sol=res_quote_sol, mcap_sol=mcap_sol,
+                program_label=program_label, pool_fee=pool_fee, quote_class=quote_class,
+                book=inst.book if inst is not None else None,
+                market=market if market is not None else (inst.market if inst is not None else None),
+            )
+        return _call
+
+
 class PaperBroker:
     def __init__(self, book: str):
-        from ..markets import MARKETS
+        from ..markets import MARKETS, for_book
         paper = {b for m in MARKETS.values() for b in (*m.paper_books, *m.extra_books)}
         assert book in paper or book.startswith("replay_"), book   # the race books of every market; replay_* for tests
         self.book = book
+        self.market = for_book(book)
 
     @staticmethod
     def quote_buy(*, size_sol: float, price: float | None, res_quote_sol: float | None, mcap_sol: float | None, decimals: int,
@@ -123,9 +179,12 @@ class PaperBroker:
                                  fee_lamports=int(fee_sol * config.LAMPORTS_PER_SOL), verified_by="model", ts=ts)
         return PaperFill(True, pid, fid, eff_price, -size_sol, qty_raw, fee_sol)
 
+    quote_sell = _QuoteSell()
+
     @staticmethod
-    def quote_sell(*, position: dict, price: float | None, res_quote_sol: float | None, mcap_sol: float | None, program_label: str | None,
-                   pool_fee: float | None = None, quote_class: str | None = None) -> float:
+    def _quote_sell_impl(*, position: dict, price: float | None, res_quote_sol: float | None, mcap_sol: float | None,
+                         program_label: str | None, pool_fee: float | None = None, quote_class: str | None = None,
+                         book: str | None = None, market=None) -> float:
         """What a full ``sell`` of ``position`` would bring, written nowhere: the book plans with it before live money goes out.
         Rejects NaN/Inf/non-positive prices cleanly so ``bool(NaN) == True`` never bypasses the fallback."""
         px = _valid_price(price)
@@ -141,9 +200,8 @@ class PaperBroker:
             return 0.0
         if qty <= 0:
             return 0.0
-        d = position.get("decimals")
-        dec = 6 if d is None else int(d)
-        if dec < 0:
+        dec = _resolve_decimals(position, program_label, book=book, market=market)
+        if dec is None:
             return 0.0
         gross = qty / (10 ** dec) * px
         if not math.isfinite(gross) or gross <= 0.0:
@@ -156,7 +214,7 @@ class PaperBroker:
 
     def sell(self, conn, *, position: dict, decision_id: int | None, price: float | None, res_quote_sol: float | None,
              mcap_sol: float | None, program_label: str | None, forced_kind: str | None, pool_fee: float | None = None,
-             quote_class: str | None = None, ts: datetime | None = None, fraction: float = 1.0) -> PaperFill:
+             quote_class: str | None = None, ts: datetime | None = None, fraction: float = 1.0, market=None) -> PaperFill:
         ts = ts or datetime.now(timezone.utc)
         pid = int(position["id"])
         if price is not None:
@@ -190,9 +248,8 @@ class PaperBroker:
         qty_raw = int(qty_total * frac) if frac < 0.999 else qty_total
         if qty_raw <= 0:
             return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "zero quantity")
-        d = position.get("decimals")
-        decimals = 6 if d is None else int(d)
-        if decimals < 0:
+        decimals = _resolve_decimals(position, program_label, book=self.book, market=market if market is not None else self.market)
+        if decimals is None:
             return PaperFill(False, pid, None, px, 0.0, 0, 0.0, "invalid decimals")
         gross = qty_raw / (10 ** decimals) * px
         if not math.isfinite(gross) or gross <= 0.0:

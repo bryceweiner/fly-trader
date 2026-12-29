@@ -2,8 +2,8 @@
 // Topics & actions: fly_trader/ui/api/hl_v2.py.
 import { useState } from 'react'
 import { useApp } from '../context'
-import { useTopic } from '../lib/hooks'
-import { dt, int, num, pct, usd } from '../lib/format'
+import { useTopic, type TopicState } from '../lib/hooks'
+import { dt, feeImpactUsd, int, num, pct, usd } from '../lib/format'
 import { ActionButton } from '../components/feedback'
 import { Callout, Card, Empty, Loaded, Segmented, Widget, WidgetGrid } from '../components/ui'
 import { DataTable, Pill, type Col } from '../components/DataTable'
@@ -43,6 +43,7 @@ type OverviewData = {
   books: Record<string, string>
   book_summaries: BookSummary[]
   live_enabled: boolean
+  live_open?: number
   wallet_set: boolean
   agent_key_set: boolean
   capital_usd: number
@@ -96,6 +97,8 @@ type ValidationData = {
 
 type TradesData = {
   book: string
+  live_enabled?: boolean
+  live_open?: number
   open_positions: Array<Record<string, unknown>>
   closed_positions: Array<Record<string, unknown>>
   intents: Array<Record<string, unknown>>
@@ -128,29 +131,36 @@ export default function Hyperliquid() {
   const [tab, setTab] = useState<Tab>('Contract deck')
   const [book, setBook] = useState<string>('shadow_hl_v2')
   const off = meta !== undefined && !meta.hyperliquid
+  const ov = useTopic<OverviewData | Dormant>('hl.overview', { book }, !off)
+  const ovData = ov.data && !isDormant(ov.data) ? ov.data : undefined
+  const showLive = Boolean(ovData?.live_enabled || (ovData?.live_open ?? 0) > 0)
+  const bookOpts: readonly (typeof BOOK_OPTS)[number][] = showLive ? BOOK_OPTS : BOOK_OPTS.filter((b) => b !== 'live_hl_v2')
+  const activeBook = bookOpts.includes(book as (typeof BOOK_OPTS)[number]) ? book : 'shadow_hl_v2'
+  if (ovData && !showLive && book === 'live_hl_v2') {
+    setBook('shadow_hl_v2')
+  }
   return (
     <>
       <PageHead title="Perps — Hyperliquid v2" icon="bx-line-chart" chain={false} status={!off}>
         {!off && (
           <div className="d-flex flex-wrap gap-2">
             {tab !== 'Validation & trials' && (
-              <Segmented options={BOOK_OPTS.map((b) => BOOK_LABEL[b])} value={BOOK_LABEL[book]}
-                onChange={(lbl) => setBook(BOOK_OPTS.find((b) => BOOK_LABEL[b] === lbl) ?? 'shadow_hl_v2')} />
+              <Segmented options={bookOpts.map((b) => BOOK_LABEL[b])} value={BOOK_LABEL[activeBook]}
+                onChange={(lbl) => setBook(bookOpts.find((b) => BOOK_LABEL[b] === lbl) ?? 'shadow_hl_v2')} />
             )}
             <Segmented options={TABS} value={tab} onChange={setTab} />
           </div>
         )}
       </PageHead>
-      {off ? <DisabledNotice /> : tab === 'Contract deck' ? <DeckTab book={book} /> : tab === 'Validation & trials' ? <ValidationTab /> : <TradesTab book={book} />}
+      {off ? <DisabledNotice /> : tab === 'Contract deck' ? <DeckTab book={activeBook} state={ov} /> : tab === 'Validation & trials' ? <ValidationTab /> : <TradesTab book={activeBook} />}
     </>
   )
 }
 
-function DeckTab({ book }: { book: string }) {
+function DeckTab({ book, state: s }: { book: string; state: TopicState<OverviewData | Dormant> }) {
   const { meta } = useApp()
   const restricted = Boolean(meta?.remote_restricted)
   const rHelp = restricted ? 'Disabled in HTTPS remote mode.' : undefined
-  const s = useTopic<OverviewData | Dormant>('hl.overview', { book })
   if (isDormant(s.data)) return <DisabledNotice />
   return (
     <Loaded state={s} height={240}>
@@ -177,7 +187,7 @@ function DeckTab({ book }: { book: string }) {
         return (
           <>
             <WidgetGrid>
-              <Widget label={`Equity (${d.book})`} value={usd(eq, 2)} delta={`${pnl >= 0 ? '+' : ''}${usd(pnl, 2)} vs ${usd(startEq, 0)}`}
+              <Widget label={`Equity (${d.book})`} value={usd(eq, 2)} delta={`${usd(pnl, 2, true)} vs ${usd(startEq, 0)}`}
                 icon="wealth" spark={d.equity.spark.length > 1 ? d.equity.spark : null}
                 color={pnl > 0 ? 'success' : pnl < 0 ? 'danger' : 'dark'} />
               <Widget label="Kill-switch tier" value={TIER_LABEL[tier]} icon="shield"
@@ -216,7 +226,7 @@ function DeckTab({ book }: { book: string }) {
                 <div className="col">Realized (net): <strong className="text-white">{usd(d.equity.realized_net_usd, 2, true)}</strong></div>
                 <div className="col">Unrealized: <strong className="text-white">{usd(d.equity.unrealized_usd, 2, true)}</strong></div>
                 <div className="col">Funding: <strong className="text-white">{usd(d.equity.funding_usd, 2, true)}</strong></div>
-                <div className="col">Fees: <strong className="text-white">-{usd(d.equity.fee_usd, 2)}</strong></div>
+                <div className="col">Fees: <strong className="text-white">{feeImpactUsd(d.equity.fee_usd, 2)}</strong></div>
               </div>
               <div className="row g-3 mt-1 small text-muted2">
                 <div className="col-6 col-md-3">Gross lev: <strong className="text-white">{num(d.equity.gross_leverage, 2)}×</strong></div>

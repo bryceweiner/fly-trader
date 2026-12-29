@@ -676,10 +676,10 @@ class ConfigWindow(QMainWindow):
         upd = self._last_update
         if upd and upd.restart_required:
             if upd.action == "rebuild":
-                self._run_stack_action("Rebuild & Restart", docker_ctl.build_and_start, guard=True)
+                self._run_stack_action("Rebuild & Restart", docker_ctl.sync_and_build, guard=True)
             else:
                 self._run_stack_action("Restart / Recreate", docker_ctl.recreate_fly, guard=True)
         elif upd and upd.action == "rebuild":
-            self._run_stack_action("Rebuild & Restart", docker_ctl.build_and_start, guard=True)
+            self._run_stack_action("Rebuild & Restart", docker_ctl.sync_and_build, guard=True)
         else:
             self.refresh_requested.emit(True)

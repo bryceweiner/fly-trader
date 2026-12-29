@@ -301,12 +301,15 @@ def run_checks(conn, rpc, limit: int | None = None) -> dict:
     """The contract check (rh/token_check.check) of the busiest pending coins, then the template (rh/templates.py), then
     the creator/owner/admin/EIP-1967-admin probe (failing CLOSED on RPC errors or missing creator), and dynamic
     round-trip honeypot/tax simulation when pool key is available. A ``SlotOver`` ends the checks without counting an attempt."""
-    from ..evm.token_check import simulate_round_trip
+    from ..evm.token_check import probe_amount_for_decimals, simulate_round_trip
     limit = config.RH_V4_CHECKS_PER_SLOT if limit is None else limit
     todo = conn.execute("""SELECT v.token, v.quote_asset, v.creator AS known_creator,
                                   k.init_tx, k.currency0, k.currency1, k.fee, k.tick_spacing, k.hooks,
+                                  a.decimals AS qdec,
                                   (SELECT coalesce(sum(p.swaps_seen), 0) FROM rh_pools p WHERE p.token = v.token) AS swaps
-                           FROM rh_v4_tokens v LEFT JOIN rh_v4_keys k ON k.pool_id = v.first_pool
+                           FROM rh_v4_tokens v
+                           LEFT JOIN rh_v4_keys k ON k.pool_id = v.first_pool
+                           LEFT JOIN rh_assets a ON a.asset = v.quote_asset
                            WHERE v.status = 'pending' AND v.attempts < %s ORDER BY swaps DESC, v.first_ts DESC LIMIT %s""",
                         (MAX_ATTEMPTS, limit)).fetchall()
     out = {"ok": 0, "refused": 0, "error": 0}
@@ -348,9 +351,11 @@ def run_checks(conn, rpc, limit: int | None = None) -> dict:
                     except ValueError:
                         pk = None
                 if pk is not None:
+                    qdec = 18 if (t["quote_asset"] or ZERO).lower() in (ZERO, _weth()) else t.get("qdec")
                     sim = simulate_round_trip(
                         rpc, t["token"], pool_key=pk, quoter=config.V4_QUOTER,
                         quote_asset=t["quote_asset"], holder=config.V4_POOL_MANAGER,
+                        amount_in=probe_amount_for_decimals(qdec),
                     )
                     r = {**r, "simulation": sim}
                     if not sim["ok"]:

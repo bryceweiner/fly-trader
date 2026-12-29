@@ -13,18 +13,29 @@ CLONE="cd ~ && git clone -b distribution https://github.com/bryceweiner/fly-trad
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31mfly-trader install: %s\033[0m\n' "$*" >&2; exit 1; }
 
+_INSTALL_TMPS=()
+_cleanup_tmps() {
+  local f
+  for f in "${_INSTALL_TMPS[@]+"${_INSTALL_TMPS[@]}"}"; do
+    [ -n "$f" ] && rm -f "$f"
+  done
+}
+trap _cleanup_tmps EXIT
+
 # .env is bind-mounted into the running container as a single file, so it is rewritten in place (the same inode), never
 # replaced by a rename: the container would keep the old file, and what it appends there (the wallet key) would be lost.
-env_get() { sed -n "s/^$1=//p" .env | tail -n 1; }
+env_get() { K="$1" awk 'BEGIN { k = ENVIRON["K"] "=" } index($0, k) == 1 { val = substr($0, length(k) + 1); found = 1 } END { if (found) print val }' .env; }
 env_set() {
   local tmp; tmp=$(mktemp)
-  awk -v k="$1" -v v="$2" 'index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next } { print } END { if (!done) print k "=" v }' .env >"$tmp"
+  _INSTALL_TMPS+=("$tmp")
+  K="$1" V="$2" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] } index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next } { print } END { if (!done) print k "=" v }' .env >"$tmp"
   cat "$tmp" >.env; rm -f "$tmp"
   chmod 600 .env 2>/dev/null || true
 }
 env_remove_empty() {
   local tmp; tmp=$(mktemp)
-  awk -v k="$1" 'index($0, k "=") == 1 && length($0) == length(k) + 1 { next } { print }' .env >"$tmp"
+  _INSTALL_TMPS+=("$tmp")
+  K="$1" awk 'BEGIN { k = ENVIRON["K"] } index($0, k "=") == 1 && length($0) == length(k) + 1 { next } { print }' .env >"$tmp"
   cat "$tmp" >.env; rm -f "$tmp"
   chmod 600 .env 2>/dev/null || true
 }

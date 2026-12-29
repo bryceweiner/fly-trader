@@ -6,38 +6,9 @@ Before the swap is signed the executor simulates it (eth_call as the wallet) —
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
 from .. import config
+from ..evm.router import Call, NoRoute, Plan
 from . import kyber as K, univ4 as U
-
-
-class NoRoute(RuntimeError):
-    pass
-
-
-@dataclass
-class Call:
-    to: str
-    data: bytes
-    value: int = 0
-    kind: str = "swap"                          # rh_txs.kind: 'approve' | 'swap'
-
-
-@dataclass
-class Plan:
-    route: str                                  # 'atomic_kyber' | 'atomic_ur'
-    token_in: str
-    token_out: str
-    amount_in: int
-    expected_out: int
-    min_out: int
-    swap: Call
-    approvals: list = field(default_factory=list)      # [(token, spender, exact amount)] made before the swap (skipped when covered)
-    pre_calls: list = field(default_factory=list)      # other calls before the swap (Permit2 → router allowance)
-    gas_hint: int | None = None
-    quote: dict | None = None
-    build: dict | None = None
 
 
 def _is_native(t: str) -> bool:

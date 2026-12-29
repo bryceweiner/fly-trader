@@ -179,7 +179,7 @@ def requests(monkeypatch):
     """pipeline.request_run calls, recorded instead of written."""
     from fly_trader.train import pipeline
     calls = []
-    monkeypatch.setattr(pipeline, "request_run", lambda fly=False, reason=None: calls.append({"fly": fly, "reason": reason}))
+    monkeypatch.setattr(pipeline, "request_run", lambda fly=False, reason=None, chain=None: calls.append({"fly": fly, "reason": reason, "chain": chain}))
     return calls
 
 
@@ -191,14 +191,14 @@ def test_retrain_requests_a_run_and_starts_the_trainer(console, monkeypatch, req
     _pipeline_stage(monkeypatch, None)
     r = console.act("model.retrain")
     assert r.status_code == 200 and "started" in r.json()["message"]
-    assert requests == [{"fly": False, "reason": None}] and console.sup.calls == [("start", "train", "console")]
+    assert requests == [{"fly": False, "reason": None, "chain": None}] and console.sup.calls == [("start", "train", "console")]
 
 
 def test_retrain_with_the_trainer_running_only_requests(console, monkeypatch, requests):
     _pipeline_stage(monkeypatch, "idle")
     console.sup.alive_set.add("train")
     assert console.act("model.retrain").status_code == 200
-    assert requests == [{"fly": False, "reason": None}] and console.sup.calls == []
+    assert requests == [{"fly": False, "reason": None, "chain": None}] and console.sup.calls == []
 
 
 def test_retrain_refused_during_a_run(console, monkeypatch, requests):
@@ -258,7 +258,7 @@ def test_fly_command_refused_when_the_fly_is_not_running(console, monkeypatch, s
 def test_rebootstrap_requests_a_fly_and_starts_the_trainer(console, requests):
     r = console.act("model.fly_rebootstrap")
     assert r.status_code == 200 and r.json()["message"].startswith("Re-bootstrap requested")
-    assert requests == [{"fly": True, "reason": "console"}] and console.sup.calls == [("start", "train", "console")]
+    assert requests == [{"fly": True, "reason": "console", "chain": "sol"}] and console.sup.calls == [("start", "train", "console")]
     console.act("model.fly_rebootstrap")                                                  # now alive: only requests
     assert len(requests) == 2 and console.sup.calls == [("start", "train", "console")]
 
@@ -267,7 +267,7 @@ def test_rebootstrap_requests_a_fly_and_starts_the_trainer(console, requests):
 def resets(monkeypatch):
     from fly_trader.ops import reset
     calls = []
-    monkeypatch.setattr(reset, "reset_fly", lambda reason="operator", archive=True: calls.append(reason) or {"archived_to": "/tmp/arch/reset_fly_x", "rows": {"fills": 3}})
+    monkeypatch.setattr(reset, "reset_fly", lambda reason="operator", archive=True, chain=None: calls.append((reason, chain)) or {"archived_to": "/tmp/arch/reset_fly_x", "rows": {"fills": 3}})
     return calls
 
 
@@ -280,7 +280,7 @@ def test_fly_reset_refused_while_the_engine_runs(console, resets):
 def test_fly_reset_archives(console, resets):
     r = console.act("model.fly_reset")
     assert r.status_code == 200 and r.json()["message"] == "Archived to /tmp/arch/reset_fly_x" and r.json()["archived_to"] == "/tmp/arch/reset_fly_x"
-    assert resets == ["console button"]
+    assert resets == [("console button", "sol")]
 
 
 # ---------------------------------------------------------------- Model & training: topics

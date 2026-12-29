@@ -710,8 +710,9 @@ def test_act_flatten_refuses_silent_paper_fallback_when_live_enabled(monkeypatch
             return {"assetPositions": [{"position": {"coin": "BTC", "szi": "0.5", "positionValue": "50.0", "entryPx": "100.0"}}]}
         return {"assetPositions": []}
 
-    def _fake_cxl_all(self, *, live_broadcast=False):
+    def _fake_cxl_all(self, *, live_broadcast=False, asset_idx_map=None):
         assert live_broadcast is True
+        assert asset_idx_map and asset_idx_map.get("BTC") == 0
         return {"cancelled": 2, "errors": []}
 
     def _fake_submit(self, intent, **kw):
@@ -757,7 +758,7 @@ def test_poll_flatten_request_executes_live_clearinghouse_close():
         return {"assetPositions": []}
 
     sw.router.query_clearinghouse_state = _ch
-    sw.router.cancel_all_exchange_orders = lambda live_broadcast=False: (called_cancel.__setitem__(0, called_cancel[0] + 1), {"cancelled": 1, "errors": []})[1]
+    sw.router.cancel_all_exchange_orders = lambda live_broadcast=False, asset_idx_map=None: (called_cancel.__setitem__(0, called_cancel[0] + 1), {"cancelled": 1, "errors": []})[1]
     sw.router.submit = lambda intent, **kw: (
         submitted_red.append(intent),
         {"state": "filled", "cloid": intent.cloid, "oid": 99, "filled_qty": intent.qty, "avg_fill_px": 50.0, "fee_usd": 0.02},
@@ -848,6 +849,7 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
         assert eng.last_schedule_cancel_ts == 0.0
         assert eng._maybe_refresh_schedule_cancel(1000.0) is False
         assert eng.last_schedule_cancel_ts == 0.0  # MUST NOT advance on failure!
+        assert eng.watchdog is not None  # Defense-in-depth LocalCancelWatchdog auto-started!
         assert seen_leads[-1] <= 300.0
 
         assert eng._maybe_refresh_schedule_cancel(1005.0) is True
@@ -859,6 +861,8 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
         assert eng.last_schedule_cancel_ts == 1065.0
         assert all(ld <= 300.0 for ld in seen_leads)
     finally:
+        if eng.watchdog is not None:
+            eng.watchdog.stop()
         rails.reset_circuit(kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
         with transaction() as conn:
             for tbl in ("hl_equity", "hl_drift_events"):

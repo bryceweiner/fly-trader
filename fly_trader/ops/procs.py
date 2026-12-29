@@ -178,19 +178,33 @@ def _cmdline_fallback(pid: int) -> list[str]:
         return []
 
 
+def _worker_subcmd(argv: list[str]) -> str | None:
+    """Extract the canonical fly-trader worker subcommand from an OS argv list, or None if not a fly-trader invocation."""
+    if not argv:
+        return None
+    if len(argv) >= 4 and argv[1] == "-m" and argv[2] == "fly_trader":
+        return argv[3]
+    if len(argv) >= 2 and Path(argv[0]).name in ("fly-trader", "fly_trader"):
+        return argv[1]
+    if len(argv) >= 3 and Path(argv[1]).name in ("fly-trader", "fly_trader"):
+        return argv[2]
+    if len(argv) >= 3 and Path(argv[1]).name == "__main__.py" and Path(argv[1]).parent.name == "fly_trader":
+        return argv[2]
+    return None
+
+
 def _matches_worker_argv(argv: list[str], name: str, expected_cmd: list[str] | None) -> bool:
     if not argv:
         return False
-    if expected_cmd:
-        return argv == list(expected_cmd)
-    is_mod = len(argv) >= 4 and argv[1] == "-m" and argv[2] == "fly_trader"
-    is_bin_0 = Path(argv[0]).name in ("fly-trader", "fly_trader")
-    is_bin_1 = len(argv) >= 3 and Path(argv[1]).name in ("fly-trader", "fly_trader")
-    if not (is_mod or is_bin_0 or is_bin_1):
-        return False
-    subcmd = argv[3] if is_mod else (argv[2] if is_bin_1 else (argv[1] if len(argv) >= 2 else ""))
+    if name not in WORKERS:
+        return bool(expected_cmd) and argv == list(expected_cmd)
     needles = {"train-worker", "train-selector"} if name == "train" else {WORKERS[name][0]}
-    return subcmd in needles
+    if expected_cmd:
+        exp_subcmd = _worker_subcmd(list(expected_cmd))
+        if exp_subcmd is None or exp_subcmd not in needles:
+            return argv == list(expected_cmd)
+    actual_subcmd = _worker_subcmd(argv)
+    return actual_subcmd is not None and actual_subcmd in needles
 
 
 def _is_ours(pid: int, name: str, expected_cmd: list[str] | None = None,

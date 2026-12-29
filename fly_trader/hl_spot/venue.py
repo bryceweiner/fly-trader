@@ -21,7 +21,15 @@ import httpx
 
 from .. import config
 from ..db.connection import transaction
-from ..hl.venue import _f, _post_json, lob_metrics
+from ..hl.venue import (
+    _f,
+    _post_json,
+    format_price,
+    format_price_wire,
+    format_size,
+    format_size_wire,
+    lob_metrics,
+)
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +38,16 @@ _DEFAULT_L2_SAR_USD = 2_500.0
 _PRUNE_INTERVAL_S = 3600.0
 _prune_lock = threading.Lock()
 _last_prune_mono = 0.0
+
+
+def round_spot_size(qty: float, sz_decimals: int, *, reduce_only: bool = False) -> float:
+    """Quantize a Hyperliquid Spot base quantity cleanly to ``sz_decimals`` via exact Decimal (ROUND_DOWN on open)."""
+    return format_size(qty, int(sz_decimals), reduce_only=reduce_only)
+
+
+def round_spot_price(px: float, sz_decimals: int, *, rounding: str = "nearest") -> float:
+    """Quantize a Hyperliquid Spot price under the 5-sig-fig and ``8 - sz_decimals`` rule."""
+    return format_price(px, int(sz_decimals), is_spot=True, rounding=rounding)
 
 
 @dataclass
@@ -51,6 +69,22 @@ class SpotPairSpec:
     l2_depth_usd: float = float("nan")
     eligible: bool = False
     skip_reason: str | None = None
+
+    def round_size(self, qty: float, *, reduce_only: bool = False) -> float:
+        """Quantize base quantity to ``self.sz_decimals`` (ROUND_DOWN for risk-increasing opens)."""
+        return round_spot_size(qty, self.sz_decimals, reduce_only=reduce_only)
+
+    def format_size_wire(self, qty: float, *, reduce_only: bool = False) -> str:
+        """Format quantized base quantity as a normalized Hyperliquid wire string."""
+        return format_size_wire(qty, self.sz_decimals, reduce_only=reduce_only)
+
+    def round_price(self, px: float, *, rounding: str = "nearest") -> float:
+        """Quantize spot price under Hyperliquid's 5-sig-fig and ``8 - sz_decimals`` rule."""
+        return round_spot_price(px, self.sz_decimals, rounding=rounding)
+
+    def format_price_wire(self, px: float, *, rounding: str = "nearest") -> str:
+        """Format quantized spot price as a normalized Hyperliquid wire string."""
+        return format_price_wire(px, self.sz_decimals, is_spot=True, rounding=rounding)
 
 
 def ws_url_for_api(api_url: str | None = None) -> str:

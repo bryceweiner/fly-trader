@@ -382,12 +382,17 @@ def save(m: KalshiSelectorModel, run_id: str | None = None) -> tuple[Path, int]:
 
 
 def latest_current(conn, segment: str | None = None) -> dict | None:
+    want_seg = (segment or "").strip().lower()
     for r in conn.execute("SELECT id, path, sha256, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC", (KIND,)).fetchall():
         try:
             meta = json.loads(r["note"] or "{}")
         except ValueError:
             continue
         p = Path(r["path"])
+        if want_seg and want_seg != "all":
+            meta_seg = str(meta.get("segment") or "all").strip().lower()
+            if meta_seg != want_seg:
+                continue
         if is_deployable(meta) and p.suffix == ".skops" and p.exists():
             return {**dict(r), "meta": meta}
     return None
@@ -409,7 +414,25 @@ def load_latest(segment: str | None = None) -> KalshiSelectorModel | None:
     return load_verified_selector(r["path"], r.get("sha256"), label=f"{KIND}#{r['id']}")
 
 
-def main(days: int | None = None, stop_event: threading.Event | None = None, holdout_days: int | None = None) -> dict:
+def _filter_segment(ds: DecisionSet, segment: str | None) -> tuple[DecisionSet, str]:
+    seg = (segment or "all").strip().lower() or "all"
+    if seg != "all" and hasattr(ds, "category"):
+        mask = np.asarray(ds.category == seg, dtype=bool)
+        if not mask.any():
+            raise ValueError(f"no Kalshi decision rows for segment {seg!r}")
+        sub = ds.subset(mask)
+        for attr in ("hold_s", "outcome", "side", "ticker", "category", "label_ts"):
+            if hasattr(ds, attr):
+                setattr(sub, attr, getattr(ds, attr)[mask])
+        for attr in ("train_max_rows", "data_version", "gate", "return_cap"):
+            if hasattr(ds, attr):
+                setattr(sub, attr, getattr(ds, attr))
+        ds = sub
+    ds.segment = seg
+    return ds, seg
+
+
+def main(days: int | None = None, stop_event: threading.Event | None = None, holdout_days: int | None = None, segment: str | None = None) -> dict:
     """Fit on ``days`` (all when None), withholding the last ``holdout_days`` (default train/strategies.HOLDOUT_DAYS) from
     every fit; the holdout is scored once afterwards via market-native ``score_kalshi_holdout``, never used to choose
     anything — and the stack trades only if it passes the market-native AND holdout gate (``holdout_passes``)."""
@@ -418,6 +441,7 @@ def main(days: int | None = None, stop_event: threading.Event | None = None, hol
     prog.set_stop_event(stop_event); prog.clear()
     prog.update("kalshi selector: building decision points", 0, 1, force=True)
     t0 = time.time(); ds = KD.build(days=days)
+    ds, seg = _filter_segment(ds, segment)
     ds.return_cap = None
     log.info("kalshi decision points: %d rows, %d days, taker universe mean %+.2f%%, maker filled %.0f%% (%.0fs)", len(ds.y), len(ds.days),
              ds.fwd_pess.mean() * 100, np.isfinite(ds.fwd_h["maker"]).mean() * 100, time.time() - t0)
@@ -445,11 +469,11 @@ def main(days: int | None = None, stop_event: threading.Event | None = None, hol
                      "combine": stack.combine, "veto": {k: v for k, v in (stack.veto or {}).items() if k not in ("p",)} or None, "fallback": stack.fallback,
                      "holdout": holdout, "costs": "Kalshi taker fee (factor x series multiplier x P(1-P)) at the ask; maker one tick above the bid (below the ask) "
                                                   "+ maker fee where charged, filled on the ask reaching it or a taker sale into it within the order's life",
-                     "data": DATA_VERSION, "deployable": deployable, "deploy_reason": reason,
+                     "data": DATA_VERSION, "segment": seg, "deployable": deployable, "deploy_reason": reason,
                      "model": {"kind": "kalshi-stack", "max_days_to_close": config.KALSHI_MAX_DAYS_TO_CLOSE, "max_spread": config.KALSHI_MAX_SPREAD_CENTS},
                      "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1])}
     path, sid = save(final)
-    record_event("info", KIND, f"selector saved (snapshot {sid})", {"path": str(path), "deployable": deployable, "reason": reason, **stack.evaluation})
+    record_event("info", KIND, f"selector saved (snapshot {sid})", {"path": str(path), "segment": seg, "deployable": deployable, "reason": reason, **stack.evaluation})
     prog.update("kalshi selector: saved", 1, 1, force=True, snapshot_id=sid, deployable=deployable, deploy_reason=reason)
     log.info("kalshi selector saved: %s (snapshot %d) — %s: %s", path, sid, "put to work" if deployable else "NOT put to work", reason)
-    return {"snapshot_id": sid, "deployable": deployable, "deploy_reason": reason, "components": stack.components}
+    return {"snapshot_id": sid, "segment": seg, "deployable": deployable, "deploy_reason": reason, "components": stack.components}

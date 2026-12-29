@@ -7,7 +7,7 @@ message, as a candle exists only for minutes with activity; the engine carries q
 
 Minutes are written once complete (an event stamped ≥ 2 s after the minute's end has arrived, or 15 s of silence);
 ``kalshi_stream_status.flushed_through`` publishes the newest complete minute for the engine. Every ticker message also
-refreshes ``kalshi_quotes`` (the live top of book the maker arm and the vendored venue read). Lifecycle: ``determined`` /
+refreshes ``kalshi_quotes`` (the live top of book the maker arm reads). Lifecycle: ``determined`` /
 ``settled`` write the result to ``kalshi_markets`` (positions settle and the fly's tags resolve on it); ``created`` /
 ``activated`` / ``close_date_updated`` queue the market for a REST fetch, so its event and series (category, fee
 multiplier) are in the catalogue before the engine scores it. The open-market catalogue is refreshed from REST at start
@@ -209,7 +209,7 @@ class Aggregator:
         self.fill_queue: queue.Queue[tuple] = queue.Queue()
         self.order_queue: queue.Queue[tuple] = queue.Queue()
         self.stats = {"events": 0, "tickers": 0, "trades": 0, "lifecycle": 0, "fills": 0, "orders": 0, "dropped_late": 0, "dropped_combo": 0,
-                      "dropped_bad_side": 0, "seq_gaps": 0, "flushed_minutes": 0,
+                      "dropped_bad_side": 0, "dropped_bad_quote": 0, "seq_gaps": 0, "flushed_minutes": 0,
                       "flushed_rows": 0, "reconnects": 0, "settled": 0, "catalogued": 0, "fills_catchup": 0,
                       "started_at": datetime.now(timezone.utc).isoformat()}
 
@@ -238,8 +238,18 @@ class Aggregator:
             with self._io_lock:
                 self._in_flight_minutes.difference_update(done)
 
-    # ---- ingest ----
-    def _minute(self, ts_s: float, ticker: str) -> KMinute | None:
+    def stats_snapshot(self) -> dict:
+        with self._io_lock:
+            return dict(self.stats)
+
+    def pop_catalogue_todo(self, limit: int = 200) -> list[str]:
+        with self._io_lock:
+            todo = sorted(self.catalogue_todo)[:limit]
+            self.catalogue_todo.difference_update(todo)
+        return todo
+
+    # ---- ingest (caller holds _io_lock inside ingest) ----
+    def _minute_locked(self, ts_s: float, ticker: str) -> KMinute | None:
         m = int(ts_s // 60) * 60
         if m in self._in_flight_minutes or m <= self._flush_cutoff or (self.flushed_through is not None and m <= self.flushed_through.timestamp()):
             self.stats["dropped_late"] += 1
@@ -249,128 +259,143 @@ class Aggregator:
             row = self.minutes[m][ticker] = KMinute()
         return row
 
-    def _seen(self, ts_s: float) -> None:
+    def _seen_locked(self, ts_s: float) -> None:
         self.max_event_s = max(self.max_event_s, ts_s); self.last_event_wall = time.time()
 
     def ingest(self, e: dict) -> None:
-        self.stats["events"] += 1
         t = e.get("type"); msg = e.get("msg") or {}
         if t == "subscribed":
-            sub_sid = msg.get("sid") if isinstance(msg, dict) else None
-            sub_ch = msg.get("channel") if isinstance(msg, dict) else None
-            if isinstance(sub_sid, int) and not isinstance(sub_sid, bool) and isinstance(sub_ch, str) and sub_ch:
-                with self._io_lock:
+            with self._io_lock:
+                self.stats["events"] += 1
+                sub_sid = msg.get("sid") if isinstance(msg, dict) else None
+                sub_ch = msg.get("channel") if isinstance(msg, dict) else None
+                if isinstance(sub_sid, int) and not isinstance(sub_sid, bool) and isinstance(sub_ch, str) and sub_ch:
                     self._channel_by_sid[sub_sid] = sub_ch
             return
         sid = e.get("sid"); seq = e.get("seq")
-        if isinstance(sid, int) and not isinstance(sid, bool) and isinstance(seq, int) and not isinstance(seq, bool):
-            prev_seq = self._last_seq.get(sid)
-            if prev_seq is not None:
-                if seq > prev_seq + 1:
-                    self.stats["seq_gaps"] += 1
-                    self.seq_gap_detected = True
-                    log.warning("kalshi stream seq gap on sid=%d: expected %d got %d", sid, prev_seq + 1, seq)
-                    return
-                if seq <= prev_seq:
-                    return
-            self._last_seq[sid] = seq
-            chan = self._channel_by_sid.get(sid) or _TYPE_TO_CHANNEL.get(str(t or ""))
-            if chan:
-                with self._io_lock:
+        with self._io_lock:
+            self.stats["events"] += 1
+            if isinstance(sid, int) and not isinstance(sid, bool) and isinstance(seq, int) and not isinstance(seq, bool):
+                prev_seq = self._last_seq.get(sid)
+                if prev_seq is not None:
+                    if seq > prev_seq + 1:
+                        self.stats["seq_gaps"] += 1
+                        self.seq_gap_detected = True
+                        log.warning("kalshi stream seq gap on sid=%d: expected %d got %d", sid, prev_seq + 1, seq)
+                        return
+                    if seq <= prev_seq:
+                        return
+                self._last_seq[sid] = seq
+                chan = self._channel_by_sid.get(sid) or _TYPE_TO_CHANNEL.get(str(t or ""))
+                if chan:
                     self._cursor_seq[chan] = seq
-        if t == "ticker":
-            tk = msg.get("market_ticker")
-            if not tk or tk.startswith(COMBO_PREFIX):
-                self.stats["dropped_combo"] += bool(tk); return
-            ts_s = _num(msg.get("ts_ms"), 0.0) / 1000.0 or _num(msg.get("ts"), 0.0)
-            if ts_s <= 0:
-                return
-            self._seen(ts_s); self.stats["tickers"] += 1
-            yb, ya, px = _cents(msg.get("yes_bid_dollars")), _cents(msg.get("yes_ask_dollars")), _cents(msg.get("price_dollars"))
-            if "yes_bid_dollars" not in msg and msg.get("yes_bid") is not None:                    # the older cents fields
-                yb, ya, px = _num(msg.get("yes_bid"), math.nan), _num(msg.get("yes_ask"), math.nan), _num(msg.get("price"), math.nan)
-            bs, as_ = _num(msg.get("yes_bid_size_fp")), _num(msg.get("yes_ask_size_fp"))
-            row = self._minute(ts_s, tk)
-            if row is not None:
-                row.yes_bid, row.yes_ask, row.bid_size, row.ask_size = yb, ya, bs, as_
-                if math.isfinite(px) and px > 0:
+            if t == "ticker":
+                tk = msg.get("market_ticker")
+                if not tk or tk.startswith(COMBO_PREFIX):
+                    self.stats["dropped_combo"] += bool(tk); return
+                ts_s = _num(msg.get("ts_ms"), 0.0) / 1000.0 or _num(msg.get("ts"), 0.0)
+                if ts_s <= 0:
+                    return
+                self._seen_locked(ts_s); self.stats["tickers"] += 1
+                yb, ya, px = _cents(msg.get("yes_bid_dollars")), _cents(msg.get("yes_ask_dollars")), _cents(msg.get("price_dollars"))
+                if "yes_bid_dollars" not in msg and msg.get("yes_bid") is not None:                    # the older cents fields
+                    yb, ya, px = _num(msg.get("yes_bid"), math.nan), _num(msg.get("yes_ask"), math.nan), _num(msg.get("price"), math.nan)
+                # Reject crossed/locked frames (bid >= ask) and empty-book 0/100 sentinel quotes before updating
+                # yes_ask_low / yes_bid_high extremes so phantom maker fills can never fire.
+                if math.isfinite(yb) and math.isfinite(ya) and yb >= ya:
+                    self.stats["dropped_bad_quote"] += 1
+                    return
+                yb_valid = math.isfinite(yb) and 0.0 < yb < 100.0
+                ya_valid = math.isfinite(ya) and 0.0 < ya < 100.0
+                if not yb_valid and not ya_valid:
+                    self.stats["dropped_bad_quote"] += 1
+                    return
+                yb_clean = yb if yb_valid else math.nan
+                ya_clean = ya if ya_valid else math.nan
+                px_clean = px if (math.isfinite(px) and 0.0 < px < 100.0) else math.nan
+                bs, as_ = _num(msg.get("yes_bid_size_fp")), _num(msg.get("yes_ask_size_fp"))
+                row = self._minute_locked(ts_s, tk)
+                if row is not None:
+                    row.yes_bid, row.yes_ask, row.bid_size, row.ask_size = yb_clean, ya_clean, bs, as_
+                    if math.isfinite(px_clean):
+                        row.last = px_clean
+                    row.volume = _num(msg.get("volume_fp"), row.volume); row.oi = _num(msg.get("open_interest_fp"), row.oi)
+                    row.dollar_volume = _num(msg.get("dollar_volume"), row.dollar_volume)
+                    if ya_valid:
+                        row.ask_low = min(row.ask_low, ya_clean)
+                    if yb_valid:
+                        row.bid_high = max(row.bid_high, yb_clean)
+                self.quotes[tk] = (ts_s, yb_clean, ya_clean, bs, as_, px_clean); self.dirty.add(tk)
+            elif t == "trade":
+                tk = msg.get("market_ticker")
+                if not tk or tk.startswith(COMBO_PREFIX):
+                    return
+                ts_s = _num(msg.get("ts_ms"), 0.0) / 1000.0 or _num(msg.get("ts"), 0.0)
+                if ts_s <= 0:
+                    return
+                self._seen_locked(ts_s); self.stats["trades"] += 1
+                px = _cents(msg.get("yes_price_dollars")) if "yes_price_dollars" in msg else _num(msg.get("yes_price"), math.nan)
+                cnt = _num(msg.get("count_fp")) if "count_fp" in msg else _num(msg.get("count"))
+                row = self._minute_locked(ts_s, tk)
+                if row is None:
+                    return
+                tside = msg.get("taker_side")
+                if tside == "yes":
+                    row.taker_yes += cnt
+                    if math.isfinite(px) and 0 < px < 100:
+                        row.bought_high = max(row.bought_high, px)
+                elif tside == "no":
+                    row.taker_no += cnt
+                    if math.isfinite(px) and 0 < px < 100:
+                        row.sold_low = min(row.sold_low, px)
+                else:
+                    self.stats["dropped_bad_side"] += 1
+                    log.warning("kalshi stream trade %s has invalid taker_side=%r; skipping", tk, tside)
+                    return
+                row.n_trades += 1; row.max_trade = max(row.max_trade, cnt)
+                if msg.get("is_block_trade"):
+                    row.block += cnt
+                if math.isfinite(px) and 0 < px < 100:
                     row.last = px
-                row.volume = _num(msg.get("volume_fp"), row.volume); row.oi = _num(msg.get("open_interest_fp"), row.oi)
-                row.dollar_volume = _num(msg.get("dollar_volume"), row.dollar_volume)
-                if math.isfinite(ya):
-                    row.ask_low = min(row.ask_low, ya)
-                if math.isfinite(yb):
-                    row.bid_high = max(row.bid_high, yb)
-            self.quotes[tk] = (ts_s, yb, ya, bs, as_, px); self.dirty.add(tk)
-        elif t == "trade":
-            tk = msg.get("market_ticker")
-            if not tk or tk.startswith(COMBO_PREFIX):
-                return
-            ts_s = _num(msg.get("ts_ms"), 0.0) / 1000.0 or _num(msg.get("ts"), 0.0)
-            if ts_s <= 0:
-                return
-            self._seen(ts_s); self.stats["trades"] += 1
-            px = _cents(msg.get("yes_price_dollars")) if "yes_price_dollars" in msg else _num(msg.get("yes_price"), math.nan)
-            cnt = _num(msg.get("count_fp")) if "count_fp" in msg else _num(msg.get("count"))
-            row = self._minute(ts_s, tk)
-            if row is None:
-                return
-            tside = msg.get("taker_side")
-            if tside == "yes":
-                row.taker_yes += cnt
-                if math.isfinite(px) and 0 < px < 100:
-                    row.bought_high = max(row.bought_high, px)
-            elif tside == "no":
-                row.taker_no += cnt
-                if math.isfinite(px) and 0 < px < 100:
-                    row.sold_low = min(row.sold_low, px)
-            else:
-                self.stats["dropped_bad_side"] += 1
-                log.warning("kalshi stream trade %s has invalid taker_side=%r; skipping", tk, tside)
-                return
-            row.n_trades += 1; row.max_trade = max(row.max_trade, cnt)
-            if msg.get("is_block_trade"):
-                row.block += cnt
-            if math.isfinite(px) and px > 0:
-                row.last = px
-        elif t == "market_lifecycle_v2":
-            self.stats["lifecycle"] += 1
-            tk = msg.get("market_ticker"); ev = msg.get("event_type") or ""
-            if not tk or tk.startswith(COMBO_PREFIX):
-                return
-            if ev in SETTLE_EVENTS or msg.get("result"):
-                self.settled.append((tk, msg.get("result"), _num(msg.get("settled_ts") or msg.get("determination_ts") or msg.get("ts"), 0.0) or time.time(), ev or "settled",
-                                     _num(msg.get("close_ts"), 0.0) or None))
-            elif ev in CATALOGUE_EVENTS or not ev:
-                self.catalogue_todo.add(tk)
-        elif t == "fill":
-            self.stats["fills"] += 1
-            parsed = _parse_fill_row(msg)
-            if parsed is not None:
-                self.fill_queue.put(parsed)
-        elif t in ("user_order", "user_orders", "order"):
-            self.stats["orders"] += 1
-            o = msg.get("order") or msg
-            if o.get("order_id"):
-                self.order_queue.put((o.get("order_id"), o.get("status"), _num(o.get("fill_count_fp") if "fill_count_fp" in o else o.get("fill_count"), math.nan),
-                                      _num(o.get("remaining_count_fp") if "remaining_count_fp" in o else o.get("remaining_count"), math.nan), json.dumps(o, default=str)))
+            elif t == "market_lifecycle_v2":
+                self.stats["lifecycle"] += 1
+                tk = msg.get("market_ticker"); ev = msg.get("event_type") or ""
+                if not tk or tk.startswith(COMBO_PREFIX):
+                    return
+                if ev in SETTLE_EVENTS or msg.get("result"):
+                    self.settled.append((tk, msg.get("result"), _num(msg.get("settled_ts") or msg.get("determination_ts") or msg.get("ts"), 0.0) or time.time(), ev or "settled",
+                                         _num(msg.get("close_ts"), 0.0) or None))
+                elif ev in CATALOGUE_EVENTS or not ev:
+                    self.catalogue_todo.add(tk)
+            elif t == "fill":
+                self.stats["fills"] += 1
+                parsed = _parse_fill_row(msg)
+                if parsed is not None:
+                    self.fill_queue.put(parsed)
+            elif t in ("user_order", "user_orders", "order"):
+                self.stats["orders"] += 1
+                o = msg.get("order") or msg
+                if o.get("order_id"):
+                    self.order_queue.put((o.get("order_id"), o.get("status"), _num(o.get("fill_count_fp") if "fill_count_fp" in o else o.get("fill_count"), math.nan),
+                                          _num(o.get("remaining_count_fp") if "remaining_count_fp" in o else o.get("remaining_count"), math.nan), json.dumps(o, default=str)))
 
     # ---- persistence ----
     def prepare_flush(self, before_minute: int) -> tuple[list[int], list[tuple]]:
-        """Atomically pop complete minutes (< ``before_minute``) into DB rows on the event loop so the actual Postgres
+        """Atomically pop complete minutes (< ``before_minute``) into DB rows under ``_io_lock`` so the actual Postgres
         ``executemany`` can run in a worker thread without blocking WebSocket ping/pong keepalives."""
-        done = sorted(m for m in self.minutes if m < before_minute)
-        if not done:
-            return [], []
+        with self._io_lock:
+            done = sorted(m for m in self.minutes if m < before_minute)
+            if not done:
+                return [], []
+            popped = [(m, self.minutes.pop(m)) for m in done]
+            self._in_flight_minutes.update(done)
         rows: list[tuple] = []
-        for m in done:
+        for m, bucket in popped:
             ts = datetime.fromtimestamp(m, timezone.utc)
-            bucket = self.minutes.pop(m)
             for tk, r in bucket.items():
                 f = lambda v: (v if math.isfinite(v) else None)
                 rows.append((tk, ts, f(r.yes_bid), f(r.yes_ask), f(r.last), r.bid_size, r.ask_size, f(r.volume), f(r.oi), f(r.dollar_volume),
                              r.taker_yes, r.taker_no, r.n_trades, r.max_trade, r.block, f(r.ask_low), f(r.bid_high), f(r.sold_low), f(r.bought_high)))
-        self._in_flight_minutes.update(done)
         return done, rows
 
     def commit_flush(self, done: list[int], rows: list[tuple]) -> int:
@@ -410,17 +435,23 @@ class Aggregator:
             raise
 
     def flush_bound(self, now: float) -> int:
+        with self._io_lock:
+            max_ev = self.max_event_s
+            last_wall = self.last_event_wall
         cur = int(now // 60) * 60
-        wm = int((self.max_event_s - FLUSH_GRACE_S) // 60) * 60
-        if now - self.last_event_wall >= FLUSH_FALLBACK_S:
+        wm = int((max_ev - FLUSH_GRACE_S) // 60) * 60
+        if now - last_wall >= FLUSH_FALLBACK_S:
             wm = max(wm, int((now - FLUSH_FALLBACK_S) // 60) * 60)
         return min(cur, wm)
 
     def write_quotes(self) -> int:
-        todo, self.dirty = self.dirty, set()
+        with self._io_lock:
+            todo = self.dirty
+            self.dirty = set()
+            snap = {tk: self.quotes.get(tk) for tk in todo}
         rows = []
         for tk in todo:
-            q = self.quotes.get(tk)
+            q = snap.get(tk)
             if q is None:
                 continue
             ts_s, yb, ya, bs, as_, px = q
@@ -434,15 +465,19 @@ class Aggregator:
                                           "ON CONFLICT (ticker) DO UPDATE SET ts = EXCLUDED.ts, yes_bid = EXCLUDED.yes_bid, yes_ask = EXCLUDED.yes_ask, mid = EXCLUDED.mid, "
                                           "bid_size = EXCLUDED.bid_size, ask_size = EXCLUDED.ask_size, last = COALESCE(EXCLUDED.last, kalshi_quotes.last), updated_at = now()", rows)
         except Exception:
-            self.dirty |= todo
+            with self._io_lock:
+                self.dirty |= todo
             log.exception("quote upsert failed; %d quotes retried", len(todo))
             return 0
         return len(rows)
 
     def write_settlements(self) -> int:
-        rows, self.settled = self.settled, []
+        with self._io_lock:
+            rows = self.settled
+            self.settled = []
         if not rows:
             return 0
+        need_cat: list[str] = []
         try:
             with transaction() as conn:
                 for tk, result, ts_s, ev, close_ts in rows:
@@ -451,12 +486,16 @@ class Aggregator:
                                  "close_time = COALESCE(kalshi_markets.close_time, %s), updated_at = now()",
                                  (tk, ev, result if result in ("yes", "no") else None, datetime.fromtimestamp(ts_s, timezone.utc), datetime.fromtimestamp(close_ts, timezone.utc) if close_ts else None))
                     if result not in ("yes", "no"):
-                        self.catalogue_todo.add(tk)                 # the result comes with the market fetch when the message lacks it
+                        need_cat.append(tk)                 # the result comes with the market fetch when the message lacks it
         except Exception:
-            self.settled = rows + self.settled
+            with self._io_lock:
+                self.settled = rows + self.settled
             log.exception("settlement rows failed; %d retried", len(rows))
             return 0
-        self.stats["settled"] += len(rows)
+        with self._io_lock:
+            if need_cat:
+                self.catalogue_todo.update(need_cat)
+            self.stats["settled"] += len(rows)
         return len(rows)
 
     def write_private(self) -> int:
@@ -617,9 +656,10 @@ def archive_old(keep_days: int) -> int:
 
 def _status(agg: Aggregator, extra: dict) -> None:
     try:
+        stats_snap = agg.stats_snapshot()
         with transaction() as conn:
             conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                         (STATUS_KEY, json.dumps({**agg.stats, **extra, "updated_at": datetime.now(timezone.utc).isoformat()}, default=str)))
+                         (STATUS_KEY, json.dumps({**stats_snap, **extra, "updated_at": datetime.now(timezone.utc).isoformat()}, default=str)))
     except Exception:
         log.debug("kalshi stream status write failed", exc_info=True)
 
@@ -706,21 +746,30 @@ async def _run(stop: threading.Event | None, agg: Aggregator) -> None:
                             asyncio.to_thread(_logged, "REST fill catch-up periodic sweep", catchup_fills_rest, None, subaccount=config.KALSHI_SUBACCOUNT, agg=agg)
                         )
                         last_fill_catchup = now
-                    if now - last_life >= LIFECYCLE_S and agg.catalogue_todo and (bg["fetch"] is None or bg["fetch"].done()):
-                        todo = sorted(agg.catalogue_todo)[:200]; agg.catalogue_todo -= set(todo)
-                        bg["fetch"] = asyncio.create_task(asyncio.to_thread(_logged, "markets fetched from the lifecycle channel", fetch_markets, todo)); last_life = now
+                    if now - last_life >= LIFECYCLE_S and (bg["fetch"] is None or bg["fetch"].done()):
+                        todo = agg.pop_catalogue_todo(200)
+                        if todo:
+                            bg["fetch"] = asyncio.create_task(asyncio.to_thread(_logged, "markets fetched from the lifecycle channel", fetch_markets, todo)); last_life = now
                     if now - last_cat >= CATALOGUE_S and (bg["catalogue"] is None or bg["catalogue"].done()):
                         bg["catalogue"] = asyncio.create_task(asyncio.to_thread(_logged, "open markets refreshed", refresh_open_markets, None, stop)); last_cat = now
                     if now - last_archive >= ARCHIVE_S and (bg["archive"] is None or bg["archive"].done()):
                         bg["archive"] = asyncio.create_task(asyncio.to_thread(_logged, "archived old Kalshi minute rows", archive_old, config.KALSHI_MINUTES_KEEP_DAYS)); last_archive = now
                     if now - last_status >= STATUS_S:
-                        _status(agg, {"events_per_s": rate_n / max(now - rate_t, 1e-9), "pending_minutes": len(agg.minutes), "lag_s": now - last_msg, "connected": True,
-                                      "tickers_quoted": len(agg.quotes), "catalogue_todo": len(agg.catalogue_todo), "private": private,
-                                      "flushed_through": agg.flushed_through.isoformat() if agg.flushed_through else None,
-                                      "event_watermark": datetime.fromtimestamp(agg.max_event_s, timezone.utc).isoformat() if agg.max_event_s else None})
+                        with agg._io_lock:
+                            pending_min = len(agg.minutes)
+                            tickers_q = len(agg.quotes)
+                            cat_todo = len(agg.catalogue_todo)
+                            ft = agg.flushed_through
+                            max_ev = agg.max_event_s
+                        _status(agg, {"events_per_s": rate_n / max(now - rate_t, 1e-9), "pending_minutes": pending_min, "lag_s": now - last_msg, "connected": True,
+                                      "tickers_quoted": tickers_q, "catalogue_todo": cat_todo, "private": private,
+                                      "flushed_through": ft.isoformat() if ft else None,
+                                      "event_watermark": datetime.fromtimestamp(max_ev, timezone.utc).isoformat() if max_ev else None})
                         rate_n = 0; rate_t = now; last_status = now
         except Exception as e:
-            agg.stats["reconnects"] += 1; log.warning("kalshi stream: %s; reconnecting in %.0fs", e, backoff)
+            with agg._io_lock:
+                agg.stats["reconnects"] += 1
+            log.warning("kalshi stream: %s; reconnecting in %.0fs", e, backoff)
             _status(agg, {"connected": False, "last_error": str(e)[:200]})
             await asyncio.sleep(backoff); backoff = min(60.0, backoff * 2)
     for t in bg.values():
@@ -747,4 +796,5 @@ def main(stop_event: threading.Event | None = None) -> None:
         asyncio.run(_run(stop_event, agg))
     finally:
         _status(agg, {"connected": False, "stage": "stopped"})
-        record_event("info", "kalshi_stream", "kalshi stream stopped", {k: agg.stats.get(k) for k in ("events", "tickers", "trades", "flushed_rows", "settled", "reconnects")})
+        snap = agg.stats_snapshot()
+        record_event("info", "kalshi_stream", "kalshi stream stopped", {k: snap.get(k) for k in ("events", "tickers", "trades", "flushed_rows", "settled", "reconnects")})

@@ -139,16 +139,28 @@ class AssetBookState:
             return False
         if is_rest_rebuild:
             # Ignore stale REST rebuild if a newer valid snapshot already landed since rebuild started
-            if expected_epoch is not None and self._rebuild_epoch > expected_epoch and self.hl_last_seq_ms > ex_ts_ms:
+            stale_vs_live = self.hl_last_seq_ms > ex_ts_ms and (
+                expected_epoch is None or self._rebuild_epoch > expected_epoch
+            )
+            if stale_vs_live:
+                if self.bids and self.asks and self.bids[0][0] < self.asks[0][0]:
+                    self.degraded = False
+                    self.degraded_reason = None
+                    self.hl_bbo_last_seq_ms = 0.0
+                    return True
                 return False
         elif self.hl_last_seq_ms > 0 and ex_ts_ms < self.hl_last_seq_ms:
             self.seq_gaps += 1
             self.degraded = True
             self.degraded_reason = f"HL l2Book ts regression ({ex_ts_ms:.0f} < {self.hl_last_seq_ms:.0f})"
             return False
-        clear_reconn = (not is_rest_rebuild) and (self.degraded_reason == "reconnecting; awaiting fresh l2Book")
-        self.prev_bids = [] if (is_rest_rebuild or clear_reconn) else self.bids
-        self.prev_asks = [] if (is_rest_rebuild or clear_reconn) else self.asks
+        # Hyperliquid l2Book delivers full snapshots: any valid uncrossed snapshot with newer exchange ts recovers degraded state
+        clear_degraded = (
+            is_rest_rebuild
+            or (self.degraded and (self.hl_last_seq_ms == 0.0 or ex_ts_ms > self.hl_last_seq_ms))
+        )
+        self.prev_bids = [] if clear_degraded else self.bids
+        self.prev_asks = [] if clear_degraded else self.asks
         self.bids, self.asks = b, a
         self.hl_ex_ts_ms = float(ex_ts_ms)
         self.hl_recv_ts_ms = float(recv_ts_ms)
@@ -160,7 +172,7 @@ class AssetBookState:
         self.hl_last_seq_ms = float(ex_ts_ms)
         self.tick_seq += 1
         self._rebuild_epoch += 1
-        if is_rest_rebuild or clear_reconn:
+        if clear_degraded:
             self.degraded = False
             self.degraded_reason = None
             self.hl_bbo_last_seq_ms = 0.0
@@ -591,10 +603,15 @@ class HLWebSocketFeed:
                                 with self._get_asset_lock(a):
                                     st.reset_for_reconnect()
                         if self.on_reconnect:
-                            try:
-                                self.on_reconnect()
-                            except Exception as e:
-                                log.warning("hl_ws on_reconnect callback error: %s", e)
+                            cb = self.on_reconnect
+
+                            def _run_on_reconnect() -> None:
+                                try:
+                                    cb()
+                                except Exception as e:
+                                    log.warning("hl_ws on_reconnect callback error: %s", e)
+
+                            threading.Thread(target=_run_on_reconnect, name="hl_ws_on_reconnect", daemon=True).start()
                     for a in cur_assets:
                         wire_coin = self._hl_coin(a)
                         for typ in ("l2Book", "bbo", "trades", "activeAssetCtx"):

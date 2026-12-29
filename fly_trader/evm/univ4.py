@@ -78,7 +78,10 @@ def decode_swap(data: bytes, *, has_hop_price: bool = False) -> dict:
 def quote_calldata(key: tuple, token_in: str, amount_in: int, hook_data: bytes = b"") -> bytes:
     if isinstance(amount_in, bool) or not isinstance(amount_in, int) or amount_in <= 0:
         raise ValueError("amount_in must be a positive integer")
-    zfo = token_in.lower() == key[0]
+    tin = token_in.lower()
+    if tin not in (key[0], key[1]):
+        raise ValueError("token_in is not in the pool")
+    zfo = tin == key[0]
     return abi.encode_call(f"quoteExactInputSingle({QUOTE_SINGLE})", (key, zfo, amount_in, hook_data))
 
 

@@ -110,14 +110,17 @@ def psr_dsr(returns: np.ndarray, *, sr_benchmark: float = 0.0, n_eff: float = 1.
     psr = float(norm.cdf((sr - sr_benchmark) * math.sqrt(n - 1) / denom))
 
     # Expected maximum SR across N_eff independent standard-normal trials (Euler-Mascheroni approximation)
+    # Clamped >= 0 so sr_star >= sr_benchmark and DSR <= PSR for ALL n_eff >= 1.0 (incl. small n_eff in (1, 1.6)).
     ne = max(1.0, float(n_eff))
     if ne <= 1.0001:
         sr_star = sr_benchmark
     else:
         emc = 0.5772156649015329
-        sr_star = sr_benchmark + (1.0 / math.sqrt(max(n - 1, 1))) * (
-            (1.0 - emc) * norm.ppf(1.0 - 1.0 / ne) + emc * norm.ppf(1.0 - 1.0 / (ne * math.e))
+        em_term = max(
+            0.0,
+            (1.0 - emc) * float(norm.ppf(1.0 - 1.0 / ne)) + emc * float(norm.ppf(1.0 - 1.0 / (ne * math.e))),
         )
+        sr_star = sr_benchmark + (1.0 / math.sqrt(max(n - 1, 1))) * em_term
     dsr = float(norm.cdf((sr - sr_star) * math.sqrt(n - 1) / denom))
     return {
         "sharpe_ann": float(sr * math.sqrt(periods_per_year)),
@@ -316,12 +319,6 @@ def model_confidence_set(returns_matrix: np.ndarray, *, alpha: float = 0.10, n_b
     return surv
 
 
-def diebold_mariano(e1: np.ndarray, e2: np.ndarray, h: int = 1) -> tuple[float, float]:
-    """Diebold-Mariano (1995) predictive-accuracy test on squared errors ``e1^2 - e2^2`` (positive favors model 2)."""
-    d = np.asarray(e1, dtype=np.float64) ** 2 - np.asarray(e2, dtype=np.float64) ** 2
-    return newey_west_tstat(d, max_lag=max(1, h - 1))
-
-
 # ---------------------------------------------------------------- Exact Hyperliquid Double-Friction Replay
 @dataclass
 class ReplayResult:
@@ -415,10 +412,10 @@ def replay_portfolio(
             asset_pnl = cur_ntl * rets[i]
             dp += float(np.sum(asset_pnl))
             cur_ntl = cur_ntl + asset_pnl
-            # 2. Exact UTC funding hours crossed (handles 15m, 1h, 4h, and irregular bars)
+            # 2. Exact UTC funding hours crossed on left-labeled bar [ts[i-1], ts[i])
             hc = int(hrs_arr[i - 1])
             if hc > 0:
-                fc = -float(np.dot(cur_ntl, fr[i])) * hc
+                fc = -float(np.dot(cur_ntl, fr[i - 1])) * hc
                 dp += fc
                 fund_tot += fc
             # 3. Maintenance margin liquidation check on post-MtM bar equity

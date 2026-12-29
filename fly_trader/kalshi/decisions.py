@@ -35,7 +35,6 @@ from ..train.decisions import DecisionSet
 from . import data as D
 from .features import K_COLS, KALSHI_FEATURE_VERSION, KIDX
 from .mature import part_current
-from .vendor import kalshi_client as kc
 
 X_COLS = list(K_COLS)
 

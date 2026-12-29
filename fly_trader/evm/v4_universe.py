@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from ..db.connection import transaction
 from ..chain.evm import EvmRpc, EvmRpcError
-from . import index, meta, minutes, prices, scan, templates, token_check, v4
+from . import index, meta, minutes, prices, scan, templates, token_check, univ4, v4, wallet_skill
 from .rpc import EvmChainRpc, _rate_limited, logs_rpc
 from .spec import EvmChainSpec
 
@@ -218,20 +218,40 @@ def _register_candidates(conn, spec: EvmChainSpec) -> int:
 
 
 def _run_checks(spec: EvmChainSpec, deadline: float) -> int:
-    v4_tbl, p_tbl, k_tbl = spec.t("v4_tokens"), spec.t("pools"), spec.t("v4_keys")
+    v4_tbl, p_tbl, k_tbl, a_tbl = spec.t("v4_tokens"), spec.t("pools"), spec.t("v4_keys"), spec.t("assets")
     with transaction() as conn:
         todo = conn.execute(
-            f"SELECT v.token, v.first_pool, v.first_block, v.quote_asset, "
-            f"(SELECT k.init_tx FROM {k_tbl} k WHERE k.pool_id = v.first_pool) AS init_tx "
-            f"FROM {v4_tbl} v LEFT JOIN {p_tbl} p ON p.token = v.token WHERE v.status = 'pending' AND v.attempts < %s "
-            f"ORDER BY COALESCE(p.swaps_seen, 0) DESC LIMIT %s", (MAX_ATTEMPTS, spec.v4_checks_per_slot())).fetchall()
+            f"SELECT v.token, v.first_pool, v.first_block, v.quote_asset, v.creator AS known_creator, "
+            f"k.init_tx, k.currency0, k.currency1, k.fee, k.tick_spacing, k.hooks, a.decimals AS qdec "
+            f"FROM {v4_tbl} v "
+            f"LEFT JOIN {k_tbl} k ON k.pool_id = v.first_pool "
+            f"LEFT JOIN {a_tbl} a ON a.asset = v.quote_asset "
+            f"LEFT JOIN {p_tbl} p ON p.token = v.token "
+            f"WHERE v.status = 'pending' AND v.attempts < %s "
+            f"ORDER BY COALESCE(p.swaps_seen, 0) DESC LIMIT %s",
+            (MAX_ATTEMPTS, spec.v4_checks_per_slot()),
+        ).fetchall()
     if not todo:
         return 0
-    rpc = slot_rpc(spec, deadline); checked = 0; pm = spec.pool_manager()
+    rpc = slot_rpc(spec, deadline); checked = 0; pm = spec.pool_manager(); quoter = spec.v4_quoter()
     for r in todo:
         tok = r["token"]
         try:
-            res = token_check.check(rpc, tok, extra_majors=spec.extra_majors)
+            pk = None
+            if (r.get("currency0") and r.get("currency1") and r.get("fee") is not None
+                    and r.get("tick_spacing") is not None and r.get("quote_asset")):
+                try:
+                    pk = univ4.pool_key(r["currency0"], r["currency1"], int(r["fee"]), int(r["tick_spacing"]), r.get("hooks") or ZERO)
+                except ValueError:
+                    pk = None
+            qa = (r.get("quote_asset") or ZERO).lower()
+            qdec = 18 if qa in (ZERO, spec.wrapped_native()) else r.get("qdec")
+            probe_in = token_check.probe_amount_for_decimals(qdec)
+            res = token_check.check(
+                rpc, tok, extra_majors=spec.extra_majors,
+                pool_key=pk, quoter=quoter, quote_asset=r.get("quote_asset"),
+                holder=pm, amount_in=probe_in,
+            )
             if not r.get("init_tx"):
                 ok = False; reason = "missing pool init_tx: cannot verify creator safety"; creator = None
             else:
@@ -242,7 +262,9 @@ def _run_checks(spec: EvmChainSpec, deadline: float) -> int:
                 ok = bool(res["ok"]); reason = res["reason"]
                 if ok and spec.v4_require_template() and not templates.known(res.get("template")):
                     ok = False; reason = templates.DEVIATES
-                if ok and (not creator or token_check.creator_can_move(rpc, tok, creator, pm)):
+                if ok and (not creator or token_check.creator_can_move(
+                    rpc, tok, creator, pm, deployer=r.get("known_creator"), owner=res.get("owner"),
+                )):
                     ok = False; reason = "its creator can move holders' tokens without approval"
             with transaction() as conn:
                 if ok:
@@ -303,13 +325,20 @@ def backfill_keys(spec: EvmChainSpec, rpc=None) -> int:
     return total
 
 
-def backfill_history(spec: EvmChainSpec, rpc=None) -> int:
-    """Backfill pre-``live_from`` swaps for indexed plain-v4 pools."""
-    rpc = rpc or logs_rpc(spec); p_tbl = spec.t("pools")
+def backfill_history(spec: EvmChainSpec, rpc=None) -> dict:
+    """Backfill pre-``live_from`` swaps, recompute per-minute bars (never past the stream's minutes cursor), and
+    populate ``own_dd60``/``own_max60`` outcomes for plain-v4 coins whose pool histories are complete."""
+    rpc = rpc or logs_rpc(spec)
+    p_tbl, s_tbl, m_tbl = spec.t("pools"), spec.t("scan"), spec.t("meta")
+    min_cur_name = f"{spec.chain}_minutes"
     with transaction() as conn:
-        pools = conn.execute(f"SELECT pool_id, token, init_block, live_from, ready_through FROM {p_tbl} "
-                             "WHERE indexed AND NOT is_launchpad AND live_from IS NOT NULL AND (ready_through IS NULL OR ready_through < live_from - 1)").fetchall()
+        pools = [dict(r) for r in conn.execute(
+            f"SELECT pool_id, token, init_block, live_from, ready_through FROM {p_tbl} "
+            "WHERE indexed AND NOT is_launchpad AND live_from IS NOT NULL "
+            "AND (ready_through IS NULL OR ready_through < live_from - 1)"
+        ).fetchall()]
     done = 0
+    n_mins = 0
     for p in pools:
         lo = int(p["ready_through"]) + 1 if p["ready_through"] is not None else int(p["init_block"] or spec.start_block())
         end = int(p["live_from"]) - 1
@@ -318,10 +347,43 @@ def backfill_history(spec: EvmChainSpec, rpc=None) -> int:
             logs = index._get_logs(rpc, [spec.pool_manager()], lo, hi, [index.V4_TOPICS0, [p["pool_id"]]])
             with transaction() as conn:
                 index.apply_v4(conn, rpc, spec, logs, [], pool_ids=[p["pool_id"]])
+                evs = [e for e in (v4.decode(g) for g in logs) if e and e.get("ts")]
+                if evs:
+                    mr = conn.execute(f"SELECT detail FROM {s_tbl} WHERE name = %s", (min_cur_name,)).fetchone()
+                    through = int(((mr["detail"] or {}) if mr else {}).get("through") or 0)
+                    t0 = int(min(e["ts"] for e in evs) // 60) * 60
+                    t1 = min(through, int(max(e["ts"] for e in evs) // 60) * 60 + 60)
+                    d = t0 - t0 % 86400
+                    while d < t1:
+                        a, z = max(t0, d), min(t1, d + 86400)
+                        if z > a:
+                            sk = wallet_skill.table_for(spec, datetime.fromtimestamp(d, timezone.utc).date())
+                            n_mins += minutes.write(conn, spec, minutes.aggregate(conn, spec, a, z, sk, tokens=[p["token"]]))
+                        d += 86400
                 conn.execute(f"UPDATE {p_tbl} SET ready_through = %s WHERE pool_id = %s", (hi, p["pool_id"]))
             lo = hi + 1
         done += 1
-    return done
+    n_outcomes = 0
+    with transaction() as conn:
+        mr = conn.execute(f"SELECT detail FROM {s_tbl} WHERE name = %s", (min_cur_name,)).fetchone()
+        through = int(((mr["detail"] or {}) if mr else {}).get("through") or 0)
+        due = conn.execute(
+            f"SELECT m.mint, m.graduated_at FROM {m_tbl} m WHERE m.source = 'v4' AND m.own_dd60 IS NULL "
+            f"AND m.graduated_at IS NOT NULL "
+            f"AND m.graduated_at + interval '61 minutes' <= COALESCE(NULLIF(to_timestamp(%s), to_timestamp(0)), (SELECT max(ts) FROM {spec.t('minutes')})) "
+            f"AND NOT EXISTS (SELECT 1 FROM {p_tbl} p WHERE p.token = m.mint AND p.indexed AND NOT p.is_launchpad "
+            f"AND p.live_from IS NOT NULL AND coalesce(p.ready_through, p.init_block - 1) < p.live_from - 1)",
+            (through,),
+        ).fetchall()
+        for r in due:
+            o = meta.outcomes(conn, spec, r["mint"], r["graduated_at"])
+            if o is not None:
+                conn.execute(
+                    f"UPDATE {m_tbl} SET own_dd60 = %s, own_max60 = %s, updated_at = now() WHERE mint = %s",
+                    (o[0], o[1], r["mint"]),
+                )
+                n_outcomes += 1
+    return {"pools": done, "minutes": n_mins, "outcomes": n_outcomes}
 
 
 def backfill_main(spec: EvmChainSpec, *, keys: bool = True, history: bool = True) -> dict:
@@ -330,5 +392,5 @@ def backfill_main(spec: EvmChainSpec, *, keys: bool = True, history: bool = True
     if keys:
         out["keys"] = backfill_keys(spec, rpc)
     if history:
-        out["pools"] = backfill_history(spec, rpc)
+        out.update(backfill_history(spec, rpc))
     return out
