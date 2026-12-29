@@ -193,7 +193,6 @@ def test_high42_rh_spot_stays_visible_and_live_active_with_open_position_even_wh
     monkeypatch.setattr(config, "HL_SPOT_ENABLED", False)
     monkeypatch.setattr(mr_1h, "enabled_state", lambda conn: (False, "default"))
     monkeypatch.setattr(mr_1h, "latest_current", lambda conn, require_deployable=False: None)
-    monkeypatch.setattr(spot, "wallet_summary", lambda c: {"chain": c, "unit": "ETH", "address": None, "native": None, "error": None})
 
     # Clean slate: hidden everywhere when disabled and no open live_rh_spot exposure
     with transaction() as conn:
@@ -242,18 +241,16 @@ def test_high42_rh_spot_stays_visible_and_live_active_with_open_position_even_wh
 
 
 # ---------------------------------------------------------------- MED-27a
-def test_med27a_csp_header_allows_inline_styles_data_images_and_ws_without_unsafe_eval(console):
+def test_med27a_csp_header_allows_data_images_and_bundles_static_chart_css_strictly(console):
+    from fly_trader.ui import server as ui_server
     r = console.get("/api/meta")
     csp = r.headers["content-security-policy"]
-    assert "default-src 'self'" in csp
-    assert "style-src 'self' 'unsafe-inline'" in csp
-    assert "img-src 'self' data:" in csp
-    assert "connect-src 'self' ws: wss:" in csp
-    assert "frame-ancestors 'none'" in csp
-    assert "object-src 'none'" in csp
-    assert "base-uri 'self'" in csp
-    assert "unsafe-eval" not in csp
-    assert "script-src" not in csp  # script-src stays strictly inherited from default-src 'self'
+    assert csp == "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+    assert "unsafe-eval" not in csp and "unsafe-inline" not in csp
+    css_files = list((ui_server.CONSOLE_DIR / "assets").glob("index-*.css"))
+    assert css_files
+    css_text = css_files[0].read_text(encoding="utf-8")
+    assert ".apexcharts-canvas" in css_text and "--highcharts-neutral-color-80" in css_text
 
 
 # ---------------------------------------------------------------- MED-27b

@@ -200,8 +200,15 @@ function WalletCard({ c, onWithdraw }: { c: WalletChain; onWithdraw: () => void 
       )}
     </>
   )
+  const cardTitle = isHl
+    ? 'Hyperliquid — Perps wallet'
+    : isHlSpot
+      ? 'Hyperliquid — Spot wallet'
+      : c.chain === 'rh_spot'
+        ? 'Robinhood Chain — Spot wallet'
+        : `${c.name} bot wallet`
   return (
-    <Card title={isHl ? 'Perps — Hyperliquid wallet' : `${c.name} bot wallet`} icon="wallet" actions={actions} className="h-100">
+    <Card title={cardTitle} icon="wallet" actions={actions} className="h-100">
       {!w.address
         ? <Md className="caption mb-0" text={c.no_wallet} />
         : (

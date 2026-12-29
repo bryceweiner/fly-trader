@@ -30,6 +30,7 @@ export function HourWheel({ buckets, unit, shift = 0, height = 440 }: { buckets:
     if (!el.current) return
     const c = Highcharts.chart(el.current, {
       chart: { type: 'variablepie', backgroundColor: 'transparent', height, style: { fontFamily: 'IBM Plex Mono, SFMono-Regular, Menlo, monospace' } },
+      palette: { injectCSS: false, colorScheme: 'dark' },
       title: { text: undefined },
       credits: { enabled: false },
       accessibility: { enabled: false },

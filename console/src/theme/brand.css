@@ -1150,6 +1150,7 @@ pre.log {
 
 /* ---- apexcharts tooltip override to match website */
 .apexcharts-tooltip {
+  --apx-tt-bg: var(--bg-elevated);
   border-radius: 0 !important;
   border: var(--rule) solid var(--border-bright) !important;
   background: var(--bg-elevated) !important;

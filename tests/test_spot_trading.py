@@ -450,3 +450,49 @@ def test_safety_check_includes_live_rh_spot_and_hl_spot_stream():
     assert "live_rh_spot" in src
     assert "rh_spot_intents" in src
     assert "rh_spot_txs" in src
+
+
+def test_wallets_live_on_safety_not_spot_overview(console, monkeypatch):
+    monkeypatch.setattr(config, "RH_ENABLED", True)
+    monkeypatch.setattr(config, "RH_SPOT_ENABLED", True)
+    monkeypatch.setattr(config, "HL_ENABLED", True)
+    monkeypatch.setattr(config, "HL_SPOT_ENABLED", True)
+    monkeypatch.setattr(config, "HL_WALLET_ADDRESS", "0x" + "a" * 40)
+    monkeypatch.setattr(config, "HL_SPOT_WALLET_ADDRESS", "0x" + "b" * 40)
+    safety.wallet_summary.cache_clear()
+    safety.hl_wallet_summary.cache_clear()
+    safety.hl_spot_wallet_summary.cache_clear()
+    monkeypatch.setattr(wallets, "summary", lambda c: {
+        "chain": c, "unit": "SOL" if c == "sol" else "ETH", "address": None, "native": None, "error": None,
+        "n_open": 0, "positions": 0.0, "marked_at": None, "price_usd": None, "price_at": None,
+        "native_usd": None, "positions_usd": None, "total_usd": None,
+    })
+    monkeypatch.setattr(wallets, "address", lambda _c: None)
+    monkeypatch.setattr(safety, "hl_wallet_summary", lambda addr: {
+        "chain": "hyperliquid", "unit": "USDC", "address": addr, "native": 10.0, "error": None,
+        "n_open": 0, "positions": 0.0, "marked_at": None, "price_usd": 1.0, "price_at": None,
+        "native_usd": 10.0, "positions_usd": 0.0, "total_usd": 10.0,
+        "perp_equity_usd": 10.0, "perp_withdrawable_usd": 10.0, "spot_usdc_free": 0.0, "open_orders": 0,
+    })
+    monkeypatch.setattr(safety, "hl_spot_wallet_summary", lambda addr: {
+        "chain": "hl_spot", "unit": "USDC", "address": addr, "native": 25.0, "error": None,
+        "n_open": 0, "positions": 0.0, "marked_at": None, "price_usd": 1.0, "price_at": None,
+        "native_usd": 25.0, "positions_usd": 0.0, "total_usd": 25.0,
+        "spot_usdc_free": 25.0, "spot_tokens_usd": 0.0, "spot_token_count": 0, "spot_holdings": [], "open_orders": 0,
+    })
+
+    # Spot overview topics must not embed/poll wallet cards
+    monkeypatch.setattr(spot, "_hl_inventory", lambda: {"history": {}, "ws": {"n_days": 0, "earliest_day": None, "latest_day": None, "n_files": 0, "mb": 0.0}, "total_mb": 0.0, "pairs": []})
+    ov_rh = spot.overview({"chain": "rh"})
+    ov_hl = spot.overview({"chain": "hl"})
+    assert "wallet" not in ov_rh
+    assert "wallet" not in ov_hl
+
+    # Safety & wallet must return all enabled wallets concurrently including Hyperliquid Perps & Spot
+    chains = [c["chain"] for c in console.topic("safety.wallets").json()["chains"]]
+    assert "hyperliquid" in chains and "hl_spot" in chains and "rh_spot" in chains
+
+    # SpotOverview.tsx must not render inline wallet cards
+    spot_tsx = (Path(__file__).resolve().parents[1] / "console" / "src" / "pages" / "SpotOverview.tsx").read_text(encoding="utf-8")
+    assert "HL Spot wallet" not in spot_tsx
+    assert "RH Spot wallet" not in spot_tsx
