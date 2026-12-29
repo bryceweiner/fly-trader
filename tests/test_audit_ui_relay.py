@@ -181,9 +181,23 @@ def test_security_headers_and_body_params_limits(audit_console):
         audit_console.get("/"),
     ):
         assert resp.headers["x-frame-options"] == "DENY"
-        assert resp.headers["content-security-policy"] == "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        assert resp.headers["content-security-policy"] == "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
         assert resp.headers["x-content-type-options"] == "nosniff"
         assert resp.headers["referrer-policy"] == "no-referrer"
+
+    # Built console CSS must statically bundle ApexCharts + Highcharts rules so strict style-src 'self' never strips chart layout
+    css_files = list((server.CONSOLE_DIR / "assets").glob("index-*.css"))
+    assert css_files, "console CSS bundle missing"
+    css_text = css_files[0].read_text(encoding="utf-8")
+    for selector in (
+        ".apexcharts-canvas",
+        ".apexcharts-tooltip",
+        ".apexcharts-tooltip-marker",
+        ".apexcharts-legend",
+        ".apexcharts-legend-series",
+        "--highcharts-neutral-color-80",
+    ):
+        assert selector in css_text, f"missing static chart CSS rule {selector!r} under strict CSP"
 
     # Oversized POST body rejected with 413
     big = json.dumps({"pad": "x" * (server.MAX_BODY_BYTES + 100)}).encode()

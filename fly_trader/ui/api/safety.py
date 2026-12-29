@@ -14,6 +14,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from ... import config, markets
@@ -190,7 +191,7 @@ def hl_wallet_summary(addr: str) -> dict:
     try:
         import httpx
         url = config.HL_API_URL
-        with httpx.Client(timeout=8.0) as cli:
+        with httpx.Client(timeout=5.0) as cli:
             chs = cli.post(url, json={"type": "clearinghouseState", "user": addr}).json() or {}
             ms = chs.get("marginSummary") or {}
             perp_eq = float(ms.get("accountValue") or 0.0)
@@ -231,7 +232,7 @@ def hl_spot_wallet_summary(addr: str) -> dict:
         import httpx
         from ...hl_spot.venue import parse_spot_meta_and_ctxs
         url = config.HL_API_URL
-        with httpx.Client(timeout=8.0) as cli:
+        with httpx.Client(timeout=5.0) as cli:
             r_schs = cli.post(url, json={"type": "spotClearinghouseState", "user": addr})
             r_schs.raise_for_status()
             schs = r_schs.json()
@@ -295,12 +296,48 @@ def hl_spot_wallet_summary(addr: str) -> dict:
 
 
 # ---------------------------------------------------------------- wallets
+def _fetch_summaries(tasks: dict[str, object]) -> dict[str, dict]:
+    """Run independent per-chain wallet summary lookups concurrently so one slow RPC/HTTP endpoint never stalls all wallet cards."""
+    if len(tasks) <= 1:
+        return {k: fn() for k, fn in tasks.items()}
+    results: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(tasks)), thread_name_prefix="wallet-sum") as pool:
+        futs = {k: pool.submit(fn) for k, fn in tasks.items()}
+        for k, fut in futs.items():
+            try:
+                results[k] = fut.result()
+            except Exception as e:
+                log.warning("wallet summary %s failed: %s", k, scrub(str(e)))
+                results[k] = {"chain": k, "unit": "", "address": None, "native": None,
+                              "error": f"{type(e).__name__}: {scrub(str(e))[:200]}",
+                              "n_open": 0, "positions": 0.0, "marked_at": None,
+                              "price_usd": None, "price_at": None, "native_usd": None,
+                              "positions_usd": None, "total_usd": None}
+    return results
+
+
 @topic("safety.wallets", every=30)
 def wallets_panel(params: dict) -> dict:
     """One column per enabled chain (plus RH Spot, Hyperliquid Perps, and HL Spot when enabled): balances in USD, withdrawals & history."""
+    enabled_mkts = list(markets.enabled())
+    show_rh_spot = _show_rh_spot()
+    show_hl = hl_enabled()
+    show_hl_spot = bool(config.HL_SPOT_ENABLED)
+    hl_addr = (config.HL_WALLET_ADDRESS or "").strip() or None if show_hl else None
+    hls_addr = (config.HL_SPOT_WALLET_ADDRESS or "").strip() or None if show_hl_spot else None
+
+    summary_tasks: dict[str, object] = {m.chain: (lambda c=m.chain: wallet_summary(c)) for m in enabled_mkts}
+    if show_rh_spot:
+        summary_tasks["rh_spot"] = lambda: wallet_summary("rh_spot")
+    if show_hl:
+        summary_tasks["hyperliquid"] = lambda a=hl_addr: hl_wallet_summary(a or "")
+    if show_hl_spot:
+        summary_tasks["hl_spot"] = lambda a=hls_addr: hl_spot_wallet_summary(a or "")
+    summaries = _fetch_summaries(summary_tasks)
+
     out = []
-    for m in markets.enabled():
-        c = m.chain; w = wallet_summary(c); addr = wallets.address(c)
+    for m in enabled_mkts:
+        c = m.chain; w = summaries[c]; addr = wallets.address(c)
         name = "Robinhood Chain — Memecoins" if c == "rh" else m.name
         row = {"chain": c, "name": name, "unit": m.unit, "price_source": PRICE_SOURCE[c], "no_wallet": NO_WALLET[c], "setting": wallets.SETTINGS[c],
                "summary": w, "explorer": wallets.explorer(c, "address", w["address"]) if w.get("address") else None, "address": addr,
@@ -312,8 +349,8 @@ def wallets_panel(params: dict) -> dict:
             if c == "sol":
                 row["events"] = q("SELECT ts, kind, pubkey FROM wallet_events ORDER BY id DESC LIMIT 20")
         out.append(row)
-    if _show_rh_spot():
-        c = "rh_spot"; w = wallet_summary(c); addr = wallets.address(c)
+    if show_rh_spot:
+        c = "rh_spot"; w = summaries[c]; addr = wallets.address(c)
         rh_addr = (config.RH_BOT_ADDRESS or "").strip().lower()
         shares_rh = bool(addr and rh_addr and addr.lower() == rh_addr)
         row = {
@@ -329,11 +366,10 @@ def wallets_panel(params: dict) -> dict:
             row["blockers"] = _blockers(c)
             row["history"] = [{**h, "tx_url": wallets.explorer(c, "tx", h["tx"]) if h.get("tx") else None} for h in wallets.history(c, addr)]
         out.append(row)
-    if hl_enabled():
-        hl_addr = (config.HL_WALLET_ADDRESS or "").strip() or None
+    if show_hl:
         ely_addr = (config.ELY_BOT_ADDRESS or "").strip().lower()
         shares_ely = bool(hl_addr and ely_addr and hl_addr.lower() == ely_addr)
-        w = hl_wallet_summary(hl_addr or "")
+        w = summaries["hyperliquid"]
         hl_blockers = []
         if not config.HL_PRIVATE_KEY:
             hl_blockers.append("HL_PRIVATE_KEY not set")
@@ -346,8 +382,7 @@ def wallets_panel(params: dict) -> dict:
             "shares_wallet": "Matches ELY_BOT_ADDRESS: Hyperliquid Perps must use a separate wallet." if shares_ely else None,
             "blockers": hl_blockers if hl_addr else [], "history": [], "events": [],
         })
-    if config.HL_SPOT_ENABLED:
-        hls_addr = (config.HL_SPOT_WALLET_ADDRESS or "").strip() or None
+    if show_hl_spot:
         other_addrs = {
             "Hyperliquid Perps": (config.HL_WALLET_ADDRESS or "").strip().lower(),
             "Elysium": (config.ELY_BOT_ADDRESS or "").strip().lower(),
@@ -355,7 +390,7 @@ def wallets_panel(params: dict) -> dict:
             "RH Spot": (config.RH_SPOT_BOT_ADDRESS or "").strip().lower(),
         }
         collides = [lbl for lbl, a in other_addrs.items() if hls_addr and a and hls_addr.lower() == a]
-        w = hl_spot_wallet_summary(hls_addr or "")
+        w = summaries["hl_spot"]
         hls_blockers = []
         if not config.HL_SPOT_PRIVATE_KEY:
             hls_blockers.append("HL_SPOT_PRIVATE_KEY not set")

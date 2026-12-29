@@ -1,17 +1,18 @@
 // Spot Trading Overview (/spot):
 // - Robinhood Chain Spot: 1h mean-reversion paper/live books, training-wheels banner, equity curve,
-//   open positions, exit-reason & quote-class breakdowns, and RH Spot wallet summary.
-// - Hyperliquid Spot: stream status, Parquet inventory readiness, top liquid USDC pairs, HL Spot wallet summary,
+//   open positions, and exit-reason & quote-class breakdowns.
+// - Hyperliquid Spot: stream status, Parquet inventory readiness, top liquid USDC pairs,
 //   plus paper_hl_spot 1h MR banner, KPIs, equity/drawdown curves, and open positions once a snapshot or paper state exists.
+// Wallet addresses, balances, and holdings live on Safety & wallet (/safety).
 // Topic: fly_trader/ui/api/spot.py (`spot.overview`).
 import { useState } from 'react'
 import { Link } from 'react-router'
 import { LineChart } from '../components/Charts'
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { SpotHead } from '../components/SpotHead'
-import { Address, Callout, Caption, Card, Empty, Icon, Loaded, Progress, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
+import { Callout, Caption, Card, Empty, Loaded, Progress, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
 import { useApp } from '../context'
-import { ago, amount, dt, int, num, pct, plain, safeHref, usd } from '../lib/format'
+import { ago, amount, dt, int, num, pct, plain, usd } from '../lib/format'
 import { useNow, useStored, useTopic } from '../lib/hooks'
 
 type RhBookSummary = {
@@ -82,20 +83,6 @@ type RhMrStatus = {
   reason: string | null
 }
 
-type RhWallet = {
-  chain: string
-  unit: string
-  address: string | null
-  native: number | null
-  error: string | null
-  n_open: number
-  positions: number
-  price_usd: number | null
-  native_usd: number | null
-  positions_usd: number | null
-  total_usd: number | null
-}
-
 type RhOverviewData = {
   enabled: true
   chain: 'rh'
@@ -121,7 +108,6 @@ type RhOverviewData = {
   exit_mix: RhExitMix[]
   quote_class: RhQuoteClass[]
   open_positions: RhOpenPos[]
-  wallet: RhWallet
   observer: boolean
 }
 
@@ -136,20 +122,6 @@ type HlPair = {
   l2_depth_usd: number | null
   eligible: boolean
   skip_reason: string | null
-}
-
-type HlWallet = {
-  chain: string
-  unit: string
-  address: string | null
-  native: number | null
-  error: string | null
-  total_usd: number | null
-  spot_usdc_free: number | null
-  spot_tokens_usd: number
-  spot_token_count: number
-  spot_holdings: { coin: string; total: number; hold: number; usd: number | null }[]
-  open_orders: number
 }
 
 type HlStreamStatus = {
@@ -272,7 +244,6 @@ type HlOverviewData = {
     total_mb: number
     pairs: string[]
   }
-  wallet: HlWallet
   training_ready: HlTrainingReady
   mr_status?: HlMrStatus
   paper_book?: HlPaperBook
@@ -295,8 +266,6 @@ const fmtH = (x: number | null | undefined) => (x == null || !Number.isFinite(x)
 const fmtPf = (x: number | null | undefined, inf?: boolean) => (inf ? '∞' : x == null || !Number.isFinite(x) ? '—' : x.toFixed(2))
 const signedTone = (x: number | null | undefined) => (x == null || x === 0 ? '' : x > 0 ? 'text-pos' : 'text-neg')
 const fmtSigned = (x: number | null | undefined, text: string) => <span className={signedTone(x)}>{text}</span>
-
-const isEthAddr = (a: string | null | undefined): a is string => !!a && /^0x[0-9a-fA-F]{40}$/.test(a)
 
 function RhView({ d }: { d: RhOverviewData }) {
   const [bookOverride, setBookOverride] = useState<'paper_rh_mr' | 'live_rh_spot' | null>(null)
@@ -413,109 +382,62 @@ function RhView({ d }: { d: RhOverviewData }) {
         />
       </WidgetGrid>
 
-      <div className="row gx-4">
-        <div className="col-12 col-xl-8 d-flex">
-          <Card
-            title="Equity curve"
-            icon="candlestick"
-            sub={`Active book: ${d.active_book}`}
-            className="flex-fill"
-            actions={
-              <div className="d-flex gap-2 flex-wrap">
-                {hasBothBooks && (
-                  <Segmented
-                    options={['paper_rh_mr', 'live_rh_spot'] as const}
-                    value={shownBookKey}
-                    onChange={setBookOverride}
-                    labels={{ paper_rh_mr: 'Paper', live_rh_spot: 'Live' }}
-                  />
-                )}
-                {isShowingActive && (
-                  <Segmented
-                    options={['wealth', 'drawdown'] as const}
-                    value={chartView}
-                    onChange={setChartView}
-                    labels={{ wealth: 'Wealth', drawdown: 'Drawdown' }}
-                  />
-                )}
-              </div>
-            }
-          >
-            {isShowingActive ? (
-              seriesData.length > 1 ? (
-                <LineChart
-                  series={[{ name: chartView === 'wealth' ? `${shownBookKey} (ETH)` : 'Drawdown', data: seriesData }]}
-                  height={250}
-                  yLabel={chartView === 'wealth' ? 'ETH' : 'Drawdown'}
-                  yFormat={chartView === 'wealth' ? (v) => v.toFixed(4) : (v) => `${(v * 100).toFixed(1)}%`}
-                  colors={chartView === 'drawdown' ? ['#ff4d6d'] : shownBookKey === 'live_rh_spot' ? ['#ff2fb9'] : ['#8b5cf6']}
-                />
-              ) : (
-                <Empty>Not enough wealth marks recorded yet for <code>{shownBookKey}</code>.</Empty>
-              )
-            ) : (
-              <div className="py-2">
-                <Callout kind="info">
-                  Showing summary for <code>{shownBookKey}</code> (equity time series streams for the active book{' '}
-                  <code>{d.active_book}</code>).
-                </Callout>
-                <RowGroup
-                  items={[
-                    { label: 'Capital', value: amount(bk.capital, 'ETH', 4) },
-                    { label: 'Wealth', value: amount(bk.wealth, 'ETH', 5) },
-                    { label: 'Realized PnL', value: amount(bk.realized_pnl, 'ETH', 5, true) },
-                    { label: 'Closed', value: int(bk.closed) },
-                    { label: 'Win rate', value: bk.win_rate == null ? '—' : pct(bk.win_rate, 1, false) },
-                    { label: 'Drawdown', value: pct(bk.drawdown, 2, false) },
-                  ]}
-                />
-              </div>
+      <Card
+        title="Equity curve"
+        icon="candlestick"
+        sub={`Active book: ${d.active_book}`}
+        actions={
+          <div className="d-flex gap-2 flex-wrap">
+            {hasBothBooks && (
+              <Segmented
+                options={['paper_rh_mr', 'live_rh_spot'] as const}
+                value={shownBookKey}
+                onChange={setBookOverride}
+                labels={{ paper_rh_mr: 'Paper', live_rh_spot: 'Live' }}
+              />
             )}
-          </Card>
-        </div>
-
-        <div className="col-12 col-xl-4 d-flex">
-          <Card
-            title="RH Spot wallet"
-            icon="wallet"
-            sub="Dedicated wallet (distinct from RH Memecoins)"
-            className="flex-fill"
-            actions={
-              <Link to="/safety" className="btn btn-sm btn-outline-light">
-                <Icon name="shield" /> Manage
-              </Link>
-            }
-          >
-            {d.wallet.error && <Callout kind="error">{d.wallet.error}</Callout>}
-            {!d.wallet.address ? (
-              <Empty>
-                No Robinhood Chain Spot wallet configured yet.{' '}
-                <Link to="/safety">Create, fund, or withdraw on Safety &amp; wallet →</Link>
-              </Empty>
-            ) : (
-              <>
-                <div className="mb-3">
-                  <Caption>Address</Caption>
-                  <Address value={d.wallet.address} />
-                </div>
-                <RowGroup
-                  items={[
-                    { label: 'ETH balance', value: amount(d.wallet.native, 'ETH', 5) },
-                    { label: 'Balance USD', value: usd(d.wallet.native_usd) },
-                    { label: 'Total USD', value: usd(d.wallet.total_usd) },
-                    { label: 'Open live', value: int(d.wallet.n_open) },
-                  ]}
-                />
-                <div className="mt-3">
-                  <Caption>
-                    Use <Link to="/safety">Safety &amp; wallet</Link> to create, fund, or withdraw ETH.
-                  </Caption>
-                </div>
-              </>
+            {isShowingActive && (
+              <Segmented
+                options={['wealth', 'drawdown'] as const}
+                value={chartView}
+                onChange={setChartView}
+                labels={{ wealth: 'Wealth', drawdown: 'Drawdown' }}
+              />
             )}
-          </Card>
-        </div>
-      </div>
+          </div>
+        }
+      >
+        {isShowingActive ? (
+          seriesData.length > 1 ? (
+            <LineChart
+              series={[{ name: chartView === 'wealth' ? `${shownBookKey} (ETH)` : 'Drawdown', data: seriesData }]}
+              height={250}
+              yLabel={chartView === 'wealth' ? 'ETH' : 'Drawdown'}
+              yFormat={chartView === 'wealth' ? (v) => v.toFixed(4) : (v) => `${(v * 100).toFixed(1)}%`}
+              colors={chartView === 'drawdown' ? ['#ff4d6d'] : shownBookKey === 'live_rh_spot' ? ['#ff2fb9'] : ['#8b5cf6']}
+            />
+          ) : (
+            <Empty>Not enough wealth marks recorded yet for <code>{shownBookKey}</code>.</Empty>
+          )
+        ) : (
+          <div className="py-2">
+            <Callout kind="info">
+              Showing summary for <code>{shownBookKey}</code> (equity time series streams for the active book{' '}
+              <code>{d.active_book}</code>).
+            </Callout>
+            <RowGroup
+              items={[
+                { label: 'Capital', value: amount(bk.capital, 'ETH', 4) },
+                { label: 'Wealth', value: amount(bk.wealth, 'ETH', 5) },
+                { label: 'Realized PnL', value: amount(bk.realized_pnl, 'ETH', 5, true) },
+                { label: 'Closed', value: int(bk.closed) },
+                { label: 'Win rate', value: bk.win_rate == null ? '—' : pct(bk.win_rate, 1, false) },
+                { label: 'Drawdown', value: pct(bk.drawdown, 2, false) },
+              ]}
+            />
+          </div>
+        )}
+      </Card>
 
       <Card title="Open spot positions" icon="open" sub={`${d.open_positions.length} open across RH Spot books`}>
         <DataTable
@@ -564,9 +486,6 @@ function HlView({ d }: { d: HlOverviewData }) {
   const stateColor = st.connected ? 'success' : st.running ? 'warning' : 'danger'
   const ready = d.training_ready
   const dayFrac = ready.ws_days_target > 0 ? ready.ws_days / ready.ws_days_target : 0
-  const explorerHref = isEthAddr(d.wallet.address)
-    ? safeHref(`https://app.hyperliquid.xyz/explorer/address/${d.wallet.address}`)
-    : null
 
   const mr = d.mr_status
   const paper = d.paper_book
@@ -841,93 +760,26 @@ function HlView({ d }: { d: HlOverviewData }) {
         </Callout>
       )}
 
-      <div className="row gx-4">
-        <div className="col-12 col-xl-8 d-flex">
-          <Card
-            title="Top liquid USDC pairs"
-            icon="chart"
-            sub={`Preview of top ${d.universe_summary.top_pairs.length} by 24h volume`}
-            className="flex-fill"
-            actions={
-              <Link to="/spot/data" className="btn btn-sm btn-outline-light">
-                Full universe
-              </Link>
-            }
-          >
-            <DataTable
-              rows={d.universe_summary.top_pairs}
-              cols={pairCols}
-              filename="hl_spot_top_pairs"
-              compact
-              search={false}
-              pageSize={10}
-              empty="No HL Spot universe snapshots yet. Run sync/stream or backfill on Spot Data."
-            />
-          </Card>
-        </div>
-
-        <div className="col-12 col-xl-4 d-flex">
-          <Card
-            title="HL Spot wallet"
-            icon="wallet"
-            sub="Dedicated Hyperliquid Spot account"
-            className="flex-fill"
-            actions={
-              <Link to="/safety" className="btn btn-sm btn-outline-light">
-                <Icon name="shield" /> Manage
-              </Link>
-            }
-          >
-            {d.wallet.error && <Callout kind="error">{d.wallet.error}</Callout>}
-            {!d.wallet.address ? (
-              <Empty>
-                No Hyperliquid Spot wallet address configured yet.{' '}
-                <Link to="/safety">Set up on Safety &amp; wallet →</Link>
-              </Empty>
-            ) : (
-              <>
-                <div className="mb-3">
-                  <Caption>Address</Caption>
-                  <Address value={d.wallet.address} />
-                  {explorerHref && (
-                    <a href={explorerHref} target="_blank" rel="noopener noreferrer" className="small d-inline-flex align-items-center gap-1 mt-1">
-                      <Icon name="external" /> Hyperliquid explorer
-                    </a>
-                  )}
-                </div>
-                <RowGroup
-                  items={[
-                    { label: 'USDC free', value: usd(d.wallet.spot_usdc_free) },
-                    { label: 'Tokens USD', value: usd(d.wallet.spot_tokens_usd) },
-                    { label: 'Token count', value: int(d.wallet.spot_token_count) },
-                    { label: 'Open orders', value: int(d.wallet.open_orders) },
-                  ]}
-                />
-                {d.wallet.spot_holdings.length > 0 && (
-                  <div className="mt-3">
-                    <Caption>Top holdings</Caption>
-                    <ul className="kv">
-                      {d.wallet.spot_holdings.slice(0, 6).map((h) => (
-                        <li key={h.coin}>
-                          <span>{h.coin}</span>
-                          <span className="v">
-                            {num(h.total, 4)} {h.usd != null ? `(${usd(h.usd)})` : ''}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                <div className="mt-3">
-                  <Caption>
-                    Deposits &amp; withdrawals use the Hyperliquid bridge UI. <Link to="/safety">Safety &amp; wallet →</Link>
-                  </Caption>
-                </div>
-              </>
-            )}
-          </Card>
-        </div>
-      </div>
+      <Card
+        title="Top liquid USDC pairs"
+        icon="chart"
+        sub={`Preview of top ${d.universe_summary.top_pairs.length} by 24h volume`}
+        actions={
+          <Link to="/spot/data" className="btn btn-sm btn-outline-light">
+            Full universe
+          </Link>
+        }
+      >
+        <DataTable
+          rows={d.universe_summary.top_pairs}
+          cols={pairCols}
+          filename="hl_spot_top_pairs"
+          compact
+          search={false}
+          pageSize={10}
+          empty="No HL Spot universe snapshots yet. Run sync/stream or backfill on Spot Data."
+        />
+      </Card>
 
       {d.inventory.ws.latest_day && (
         <Caption>

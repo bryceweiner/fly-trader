@@ -253,7 +253,7 @@ function DeckTab({ book }: { book: string }) {
             </Card>
 
             {d.book_summaries.length > 0 && (
-              <Card title="All Perps (Hyperliquid) books (side-by-side)" icon="wallet">
+              <Card title="All Perps (Hyperliquid) books (side-by-side)" icon="layers">
                 <DataTable rows={d.book_summaries} filename="hl-v2-books" cols={[
                   { key: 'label', label: 'book', render: (r) => <strong>{r.label}</strong> },
                   { key: 'model_family', label: 'model', render: (r) => r.model_id ? `#${r.model_id} ${r.model_family ?? ''}` : 'none' },
@@ -471,7 +471,7 @@ function TradesTab({ book }: { book: string }) {
                 ? <LineChart series={[{ name: 'Equity ($)', data: d.equity_curve }]} height={240} yFormat={(v) => `$${v.toFixed(0)}`} />
                 : <Empty>No equity snapshots recorded yet.</Empty>}
             </Card>
-            <Card title="Open positions" icon="wallet">
+            <Card title="Open positions" icon="open">
               <DataTable rows={d.open_positions} filename="hl-v2-open" empty="No open positions." cols={[
                 { key: 'asset', label: 'asset' },
                 { key: 'side', label: 'side', render: (r) => <Pill color={Number(r.side) > 0 ? 'green' : 'magenta'}>{Number(r.side) > 0 ? 'long' : 'short'}</Pill> },

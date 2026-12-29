@@ -15,7 +15,7 @@ export type Series = { name: string; data: Point[] }
 
 function base(height: number): ApexOptions {
   return {
-    chart: { height, background: 'transparent', foreColor: AXIS, fontFamily: MONO,
+    chart: { height, background: 'transparent', foreColor: AXIS, fontFamily: MONO, injectStyleSheet: false,
       toolbar: { show: false }, zoom: { enabled: false }, animations: { enabled: false }, parentHeightOffset: 0, dropShadow: { enabled: false } },
     theme: { mode: 'dark' },
     colors: PALETTE,
@@ -32,7 +32,7 @@ export function ApexChart({ options, series, height = 260 }: { options: ApexOpti
   const sig = JSON.stringify(options)
   useEffect(() => {
     if (!el.current) return
-    const c = new ApexCharts(el.current, { ...options, series })
+    const c = new ApexCharts(el.current, { ...options, chart: { ...options.chart, injectStyleSheet: false }, series })
     chart.current = c
     void c.render()
     return () => {

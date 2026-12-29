@@ -22,7 +22,7 @@ from ...ops import book_stats
 from .. import runtime
 from ..hub import ActionError, TopicError, action, topic
 from ..state import runs_elsewhere, setting
-from .safety import _hl_spot_mr_status, _observer, _rh_mr_status, hl_spot_wallet_summary, wallet_summary
+from .safety import _hl_spot_mr_status, _observer, _rh_mr_status
 
 log = logging.getLogger(__name__)
 
@@ -719,7 +719,6 @@ def overview(params: dict) -> dict:
             "exit_mix": closed["exit_mix"],
             "quote_class": closed["quote_class"],
             "open_positions": open_pos,
-            "wallet": wallet_summary("rh_spot"),
             "observer": _observer(),
         }
 
@@ -733,7 +732,6 @@ def overview(params: dict) -> dict:
     eligible_n = sum(1 for u in uni if u.get("eligible"))
     top10 = sorted(uni, key=lambda r: -(float(r.get("day_ntl_vlm") or 0.0)))[:10]
     inv = _hl_inventory()
-    hls_addr = (config.HL_SPOT_WALLET_ADDRESS or "").strip()
     mr = _hl_spot_mr_status()
     paper_book = _hl_paper_book_summary("paper_hl_spot")
     marks = (
@@ -767,7 +765,6 @@ def overview(params: dict) -> dict:
             "top_pairs": top10,
         },
         "inventory": inv,
-        "wallet": hl_spot_wallet_summary(hls_addr),
         "training_ready": _hl_training_ready(inv),
         "mr_status": mr,
         "paper_book": paper_book,
