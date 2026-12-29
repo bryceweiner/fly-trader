@@ -1803,13 +1803,19 @@ class HyperliquidV2Engine:
             record_event("info", "rails", "entries auto-resumed after HL WS recovered stably", {"circuit": rails.HYPERLIQUID_CIRCUIT, "book": self.book})
 
         if self.kill.tier >= 3:
-            with transaction() as conn:
-                _trip_hl_kill_switch(
-                    conn,
-                    reason=self.kill.reason,
-                    wealth=cur_eq,
-                    peak=max(self.day_start_eq, self.cap),
-                    book=self.book,
+            if self.live_mode or self.book == LIVE_BOOK:
+                with transaction() as conn:
+                    _trip_hl_kill_switch(
+                        conn,
+                        reason=self.kill.reason,
+                        wealth=cur_eq,
+                        peak=max(self.day_start_eq, self.cap),
+                        book=self.book,
+                    )
+            else:
+                log.warning(
+                    "hl_engine[%s] shadow book hit Tier-3 drawdown (%s); flattening shadow book without tripping live Circuit 5",
+                    self.book, self.kill.reason,
                 )
             self.flatten_all(mark_mids, reason=self.kill.reason)
             self._snapshot_equity(now, mark_mids)

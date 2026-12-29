@@ -288,7 +288,34 @@ def reconcile(conn, spec: EvmChainSpec, w, now: datetime | None = None) -> dict:
     """Chain vs books: open positions + open base lots + native flow reconciliation."""
     now = now or _db_now(conn)
     before = now - timedelta(microseconds=1)
-    native = w.balance(); book = spec.market.live_book; u = spec.u; cid = spec.market.circuit_id
+    book = spec.market.live_book; u = spec.u; cid = spec.market.circuit_id
+    pending_flows = int(conn.execute(
+        f"SELECT count(*) AS n FROM {spec.t('wallet_flows')} WHERE status = 'pending'"
+    ).fetchone()["n"])
+    w_addr = (getattr(w, "address", None) or "").strip().lower()
+    if w_addr:
+        pending_txs = int(conn.execute(
+            f"SELECT count(*) AS n FROM {spec.t('txs')} "
+            "WHERE lower(from_addr) = %s AND status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL",
+            (w_addr,),
+        ).fetchone()["n"])
+    else:
+        pending_txs = int(conn.execute(
+            f"SELECT count(*) AS n FROM {spec.t('txs')} "
+            "WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL"
+        ).fetchone()["n"])
+    if pending_flows > 0 or pending_txs > 0:
+        log.info(
+            "%s reconcile deferred: %d pending flow(s), %d unsettled tx(s)",
+            spec.chain, pending_flows, pending_txs,
+        )
+        return {
+            "ok": True, "skipped": "pending_tx",
+            "pending_flows": pending_flows, "pending_txs": pending_txs,
+            "native_wei": w.balance(), f"native_gap_{u}": 0.0, "native_gap": 0.0,
+            "token_gaps": [], "missing": [],
+        }
+    native = w.balance()
     held: dict[str, int] = {}
     for p in ledger.open_positions(conn, book):
         held[p["mint"].lower()] = held.get(p["mint"].lower(), 0) + int(p["qty"])

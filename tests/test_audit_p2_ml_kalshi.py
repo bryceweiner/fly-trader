@@ -1019,3 +1019,22 @@ def test_gap04_score_trades_and_calibrate_respect_market_return_cap():
     assert cal_k_match.mean == pytest.approx(0.50, abs=1e-9)
     cal_m = fly_calibrate.calibrate(ts, mint, 60.0, scores, rets, min_trades=20, rule="total", prev_line=0.05)
     assert cal_m.mean == pytest.approx((15 * S.RANDOM_REMOVAL_CAP - 85 * 1.0) / n, abs=1e-9)
+
+
+def test_cmd_models_convert_wires_sha256_flag(monkeypatch):
+    from types import SimpleNamespace
+    from fly_trader import __main__ as cli_main
+
+    seen: list = []
+    monkeypatch.setattr(model_io, "convert_legacy", lambda expected_sha256=None: (seen.append(expected_sha256), [])[1])
+    h1 = "a" * 64
+    h2 = "b" * 64
+
+    cli_main._cmd_models(SimpleNamespace(action="convert", sha256=[h1]))
+    assert seen[-1] == h1
+
+    cli_main._cmd_models(SimpleNamespace(action="convert", sha256=[f"12={h1}", f"13={h2}"]))
+    assert seen[-1] == {"12": h1, "13": h2}
+
+    cli_main._cmd_models(SimpleNamespace(action="convert", sha256=[]))
+    assert seen[-1] is None

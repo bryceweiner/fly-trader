@@ -391,7 +391,7 @@ def _cached(ds: DecisionSet, cols: list[str], tag: str, stop, compute):
     f = _cache_path(ds, cols, tag)
     if f.exists():
         try:
-            v = np.load(f)
+            v = np.load(f, allow_pickle=False)
             if len(v) == len(ds.y):
                 log.info("walk-forward %s: reusing cached scores", tag)
                 return v

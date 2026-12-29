@@ -29,7 +29,7 @@ from ..agent import rails
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..logging_setup import scrub
-from ..markets import SOL
+from ..markets import SOL, SOL_INFLIGHT_ORDER_STATUSES
 from .cluster_guard import assert_withdraw_allowed
 from .rpc import RpcError, RpcTransportError
 
@@ -38,7 +38,7 @@ LAMPORTS = config.LAMPORTS_PER_SOL
 FEE_LAMPORTS = 5_000                 # one signature, no priority fee
 RENT_EXEMPT_MIN = 890_880            # a system account without data: a balance below it (other than 0) is refused
 LOCK_WAIT_S = 120.0                  # a swap holds the cross-process lock until it confirms or expires
-INFLIGHT_ORDER_STATUSES = ("created", "submitted", "confirming", "ordered", "executed", "execute_error", "unknown")
+INFLIGHT_ORDER_STATUSES = SOL_INFLIGHT_ORDER_STATUSES
 
 
 class WithdrawRefused(RuntimeError):

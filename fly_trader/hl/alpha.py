@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import logging
 import math
@@ -34,6 +35,7 @@ from sklearn.linear_model import LogisticRegression, Ridge
 
 from .. import config
 from ..db.connection import transaction
+from ..train import model_io
 from . import DATA_VERSION, GATE_FINGERPRINT
 from .features import RobustZScaler, bipower_jump_ratio, rolling_pca_residuals
 from .recorder import load_history_panel
@@ -262,26 +264,18 @@ class HLV2AlphaModel:
 
 
 def load_verified_hl_artifact(row: dict, expected_type: type) -> object | None:
-    """Verify ``BRAIN_DIR`` containment and DB ``sha256`` BEFORE invoking ``joblib.load``."""
+    """Verify ``O_NOFOLLOW`` ``BRAIN_DIR`` containment and DB ``sha256`` from one open fd (zero symlink bypass,
+    zero TOCTOU) BEFORE deserializing from in-memory verified bytes."""
     raw_path = row.get("artifact_path") or ""
     want_sha = str(row.get("sha256") or "").strip().lower()
     if not raw_path or not want_sha:
         log.warning("hl_model #%s missing artifact_path or sha256; refusing unsafe load", row.get("id"))
         return None
-    p = Path(raw_path)
-    if not p.is_file():
-        return None
     try:
-        base = config.BRAIN_DIR.resolve()
-        resolved = p.resolve()
-        if not resolved.is_relative_to(base):
-            log.error("hl_model #%s path %s escapes BRAIN_DIR %s; refusing load", row.get("id"), resolved, base)
-            return None
-        actual_sha = hashlib.sha256(resolved.read_bytes()).hexdigest().lower()
-        if not hmac.compare_digest(actual_sha, want_sha):
-            log.error("hl_model #%s sha256 mismatch (expected %s, got %s); refusing load", row.get("id"), want_sha, actual_sha)
-            return None
-        obj = joblib.load(resolved)
+        raw, _actual_sha = model_io.load_verified_bytes(
+            raw_path, allow_root=config.BRAIN_DIR, expected_sha256=want_sha,
+        )
+        obj = joblib.load(io.BytesIO(raw))
         if not isinstance(obj, expected_type):
             log.warning("hl_model #%s unexpected type %s (expected %s)", row.get("id"), type(obj).__name__, expected_type.__name__)
             return None

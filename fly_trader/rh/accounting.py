@@ -280,6 +280,29 @@ def reconcile(conn, wallet, now: datetime | None = None) -> dict:
     increase is recorded as a deposit."""
     now = now or _db_now(conn)
     before = now - timedelta(microseconds=1)                     # flows found now belong before this mark, never after it
+    pending_flows = int(conn.execute(
+        "SELECT count(*) AS n FROM rh_wallet_flows WHERE status = 'pending'"
+    ).fetchone()["n"])
+    w_addr = (getattr(wallet, "address", None) or "").strip().lower()
+    if w_addr:
+        pending_txs = int(conn.execute(
+            "SELECT count(*) AS n FROM rh_txs "
+            "WHERE lower(from_addr) = %s AND status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL",
+            (w_addr,),
+        ).fetchone()["n"])
+    else:
+        pending_txs = int(conn.execute(
+            "SELECT count(*) AS n FROM rh_txs "
+            "WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL"
+        ).fetchone()["n"])
+    if pending_flows > 0 or pending_txs > 0:
+        log.info("rh reconcile deferred: %d pending flow(s), %d unsettled tx(s)", pending_flows, pending_txs)
+        native = wallet.balance()
+        return {
+            "ok": True, "skipped": "pending_tx",
+            "pending_flows": pending_flows, "pending_txs": pending_txs,
+            "native_gap_eth": 0.0, "token_gaps": [], "native_eth": native / WEI,
+        }
     native = wallet.balance()
     gaps = []
     held: dict[str, int] = {}

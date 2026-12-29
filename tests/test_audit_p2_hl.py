@@ -815,10 +815,19 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
         eng._portfolio_step(now, {"BTC": 100.0})
         assert cancels[-1] == "operator_pause"
 
-        # 3. Tier-3 daily loss -> MUST persistently trip circuit_state.kill_switch on Circuit 5!
+        # 3a. Tier-3 daily loss on a SHADOW book must flatten itself WITHOUT tripping live Circuit 5!
         rails.reset_circuit(kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
+        eng.live_mode = False
         eng.day_start_eq = 1000.0
         eng.cash = 900.0  # -10% drawdown <= -HL_DAILY_LOSS_PCT
+        eng._portfolio_step(now, {"BTC": 100.0})
+        assert eng.kill.tier >= 3
+        with transaction() as conn:
+            c5_shadow = rails.load_circuit(conn, rails.HYPERLIQUID_CIRCUIT)
+        assert c5_shadow.kill_switch is False
+
+        # 3b. Tier-3 daily loss on the LIVE book MUST persistently trip circuit_state.kill_switch on Circuit 5!
+        eng.live_mode = True
         eng._portfolio_step(now, {"BTC": 100.0})
         assert eng.kill.tier >= 3
         with transaction() as conn:
@@ -855,6 +864,33 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
             for tbl in ("hl_equity", "hl_drift_events"):
                 conn.execute(f"DELETE FROM {tbl} WHERE book = %s", (book,))
             conn.execute("DELETE FROM ui_settings WHERE key = %s", (hl_engine._state_key("cursor", book),))
+
+
+def test_hl_alpha_load_verified_artifact_blocks_symlink_and_loads_from_verified_bytes(tmp_path, monkeypatch):
+    import hashlib
+    import joblib
+    from fly_trader.hl import alpha as hl_alpha
+
+    monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
+    real_dir = tmp_path / "models"
+    real_dir.mkdir()
+    art = real_dir / "ok.joblib"
+    payload = {"k": 42}
+    joblib.dump(payload, art)
+    sha = hashlib.sha256(art.read_bytes()).hexdigest()
+
+    # 1. Valid in-root artifact loads from verified bytes (no path re-open TOCTOU)
+    loaded = hl_alpha.load_verified_hl_artifact({"id": 1, "artifact_path": str(art), "sha256": sha}, dict)
+    assert loaded == payload
+
+    # 2. Intermediate directory symlink inside BRAIN_DIR MUST be rejected by O_NOFOLLOW traversal
+    link_dir = tmp_path / "sym_models"
+    link_dir.symlink_to(real_dir)
+    via_link = link_dir / "ok.joblib"
+    assert hl_alpha.load_verified_hl_artifact({"id": 2, "artifact_path": str(via_link), "sha256": sha}, dict) is None
+
+    # 3. SHA mismatch MUST be rejected
+    assert hl_alpha.load_verified_hl_artifact({"id": 3, "artifact_path": str(art), "sha256": "0" * 64}, dict) is None
 
 
 # =====================================================================

@@ -304,10 +304,12 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
                     else:
                         out["safe_paper_open"] += 1
 
-        # In-flight queries: include 'execute_error', 'partial', and 'broadcast_unknown' and do NOT drop orders older than 10 minutes.
+        # In-flight queries: include all canonical pre-broadcast WAL / confirming / unknown / execute_error states
+        # and do NOT drop orders older than 10 minutes.
+        sol_inflight_sql = ", ".join(f"'{s}'" for s in markets.SOL_INFLIGHT_ORDER_STATUSES)
         inflight_queries = [
             ("sol", "orders",
-             "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error')",
+             f"SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ({sol_inflight_sql})",
              "sol_live_orders"),
             ("rh", "rh_intents",
              "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')",

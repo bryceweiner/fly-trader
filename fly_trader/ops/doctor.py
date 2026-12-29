@@ -486,8 +486,9 @@ def _row_to_dict(cur, row) -> dict:
     return dict(zip(cols, row))
 
 
+_SOL_INFLIGHT_SQL = ", ".join(f"'{s}'" for s in markets.SOL_INFLIGHT_ORDER_STATUSES)
 _INFLIGHT_QUERIES = (
-    ("orders", "SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error')", "sol_live_orders"),
+    ("orders", f"SELECT count(*) AS n FROM orders WHERE book = 'live' AND status IN ({_SOL_INFLIGHT_SQL})", "sol_live_orders"),
     ("rh_intents", "SELECT count(*) AS n FROM rh_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_open_intents"),
     ("rh_txs", "SELECT count(*) AS n FROM rh_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "rh_pending_txs"),
     ("rh_spot_intents", "SELECT count(*) AS n FROM rh_spot_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "rh_spot_open_intents"),

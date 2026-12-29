@@ -139,10 +139,18 @@ def pid_matches(pid: int, expected_create_time: float | None = None, *, toleranc
     if expected_create_time is None:
         if psutil is not None:
             try:
-                if any(int(p.pid) == int(pid) for p in psutil.process_iter()):
-                    return proc_create_time(pid) is not None or True
-            except Exception:
-                pass
+                for p in psutil.process_iter():
+                    if int(p.pid) == int(pid):
+                        if hasattr(p, "status"):
+                            try:
+                                return p.status() != psutil.STATUS_ZOMBIE
+                            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                                return False
+                            except psutil.AccessDenied:
+                                return True
+                        return True
+            except Exception as e:
+                log.debug("pid_matches process_iter failed for pid=%s: %s", pid, e)
         return proc_create_time(pid) is not None
     actual_ct = proc_create_time(pid)
     if actual_ct is None:

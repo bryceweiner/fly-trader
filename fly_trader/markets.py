@@ -27,6 +27,12 @@ from . import config
 SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT = 1, 2, 3, 4
 RH_SPOT_CIRCUIT, HL_SPOT_CIRCUIT = 6, 7
 
+# Canonical single source of truth for non-terminal / in-flight Solana live order statuses
+# (pre-broadcast WAL through confirmation/unknown) shared by withdraw, safety_check, and doctor.
+SOL_INFLIGHT_ORDER_STATUSES: tuple[str, ...] = (
+    "created", "submitted", "confirming", "ordered", "executed", "execute_error", "unknown",
+)
+
 # Which chain-scoped rule applies on which chain. A cell is True / False, fixed since the rule's study, or the name of the
 # config setting that decides it, read at call time (an .env change and a test's monkeypatch both reach it): a list of
 # chains (on where the chain is in it) or a switch. A rule's own off switch (TAKE_PROFIT_X 0, REPICK_ADD_DIP 0,

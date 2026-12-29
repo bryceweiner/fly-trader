@@ -1108,3 +1108,62 @@ def test_elysium_launch_router_onchain_floor_and_withdraw_revert_marks_flow_fail
         n_wd_ev = conn.execute("SELECT count(*) AS n FROM circuit_events WHERE kind = 'withdrawal'").fetchone()["n"]
     assert st_rev == "failed" and n_wd_ev == 0
 
+
+def test_reconcile_defers_while_withdrawal_pending_across_evm_rh_rh_spot(clean_db):
+    """While an outbound withdrawal is still pending/unmined, reconcile() MUST defer instead of booking a fake deposit
+    that would later trip the reconcile kill switch when the withdrawal mines."""
+    from datetime import timedelta
+    from fly_trader.evm import accounting as EA
+    from fly_trader.rh import accounting as RA, spot_accounting as RSA
+
+    class _W:
+        def __init__(self, bal):
+            self._bal = bal
+        def balance(self):
+            return self._bal
+        def balance_of(self, _tok):
+            return 0
+
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=5)
+    t1 = t0 + timedelta(seconds=30)
+    t2 = t1 + timedelta(seconds=30)
+    start_bal = 10 * WEI
+    wd_amt = 2 * WEI
+
+    with transaction() as conn:
+        # 1. RH
+        assert RA.reconcile(conn, _W(start_bal), now=t0)["ok"] is True
+        conn.execute(
+            "INSERT INTO rh_wallet_flows (ts, direction, kind, wei, tx_hash, status, note) "
+            "VALUES (%s, 'out', 'withdrawal', %s, %s, 'pending', 'unmined wd')",
+            (t1, wd_amt, "0x" + "11" * 32),
+        )
+        r_rh = RA.reconcile(conn, _W(start_bal), now=t2)
+        assert r_rh["ok"] is True and r_rh.get("skipped") == "pending_tx"
+        n_fake_rh = conn.execute("SELECT count(*) AS n FROM rh_wallet_flows WHERE note LIKE '%unexplained increase%'").fetchone()["n"]
+        assert n_fake_rh == 0
+
+        # 2. RH Spot
+        assert RSA.reconcile(conn, _W(start_bal), now=t0)["ok"] is True
+        conn.execute(
+            "INSERT INTO rh_spot_wallet_flows (ts, direction, kind, wei, tx_hash, status, note) "
+            "VALUES (%s, 'out', 'withdrawal', %s, %s, 'pending', 'unmined spot wd')",
+            (t1, wd_amt, "0x" + "22" * 32),
+        )
+        r_spot = RSA.reconcile(conn, _W(start_bal), now=t2)
+        assert r_spot["ok"] is True and r_spot.get("skipped") == "pending_tx"
+        n_fake_spot = conn.execute("SELECT count(*) AS n FROM rh_spot_wallet_flows WHERE note LIKE '%unexplained increase%'").fetchone()["n"]
+        assert n_fake_spot == 0
+
+        # 3. Elysium (generic EVM)
+        assert EA.reconcile(conn, ely.ELY_SPEC, _W(start_bal), now=t0)["ok"] is True
+        conn.execute(
+            "INSERT INTO ely_wallet_flows (ts, direction, kind, wei, tx_hash, status, note) "
+            "VALUES (%s, 'out', 'withdrawal', %s, %s, 'pending', 'unmined ely wd')",
+            (t1, wd_amt, "0x" + "33" * 32),
+        )
+        r_ely = EA.reconcile(conn, ely.ELY_SPEC, _W(start_bal), now=t2)
+        assert r_ely["ok"] is True and r_ely.get("skipped") == "pending_tx"
+        n_fake_ely = conn.execute("SELECT count(*) AS n FROM ely_wallet_flows WHERE note LIKE '%unexplained increase%'").fetchone()["n"]
+        assert n_fake_ely == 0
+

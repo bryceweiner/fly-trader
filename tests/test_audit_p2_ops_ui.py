@@ -754,3 +754,37 @@ def test_struct13_and_crypto06_rails_panel_kill_kind_api_errors_scrub_and_notifi
     texts = [it["text"] for it in items]
     assert any("Robinhood Chain — Spot" in t and "kill switch" in t for t in texts)
     assert any("Hyperliquid — Spot" in t and "paused" in t for t in texts)
+
+
+def test_gap1_safety_check_and_doctor_catch_submitted_confirming_unknown_sol_orders():
+    """Pre-broadcast WAL ('created', 'submitted', 'confirming', 'unknown') must block restarts and live_money_status."""
+    class _Cur:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    for st_name in ("created", "submitted", "confirming", "unknown"):
+        class _WalConn:
+            def execute(self, sql, params=None):
+                s = " ".join(str(sql).lower().split())
+                if "to_regclass" in s:
+                    return _Cur([{"r": "public.orders" if "orders" in str(params) else None}])
+                if "information_schema.tables" in s:
+                    return _Cur([{"one": 1}] if params and params[0] == "orders" else [])
+                if "from orders" in s and "status in" in s:
+                    assert f"'{st_name}'" in s, f"SQL missing status {st_name!r}: {s}"
+                    return _Cur([{"n": 1}])
+                return _Cur([])
+
+        chk = safety_check.positions_near_exit(within_min=60, conn=_WalConn())
+        assert chk["safe"] is False
+        assert any(x["kind"] == "sol_live_orders" and x["count"] == 1 for x in chk["in_flight"])
+
+        doc = doctor.live_money_status(conn=_WalConn())
+        assert doc["flat"] is False
+        assert any(x["kind"] == "sol_live_orders" and x["count"] == 1 for x in doc["in_flight"])

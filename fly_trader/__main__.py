@@ -616,7 +616,9 @@ def build_parser() -> argparse.ArgumentParser:
     crs.add_argument("--window-min", type=int, default=60, help="exit window in minutes (default: 60)")
     crs.set_defaults(fn=_cmd_check_restart_safety)
     mc = sub.add_parser("models", help="convert: rewrite this machine's own .joblib selectors as .skops (pickles can run code)")
-    mc.add_argument("action", choices=["convert"]); mc.set_defaults(fn=_cmd_models)
+    mc.add_argument("action", choices=["convert"])
+    mc.add_argument("--sha256", action="append", default=[], help="required verified SHA-256 digest (64-hex, id=64-hex, path=64-hex, or JSON object)")
+    mc.set_defaults(fn=_cmd_models)
     wk = sub.add_parser("worker"); wk.add_argument("action", choices=["start", "stop", "status"]); wk.add_argument("name", nargs="?"); wk.set_defaults(fn=_cmd_worker)
     # ---- Kalshi prediction markets (fly_trader/kalshi) ----
     ks = sub.add_parser("kalshi-subaccount", help="create the fly's dedicated Kalshi subaccount (writes KALSHI_SUBACCOUNT to .env) or list balances")
@@ -791,9 +793,32 @@ def _cmd_health(args) -> None:
     raise SystemExit(0 if ok else 1)
 
 
+def _parse_model_sha256_args(items: list[str] | None) -> str | dict[str, str] | None:
+    vals = [s.strip() for s in (items or []) if s and s.strip()]
+    if not vals:
+        return None
+    if len(vals) == 1 and "=" not in vals[0] and not vals[0].startswith("{"):
+        return vals[0]
+    mapping: dict[str, str] = {}
+    for item in vals:
+        if item.startswith("{"):
+            parsed = json.loads(item)
+            if not isinstance(parsed, dict):
+                raise SystemExit("--sha256 JSON must be an object mapping snapshot id/path -> hex sha256")
+            for k, v in parsed.items():
+                mapping[str(k)] = str(v)
+        elif "=" in item:
+            k, v = item.split("=", 1)
+            mapping[k.strip()] = v.strip()
+        else:
+            raise SystemExit(f"invalid --sha256 entry {item!r}: expected 64-hex, id=64-hex, or JSON object")
+    return mapping
+
+
 def _cmd_models(args) -> None:
     from .train import model_io
-    for r in model_io.convert_legacy():
+    expected = _parse_model_sha256_args(getattr(args, "sha256", None))
+    for r in model_io.convert_legacy(expected_sha256=expected):
         print(f"selector #{r['id']} -> {r['path']}")
 
 
