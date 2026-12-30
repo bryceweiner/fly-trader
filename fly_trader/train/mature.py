@@ -146,12 +146,28 @@ def part_skill(path) -> str:
 def _resolve_agg_dir(p: Path, src_dir: Path | None = None) -> Path | None:
     if src_dir is not None:
         return Path(src_dir)
+    from ..evm import spec as evm_spec, wallet_skill as evm_ws
+    from ..rh import corpus as rh_corpus
+    candidates: list[tuple[Path, Path]] = [
+        (MATURE_FEAT_DIR, MATURE_DIR),
+        (Path(rh_corpus.FEAT_DIR), Path(rh_corpus.MATURE_DIR)),
+    ]
+    for sp in evm_spec.all_specs():
+        _, _, mat_d, feat_d = evm_ws.dirs(sp)
+        candidates.append((Path(feat_d), Path(mat_d)))
+    parent_root = p.parent.parent
     try:
-        if p.parent.parent.resolve() == MATURE_FEAT_DIR.resolve():
-            return MATURE_DIR
+        parent_res = parent_root.resolve()
     except OSError:
-        if p.parent.parent == MATURE_FEAT_DIR:
-            return MATURE_DIR
+        parent_res = None
+    for feat_d, agg_d in candidates:
+        try:
+            if parent_res is not None and parent_res == feat_d.resolve():
+                return agg_d
+        except OSError:
+            pass
+        if parent_root == feat_d:
+            return agg_d
     return None
 
 

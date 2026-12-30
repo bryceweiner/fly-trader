@@ -566,11 +566,12 @@ def load_latest(chain: str | None = None) -> SelectorModel | None:
     return model_io.load_selector(r["path"], expected_sha256=r["sha256"], allow_root=config.BRAIN_DIR)
 
 
-def _train_chain(chain: str, days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None) -> dict:
-    """Train, judge, and save an independent strategy stack strictly on ``chain``'s own corpus and curve."""
-    from . import strategies
+def build_chain_dataset(chain: str, *, days: int | None = None, horizon_min: int = HOLD_MIN, last_day=None):
+    """Build the canonical per-chain ``DecisionSet`` with the chain's rolling train window and PF bar applied.
+    Shared by ``selector._train_chain()`` and ``matched_pair.main()`` so matched-pair runs never diverge
+    from production ``train_days`` or ``pf_min``."""
+    from . import decisions as D, strategies
     from .. import markets
-    from ..ops.reset import reset_training_stats
     mk = markets.for_chain(chain)
     train_win = days if days is not None else mk.train_days()
     # When a chain uses a rolling training window (e.g. Solana SOL_TRAIN_DAYS=120), load enough prior history so SEL
@@ -578,15 +579,25 @@ def _train_chain(chain: str, days: int | None = None, horizon_min: int = HOLD_MI
     # the final deployed refit then train on the exact same trailing ``train_win`` days. Chains with train_win=None
     # (RH, ELY) load their full corpus and use the expanding walk-forward unchanged.
     load_days = (int(train_win) + strategies.ROLLING_WF_EVAL_DAYS + strategies.HOLDOUT_DAYS) if (train_win and int(train_win) > 0) else None
-    reset_training_stats("selector", reason=f"selector training ({mk.chain})", chain=mk.chain)
-    prog.set_stop_event(stop_event); prog.clear()
-    prog.update(f"selector ({mk.chain}): building decision points", 0, 1, force=True)
-    t0 = time.time(); ds = build(days=load_days, horizon_min=horizon_min, holds=strategies.HOLDS_MIN, tb_holds=strategies.TB_HOLDS, chain=mk.chain)
+    ds = D.build(days=load_days, horizon_min=horizon_min, holds=strategies.HOLDS_MIN, last_day=last_day, tb_holds=strategies.TB_HOLDS, chain=mk.chain)
     if train_win and int(train_win) > 0:
         ds.train_window_days = int(train_win)
     pf_bar = mk.pf_min()
     if pf_bar is not None:
         ds.pf_min = pf_bar
+    return ds, mk, (int(train_win) if (train_win and int(train_win) > 0) else None)
+
+
+def _train_chain(chain: str, days: int | None = None, horizon_min: int = HOLD_MIN, stop_event: threading.Event | None = None) -> dict:
+    """Train, judge, and save an independent strategy stack strictly on ``chain``'s own corpus and curve."""
+    from . import strategies
+    from .. import markets
+    from ..ops.reset import reset_training_stats
+    mk = markets.for_chain(chain)
+    reset_training_stats("selector", reason=f"selector training ({mk.chain})", chain=mk.chain)
+    prog.set_stop_event(stop_event); prog.clear()
+    prog.update(f"selector ({mk.chain}): building decision points", 0, 1, force=True)
+    t0 = time.time(); ds, mk, train_win = build_chain_dataset(mk.chain, days=days, horizon_min=horizon_min)
     log.info("[%s] decision points: %d rows, %d days%s, universe mean %+.2f%% (%.0fs)", mk.chain, len(ds.y), len(ds.days),
              f" (rolling {int(train_win)}d window)" if (train_win and int(train_win) > 0) else "", ds.fwd_pess.mean() * 100, time.time() - t0)
     stack = strategies.fit_stack(ds, stop_event)

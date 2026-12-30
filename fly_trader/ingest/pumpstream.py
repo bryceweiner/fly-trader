@@ -87,6 +87,24 @@ def _txt(v):
     return v.replace("\x00", "") if isinstance(v, str) else v
 
 
+def _safe_int(v, default: int = 0, *, lo: int = 0, hi: int = (1 << 63) - 1) -> int:
+    """Safely coerce an untrusted event integer (e.g. ``block``) without raising on malformed strings or floats."""
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        if isinstance(v, float):
+            if not math.isfinite(v):
+                return default
+            iv = int(v)
+        elif isinstance(v, str):
+            iv = int(v.strip())
+        else:
+            iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return iv if lo <= iv <= hi else default
+
+
 class Minute:
     __slots__ = ("open", "high", "low", "close", "buy", "sell", "nb", "ns", "traders", "wallets", "resq", "pool_id", "fee_rate")
 
@@ -327,7 +345,7 @@ class Aggregator:
             c = {"ts": ts_val, "creator": e.get("txSigner"), "dev_sol": e.get("quoteAmount"), "dev_tokens": e.get("initialBuy"), "supply": e.get("supply"),
                  "mayhem": e.get("mayhemMode"), "name": _txt(e.get("name")), "symbol": _txt(e.get("symbol")), "uri": _txt(e.get("uri")), "sig": e.get("signature")}
             self.creates[mint] = c; self.pending_creates.append((mint, c))
-            self.curve[mint] = {"slot": int(e.get("block") or 0), "creator": e.get("txSigner"), "supply": e.get("supply"), "initial_buy": e.get("initialBuy"), "ts": ts_val, "wallets": {}}
+            self.curve[mint] = {"slot": _safe_int(e.get("block"), 0), "creator": e.get("txSigner"), "supply": e.get("supply"), "initial_buy": e.get("initialBuy"), "ts": ts_val, "wallets": {}}
             self.stats["creates"] += 1
             if len(self.creates) > 200_000 or len(self.curve) > 200_000:
                 cutoff = ts_val - 86_400_000
@@ -359,7 +377,7 @@ class Aggregator:
         st = self.curve.get(e.get("mint"))
         if st is None:
             return                                   # created before this process started: the archive fills its facts (fail closed until then)
-        slot = int(e.get("block") or 0)
+        slot = _safe_int(e.get("block"), 0)
         raw_bd = e.get("breakdown")
         legs = [b for b in raw_bd[:MAX_TX_LEGS] if isinstance(b, dict)] if isinstance(raw_bd, list) and raw_bd else []
         if not legs:
@@ -650,7 +668,7 @@ def _persist_graduation(e: dict, c: dict | None, curve_res: tuple | None) -> Non
                           ((e["timestamp"] - c["ts"]) / 60000.0) if c else None, e.get("quoteInPool"), e.get("poolId"),
                           h["prior_launches"], h["prior_grads"], h["prior_known"], h["prior_rug_share"], h["prior_moon_share"], e.get("quoteMint")))
             conn.execute("INSERT INTO corpus_tokens (mint, graduated_at, grad_slot, source, status) VALUES (%s,%s,%s,'stream','pending') ON CONFLICT (mint) DO NOTHING",
-                         (mint, g, int(e.get("block") or 0)))
+                         (mint, g, _safe_int(e.get("block"), 0)))
             if curve_res is not None:
                 facts, insiders = curve_res
                 conn.execute("UPDATE corpus_meta SET " + ", ".join(f"{col} = COALESCE({col}, %s)" for col in CURVE_COLS) + ", curve_known = COALESCE(curve_known, true) WHERE mint = %s",
@@ -881,7 +899,10 @@ async def _pumpapi(stop: threading.Event | None, agg: Aggregator, io: dict) -> N
                     except orjson.JSONDecodeError:
                         continue
                     if isinstance(e, dict):
-                        agg.ingest_from(e, "pumpapi")
+                        try:
+                            agg.ingest_from(e, "pumpapi")
+                        except Exception as ex:
+                            log.warning("pumpstream: skipping malformed upstream event (%s: %s)", type(ex).__name__, str(ex)[:200])
         except Exception as e:
             agg.stats["reconnects"] += 1; log.warning("pumpstream: %s; reconnecting in %.0fs", e, backoff)
             io["connected"] = False; io["last_error"] = str(e)[:200]

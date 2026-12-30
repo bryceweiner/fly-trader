@@ -167,6 +167,9 @@ def _min_trades() -> int:
     return MIN_LINE_TRADES
 
 
+VALID_GATES = ("memecoin", "significance", "perps")
+
+
 # ---------------------------------------------------------------- objective
 @dataclass
 class Score:
@@ -185,6 +188,10 @@ class Score:
     t_stat: float | None = None      # daily-clustered Student t-statistic of summed daily net returns
     p_val: float | None = None       # one-sided p-value for H0: E[daily_net_return] <= 0
     min_days: int | None = None      # optional distinct-day minimum override (PERP_EVAL_MIN_DAYS on eval half)
+
+    def __post_init__(self) -> None:
+        if self.gate not in VALID_GATES:
+            raise ValueError(f"unknown Score gate {self.gate!r}; expected one of {VALID_GATES}")
 
     @property
     def base_ok(self) -> bool:
@@ -1194,7 +1201,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
     cap_sp = ds_return_cap(ds, sp)
     for f in fits:
         y_r = sp.label(ds, f.hold_min); t = taken_idx(ds.ts, ds.mint, sp.hold_s(ds, f.hold_min), np.flatnonzero(f.pick(ds, sel, uni)))
-        tables[f.name] = sizing.build_table(f.oos[t] - f.line, clip_returns(y_r[t], return_cap=cap_sp))
+        tables[f.name] = sizing.build_table(f.oos[t] - f.line, clip_returns(y_r[t], return_cap=cap_sp), return_cap=cap_sp)
     # 3. the book: which passed strategies it keeps and the rule between them -- every subset under each rule, scored as one
     # book. A strategy the book does better without is dropped here, in the open: until 2026-10-19 only the rule was chosen,
     # logged as having "made more" even when no rule cleared the bars (selector #154), and the win filter then priced ev out
@@ -1310,7 +1317,7 @@ def _fit_stack_inner(ds: DecisionSet, sp: StackSpec, uni: np.ndarray, holdout_da
             t = taken_idx(ds.ts, ds.mint, hold, np.flatnonzero(f.pick(ds, sel, uni) & on & np.isfinite(p)))
             if len(t) < 2 * sizing.MIN_BAND_TRADES:
                 comps.append(_comp(f"correctness: {f.name}", False, f"{len(t)} selection-half trades on {'+'.join(clean_chains)}: too few for two bands")); continue
-            p0 = float(np.min(p[t])); table = sizing.build_table(p[t] - p0, clip_returns(y_r[t]))
+            p0 = float(np.min(p[t])); table = sizing.build_table(p[t] - p0, clip_returns(y_r[t], return_cap=cap_sp), return_cap=cap_sp)
             first = next((b for b in table if b["kelly"] > 0), None)
             if len(table) < 2 or first is None:
                 comps.append(_comp(f"correctness: {f.name}", False, "its trades make a single band, or no band has an edge: nothing to size by")); continue
@@ -1620,14 +1627,16 @@ def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSp
     and the row is sized by its EV margin (score − line), as before.
     A strategy switched off (``config.STRATEGIES_OFF``) leaves the book as if it were not in it: any strategy still on
     that would trade a row takes it, whatever their keys; only a row no strategy still on would trade goes to it, blocked
-    with its reason ("<name> off by setting"), so the record says why the row was not bought."""
+    with its reason ("<name> off by setting"), so the record says why the row was not bought. Likewise, an allowed
+    strategy always takes precedence over a sibling blocked by its own per-strategy gate (matching ``system_pick()``),
+    while blocked ON strategies still beat OFF strategies so rejection reasons remain informative when all block a row."""
     sp = spec or memecoin_spec()
     X = np.atleast_2d(X); n = len(X)
     if per is None:
         per = decide_all(models, X, cols, t_start, sp, off=off, **({"chain": chain} if chain is not None else {}))
     best_key = np.full(n, -np.inf); strat = np.full(n, None, dtype=object); score = np.full(n, -1.0); hold = np.zeros(n)
     thr = np.full(n, np.inf); tables = [[] for _ in range(n)]; allow = np.zeros(n, bool); reason = np.full(n, "no strategy fires", dtype=object)
-    pclean = np.full(n, np.nan); size_margin = np.full(n, np.nan); best_on = np.zeros(n, bool)
+    pclean = np.full(n, np.nan); size_margin = np.full(n, np.nan); best_rank = np.full(n, -1, dtype=np.int8)
     for name, d in per.items():
         sc = d["score"]; margin = sc - d["line"]; cl = d.get("clean"); pc = d.get("pclean")
         by_c = (d["clean_on"] & np.isfinite(pc)) if cl is not None else np.zeros(n, bool)
@@ -1638,8 +1647,11 @@ def decide(models: dict, X: np.ndarray, cols: list[str], t_start, spec: "StackSp
         else:
             key = sc
         on = ~d["off"] if d.get("off") is not None else np.ones(n, bool)
-        take = d["trig"] & (sc >= d["line"]) & np.where(on == best_on, key > best_key, on & (key > -np.inf))    # a strategy still on beats one switched off
-        best_key = np.where(take, key, best_key); best_on = np.where(take, on, best_on)
+        # 3-tier priority: allowed (2) > blocked ON (1) > switched OFF (0), matching system_pick() while keeping informative block reasons
+        rank = np.where(d["allow"], 2, np.where(on, 1, 0)).astype(np.int8)
+        cand = d["trig"] & (sc >= d["line"]) & (key > -np.inf)
+        take = cand & ((rank > best_rank) | ((rank == best_rank) & (key > best_key)))
+        best_rank = np.where(take, rank, best_rank); best_key = np.where(take, key, best_key)
         for i in np.flatnonzero(take):
             strat[i] = name; score[i] = sc[i]; hold[i] = sp.hold_seconds(d["hold_min"]) if getattr(sp, "hold_seconds", None) else d["hold_min"] * 60.0; thr[i] = d["line"]
             tables[i] = cl["table"] if by_c[i] else d["sizing"]; size_margin[i] = cm[i] if by_c[i] else np.nan

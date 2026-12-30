@@ -320,6 +320,25 @@ def _trim_scalar(v):
     return None
 
 
+def _trim_block(v) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if 0 <= v <= (1 << 63) - 1 else None
+    if isinstance(v, float):
+        if math.isfinite(v) and v.is_integer():
+            iv = int(v)
+            return iv if 0 <= iv <= (1 << 63) - 1 else None
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if s and s.isdigit():
+            iv = int(s)
+            return iv if 0 <= iv <= (1 << 63) - 1 else None
+        return None
+    return None
+
+
 def trim(e: dict) -> dict:
     out: dict = {}
     for k, v in e.items():
@@ -337,6 +356,10 @@ def trim(e: dict) -> dict:
                                     leg[lk] = _trim_scalar(lv)
                         legs.append(leg)
                 out["breakdown"] = legs
+        elif k == "block":
+            blk = _trim_block(v)
+            if blk is not None:
+                out["block"] = blk
         elif v is None or isinstance(v, (str, int, float, bool)):
             out[k] = _trim_scalar(v)
     return out

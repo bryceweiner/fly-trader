@@ -74,10 +74,16 @@ def current_connectome_path() -> Path:
         raise ValueError(f"connectome {path} named in current.txt rejected: {e}") from e
 
 
-def _scale_for(connectome_file: str) -> dict | None:
-    """The calibrated scale if scale.json exists and refers to this artifact."""
+def _scale_for(
+    connectome_file: str,
+    *,
+    scale_path: Path | None = None,
+    content_sha256: str | None = None,
+) -> dict | None:
+    """The calibrated scale if scale.json exists, refers to this artifact, and matches ``content_sha256`` when both are present."""
+    sf = SCALE_FILE if scale_path is None else Path(scale_path)
     try:
-        raw, _ = model_io.load_verified_bytes(SCALE_FILE, allow_root=SCALE_FILE.parent)
+        raw, _ = model_io.load_verified_bytes(sf, allow_root=sf.parent)
     except FileNotFoundError:
         return None
     except model_io.UnsafeModel as e:
@@ -85,11 +91,21 @@ def _scale_for(connectome_file: str) -> dict | None:
     try:
         d = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        log.error("corrupt connectome scale file %s: %s", SCALE_FILE, e)
-        raise ValueError(f"corrupt connectome scale file {SCALE_FILE}: {e}") from e
+        log.error("corrupt connectome scale file %s: %s", sf, e)
+        raise ValueError(f"corrupt connectome scale file {sf}: {e}") from e
     if not isinstance(d, dict):
-        raise ValueError(f"corrupt connectome scale file {SCALE_FILE}: expected JSON object")
-    return d if d.get("connectome") in (connectome_file, Path(connectome_file).name) else None
+        raise ValueError(f"corrupt connectome scale file {sf}: expected JSON object")
+    if d.get("connectome") not in (connectome_file, Path(connectome_file).name):
+        return None
+    scale_sha = d.get("content_sha256")
+    if scale_sha and content_sha256:
+        if not isinstance(scale_sha, str) or not hmac.compare_digest(scale_sha.strip().lower(), content_sha256.strip().lower()):
+            log.warning(
+                "ignoring %s: content_sha256 mismatch for %s (scale=%s, connectome=%s)",
+                sf, Path(connectome_file).name, str(scale_sha)[:12], content_sha256[:12],
+            )
+            return None
+    return d
 
 
 def compute_content_sha256(z) -> str:
@@ -428,7 +444,11 @@ class Connectome:
         _verify_content_sha256(z, self.content_sha256, require_full=is_default, external_expected=expected_content_sha256)
         self.N = int(z["N"])
         self.pop_ranges = {k: (int(a), int(b)) for k, (a, b) in json.loads(str(z["pop_ranges"])).items()}
-        scale = _scale_for(path.name)
+        local_scale = path.parent / "scale.json"
+        if local_scale.exists() or local_scale.is_symlink() or not is_default:
+            scale = _scale_for(path.name, scale_path=local_scale, content_sha256=self.content_sha256)
+        else:
+            scale = _scale_for(path.name, scale_path=SCALE_FILE, content_sha256=self.content_sha256)
         self.pathway_gains = dict((scale or {}).get("pathway_gains") or {})
         raw_i = torch.from_numpy(np.ascontiguousarray(z["indices"])).to(torch.int64); raw_v = torch.from_numpy(np.ascontiguousarray(z["values_raw"])).to(torch.float32)
         self.mbon_compartment, self.compartment_names = mbon_compartments(raw_i, raw_v, self.pop_ranges, z["cell_type"] if "cell_type" in z else None)

@@ -27,6 +27,7 @@ launchpad, creator history, burned pool liquidity and token rules as the rest (`
 from __future__ import annotations
 
 import logging
+import math
 import time
 from pathlib import Path
 
@@ -118,8 +119,18 @@ def _outcomes(rows: list[dict]) -> list[tuple]:
         if t.empty:
             out.append((r["mint"], None, None, False)); continue
         p0 = float(t["close"].iloc[0]); w = t[t["ts"] < g + pd.Timedelta(minutes=60)]
-        dd = float(w["close"].min() / p0 - 1) if len(w) else None; mx = float(w["close"].max() / p0 - 1) if len(w) else None
         alive = bool((t["ts"].max() - g) >= pd.Timedelta(hours=6))
+        if not math.isfinite(p0) or p0 <= 0.0:
+            out.append((r["mint"], None, None, alive)); continue
+        dd = mx = None
+        if len(w):
+            wc = w["close"].to_numpy(dtype=np.float64)
+            wc = wc[np.isfinite(wc)]
+            if len(wc):
+                dd_v = float(wc.min() / p0 - 1.0)
+                mx_v = float(wc.max() / p0 - 1.0)
+                dd = dd_v if math.isfinite(dd_v) else None
+                mx = mx_v if math.isfinite(mx_v) else None
         out.append((r["mint"], dd, mx, alive))
     return out
 

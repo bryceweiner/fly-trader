@@ -8,6 +8,7 @@ listing is chronological. Written to a temporary name and renamed, so a reader n
 from __future__ import annotations
 
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,10 +43,14 @@ def path_of(d: Path, s: str) -> Path:
 
 def write(d: Path, t: float, h8: np.ndarray, *, n_rows: int, n_cand: int, connectome: str = "") -> Path:
     d = Path(d); d.mkdir(parents=True, exist_ok=True); s = stamp(t)
-    tmp, final = d / f".{s}.tmp{SUFFIX}", path_of(d, s)
-    with open(tmp, "wb") as f:
-        np.savez(f, h=np.asarray(h8, dtype=np.int8), t=np.float64(t), n_rows=np.int64(n_rows), n_cand=np.int64(n_cand), connectome=np.array(str(connectome)))
-    os.replace(tmp, final)
+    tmp, final = d / f".{s}.{os.getpid()}.{threading.get_ident()}.tmp{SUFFIX}", path_of(d, s)
+    try:
+        with open(tmp, "wb") as f:
+            np.savez(f, h=np.asarray(h8, dtype=np.int8), t=np.float64(t), n_rows=np.int64(n_rows), n_cand=np.int64(n_cand), connectome=np.array(str(connectome)))
+        os.replace(tmp, final)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return final
 
 

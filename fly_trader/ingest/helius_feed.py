@@ -247,6 +247,20 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
         out.append({"action": "buy" if legs[0]["buy"] else "sell", "pool": "pump", "mint": mint, "timestamp": _ms(legs[0]["ts"]), "block": slot,
                     "txSigner": legs[0]["user"], "tokenAmount": legs[0]["token"] / 1e6, "signature": sig,
                     "breakdown": [{"action": "buy" if t["buy"] else "sell", "trader": t["user"], "tokenAmount": t["token"] / 1e6} for t in legs]})
+    # Emit pool creations and migrations BEFORE AMM trades so bundled migrate+sniper-buy txs register
+    # non-'pump'-suffix graduates (and custom pool blocks) before their trades reach the aggregator.
+    migrated_mints: set[str] = set()
+    for c in cpools:
+        if mig is not None and mig["pool"] == c["pool"]:
+            migrated_mints.add(mig["mint"])
+            out.append({"action": "migrate", "pool": "pump-amm", "mint": mig["mint"], "quoteMint": c["quote"], "timestamp": _ms(mig["ts"]), "signature": sig, "poolId": c["pool"],
+                        "txSigner": payer or mig["user"], "block": slot,
+                        "quoteInPool": (boost["real_quote_after"] if boost and boost["pool"] == c["pool"] else c["pool_quote"]) / 1e9})
+        else:                                            # created directly, not by a pump.fun migration: the owner can pull it
+            out.append({"action": "createPool", "pool": "pump-amm", "poolId": c["pool"], "mint": c["base"], "quoteMint": c["quote"], "poolCreatedBy": c["creator"],
+                        "timestamp": _ms(c["ts"]), "signature": sig})
+    if mig is not None:
+        migrated_mints.add(mig["mint"])
     by_pool: dict[str, list] = {}
     for t in trades:
         by_pool.setdefault(t["pool"], []).append(t)
@@ -259,7 +273,8 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
         if post_q < 0 or post_b <= 0:
             log.warning("helius: skipping invalid AMM post-trade reserves for %s in %s (post_q=%d post_b=%d)", pool[:12], sig[:12], post_q, post_b)
             continue
-        dec = 6 if (pumpfun(base) if pumpfun is not None else base.endswith("pump")) else None   # only pump.fun coins (6 decimals) are priced: the minutes keep no other
+        is_pf = base in migrated_mints or (pumpfun(base) if pumpfun is not None else base.endswith("pump"))
+        dec = 6 if is_pf else None   # only pump.fun coins (6 decimals) are priced: the minutes keep no other
         px = ((post_q + last["vq"]) / 1e9) / (post_b / 10 ** dec) if dec is not None else None
         if px is not None and not math.isfinite(px):
             px = None
@@ -268,14 +283,6 @@ def build(sig: str, slot: int, evs: list[tuple[str, bytes]], pools: dict, payer:
                     "quoteInPool": post_q / 1e9, "quoteAmount": legs[0]["q"] / 1e9, "txSigner": legs[0]["user"], "poolFeeRate": last["fee_bps"] / 1e4,
                     "signature": sig, "block": slot,
                     "breakdown": [{"action": t["side"], "trader": t["user"], "quoteAmount": t["q"] / 1e9} for t in legs]})
-    for c in cpools:
-        if mig is not None and mig["pool"] == c["pool"]:
-            out.append({"action": "migrate", "pool": "pump-amm", "mint": mig["mint"], "quoteMint": c["quote"], "timestamp": _ms(mig["ts"]), "signature": sig, "poolId": c["pool"],
-                        "txSigner": payer or mig["user"], "block": slot,
-                        "quoteInPool": (boost["real_quote_after"] if boost and boost["pool"] == c["pool"] else c["pool_quote"]) / 1e9})
-        else:                                            # created directly, not by a pump.fun migration: the owner can pull it
-            out.append({"action": "createPool", "pool": "pump-amm", "poolId": c["pool"], "mint": c["base"], "quoteMint": c["quote"], "poolCreatedBy": c["creator"],
-                        "timestamp": _ms(c["ts"]), "signature": sig})
     return out, set()
 
 
@@ -483,6 +490,9 @@ class HeliusFeed:
                 if f["minute"] is not None:
                     self.pending[f["minute"]] -= 1
                 self.stats["backfill_lost"] += 1
+            elif sig in self.fetching:
+                f["n"] = int(f.get("n", 0)) + 1
+                self.fetching[sig] = self.fetching.pop(sig)
         self._tidy()
 
     async def _resolve_loop(self, stop) -> None:

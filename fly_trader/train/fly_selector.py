@@ -588,17 +588,24 @@ def train_fly(ds: DecisionSet, rows: np.ndarray, teacher, epochs: int = EPOCHS, 
         use_t = use[order_t]
         val_start = float(ds.ts[idx[use_t[-n_v]]])
         val = np.sort(use_t[-n_v:])
-        purge_s = (float(max((int(teacher.rules[k]["hold_min"]) * 60.0 for k in teacher.strategies), default=ds.horizon_s))
-                   if isinstance(teacher, StackTeacher) and all(isinstance(teacher.rules[k]["hold_min"], (int, float)) for k in teacher.strategies)
-                   else float(ds.horizon_s))
+        label_ts = getattr(ds, "label_ts", None)
         tr_cand = use_t[:-n_v]
-        tr_purged = tr_cand[ds.ts[idx[tr_cand]] + purge_s <= val_start]
+        if label_ts is not None:
+            lts = np.asarray(label_ts, dtype=np.float64)[idx[tr_cand]]
+            tr_purged = tr_cand[np.isfinite(lts) & (lts <= val_start)]
+            purge_desc = "per-row label_ts"
+        else:
+            purge_s = (float(max((int(teacher.rules[k]["hold_min"]) * 60.0 for k in teacher.strategies), default=ds.horizon_s))
+                       if isinstance(teacher, StackTeacher) and all(isinstance(teacher.rules[k]["hold_min"], (int, float)) for k in teacher.strategies)
+                       else float(ds.horizon_s))
+            tr_purged = tr_cand[ds.ts[idx[tr_cand]] + purge_s <= val_start]
+            purge_desc = f"purge_s={purge_s:.0f}s"
         if len(tr_purged) >= max(batch, len(tr_cand) // 2):
             use = np.sort(tr_purged)
         else:
             # Never fall back to unpurged validation: disable early stopping loudly instead.
-            log.warning("fly validation purge left only %d of %d training rows (purge_s=%.0fs); disabling early stopping",
-                        len(tr_purged), len(tr_cand), purge_s)
+            log.warning("fly validation purge left only %d of %d training rows (%s); disabling early stopping",
+                        len(tr_purged), len(tr_cand), purge_desc)
             val = np.empty(0, use.dtype)
             use = np.sort(use)
     with torch.no_grad():

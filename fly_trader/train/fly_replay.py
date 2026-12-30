@@ -17,9 +17,11 @@
       dragged every prediction toward that mean (brain/plastic.row_weights);
    d. every hour the rollback checks (``train/fly_governance.py``) are evaluated per strategy and counted, not acted on.
 3. Each strategy's configuration is the one with the most total net profit on its own trades of the first half of the
-   replay days (≥ 100 trades; plastic configurations only). Channels are disjoint, so the combination is exact. The
-   combined book (per row the strategy the fly's own decision picks, each position on its own hold) is judged on the
-   second half against the frozen fly and random picks with the selector's deploy rule. The verdict is stored in
+   replay days (≥ 30 trades; plastic configurations beat frozen strictly to win). When multiple strategies select
+   heterogeneous configurations under end-to-end ``D`` propagation, the combined ``D`` bank is evaluated in a coupled
+   pass over the replay window so cross-strategy interactions through shared downstream pathways are measured honestly.
+   The combined book (per row the strategy the fly's own decision picks, each position on its own hold) is judged on the
+   second half against the frozen fly and random picks with the fly's gate. The verdict is stored in
    ``ui_settings['fly_replay']`` (with ``FLY_VERSION``); the live fly needs a passed verdict.
 """
 from __future__ import annotations
@@ -117,7 +119,7 @@ def _eval_tags_e2e(fly, bk: plastic.PlasticBank, X_all: np.ndarray, tags: plasti
     with torch.no_grad():
         fr = bk.frozen(y_dn_tag, u0_tag, s=tags.s)
         y_pred = fr[None].repeat(bk.C, 1)
-        active = [c for c in range(bk.C) if bk.configs[c][0] > 0.0 and bool((bk.D[c] != 0).any())]
+        active = [c for c in range(bk.C) if bool((bk.alpha[c] > 0.0).any()) and bool((bk.D[c] != 0).any())]
         if not active:
             return y_pred
         row_ids = np.array([int(row) for row, _ in tags.keys], dtype=np.int64)
@@ -260,7 +262,8 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
     slot_line = lambda sl: fly.line_for(names[sl % NS], slot_chain(sl))
     slot_size = lambda sl: list(fly.sizing_for(names[sl % NS], slot_chain(sl)))
     slot_name = lambda sl: slot_key(names[sl % NS], slot_chain(sl))
-    lines = np.array([[slot_line(sl) for sl in range(NSL)]] * C, dtype=np.float64); sizings = [[slot_size(sl) for sl in range(NSL)] for _ in range(C)]
+    boot_slot_init = [slot_line(sl) for sl in range(NSL)]
+    lines = np.array([list(boot_slot_init)] * C, dtype=np.float64); sizings = [[slot_size(sl) for sl in range(NSL)] for _ in range(C)]
     line_log: dict = {}; size_log: dict = {slot_name(sl): [(-math.inf, slot_size(sl))] for sl in range(NSL)}
     allowed = None
     if fly_calibrate.RULE == "match":           # the teacher's own decisions over every row, for the window's trade budget
@@ -312,6 +315,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
             s0, s1 = starts[gi], ends[gi]; now = float(ts_o[s0]); lo, hi = s0 - a, s1 - a
             if s0 >= live_from:
                 for ch in chains:
+                    banks[ch].decay_to(now)
                     tags = pendings[ch].pop_due(now, device=banks[ch].dev)
                     if tags is not None:
                         r_vals = np.array([float(labels[s_][row]) for row, s_ in tags.keys], dtype=np.float64)
@@ -319,7 +323,6 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                         if not ok_r.all():
                             log.warning("fly replay (%s): dropping %d/%d due tags with non-finite labels", ch, int((~ok_r).sum()), len(tags))
                             if not ok_r.any():
-                                banks[ch].decay_to(now)
                                 tags = None
                             else:
                                 tags = tags.subset(ok_r)
@@ -348,6 +351,8 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                     groups = tuple((ch, loc[loc_ch == ch]) for ch in chains if (loc_ch == ch).any())
                 for ch, g_loc in groups:
                     bk = banks[ch]
+                    if s0 >= live_from:
+                        bk.decay_to(now)
                     li = torch.as_tensor(lo + g_loc, device=Y.device)
                     sv = np.full(len(g_loc), s_)
                     y = (bk.head_for(torch.as_tensor(tsc[s0 + g_loc, s_], dtype=torch.float32, device=bk.dev), u0[li], s=sv)
@@ -355,7 +360,7 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
                     with torch.no_grad():
                         fr = bk.frozen(y, u0[li], s=sv)
                         sc = fr[None].repeat(bk.C, 1)
-                        active_cfg = [c for c in range(bk.C) if bk.configs[c][0] > 0.0 and bool((bk.D[c] != 0).any())]
+                        active_cfg = [c for c in range(bk.C) if bool((bk.alpha[c] > 0.0).any()) and bool((bk.D[c] != 0).any())]
                         if active_cfg:
                             X_loc = ds.X[order[s0 + g_loc]]
                             for c in active_cfg:
@@ -382,10 +387,86 @@ def run(days: int | None = None, start_day: int | None = None, configs: list | N
             prog.update("fly replay: learning from the market", int(b), n, day=str(datetime.fromtimestamp(float(ts_o[b - 1]), timezone.utc).date()),
                         updates=n_updates, pending=sum(len(p) for p in pendings.values()), drift=dr, eta_s=(n - b) * (time.time() - t0) / max(b, 1))
         g = g1
+
+    def _coupled_eval_chain(ch: str, choice_ch: list[int]) -> np.ndarray | None:
+        """Coupled end-to-end replay pass for heterogeneous per-strategy configs on ``ch`` (MED-20): evolves one
+        combined ``select_per_strategy(choice_ch)`` bank so cross-strategy E2E ``D`` propagation matches live."""
+        if NS <= 1 or len(set(choice_ch)) <= 1:
+            return None
+        bk_c = banks[ch].select_per_strategy(choice_ch)
+        bk_c.D.zero_(); bk_c.t_last = None
+        pend_c = plastic.PendingTags(fly.net.n_kc, fly.net.k_active)
+        sc_c = np.full((NS, n), np.nan, np.float32)
+        sc_c[:, :live_from] = scores[0, :, :live_from]
+        ch_idx = chains.index(ch) if slots is not None else None
+        g_c = int(np.searchsorted(starts, live_from, side="left"))
+        while g_c < len(starts):
+            if stop is not None and stop.is_set():
+                return None
+            g1_c = g_c; rows_c = 0
+            while g1_c < len(starts) and rows_c < chunk:
+                rows_c += ends[g1_c] - starts[g1_c]; g1_c += 1
+            a_c, b_c = starts[g_c], ends[g1_c - 1]
+            Y_c, u0_c, k_c = fly.parts_all(ds.X[order[a_c:b_c]]); trig_c = fly.triggers(ds.X[order[a_c:b_c]], ds.cols)
+            for gi_c in range(g_c, g1_c):
+                s0_c, s1_c = starts[gi_c], ends[gi_c]; now_c = float(ts_o[s0_c]); lo_c, hi_c = s0_c - a_c, s1_c - a_c
+                bk_c.decay_to(now_c)
+                tags_c = pend_c.pop_due(now_c, device=bk_c.dev)
+                if tags_c is not None:
+                    r_vals = np.array([float(labels[s_][row]) for row, s_ in tags_c.keys], dtype=np.float64)
+                    ok_r = np.isfinite(r_vals)
+                    if not ok_r.all():
+                        if not ok_r.any():
+                            tags_c = None
+                        else:
+                            tags_c = tags_c.subset(ok_r); r_vals = r_vals[ok_r]
+                    if tags_c is not None:
+                        r_t = torch.tensor(r_vals, dtype=torch.float32)
+                        yp_c = _eval_tags_e2e(fly, bk_c, ds.X, tags_c, tsc is not None)
+                        _bank_update(bk_c, tags_c, r_t, now_c, y_pred=yp_c)
+                for s_ in range(NS):
+                    loc_c = np.flatnonzero(trig_c[lo_c:hi_c, s_])
+                    if tsc is not None:
+                        loc_c = loc_c[np.isfinite(tsc[s0_c + loc_c, s_])]
+                    if len(chains) > 1:
+                        loc_c = loc_c[ch_o[s0_c + loc_c] == ch]
+                    if not len(loc_c):
+                        continue
+                    bk_c.decay_to(now_c)
+                    li_c = torch.as_tensor(lo_c + loc_c, device=Y_c.device)
+                    sv_c = np.full(len(loc_c), s_)
+                    y_c = (bk_c.head_for(torch.as_tensor(tsc[s0_c + loc_c, s_], dtype=torch.float32, device=bk_c.dev), u0_c[li_c], s=sv_c)
+                           if tsc is not None else Y_c[li_c, s_])
+                    with torch.no_grad():
+                        fr_c = bk_c.frozen(y_c, u0_c[li_c], s=sv_c)
+                        if bool((bk_c.alpha[0] > 0.0).any()) and bool((bk_c.D[0] != 0).any()):
+                            X_loc_c = ds.X[order[s0_c + loc_c]]
+                            Yp_c, up_c, _kp_c = fly.parts_all(X_loc_c, D=bk_c.D[0])
+                            ye_c = (y_c + (Yp_c[:, s_] - Y_c[li_c, s_])) if tsc is not None else Yp_c[:, s_]
+                            sc_row = bk_c.frozen(ye_c, up_c, s=sv_c)[None]
+                        else:
+                            sc_row = fr_c[None]
+                    sc_c[s_, s0_c + loc_c] = sc_row[0].float().cpu().numpy()
+                    if gate is not None:
+                        al_c = torch.as_tensor(allowed[s0_c + loc_c, s_], dtype=torch.bool, device=sc_row.device)[None]
+                        vetoed_c = sc_row < (fr_c[None] - config.FLY_LEARNED_VETO)
+                        w_c = torch.where(al_c & ~vetoed_c, 1.0, 0.0).to(sc_row.dtype)
+                    else:
+                        sl_c = s_ if ch_idx is None else (s_ + NS * ch_idx)
+                        ln_now = float(_line_at(line_log, (0, sl_c), np.array([now_c]), boot_slot_init[sl_c])[0])
+                        w_c = plastic.row_weights(sc_row, torch.tensor([ln_now], dtype=sc_row.dtype, device=sc_row.device))
+                    keep_c = np.flatnonzero((w_c > 0).any(0).cpu().numpy())
+                    if len(keep_c):
+                        kl_c = loc_c[keep_c]; ki_c = torch.as_tensor(lo_c + kl_c, device=Y_c.device); kk_c = torch.as_tensor(keep_c, device=y_c.device)
+                        pend_c.push([(int(order[s0_c + j]), s_) for j in kl_c], ts_o[s0_c + kl_c], now_c + lags[s_],
+                                    y_c[kk_c], u0_c[ki_c], k_c[ki_c], w_c[:, torch.as_tensor(keep_c, device=w_c.device)], s=s_)
+            g_c = g1_c
+        return sc_c
+
     do_dump = save_verdict if dump_trades is None else bool(dump_trades)
     return _verdict(ds, order, ts_o, live_from, scores, line_log, configs, banks, gov_counts, boot, S, save_verdict, time.time() - t0, fly, names, holds_min, lines, learn,
                     size_log=size_log, dump_trades=do_dump, slots=slots, only_chains=only_chains, teacher_gate=gate,
-                    fill_info=fill_info)
+                    fill_info=fill_info, coupled_eval_fn=_coupled_eval_chain, stop=stop)
 
 
 def _learn_add(learn: dict, now: float, st: dict) -> None:
@@ -645,7 +726,7 @@ def merge_chains(row, out: dict, only_chains: tuple) -> dict:
 
 def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_counts, boot, S, save_verdict, secs, fly, names, holds_min, lines, learn=None,
              size_log: dict | None = None, slots: Slots | None = None, only_chains: tuple | None = None, teacher_gate: np.ndarray | None = None,
-             fill_info: dict | None = None, dump_trades: bool | None = None) -> dict:
+             fill_info: dict | None = None, dump_trades: bool | None = None, coupled_eval_fn=None, stop: threading.Event | None = None) -> dict:
     from .strategies import RANDOM_REMOVAL_CAP
     days_r = sorted(set(ds.day[order[live_from:]].tolist()))
     sel_days, ev_days = days_r[: len(days_r) // 2], days_r[len(days_r) // 2:]
@@ -709,10 +790,11 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
 
     fly_combine = getattr(fly, "combine", "score")
 
-    def judge_detail(ch, chain: str | None = None):
+    def judge_detail(ch, chain: str | None = None, *, scores_override: np.ndarray | None = None):
         """The evaluation half's book of configuration choice ``ch``: every chain together, or only ``chain``'s rows,
         matching each strategy's hold duration in the memecoin random baseline."""
-        pick, hold, ret = _book(ds, order, ts_o, scores, line_log, ch, boot_lines, holds_min, ev_pos, slots=slots,
+        sc_use = scores if scores_override is None else scores_override
+        pick, hold, ret = _book(ds, order, ts_o, sc_use, line_log, ch, boot_lines, holds_min, ev_pos, slots=slots,
                                 boot_slot_lines=boot_slot, gate=teacher_gate, size_log=size_log, names=names, combine=fly_combine)
         test = np.zeros(len(ds.y), bool); test[order[ev_pos]] = True
         if chain is not None:
@@ -756,6 +838,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
     # chain, that chain cleanly falls back to alpha=0 (frozen) without dragging down or cross-contaminating other chains.
     out["chains"] = {}
     eff_choice_by_chain: dict[str, list[int]] = {}
+    coupled_by_chain: dict[str, np.ndarray] = {}
     for ch in chains:
         choice_ch, per_ch, elig_ch, plast_ch = (choice_sel, per_sel, any_elig_sel, any(v["plastic"] for v in per_sel.values())) if len(chains) == 1 else _select_for(ch)
         e0, r0, rf_tr, df_tr = judge_detail([0] * NS, ch)
@@ -763,17 +846,27 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         fallback = False
         plastic_attempted = None
         pf_p = None
+        used_coupled = False
         if not elig_ch:
             evc, rndc, pc, wc = e0, r0, False, f"no strategy made {MIN_TRADES} trades on the selection half"
             eff_ch = [0] * NS; eff_per = per_ch; is_plast_eff = False; p_beats_f = False
         elif plast_ch:
-            evc, rndc, rp_tr, dp_tr = judge_detail(choice_ch, ch)
+            coupled_sc = coupled_eval_fn(ch, choice_ch) if (coupled_eval_fn is not None and NS > 1 and len(set(choice_ch)) > 1) else None
+            if stop is not None and stop.is_set():
+                return {"stopped": True}
+            if coupled_sc is not None:
+                used_coupled = True
+                evc, rndc, rp_tr, dp_tr = judge_detail([1] * NS, ch, scores_override=np.stack([scores[0], coupled_sc], axis=0))
+            else:
+                evc, rndc, rp_tr, dp_tr = judge_detail(choice_ch, ch)
             pf_p = paired_edge_p(rp_tr, dp_tr, rf_tr, df_tr)
             pf_p_gate = 1.0 if (pf_p is None and len(ev_days) >= 2) else pf_p
             pc, wc = gate(evc["pooled"], rndc, evc["edge_p"], frozen=e0["pooled"], is_plastic=True, plastic_vs_frozen_p=pf_p_gate)
             p_beats_f = bool((evc["pooled"]["mean"] or -1) > (e0["pooled"]["mean"] or -1) and pf_p is not None and pf_p <= EDGE_P)
             if pc:
                 eff_ch = choice_ch; eff_per = per_ch; is_plast_eff = True
+                if coupled_sc is not None:
+                    coupled_by_chain[ch] = coupled_sc
             elif p0:
                 fallback = True
                 plastic_attempted = {"alpha": per_ch[names[0]]["alpha"], "half_life_days": per_ch[names[0]]["half_life_days"],
@@ -786,6 +879,8 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
                 wc = f"fell back to frozen bootstrap ({w0}); plastic failed: {wc}"
             else:
                 eff_ch = choice_ch; eff_per = per_ch; is_plast_eff = True
+                if coupled_sc is not None:
+                    coupled_by_chain[ch] = coupled_sc
         else:
             evc, rndc, pc, wc = e0, r0, p0, w0
             eff_ch = [0] * NS; eff_per = per_ch; is_plast_eff = False; p_beats_f = False
@@ -793,7 +888,7 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         ch_rec = {"passed": bool(pc), "reason": wc, "evaluation": evc["pooled"], "random": rndc, "edge_p": evc.get("edge_p"),
                   "frozen": e0["pooled"], "frozen_edge_p": e0.get("edge_p"), "frozen_passed": bool(p0),
                   "is_plastic": is_plast_eff, "fallback_to_frozen": fallback, "plastic_beats_frozen": p_beats_f,
-                  "paired_vs_frozen_p": pf_p,
+                  "coupled_eval": used_coupled, "paired_vs_frozen_p": pf_p,
                   "alpha": eff_per[names[0]]["alpha"], "half_life_days": eff_per[names[0]]["half_life_days"],
                   "per_strategy": eff_per}
         if plastic_attempted is not None:
@@ -801,11 +896,24 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
         out["chains"][ch] = ch_rec
 
     any_eligible = any_elig_sel or any(v["passed"] for v in out["chains"].values())
+    scores_eff: np.ndarray | None = None
+    if any_eligible and coupled_by_chain:
+        scores_eff = np.stack([scores[0], scores[0].copy()], axis=0)
+        for ch in chains:
+            m_ch = (ch_o == ch) if len(chains) > 1 else slice(None)
+            if ch in coupled_by_chain:
+                scores_eff[1, :, m_ch] = coupled_by_chain[ch][:, m_ch]
+            else:
+                for s_, c_s in enumerate(eff_choice_by_chain[ch]):
+                    scores_eff[1, s_, m_ch] = scores[c_s, s_, m_ch]
     if not any_eligible:
         out.update(passed=False, reason=f"no strategy made {MIN_TRADES} trades on the selection half", fallback_to_frozen=False)
     else:
-        eff_arg: list[int] | dict[str, list[int]] = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
-        ev_eff, rnd_eff, reff_tr, deff_tr = judge_detail(eff_arg)
+        if scores_eff is not None:
+            ev_eff, rnd_eff, reff_tr, deff_tr = judge_detail([1] * NS, scores_override=scores_eff)
+        else:
+            eff_arg: list[int] | dict[str, list[int]] = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
+            ev_eff, rnd_eff, reff_tr, deff_tr = judge_detail(eff_arg)
         eff_pf_p = paired_edge_p(reff_tr, deff_tr, r0_all, d0_all) if any(v.get("is_plastic") for v in out["chains"].values()) else None
         ch0 = chains[0]; cv0 = out["chains"][ch0]
         out.update(chosen=per_sel[names[0]]["chosen"], evaluation=ev_eff["pooled"], random=rnd_eff, per_day=ev_eff["per_day"],
@@ -826,8 +934,12 @@ def _verdict(ds, order, ts_o, live_from, scores, line_log, configs, bank, gov_co
     do_dump = (size_log is not None) if dump_trades is None else (bool(dump_trades) and size_log is not None)
     if do_dump and any_eligible:
         try:
-            eff_arg = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
-            out["trades_file"] = _dump_trades(ds, order, ts_o, scores, line_log, size_log, eff_arg, boot_lines, holds_min, names, live_pos, day_o, sel_days,
+            if scores_eff is not None:
+                dump_scores, dump_choice = scores_eff, [1] * NS
+            else:
+                dump_scores = scores
+                dump_choice = eff_choice_by_chain if len(chains) > 1 else eff_choice_by_chain[chains[0]]
+            out["trades_file"] = _dump_trades(ds, order, ts_o, dump_scores, line_log, size_log, dump_choice, boot_lines, holds_min, names, live_pos, day_o, sel_days,
                                               slots=slots, boot_slot_lines=boot_slot, gate=teacher_gate, combine=fly_combine)
         except Exception:
             log.exception("could not write the replay's trades (the verdict is unaffected)")

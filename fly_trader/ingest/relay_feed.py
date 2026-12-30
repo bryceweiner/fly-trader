@@ -105,8 +105,20 @@ class RelayFeed:
                 self.stats["gaps"] += 1
                 self.stats["lost"] += frm - self.next_seq
                 log.warning("stream relay: batch from %s, expected %s", frm, self.next_seq)
-        if evs:
-            self.emit(evs, self.source); self.stats["events"] += len(evs)
+        for i, ev in enumerate(evs):
+            seq_after = frm + i + 1
+            if not isinstance(ev, dict):
+                self.stats["bad_events"] += 1
+                self.next_seq = max(self.next_seq or 0, seq_after)
+                log.warning("stream relay: skipping non-dict event at seq %d (%s)", frm + i, type(ev).__name__)
+                continue
+            try:
+                self.emit([ev], self.source)
+                self.stats["events"] += 1
+            except Exception as e:
+                self.stats["emit_errors"] += 1
+                log.warning("stream relay: skipping poison event at seq %d (%s: %s)", frm + i, type(e).__name__, str(e)[:200])
+            self.next_seq = max(self.next_seq or 0, seq_after)
         self.next_seq = max(self.next_seq or 0, frm + len(evs))
         try:
             wm = float(m.get("wm") or 0.0)

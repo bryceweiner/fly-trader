@@ -101,14 +101,15 @@ def _selector(ds, out: Path, stop, chain: str = "sol") -> tuple[object | None, l
     final.stack = models
     final.blind = {"models": blind, "fit_through": str(hd[0] - timedelta(days=1)), "holdout_days": [str(hd[0]), str(hd[-1])]}
     final.metrics = {"chain": chain, "walk_forward": {**stack.evaluation, "days": None}, "selection": stack.selection, "random_baseline": {"mean": stack.evaluation.get("random_mean")},
-                     "components": stack.components, "strategies": {k: {x: v[x] for x in ("line", "hold_min", "thr", "high", "hours", "regimes", "sizing", "selection", "evaluation")}
+                     "components": stack.components, "strategies": {k: {x: v.get(x) for x in ("line", "hold_min", "thr", "high", "hours", "regimes", "sizing", "selection", "evaluation", "groups")}
                                                                     for k, v in models["strategies"].items()},
                      "groups": stack.groups, "combine": stack.combine, "veto": {k: v for k, v in (stack.veto or {}).items() if k not in ("p",)} or None,
                      "fallback": stack.fallback, "holdout": holdout, "chains": by_chain, "line": final.threshold,
                      "costs": "real fees (pool fee by market cap, Jupiter 10 bps, network fee) + impact", "data": SEL.data_version(chain),
                      "deployable": stack.deployable, "deploy_reason": stack.reason, "sizing": final.sizing, "matched": True,
                      "model": {"kind": "stack", "min_age_h": SEL.MIN_AGE_H, "min_resq_sol": SEL.MIN_RESQ_SOL, "min_vol_15m_sol": SEL.MIN_VOL_15M_SOL},
-                     "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1])}
+                     "rows": int(len(ds.y)), "days": len(ds.days), "first_day": str(ds.days[0]), "last_day": str(ds.days[-1]),
+                     "train_window_days": getattr(ds, "train_window_days", None), "pf_min": getattr(ds, "pf_min", None)}
     model_io.save_selector(final, path)
     _write_json(out / "selector.json", {"trained_through": final.trained_through, "holdout_days": final.blind["holdout_days"], "fit_s": round(time.time() - t0),
                                         **final.metrics})
@@ -184,11 +185,11 @@ def main(out, last_day, epochs: int | None = None, match_days: int | None = None
     ``blind_fly`` False (Bryce, 2026-10-24: "skip the test fly"): no stage 2 and no replay. The report scores the selector's
     book alone, and the full fly's evidence is that book: at bootstrap the live fly trades exactly the selector's picks,
     and its learning is judged by its live race, not by its network's own picks."""
-    from . import decisions as D, fly_selector as FS, strategies as S
+    from . import decisions as D, fly_selector as FS, selector as SEL
     from ..brain import device as brain_device
     out = Path(out); out.mkdir(parents=True, exist_ok=True); _quiet_progress()
     last = date.fromisoformat(str(last_day)); epochs = FS.EPOCHS if epochs is None else int(epochs)
-    t0 = time.time(); ds = D.build(days=None, horizon_min=D.HOLD_MIN, holds=S.HOLDS_MIN, last_day=last, tb_holds=S.TB_HOLDS, chain=chain)
+    t0 = time.time(); ds, _mk, _tw = SEL.build_chain_dataset(chain, days=None, horizon_min=D.HOLD_MIN, last_day=last)
     if ds.days[-1] != last:
         raise RuntimeError(f"the {chain} corpus ends {ds.days[-1]}, not {last}: build that day first, or pin the last day it has")
     log.info("[%s] decision points: %d rows, %d days (%s..%s), %.0f s", chain, len(ds.y), len(ds.days), ds.days[0], ds.days[-1], time.time() - t0)

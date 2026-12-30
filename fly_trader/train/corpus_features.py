@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections import Counter, defaultdict, deque
@@ -187,24 +188,28 @@ def _pending(limit: int) -> list[dict]:
 
 
 def _commit_parts(rows_by_day: dict[str, list[dict]], reg: list[tuple]) -> None:
-    """Parts are written to temp files and renamed into place inside the registry transaction: a failed insert leaves
-    neither a part nor a registration, so the tokens are rebuilt once, never duplicated."""
-    ms = int(time.time() * 1000); staged = []
+    """Parts are written to temp files, promoted atomically before the DB commit, and unlinked on rollback so
+    committed DB registrations never point at missing parquet files and failed inserts leave no stray parts."""
+    ms = int(time.time() * 1000); staged = []; promoted: list[Path] = []
     try:
         for day, rows in rows_by_day.items():
             if not rows:
                 continue
             path = config.CORPUS_FEATURES_DIR / day / f"part-{ms}.parquet"; path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f"{path.name}.tmp")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA).replace_schema_metadata({b"fly_version": str(FEATURE_VERSION).encode()}), tmp, compression="zstd")
             staged.append((day, tmp, path))
         paths = {day: str(path) for day, _, path in staged}
+        for _, tmp, path in staged:
+            tmp.replace(path)
+            promoted.append(path)
         with transaction() as conn:
             conn.cursor().executemany("INSERT INTO corpus_features (mint, rows, trade_rows, has_trades, path) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (mint) DO NOTHING",
                                       [(m, r, tr, ht, paths.get(day)) for m, r, tr, ht, day in reg])
-        # Rename temp parquet files into place only AFTER the DB transaction has committed.
-        for _, tmp, path in staged:
-            tmp.replace(path)
+    except Exception:
+        for path in promoted:
+            path.unlink(missing_ok=True)
+        raise
     finally:
         for _, tmp, _ in staged:
             tmp.unlink(missing_ok=True)

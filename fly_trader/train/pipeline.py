@@ -239,10 +239,11 @@ def _cmd_targets_chain(cmd: list[str], chain: str) -> bool:
     return True
 
 
-def _external_training_pids(chain: str) -> list[int]:
-    """Return PIDs of any external CLI training/replay process already running for ``chain``."""
+def _external_command_pids(commands: tuple[str, ...] | set[str], *, chain: str | None = None) -> list[int]:
+    """Return PIDs of external CLI processes executing any subcommand in ``commands`` (optionally scoped to ``chain``)."""
     import psutil
     me = os.getpid()
+    cmd_set = set(commands)
     found: list[int] = []
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
@@ -250,14 +251,19 @@ def _external_training_pids(chain: str) -> list[int]:
             if pid == me:
                 continue
             cmd = p.info.get("cmdline") or []
-            if not any(t in ("train-selector", "train-fly-selector", "matched-pair", "fly-replay") for t in cmd):
+            if not any(t in cmd_set for t in cmd):
                 continue
-            if not _cmd_targets_chain(cmd, chain):
+            if chain is not None and not _cmd_targets_chain(cmd, chain):
                 continue
             found.append(pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
             continue
     return found
+
+
+def _external_training_pids(chain: str) -> list[int]:
+    """Return PIDs of any external CLI training/replay process already running for ``chain``."""
+    return _external_command_pids(("train-selector", "train-fly-selector", "matched-pair", "fly-replay"), chain=chain)
 
 
 def _cgroup_memory_max_bytes() -> int | None:
@@ -650,7 +656,6 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
 
     sel_by_chain: dict[str, int | None] = dict(st.get("selector_by_chain") or {})
     fly_by_chain: dict[str, int | None] = dict(st.get("fly_by_chain") or {})
-    fly_req_chains = set(st.get("fly_requested_chains") or ())
     fly_done_chains: set[str] = set()
     rebootstrap_reasons: dict[str, str] = {}
     errors: dict[str, str] = {}
@@ -688,7 +693,8 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
             else:
                 sel_snap = {"id": wf.get("snapshot_id"), "deployable": wf.get("deployable"), "meta": wf.get("meta")} if wf.get("snapshot_id") else _deployed_selector_snap(c)
             cur_fly = _safe_current_fly(c)
-            why_fly = _fly_rebootstrap_reason(c, st, sel_snap, cur_fly)
+            cur_st = state()
+            why_fly = _fly_rebootstrap_reason(c, cur_st, sel_snap, cur_fly)
             if why_fly:
                 rebootstrap_reasons[c] = why_fly
                 _save(stage=f"bootstrapping {c} fly ({why_fly})", active_chain=c)
@@ -698,9 +704,10 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
                         return _save(stage="stopped", child_pid=None, active_chain=None)
                     fly_by_chain[c] = boot.get("snapshot_id")
                     fly_done_chains.add(c)
-                    if c in fly_req_chains:
-                        fly_req_chains.discard(c)
-                        _save(fly_requested_chains=sorted(fly_req_chains))
+                    live_req_chains = set(state().get("fly_requested_chains") or ())
+                    if c in live_req_chains:
+                        live_req_chains.discard(c)
+                        _save(fly_requested_chains=sorted(live_req_chains))
                     if c == "sol" or len(chains) == 1:
                         fly_snapshot = boot.get("snapshot_id")
                     if config.AUTO_FLY_REPLAY:
@@ -730,13 +737,14 @@ def run(stop_event: threading.Event | None = None, *, isolated: bool | None = No
         raise RuntimeError("; ".join(f"{c}: {msg}" for c, msg in errors.items()))
 
     now = _now()
-    chain_failed = any(c in errors for c in chains)
-    fly_req_left = bool(st.get("fly_requested") and chain_failed)
+    live_st = state()
+    live_req_chains = set(live_st.get("fly_requested_chains") or ()) - fly_done_chains
+    live_fly_req = bool(live_st.get("fly_requested")) and not all(c in fly_done_chains for c in chains)
     out = _save(stage="done", last_run_at=now.isoformat(), next_run_at=(now + timedelta(days=INTERVAL_DAYS)).isoformat(),
                 selector_snapshot=sol_sel_id, selector_deployable=sol_sel_dep, selector_by_chain=sel_by_chain,
                 fly_snapshot=fly_snapshot, fly_by_chain=fly_by_chain, fly_rebootstrap_reasons=rebootstrap_reasons,
-                fly_requested=fly_req_left, fly_requested_chains=sorted(fly_req_chains),
-                fly_reason=st.get("fly_reason") if (fly_req_left or fly_req_chains) else None,
+                fly_requested=live_fly_req, fly_requested_chains=sorted(live_req_chains),
+                fly_reason=live_st.get("fly_reason") if (live_fly_req or live_req_chains) else None,
                 child_pid=None, active_chain=None,
                 last_error="; ".join(f"{c}: {m}" for c, m in errors.items()) if errors else None)
     record_event("info", "pipeline", "training pipeline finished",

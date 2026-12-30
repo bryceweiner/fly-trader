@@ -166,34 +166,58 @@ class DecisionSet:
         return m
 
 
+def _exit_cost_arrays(
+    ec01: np.ndarray,
+    resq: np.ndarray,
+    *,
+    chain_id: np.ndarray | None = None,
+    quote_class: np.ndarray | None = None,
+    mint_id: np.ndarray | None = None,
+) -> np.ndarray:
+    """One side's real cost per row, at the size the book trades (``market/exit_cost.cost_at_size``).
+    Shared by ``_label_exit_cost(df)`` and ``decisions.build()`` so SOL/RH/ELY cost logic lives in one place.
+    When ``mint_id`` is provided, ``quote_class`` is indexed per unique mint."""
+    from ..market.exit_cost import _ely_hop_fee, cost_at_size
+    ec = cost_at_size(ec01, resq)
+    if chain_id is None:
+        return ec
+    has_rh = bool((chain_id == 1).any())
+    has_ely = bool((chain_id == 2).any())
+    if not (has_rh or has_ely):
+        return ec
+    ec = np.asarray(ec, dtype=np.float64).copy()
+    if has_rh:
+        from ..markets import RH
+        rh_m = chain_id == 1
+        if quote_class is not None:
+            qc_r = quote_class[mint_id[rh_m]] if mint_id is not None else quote_class[rh_m]
+            mh_r = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "eth" for q in qc_r], dtype=bool)
+        else:
+            mh_r = False
+        ec[rh_m] = cost_at_size(ec01[rh_m], resq[rh_m], market=RH, multihop=mh_r)
+    if has_ely:
+        from ..markets import ELY
+        ely_m = chain_id == 2
+        if quote_class is not None:
+            qc_e = quote_class[mint_id[ely_m]] if mint_id is not None else quote_class[ely_m]
+            mh_e = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "hype" for q in qc_e], dtype=bool)
+            hf_e = np.array([_ely_hop_fee(None if (q is None or (isinstance(q, float) and np.isnan(q))) else str(q)) for q in qc_e], dtype=float)
+        else:
+            mh_e = False; hf_e = None
+        ec[ely_m] = cost_at_size(ec01[ely_m], resq[ely_m], market=ELY, multihop=mh_e, hop_fee=hf_e)
+    return ec
+
+
 def _label_exit_cost(df) -> np.ndarray:
     """One side's real cost per row, at the size the book trades (market/exit_cost.cost_at_size)."""
-    from ..market.exit_cost import _ely_hop_fee, cost_at_size
-    ec = cost_at_size(df["exit_cost_0p1"].to_numpy(dtype=float), df["resq"].to_numpy(dtype=float))
+    ec01 = df["exit_cost_0p1"].to_numpy(dtype=float)
+    resq = df["resq"].to_numpy(dtype=float)
     if "_chain" not in df:
-        return ec
-    if (df["_chain"] == "rh").any():
-        from ..markets import RH
-        rh = (df["_chain"] == "rh").to_numpy()
-        ec = np.asarray(ec, dtype=float).copy()
-        if "quote_class" in df:
-            qc = df["quote_class"].to_numpy()[rh]
-            mh = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "eth" for q in qc], dtype=bool)
-        else:
-            mh = False
-        ec[rh] = cost_at_size(df["exit_cost_0p1"].to_numpy(dtype=float)[rh], df["resq"].to_numpy(dtype=float)[rh], market=RH, multihop=mh)
-    if (df["_chain"] == "ely").any():
-        from ..markets import ELY
-        ely = (df["_chain"] == "ely").to_numpy()
-        ec = np.asarray(ec, dtype=float).copy()
-        if "quote_class" in df:
-            qc = df["quote_class"].to_numpy()[ely]
-            mh = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "hype" for q in qc], dtype=bool)
-            hf = np.array([_ely_hop_fee(None if (q is None or (isinstance(q, float) and np.isnan(q))) else str(q)) for q in qc], dtype=float)
-        else:
-            mh = False; hf = None
-        ec[ely] = cost_at_size(df["exit_cost_0p1"].to_numpy(dtype=float)[ely], df["resq"].to_numpy(dtype=float)[ely], market=ELY, multihop=mh, hop_fee=hf)
-    return ec
+        return _exit_cost_arrays(ec01, resq)
+    ch = df["_chain"].to_numpy()
+    chain_id = np.where(ch == "rh", 1, np.where(ch == "ely", 2, 0)).astype(np.int8)
+    qc = df["quote_class"].to_numpy() if "quote_class" in df else None
+    return _exit_cost_arrays(ec01, resq, chain_id=chain_id, quote_class=qc)
 
 
 def _roots(feature_dir, chain: str | None = None) -> list[tuple]:
@@ -422,30 +446,8 @@ def build(days: int | None = 45, horizon_min: int = HOLD_MIN, fee: float | None 
     entry_all = np.empty(n_all, dtype=np.float64) if tb_list else None
     spike_all = np.zeros(n_all, dtype=bool) if tb_list else None
     if fee is None:
-        from ..market.exit_cost import _ely_hop_fee, cost_at_size
-        ec = cost_at_size(ec01_all, resq_all)
-        if has_rh or has_ely:
-            ec = np.asarray(ec, dtype=np.float64).copy()
-            qc_u = meta_aligned["quote_class"].to_numpy() if "quote_class" in meta_aligned else None
-            if has_rh:
-                from ..markets import RH
-                rh_m = chain_id == 1
-                if qc_u is not None:
-                    qc_r = qc_u[mint_id[rh_m]]
-                    mh_r = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "eth" for q in qc_r], dtype=bool)
-                else:
-                    mh_r = False
-                ec[rh_m] = cost_at_size(ec01_all[rh_m], resq_all[rh_m], market=RH, multihop=mh_r)
-            if has_ely:
-                from ..markets import ELY
-                ely_m = chain_id == 2
-                if qc_u is not None:
-                    qc_e = qc_u[mint_id[ely_m]]
-                    mh_e = np.array([q is not None and not (isinstance(q, float) and np.isnan(q)) and q != "hype" for q in qc_e], dtype=bool)
-                    hf_e = np.array([_ely_hop_fee(None if (q is None or (isinstance(q, float) and np.isnan(q))) else str(q)) for q in qc_e], dtype=float)
-                else:
-                    mh_e = False; hf_e = None
-                ec[ely_m] = cost_at_size(ec01_all[ely_m], resq_all[ely_m], market=ELY, multihop=mh_e, hop_fee=hf_e)
+        qc_u = meta_aligned["quote_class"].to_numpy() if "quote_class" in meta_aligned else None
+        ec = _exit_cost_arrays(ec01_all, resq_all, chain_id=chain_id, quote_class=qc_u, mint_id=mint_id)
     else:
         ec = None                 # one-side cost fraction per minute, at the size the book trades
 

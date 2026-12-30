@@ -147,6 +147,6 @@ def calibrate(ts: np.ndarray, mint: np.ndarray, horizon_s: float, scores: np.nda
         tr = tr[np.isfinite(rets[tr])]
     r_raw = rets[tr]
     r = clip_returns(r_raw, return_cap=cap)
-    table_s = sizing.build_table(scores[tr] - line, r) or list(prev_sizing or [])
+    table_s = sizing.build_table(scores[tr] - line, r, return_cap=cap) or list(prev_sizing or [])
     return Calibration(line=float(line), sizing=table_s, trades=int(len(r)), mean=float(r.mean()) if len(r) else None, total=float(r.sum()),
                        changed=prev_line is None or float(line) != float(prev_line), lines=table)
