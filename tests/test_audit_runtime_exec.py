@@ -320,18 +320,22 @@ def test_worker_atomic_booking_pause_on_failure_notional_cap_and_reconcile_start
         w3.stop(timeout=5)
 
     # Test reconcile_startup pauses on unresolved order (isolate pre-existing test DB orders cleanly)
+    inflight_st = list(markets.SOL_INFLIGHT_ORDER_STATUSES)
+    verified_m = list(markets.SOL_VERIFIED_FILL_METHODS)
     with transaction() as conn:
         prior_orders = conn.execute(
             "SELECT id, status, error FROM orders WHERE book = 'live' AND ("
-            "status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "status = ANY(%s) "
             "OR (status = 'confirmed' AND NOT EXISTS ("
-            "SELECT 1 FROM fills f WHERE f.order_id = orders.id AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed'))))"
+            "SELECT 1 FROM fills f WHERE f.order_id = orders.id AND f.verified_by = ANY(%s))))",
+            (inflight_st, verified_m),
         ).fetchall()
         conn.execute(
             "UPDATE orders SET status = 'expired' WHERE book = 'live' AND ("
-            "status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "status = ANY(%s) "
             "OR (status = 'confirmed' AND NOT EXISTS ("
-            "SELECT 1 FROM fills f WHERE f.order_id = orders.id AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed'))))"
+            "SELECT 1 FROM fills f WHERE f.order_id = orders.id AND f.verified_by = ANY(%s))))",
+            (inflight_st, verified_m),
         )
         oid = conn.execute(
             "INSERT INTO orders (book, side, input_mint, output_mint, amount_in, status, signature, last_valid_block_height) "

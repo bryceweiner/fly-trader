@@ -34,6 +34,13 @@ SOL_INFLIGHT_ORDER_STATUSES: tuple[str, ...] = (
     "created", "submitted", "confirming", "ordered", "executed", "execute_error", "unknown",
 )
 
+# Canonical single source of truth for verified Solana live fill methods accepted by
+# ExecutionWorker.reconcile_startup and LiveMirrorBase._unsettled_buy_mints (includes
+# operator-verified manual recovery fills recorded as 'manual_tx').
+SOL_VERIFIED_FILL_METHODS: tuple[str, ...] = (
+    "balance_delta", "balance_delta_despite_failed", "manual_tx",
+)
+
 # Which chain-scoped rule applies on which chain. A cell is True / False, fixed since the rule's study, or the name of the
 # config setting that decides it, read at call time (an .env change and a test's monkeypatch both reach it): a list of
 # chains (on where the chain is in it) or a switch. A rule's own off switch (TAKE_PROFIT_X 0, REPICK_ADD_DIP 0,

@@ -304,9 +304,31 @@ def test_confirmed_order_without_verified_fill_blocks_regular_entries_and_adds(d
                            sol_delta_lamports=-100_000_000, price_sol=1e-3, fee_lamports=5000,
                            verified_by="balance_delta", ts=T0 - timedelta(minutes=30))
 
-        # 1. _unsettled_buy_mints detects m_unbooked, allows m_booked
-        unsettled = mirror._unsettled_buy_mints(conn, [m_unbooked, m_booked], T0)
-        assert unsettled == {m_unbooked}
+        # Confirmed buy order WITH a verified manual_tx fill + already-closed position (legit re-entry)
+        m_manual_ok = f"MMANOK_{uuid.uuid4().hex[:8]}"
+        oid_man_ok = conn.execute(
+            "INSERT INTO orders (book, side, input_mint, output_mint, amount_in, status, ts) "
+            "VALUES ('live', 'buy', %s, %s, 100000000, 'confirmed', %s) RETURNING id",
+            (config.WSOL_MINT, m_manual_ok, T0 - timedelta(minutes=30)),
+        ).fetchone()["id"]
+        ledger.open_position(conn, book="live", mint=m_manual_ok, pool="P", qty_raw=100, cost_sol=0.1,
+                             entry_price=1e-3, decision_id=None, fees_sol=0.0, ts=T0 - timedelta(minutes=30))
+        pid_man = conn.execute("SELECT id FROM positions WHERE book='live' AND mint=%s", (m_manual_ok,)).fetchone()["id"]
+        ledger.close_position(conn, position_id=pid_man, exit_price=1e-3, proceeds_sol=0.1, fees_sol=0.0,
+                              decision_id=None, forced_kind=None, ts=T0 - timedelta(minutes=20))
+        ledger.record_fill(conn, order_id=oid_man_ok, book="live", mint=m_manual_ok, side="buy", token_delta=100,
+                           sol_delta_lamports=-100_000_000, price_sol=1e-3, fee_lamports=5000,
+                           verified_by="manual_tx", ts=T0 - timedelta(minutes=30))
+
+        # Orphan manual_tx buy fill lacking a matched position MUST still block re-entry
+        m_manual_orphan = f"MMANORPH_{uuid.uuid4().hex[:8]}"
+        ledger.record_fill(conn, order_id=None, book="live", mint=m_manual_orphan, side="buy", token_delta=100,
+                           sol_delta_lamports=-100_000_000, price_sol=1e-3, fee_lamports=5000,
+                           verified_by="manual_tx", ts=T0 - timedelta(minutes=5))
+
+        # 1. _unsettled_buy_mints detects m_unbooked + m_manual_orphan, allows m_booked + m_manual_ok
+        unsettled = mirror._unsettled_buy_mints(conn, [m_unbooked, m_booked, m_manual_ok, m_manual_orphan], T0)
+        assert unsettled == {m_unbooked, m_manual_orphan}
 
         # 2. Regular _minute() entries MUST block m_unbooked (rail='held') and allow m_booked!
         d1 = conn.execute("INSERT INTO decisions (kind, mint, ts) VALUES ('fly_enter', %s, %s) RETURNING id", (m_unbooked, T0)).fetchone()["id"]

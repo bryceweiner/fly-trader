@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
-from .. import config
+from .. import config, markets
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..execution import ledger
@@ -543,22 +543,24 @@ class LiveMirrorBase:
         EVM mirrors override this to query their chain-specific intents/txs tables."""
         if not mints:
             return set()
+        inflight_statuses = list(markets.SOL_INFLIGHT_ORDER_STATUSES)
+        verified_methods = list(markets.SOL_VERIFIED_FILL_METHODS)
         unknown = {self._key(r["mint"]) for r in conn.execute(
             """SELECT DISTINCT mint FROM fills
                WHERE book = %s AND side = 'buy' AND mint = ANY(%s) AND ts > %s - interval '1 day'
                  AND (verified_by IN ('unknown', 'unverified')
-                      OR (verified_by IN ('balance_delta', 'balance_delta_despite_failed')
+                      OR (verified_by = ANY(%s)
                           AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.book = fills.book AND p.mint = fills.mint
                                           AND p.opened_at >= fills.ts - interval '5 minutes')))""",
-            (self.book, mints, m1)).fetchall()}
+            (self.book, mints, m1, verified_methods)).fetchall()}
         unsettled = {self._key(r["mint"]) for r in conn.execute(
             """SELECT DISTINCT output_mint AS mint FROM orders
                WHERE book = %s AND side = 'buy' AND output_mint = ANY(%s)
-                 AND (status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown')
+                 AND (status = ANY(%s)
                       OR (status = 'confirmed'
                           AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.order_id = orders.id
-                                          AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed'))))""",
-            (self.book, mints)).fetchall()}
+                                          AND f.verified_by = ANY(%s))))""",
+            (self.book, mints, inflight_statuses, verified_methods)).fetchall()}
         return unknown | unsettled
 
     def _eligible_catchups(self, conn, m1: datetime, candidates: list[tuple[str, dict]]) -> list[tuple[str, dict]]:

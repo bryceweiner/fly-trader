@@ -461,12 +461,14 @@ def test_reconcile_startup_defense_in_depth_catches_confirmed_without_verified_f
     sig_unverified = f"SigConfirmedUnver{tag}"
     sig_verified = f"SigConfirmedGood{tag}"
     sig_pruned = f"SigConfirmedPruned{tag}"
+    sig_manual_confirmed = f"SigManualConfirmed{tag}"
+    sig_manual_confirming = f"SigManualConfirming{tag}"
     m = f"MDEF_{tag}"
 
     class _Rpc:
         def get_signature_statuses(self, sigs, search_history=False):
             s = sigs[0]
-            if s in (sig_no_fill, sig_unverified, sig_verified):
+            if s in (sig_no_fill, sig_unverified, sig_verified, sig_manual_confirmed, sig_manual_confirming):
                 return [{"slot": 77, "err": None, "confirmationStatus": "confirmed"}]
             return [None]
 
@@ -482,32 +484,48 @@ def test_reconcile_startup_defense_in_depth_catches_confirmed_without_verified_f
     ids: list[int] = []
     try:
         with transaction() as c:
-            for sig in (sig_no_fill, sig_unverified, sig_verified, sig_pruned):
+            for sig, st in (
+                (sig_no_fill, "confirmed"),
+                (sig_unverified, "confirmed"),
+                (sig_verified, "confirmed"),
+                (sig_pruned, "confirmed"),
+                (sig_manual_confirmed, "confirmed"),
+                (sig_manual_confirming, "confirming"),
+            ):
                 oid = c.execute(
                     "INSERT INTO orders (book, side, input_mint, output_mint, amount_in, status, signature, last_valid_block_height) "
-                    "VALUES ('live', 'buy', %s, %s, 10000000, 'confirmed', %s, 100) RETURNING id",
-                    (config.WSOL_MINT, m, sig),
+                    "VALUES ('live', 'buy', %s, %s, 10000000, %s, %s, 100) RETURNING id",
+                    (config.WSOL_MINT, m, st, sig),
                 ).fetchone()["id"]
                 ids.append(oid)
-            # sig_unverified has ONLY an unverified fill; sig_verified has a balance_delta fill
+            # sig_unverified has ONLY an unverified fill; sig_verified has balance_delta;
+            # sig_manual_confirmed and sig_manual_confirming have operator manual_tx fills
             c.execute(
                 "INSERT INTO fills (order_id, book, signature, mint, side, token_delta, sol_delta_lamports, verified_by) "
                 "VALUES (%s, 'live', %s, %s, 'buy', 0, 0, 'unverified'), "
-                "(%s, 'live', %s, %s, 'buy', 1000, -10000000, 'balance_delta')",
-                (ids[1], sig_unverified, m, ids[2], sig_verified, m),
+                "(%s, 'live', %s, %s, 'buy', 1000, -10000000, 'balance_delta'), "
+                "(%s, 'live', %s, %s, 'sell', -1000, 10000000, 'manual_tx'), "
+                "(%s, 'live', %s, %s, 'sell', -1000, 10000000, 'manual_tx')",
+                (ids[1], sig_unverified, m, ids[2], sig_verified, m,
+                 ids[4], sig_manual_confirmed, m, ids[5], sig_manual_confirming, m),
             )
 
         w = worker.ExecutionWorker.__new__(worker.ExecutionWorker)
         w.broker = SimpleNamespace(rpc=_Rpc())
-        # Filter query via real DB connection by verifying all 3 unbooked orders are checked and sig_verified is NOT!
+        # Filter query via real DB connection by verifying all 3 unbooked orders are checked and
+        # balance_delta / manual_tx orders are cleanly accepted!
         summary = w.reconcile_startup()
         assert summary["paused"] is True
         assert summary["unresolved"] >= 3
+        assert summary["confirmed"] >= 1
         with transaction() as c:
             assert c.execute("SELECT entries_paused FROM circuit_state WHERE id = 1").fetchone()["entries_paused"] is True
             # Crucially, sig_pruned (originally 'confirmed' without verified fill) was NOT downgraded to 'expired'
             st_pruned = c.execute("SELECT status FROM orders WHERE id = %s", (ids[3],)).fetchone()["status"]
             assert st_pruned == "confirmed"
+            # And sig_manual_confirming (with verified_by='manual_tx') promoted cleanly to 'confirmed'
+            st_manual_conf = c.execute("SELECT status FROM orders WHERE id = %s", (ids[5],)).fetchone()["status"]
+            assert st_manual_conf == "confirmed"
             ev_oids = {
                 int(r["oid"])
                 for r in c.execute(
@@ -517,6 +535,8 @@ def test_reconcile_startup_defense_in_depth_catches_confirmed_without_verified_f
             }
             assert ids[0] in ev_oids and ids[1] in ev_oids and ids[3] in ev_oids
             assert ids[2] not in ev_oids  # order with balance_delta fill was cleanly excluded
+            assert ids[4] not in ev_oids  # confirmed order with manual_tx fill was cleanly excluded
+            assert ids[5] not in ev_oids  # confirming order with manual_tx fill promoted without pausing
     finally:
         with transaction() as c:
             c.execute("DELETE FROM fills WHERE order_id = ANY(%s)", (ids,))

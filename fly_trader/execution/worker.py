@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
-from .. import config
+from .. import config, markets
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..agent import rails
@@ -236,22 +236,24 @@ class ExecutionWorker:
             sol_withdraw.check_pending_withdrawals(rpc)
         except Exception:
             log.warning("startup check_pending_withdrawals failed", exc_info=True)
+        inflight_statuses = list(markets.SOL_INFLIGHT_ORDER_STATUSES)
+        verified_methods = list(markets.SOL_VERIFIED_FILL_METHODS)
         query = (
             "SELECT id, decision_id, ts, side, input_mint, output_mint, amount_in, signature, "
             "last_valid_block_height, status, execute_request FROM orders "
             "WHERE book = 'live' AND ("
-            "status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "status = ANY(%s) "
             "OR (status = 'confirmed' AND NOT EXISTS ("
             "SELECT 1 FROM fills f WHERE f.order_id = orders.id "
-            "AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed')))"
+            "AND f.verified_by = ANY(%s)))"
             ") ORDER BY id"
         )
         try:
             if conn is None:
                 with transaction() as c:
-                    rows = c.execute(query).fetchall()
+                    rows = c.execute(query, (inflight_statuses, verified_methods)).fetchall()
             else:
-                rows = conn.execute(query).fetchall()
+                rows = conn.execute(query, (inflight_statuses, verified_methods)).fetchall()
         except Exception:
             log.exception("reconcile_startup: could not read unsettled orders")
             return summary
@@ -317,8 +319,8 @@ class ExecutionWorker:
                     with transaction() as c:
                         has_fill = c.execute(
                             "SELECT verified_by FROM fills WHERE order_id = %s "
-                            "AND verified_by IN ('balance_delta', 'balance_delta_despite_failed') LIMIT 1",
-                            (oid,),
+                            "AND verified_by = ANY(%s) LIMIT 1",
+                            (oid, verified_methods),
                         ).fetchone()
                         if has_fill:
                             c.execute("UPDATE orders SET status = 'confirmed' WHERE id = %s", (oid,))
