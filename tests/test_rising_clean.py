@@ -565,7 +565,7 @@ def test_the_trades_page_opens_the_book_and_names_its_decisions(console, test_ro
         rc.start(conn, START); _trade(conn, 0.4)
     assert rc.BOOK in console.topic("trades.books", chain="sol").json()["books"]
     assert console.topic("trades.closed", chain="sol", book=rc.BOOK).json()["book"] == rc.BOOK
-    assert trades.ACTION["rising_enter"] == "Bought" and trades.ACTION["rising_exit"] == "Sold"
+    assert trades.ACTION_LABEL[trades.action_of("rising_enter")] == "Bought" and trades.ACTION_LABEL[trades.action_of("rising_exit")] == "Sold"
 
 
 def test_a_halted_book_is_on_the_solana_circuit(db_conn):
