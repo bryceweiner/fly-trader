@@ -10,7 +10,7 @@ import { ago, hm } from '../lib/format'
 
 export type TickerItem = {
   id: string; ts: string; chain: 'sol' | 'rh' | 'ely'; book: string | null; kind: string; action: string; side: string | null
-  mint: string | null; ticker: string | null; token: string; size: number | null; unit: string; price: number | null; live: boolean
+  mint: string | null; token: string; size: number | null; unit: string; price: number | null; live: boolean
   strategy: string | null; detail: string; text: string; signature?: string | null
 }
 type TickerData = { items: TickerItem[]; chains: string[] }
@@ -18,8 +18,7 @@ type TickerData = { items: TickerItem[]; chains: string[] }
 const CHAIN_NAME: Record<string, string> = { sol: 'Solana', rh: 'RH', ely: 'Elysium' }
 const MAX_TOASTS = 4
 
-export function targetOf(it: { chain: string; mint?: string | null; ticker?: string | null }): InspectTarget | null {
-  if (it.ticker) return { kind: 'market', ticker: it.ticker }
+export function targetOf(it: { chain: string; mint?: string | null }): InspectTarget | null {
   if (it.mint) return { kind: 'token', chain: it.chain, mint: it.mint }
   return null
 }

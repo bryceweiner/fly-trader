@@ -1,6 +1,6 @@
 // Unified Perps — Hyperliquid v2.1 Execution Contract page (Swing 4h + Intraday 15m MTF OHLC + Live).
 // Topics & actions: fly_trader/ui/api/hl_v2.py.
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useApp } from '../context'
 import { useTopic, type TopicState } from '../lib/hooks'
 import { dt, feeImpactUsd, int, num, pct, usd } from '../lib/format'
@@ -110,11 +110,74 @@ const isDormant = (x: unknown): x is Dormant => !!x && typeof x === 'object' && 
 const TIER_COLOR = ['green', 'orange', 'red', 'red'] as const
 const TIER_LABEL = ['Tier 0 · Nominal', 'Tier 1 · 0.5× warning', 'Tier 2 · Paused', 'Tier 3 · Hard kill'] as const
 const BOOK_OPTS = ['shadow_hl_v2', 'shadow_hl_intraday', 'shadow_hl_fly', 'live_hl_v2'] as const
+export type HlBook = (typeof BOOK_OPTS)[number]
 const BOOK_LABEL: Record<string, string> = {
   shadow_hl_v2: 'Swing 4h',
   shadow_hl_intraday: 'Rules Go/No-Go',
   shadow_hl_fly: 'HL Fly',
   live_hl_v2: 'Live',
+}
+
+export function hlShowLive(data: { live_enabled?: boolean; live_open?: number } | undefined): boolean {
+  return Boolean(data?.live_enabled || (data?.live_open ?? 0) > 0)
+}
+
+export function hlBookOptions(showLive: boolean): readonly HlBook[] {
+  return showLive ? BOOK_OPTS : BOOK_OPTS.filter((b) => b !== 'live_hl_v2')
+}
+
+export function hlTopicParams(selectedBook: string): Record<string, string> {
+  return selectedBook ? { book: selectedBook } : {}
+}
+
+export function resolveHlBook(
+  selectedBook: string,
+  serverBook: string | undefined,
+  bookOpts: readonly string[],
+): string {
+  if (selectedBook && bookOpts.includes(selectedBook)) return selectedBook
+  if (serverBook && bookOpts.includes(serverBook)) return serverBook
+  return bookOpts[0] ?? 'shadow_hl_v2'
+}
+
+export type FlattenModalSpec = {
+  targetBook: string
+  isLive: boolean
+  title: string
+  body: string
+  confirmLabel: string
+  danger: true
+}
+
+export function buildHlFlattenConfirm(
+  resolvedBook: string,
+  opts: { liveEnabled?: boolean; liveOpen?: number } = {},
+): FlattenModalSpec {
+  const targetBook = (resolvedBook || '').trim() || 'shadow_hl_v2'
+  const isLive = targetBook === 'live_hl_v2'
+  const label = BOOK_LABEL[targetBook]
+  if (isLive) {
+    const exitsOnlyNote = !opts.liveEnabled && (opts.liveOpen ?? 0) > 0
+      ? ' HL_LIVE_ENABLED=0 (exits-only mode): live exchange liquidation remains active to close open exchange positions.'
+      : ''
+    return {
+      targetBook,
+      isLive: true,
+      title: `Flatten ${targetBook} (LIVE EXCHANGE)?`,
+      body: `LIVE EXCHANGE LIQUIDATION on ${targetBook}: pauses circuit 5, cancels resting live exchange orders, and submits reduceOnly IOC closes for every open live Hyperliquid position.${exitsOnlyNote}`,
+      confirmLabel: `Flatten ${targetBook} (LIVE)`,
+      danger: true,
+    }
+  }
+  const paperTag = label ? `paper · ${label}` : 'paper'
+  return {
+    targetBook,
+    isLive: false,
+    title: `Flatten ${targetBook} (${paperTag})?`,
+    body: `Paper flatten on ${targetBook}: pauses circuit 5, cancels simulated resting orders, and closes every open paper position on ${targetBook} (no live exchange orders will be sent).`,
+    confirmLabel: `Flatten ${targetBook} (paper)`,
+    danger: true,
+  }
 }
 
 function DisabledNotice() {
@@ -129,30 +192,41 @@ function DisabledNotice() {
 export default function Hyperliquid() {
   const { meta } = useApp()
   const [tab, setTab] = useState<Tab>('Contract deck')
-  const [book, setBook] = useState<string>('shadow_hl_v2')
+  const [selectedBook, setSelectedBook] = useState<string>('')
   const off = meta !== undefined && !meta.hyperliquid
-  const ov = useTopic<OverviewData | Dormant>('hl.overview', { book }, !off)
-  const ovData = ov.data && !isDormant(ov.data) ? ov.data : undefined
-  const showLive = Boolean(ovData?.live_enabled || (ovData?.live_open ?? 0) > 0)
-  const bookOpts: readonly (typeof BOOK_OPTS)[number][] = showLive ? BOOK_OPTS : BOOK_OPTS.filter((b) => b !== 'live_hl_v2')
-  const activeBook = bookOpts.includes(book as (typeof BOOK_OPTS)[number]) ? book : 'shadow_hl_v2'
-  if (ovData && !showLive && book === 'live_hl_v2') {
-    setBook('shadow_hl_v2')
-  }
+  const ov = useTopic<OverviewData | Dormant>('hl.overview', hlTopicParams(selectedBook), !off)
+  const dormant = isDormant(ov.data)
+  const ovData: OverviewData | undefined = ov.data && !isDormant(ov.data) ? ov.data : undefined
+  const [lastOv, setLastOv] = useState<OverviewData | undefined>(undefined)
+  useEffect(() => {
+    if (ovData) setLastOv(ovData)
+    else if (dormant) setLastOv(undefined)
+  }, [ovData, dormant])
+  const metaOv = ovData ?? lastOv
+  const showLive = hlShowLive(metaOv)
+  const bookOpts = useMemo(() => hlBookOptions(showLive), [showLive])
+  const activeBook = resolveHlBook(selectedBook, metaOv?.book, bookOpts)
+  const selectedValid = !selectedBook || bookOpts.includes(selectedBook as HlBook)
+  useEffect(() => {
+    if (ovData && selectedBook && !selectedValid) {
+      setSelectedBook('')
+    }
+  }, [ovData, selectedBook, selectedValid])
+  const tradesBook = selectedBook && selectedValid ? selectedBook : ''
   return (
     <>
       <PageHead title="Perps — Hyperliquid v2" icon="bx-line-chart" chain={false} status={!off}>
-        {!off && (
+        {!off && !dormant && (
           <div className="d-flex flex-wrap gap-2">
-            {tab !== 'Validation & trials' && (
+            {tab !== 'Validation & trials' && metaOv && (
               <Segmented options={bookOpts.map((b) => BOOK_LABEL[b])} value={BOOK_LABEL[activeBook]}
-                onChange={(lbl) => setBook(bookOpts.find((b) => BOOK_LABEL[b] === lbl) ?? 'shadow_hl_v2')} />
+                onChange={(lbl) => setSelectedBook(bookOpts.find((b) => BOOK_LABEL[b] === lbl) ?? '')} />
             )}
             <Segmented options={TABS} value={tab} onChange={setTab} />
           </div>
         )}
       </PageHead>
-      {off ? <DisabledNotice /> : tab === 'Contract deck' ? <DeckTab book={activeBook} state={ov} /> : tab === 'Validation & trials' ? <ValidationTab /> : <TradesTab book={activeBook} />}
+      {off ? <DisabledNotice /> : tab === 'Contract deck' ? <DeckTab book={activeBook} state={ov} /> : tab === 'Validation & trials' ? <ValidationTab /> : <TradesTab book={tradesBook} />}
     </>
   )
 }
@@ -184,6 +258,13 @@ function DeckTab({ book, state: s }: { book: string; state: TopicState<OverviewD
           { key: 'sar_bps', label: 'SaR', num: true, render: (r) => num(r.sar_bps, 1) },
           { key: 'skip_reason', label: 'note', wrap: true, render: (r) => r.skip_reason ?? '—' },
         ]
+        const resolvedBook = d.book || book || 'shadow_hl_v2'
+        const flatten = buildHlFlattenConfirm(resolvedBook, { liveEnabled: d.live_enabled, liveOpen: d.live_open })
+        const modeDesc = d.live_enabled
+          ? 'LIVE enabled'
+          : (d.live_open ?? 0) > 0
+            ? `LIVE exits-only (${int(d.live_open)} open, HL_LIVE_ENABLED=0)`
+            : 'Shadow-live only (HL_LIVE_ENABLED=0)'
         return (
           <>
             <WidgetGrid>
@@ -202,7 +283,7 @@ function DeckTab({ book, state: s }: { book: string; state: TopicState<OverviewD
             </WidgetGrid>
 
             <Card title="Perps contract controls & book metrics" icon="settings"
-              sub={`Hyperliquid v2 · Mode: ${d.live_enabled ? 'LIVE enabled' : 'Shadow-live only (HL_LIVE_ENABLED=0)'} · agent key: ${d.agent_key_set ? 'set' : 'unset'} · scheduleCancel: ${st.schedule_cancel ? 'active' : 'local watchdog fallback'}`}
+              sub={`Hyperliquid v2 · Mode: ${modeDesc} · agent key: ${d.agent_key_set ? 'set' : 'unset'} · scheduleCancel: ${st.schedule_cancel ? 'active' : 'local watchdog fallback'}`}
               actions={
                 <div className="d-flex flex-wrap gap-2">
                   <ActionButton label="Sync universe" icon="refresh" name="hl.refresh" variant="light" disabled={restricted} help={rHelp}
@@ -216,8 +297,16 @@ function DeckTab({ book, state: s }: { book: string; state: TopicState<OverviewD
                         confirm={{ title: 'Pause Perps (Hyperliquid v2) entries?', body: 'Blocks new risk-increasing entries on circuit 5 while keeping reduceOnly exits active.' }} />}
                   <ActionButton label="Reset kill" icon="refresh" name="hl.reset_kill" variant="light" disabled={restricted} help={rHelp}
                     confirm={{ title: 'Reset Perps (Hyperliquid) circuit 5?', body: 'Clears the kill switch and failure counter on circuit 5.' }} />
-                  <ActionButton label="Tier-3 flatten" icon="bx-stop-circle" name="hl.flatten" body={{ book }} variant="danger" disabled={restricted} help={rHelp}
-                    confirm={{ title: `Flatten ${book}?`, body: 'Pauses circuit 5, cancels resting orders, and submits reduceOnly Ioc closes for every open position on this book.', danger: true }} />
+                  <ActionButton
+                    label={flatten.isLive ? 'Tier-3 flatten (LIVE)' : 'Tier-3 flatten'}
+                    icon="bx-stop-circle"
+                    name="hl.flatten"
+                    body={{ book: flatten.targetBook }}
+                    variant="danger"
+                    disabled={restricted}
+                    help={rHelp}
+                    confirm={{ title: flatten.title, body: flatten.body, confirmLabel: flatten.confirmLabel, danger: flatten.danger }}
+                  />
                 </div>
               }>
               {d.circuit.kill_reason && <Callout kind="warning">Circuit 5: {d.circuit.kill_reason}</Callout>}
@@ -468,7 +557,7 @@ function ValidationTab() {
 }
 
 function TradesTab({ book }: { book: string }) {
-  const s = useTopic<TradesData | Dormant>('hl.trades', { book })
+  const s = useTopic<TradesData | Dormant>('hl.trades', hlTopicParams(book))
   if (isDormant(s.data)) return <DisabledNotice />
   return (
     <Loaded state={s} height={240}>

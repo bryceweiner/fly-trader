@@ -84,13 +84,16 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
   const print = () => {
     // Open blank window and sever opener before populating via DOM APIs (windowFeatures 'noopener' forces null return).
     const w = window.open('', '_blank')
-    if (!w) return
+    if (!w) {
+      fb.toast('The browser blocked the print popup', 'warning', 3000)
+      return
+    }
     w.opener = null
     const doc = w.document
     const title = doc.createElement('title')
     title.textContent = filename
     const style = doc.createElement('style')
-    style.textContent = 'body{font:12px system-ui;margin:16px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 6px;text-align:left}th{background:#eee}'
+    style.textContent = 'body{font:12px system-ui,-apple-system,sans-serif;margin:16px;color:#111}h3{margin:0 0 10px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 6px;text-align:left;word-break:break-word}th{background:#eee}th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}@media print{body{margin:8px}}'
     doc.head.replaceChildren(title, style)
     const heading = doc.createElement('h3')
     heading.textContent = filename
@@ -99,6 +102,7 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
     const hrow = doc.createElement('tr')
     for (const c of cols) {
       const th = doc.createElement('th')
+      if (c.num) th.className = 'num'
       th.textContent = c.label
       hrow.append(th)
     }
@@ -106,11 +110,12 @@ export function DataTable<R extends Record<string, unknown>>({ rows, cols, heigh
     const tbody = doc.createElement('tbody')
     for (const r of exportRows()) {
       const tr = doc.createElement('tr')
-      for (const v of r) {
+      r.forEach((v, j) => {
         const td = doc.createElement('td')
+        if (cols[j]?.num) td.className = 'num'
         td.textContent = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
         tr.append(td)
-      }
+      })
       tbody.append(tr)
     }
     table.append(thead, tbody)

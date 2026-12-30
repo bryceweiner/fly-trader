@@ -4,6 +4,7 @@
 // - Hyperliquid Spot: closed trades for `paper_hl_spot` with summary KPIs, exit-kind breakdown,
 //   and searchable/CSV-exportable trade log (or clean empty state pointing to /spot/data and /spot/model).
 // Topic: fly_trader/ui/api/spot.py (`spot.trades`).
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { SpotHead } from '../components/SpotHead'
@@ -136,6 +137,23 @@ type SpotTradesData = RhTradesData | HlTradesData | DisabledRhTrades
 const QC_COLOR: Record<string, string> = { eth: 'blue', stock: 'violet', stable: 'green', btc: 'orange' }
 const EXIT_COLOR: Record<string, string> = { mr_target: 'green', take_profit: 'teal', stop_loss: 'red', timeout: 'orange' }
 const LIMITS = [100, 200, 500] as const
+const RH_SPOT_BOOK_OPTS = ['paper_rh_mr', 'live_rh_spot'] as const
+
+export function spotTradesParams(spotChain: 'rh' | 'hl', selectedBook: string, limit: number): Record<string, unknown> {
+  if (spotChain === 'hl') return { chain: 'hl', limit }
+  return selectedBook ? { chain: 'rh', book: selectedBook, limit } : { chain: 'rh', limit }
+}
+
+export function resolveSpotBook(
+  selectedBook: string,
+  serverBook: string | undefined,
+  availBooks: readonly string[] = RH_SPOT_BOOK_OPTS,
+): string {
+  const opts = availBooks.length ? availBooks : RH_SPOT_BOOK_OPTS
+  if (selectedBook && opts.includes(selectedBook)) return selectedBook
+  if (serverBook && opts.includes(serverBook)) return serverBook
+  return opts[0] ?? 'paper_rh_mr'
+}
 
 const fmtBp = (x: number | null | undefined) => (x == null || !Number.isFinite(x) ? '—' : `${x >= 0 ? '+' : ''}${x.toFixed(1)} bp`)
 const fmtH = (x: number | null | undefined) => (x == null || !Number.isFinite(x) ? '—' : `${x.toFixed(1)} h`)
@@ -147,15 +165,31 @@ const signed = (v: number | null | undefined, text: string) => (
 
 export default function SpotTrades() {
   const { spotChain } = useApp()
-  const [rawBook, setBook] = useStored<'paper_rh_mr' | 'live_rh_spot'>('spot_trades_book', 'paper_rh_mr')
+  const [selectedBook, setSelectedBook] = useState<string>('')
   const [rawLimit, setLimit] = useStored<number>('spot_trades_limit', 200)
-  const book: 'paper_rh_mr' | 'live_rh_spot' = rawBook === 'live_rh_spot' ? 'live_rh_spot' : 'paper_rh_mr'
   const limit = LIMITS.includes(rawLimit as (typeof LIMITS)[number]) ? rawLimit : 200
 
   const state = useTopic<SpotTradesData>(
     'spot.trades',
-    spotChain === 'rh' ? { chain: 'rh', book, limit } : { chain: 'hl', book: 'paper_hl_spot', limit },
+    spotTradesParams(spotChain, selectedBook, limit),
   )
+
+  const rhData = state.data && state.data.chain === 'rh' && state.data.enabled ? state.data : undefined
+  const [lastRh, setLastRh] = useState<RhTradesData | undefined>(undefined)
+  useEffect(() => {
+    if (rhData) setLastRh(rhData)
+    else if (spotChain !== 'rh' || (state.data && !state.data.enabled)) setLastRh(undefined)
+  }, [rhData, spotChain, state.data])
+
+  const metaRh = rhData ?? lastRh
+  const availBooks = metaRh?.books?.length ? metaRh.books : RH_SPOT_BOOK_OPTS
+  const activeBook = resolveSpotBook(selectedBook, metaRh?.book, availBooks)
+
+  useEffect(() => {
+    if (rhData && selectedBook && rhData.books.length > 0 && !rhData.books.includes(selectedBook)) {
+      setSelectedBook('')
+    }
+  }, [rhData, selectedBook])
 
   const tradeCols: Col<RhClosedRow>[] = [
     { key: 'closed_at', label: 'Closed', render: (r) => dt(r.closed_at), value: (r) => r.closed_at ?? '' },
@@ -224,11 +258,12 @@ export default function SpotTrades() {
                 name="spot-trades-book"
                 className="form-select form-select-sm"
                 style={{ width: 170 }}
-                value={book}
-                onChange={(e) => setBook(e.target.value === 'live_rh_spot' ? 'live_rh_spot' : 'paper_rh_mr')}
+                value={activeBook}
+                onChange={(e) => setSelectedBook(e.target.value)}
               >
-                <option value="paper_rh_mr">paper_rh_mr</option>
-                <option value="live_rh_spot">live_rh_spot</option>
+                {availBooks.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
               </select>
             </label>
             <label className="d-inline-flex align-items-center gap-2 m-0" htmlFor="spot-trades-limit">
@@ -357,7 +392,7 @@ export default function SpotTrades() {
                   progress={d.summary.win_rate}
                   tone="off"
                 />
-                <Widget label="Profit factor" icon="chart" value={fmtPf(d.summary.profit_factor)} tone="off" />
+                <Widget label="Profit factor" icon="chart" value={fmtPf(d.summary.profit_factor, d.summary.pf_infinite)} tone="off" />
                 <Widget
                   label="Mean net"
                   icon="up"
