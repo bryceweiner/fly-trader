@@ -212,24 +212,31 @@ class KalshiMinuteEngine:
             log.info("evicted %d market states idle for more than %d days", len(idle), IDLE_EVICT_S // 86400)
 
     def live_phase(self, m1_epoch: float, trade: bool = True) -> tuple[KMinute, dict]:
-        """The minute's features, then the minute of every book that trades live money (``LIVE``), committed at once."""
+        """The minute's features, then each ``LIVE`` book's planning transaction committed BEFORE live exchange orders
+        dispatch (so live pre-broadcast WAL writes and per-order fills commit independently, never inside an outer
+        uncommitted multi-order savepoint)."""
         m1 = datetime.fromtimestamp(m1_epoch, timezone.utc); m0 = datetime.fromtimestamp(m1_epoch - 60, timezone.utc)
         out: dict = {"minute": m1.isoformat()}
         with transaction() as conn:
             rows = self._rows(conn, m0)
             fed = self.feed(conn, rows, m1_epoch)
-            X, keys, holds, n_rows = self.rows_for(fed, m1_epoch)
-            extremes = {r["ticker"]: (r["yes_ask_low"], r["yes_bid_high"], r["yes_sold_low"], r["yes_bought_high"]) for r in rows}
-            ctx = KMinute(conn=conn, m0=m0, m1=m1, m1_epoch=m1_epoch, X=X, keys=keys, hold_s=holds, metas=self.metas, quotes=self.quotes, extremes=extremes,
-                          n_rows=n_rows, fresh=trade and self.stream_fresh(m1_epoch - 60), trade=trade, engine=self)
-            out.update(markets_active=len(rows), in_window=n_rows // 2, eligible=len(keys))
-            for b in [b for b in self.books if getattr(b, "LIVE", False)]:
-                try:
-                    with conn.transaction():
-                        out[b.name] = b.on_minute(ctx)
-                except Exception:
-                    log.exception("%s: live minute %s failed", b.name, m1.isoformat())
-                    record_event("error", b.name, f"live minute failed: {m1.isoformat()}")
+        X, keys, holds, n_rows = self.rows_for(fed, m1_epoch)
+        extremes = {r["ticker"]: (r["yes_ask_low"], r["yes_bid_high"], r["yes_sold_low"], r["yes_bought_high"]) for r in rows}
+        ctx = KMinute(conn=None, m0=m0, m1=m1, m1_epoch=m1_epoch, X=X, keys=keys, hold_s=holds, metas=self.metas, quotes=self.quotes, extremes=extremes,
+                      n_rows=n_rows, fresh=trade and self.stream_fresh(m1_epoch - 60), trade=trade, engine=self)
+        out.update(markets_active=len(rows), in_window=n_rows // 2, eligible=len(keys))
+        for b in [b for b in self.books if getattr(b, "LIVE", False)]:
+            try:
+                with transaction() as bconn:
+                    bctx = replace(ctx, conn=bconn)
+                    out[b.name] = b.on_minute(bctx)
+                if hasattr(b, "dispatch_live"):
+                    live_res = b.dispatch_live(replace(ctx, conn=None))
+                    if live_res is not None and isinstance(out.get(b.name), dict):
+                        out[b.name]["live"] = live_res
+            except Exception:
+                log.exception("%s: live minute %s failed", b.name, m1.isoformat())
+                record_event("error", b.name, f"live minute failed: {m1.isoformat()}")
         return ctx, out
 
     def paper_phase(self, ctx: KMinute, out: dict) -> dict:

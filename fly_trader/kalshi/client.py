@@ -50,16 +50,21 @@ class KalshiApiError(RuntimeError):
 
 
 def _f(x) -> float | None:
+    if x in (None, "") or isinstance(x, bool):
+        return None
     try:
-        return float(x) if x not in (None, "") else None
+        v = float(x)
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) else None
 
 
 def cents(dollars) -> int | None:
-    """A fixed-point dollar string ('0.5600') as whole cents; None when absent."""
+    """A fixed-point dollar string ('0.5600') as whole cents; None when absent or non-finite."""
     v = _f(dollars)
-    return int(round(v * 100)) if v is not None else None
+    if v is None or not math.isfinite(v):
+        return None
+    return int(round(v * 100))
 
 
 def _summary(params: dict | None, body: dict | None) -> dict | None:
@@ -152,10 +157,13 @@ class KalshiRest:
         data = await raw.read()
         text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data)
         start = text.find("{")
-        try:
-            parsed = json.loads(text[start:]) if start >= 0 else {}
-        except ValueError:
-            parsed = {"raw": text[:300]}
+        if start >= 0:
+            try:
+                parsed = json.loads(text[start:])
+            except ValueError:
+                parsed = {"raw": text[:300]}
+        else:
+            parsed = {"raw": text[:300]} if text.strip() else {}
         return int(raw.status), parsed
 
     def request(self, method: str, path: str, params: dict | None = None, body: dict | None = None, timeout: float = 60.0) -> dict:

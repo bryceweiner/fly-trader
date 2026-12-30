@@ -306,8 +306,17 @@ def fetch_market_details(rest: KalshiRest, stop: threading.Event | None = None, 
             if ms:
                 break
         if ms:
+            tks = [m["ticker"] for m in ms if m.get("ticker")]
             with transaction() as conn:
                 D.upsert_markets(conn, ms, "details")
+                if tks:
+                    conn.execute(
+                        "UPDATE kalshi_corpus c SET settled_ts = m.settlement_ts, updated_at = now() "
+                        "FROM kalshi_markets m "
+                        "WHERE c.ticker = m.ticker AND m.ticker = ANY(%s) AND m.settlement_ts IS NOT NULL "
+                        "AND c.settled_ts IS DISTINCT FROM m.settlement_ts",
+                        (tks,),
+                    )
         with lock:
             done["n"] += 1
             if done["n"] % 1000 == 0:

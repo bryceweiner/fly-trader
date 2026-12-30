@@ -30,16 +30,18 @@ def fresh(db_conn):
 
 def test_budget_respects_band_kelly_position_cap_slate_and_cash_floor(monkeypatch):
     monkeypatch.setattr(config, "KALSHI_CAPITAL_USD", 100.0)
+    monkeypatch.setattr(config, "KELLY_FRACTION", 0.25)
     size, why = P.budget_cents(0.05, 0.02, TABLE, bankroll=10_000, cash=10_000, deployed=0)
-    assert size == 1000.0 and "kelly 0.10" in why                                   # 10 % of a $100 bankroll = the position cap
-    assert P.budget_cents(0.05, 0.02, TABLE, 20_000, 20_000, 0)[0] == 1000.0         # capped at 10 % of the cap, not of the bankroll
-    assert P.budget_cents(0.05, 0.02, TABLE, 10_000, 10_000, 4_800)[0] == 200.0      # the slate: 50 % of the cap across open positions
-    assert P.budget_cents(0.05, 0.02, TABLE, 10_000, 600, 0)[0] == 100.0             # the cash floor ($5) is never spent
+    assert size == 250.0 and "kelly 0.10 × 0.25" in why                             # quarter-Kelly: 0.25 × 10 % of $100 bankroll
+    assert P.budget_cents(0.05, 0.02, TABLE, 50_000, 50_000, 0)[0] == 1000.0        # capped at 10 % of the cap, not of the bankroll
+    assert P.budget_cents(0.05, 0.02, TABLE, 10_000, 10_000, 4_800)[0] == 200.0     # the slate: 50 % of the cap across open positions
+    assert P.budget_cents(0.05, 0.02, TABLE, 10_000, 600, 0)[0] == 100.0            # the cash floor ($5) is never spent
     assert P.budget_cents(0.05, 0.02, [], 10_000, 10_000, 0)[0] == 0.0 and P.budget_cents(0.01, 0.02, TABLE, 10_000, 10_000, 0)[0] == 0.0   # below the line: no band
 
 
 def test_taker_arm_walks_the_top_of_book_opens_one_position_per_market_and_settles(db_conn, monkeypatch):
     monkeypatch.setattr(config, "KALSHI_CAPITAL_USD", 100.0)
+    monkeypatch.setattr(config, "KELLY_FRACTION", 0.25)
     run, beat, m1 = _beat(db_conn); book = P.BOOKS["taker"]
     quotes = {"T1": (70.0, 72.0, 40.0, 50.0), "T2": (30.0, 33.0, 10.0, 10.0)}
     picks = [{"ticker": "T1", "side": "yes", "p": 0.80, "edge": 0.06, "line": 0.02, "table": TABLE, "strategy": "favorite", "hold_s": 3600.0},
@@ -48,7 +50,7 @@ def test_taker_arm_walks_the_top_of_book_opens_one_position_per_market_and_settl
     out = P.taker_entries(db_conn, book=book, run_id=run, beat_id=beat, ts=m1, picks=picks, quotes=quotes)
     assert out["entered"] == 1 and out["entries"][0]["ticker"] == "T1" and out["entries"][0]["limit_price_cents"] == 72
     pos = P.open_positions(db_conn, book); assert len(pos) == 1
-    p = pos[0]; assert p["side"] == "yes" and p["contracts"] == 13 and abs(p["avg_price_cents"] - 72.0) < 1e-9 and 0 < p["fee_cents"] < 13 * 2
+    p = pos[0]; assert p["side"] == "yes" and p["contracts"] == 3 and abs(p["avg_price_cents"] - 72.0) < 1e-9 and 0 < p["fee_cents"] < 3 * 2
     kinds = [r["kind"] for r in db_conn.execute("SELECT kind FROM decisions WHERE beat_id = %s ORDER BY id", (beat,)).fetchall()]
     assert kinds == ["kalshi_taker_enter", "blocked", "blocked"]
     rails = [r["rail"] for r in db_conn.execute("SELECT rail FROM decisions WHERE beat_id = %s AND kind = 'blocked' ORDER BY id", (beat,)).fetchall()]
@@ -57,7 +59,7 @@ def test_taker_arm_walks_the_top_of_book_opens_one_position_per_market_and_settl
     m = P.mark(db_conn, book=book, quotes=quotes, ts=m1, beat_id=beat)
     assert 90 < m["wealth"] < 100 and m["open"] == 1 and not m["halted"]                 # marked at the bid net of the exit fee
     settled = P.settle(db_conn, book=book, results={"T1": "yes"}, ts=m1 + timedelta(hours=1), run_id=run, beat_id=beat)
-    assert len(settled) == 1 and settled[0]["payout_cents"] == 1300 and abs(settled[0]["realized_cents"] - (1300 - p["cost_cents"] - p["fee_cents"])) < 1e-6
+    assert len(settled) == 1 and settled[0]["payout_cents"] == 300 and abs(settled[0]["realized_cents"] - (300 - p["cost_cents"] - p["fee_cents"])) < 1e-6
     assert P.open_positions(db_conn, book) == [] and P.cash_cents(db_conn, book) > 10_000
     lost = P.settle(db_conn, book=book, results={"T1": "no"}, ts=m1)                       # nothing open: nothing to settle
     assert lost == []
@@ -82,7 +84,7 @@ def test_maker_arm_posts_keeps_cancels_adjudicates_and_expires(db_conn, monkeypa
     pick = lambda tk, side, edge: {"ticker": tk, "side": side, "p": 0.8, "edge": edge, "line": 0.02, "table": TABLE, "strategy": "favorite"}
     out = maker.plan(db_conn, book=book, run_id=run, beat_id=beat, ts=m1, now=now, picks=[pick("M1", "yes", 0.06), pick("M2", "yes", 0.06)], quotes=quotes, metas=metas)
     assert len(out["posted"]) == 1 and out["posted"][0]["price_cents"] == 70 and out["resting"] == 1          # one tick above the bid; M2 is inside the quiet margin
-    o = out["posted"][0]; assert o["count"] == 14 and abs(o["expiration_ts"] - (now + 6 * 3600)) < 1e-6 and o["decision_id"]
+    o = out["posted"][0]; assert o["count"] == 3 and abs(o["expiration_ts"] - (now + 6 * 3600)) < 1e-6 and o["decision_id"]
     row = maker.resting(db_conn)[0]; assert row["post_only"] and row["tif"] == "good_till_canceled" and row["status"] == "resting" and row["request"]["bid"] == 69.0
     out2 = maker.plan(db_conn, book=book, run_id=run, beat_id=beat, ts=m1, now=now + 60, picks=[pick("M1", "yes", 0.06)], quotes=quotes, metas=metas)
     assert out2["posted"] == [] and out2["replaced"] == 0 and out2["resting"] == 1

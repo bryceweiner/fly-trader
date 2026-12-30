@@ -317,15 +317,6 @@ def fill_budget(
     return fill
 
 
-def kelly_allocation_cents(p: float, price_cents: float, bankroll_cents: float, kelly_fraction: float) -> int:
-    """Fractional Kelly allocation at a fee-inclusive best ask capped by concentration ceiling."""
-    raw = kelly_fraction_at(p, price_cents)
-    if raw <= 0:
-        return 0
-    ceiling = float(config.KALSHI_MAX_SLATE_FRACTION) * float(config.MAX_POSITION_FRACTION)
-    return int(min(ceiling, raw * kelly_fraction) * bankroll_cents)
-
-
 def walk_book(
     book: OrderBook,
     side: str,

@@ -27,10 +27,10 @@ strategy in 7 days freezes that strategy's learning and asks kalshi/pipeline.py 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
-import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -45,7 +45,7 @@ from ..brain.connectome import current_connectome_path
 from ..db.apilog import record_event
 from ..db.connection import transaction
 from ..ops.reset import kalshi_activity_dir, kalshi_fly_state_dir
-from ..train import fly_calibrate, fly_governance as gov
+from ..train import fly_calibrate, fly_governance as gov, model_io
 from ..train.decisions import taken_idx
 from . import fly as KF, maker, paper as P, selector as kselector
 from .decisions import maker_filled, maker_rest
@@ -105,7 +105,7 @@ class KalshiFlyBook:
 
     def __init__(self, boot: dict, verdict: dict):
         self.done = False; self.mirror = None; self.verdict = verdict
-        self._phase: dict | None = None; self._scored_rows: list = []; self._activity: tuple | None = None   # the live part's, written after it
+        self._phase: dict | None = None; self._pending_live: tuple | None = None; self._scored_rows: list = []; self._activity: tuple | None = None   # the live part's, written after it
         self._state_dirty: bool = False
         self.state_path = kalshi_fly_state_dir() / "state.pt"
         self._load_bootstrap(boot)
@@ -128,7 +128,7 @@ class KalshiFlyBook:
 
     def _load_bootstrap(self, boot: dict) -> None:
         self.boot_id = int(boot["id"])
-        self.fly = KF.load(boot["path"])
+        self.fly = KF.load(boot["path"], expected_sha256=boot.get("sha256"))
         meta = boot.get("meta") or {}
         self.segment: str | None = getattr(self.fly, "segment", None) or meta.get("segment")
         self.state_path = self._state_path_for(self.segment)
@@ -184,20 +184,20 @@ class KalshiFlyBook:
         if not self.state_path.exists():
             return None
         try:
-            return torch.load(self.state_path, map_location="cpu", weights_only=True)
+            return model_io.torch_load(self.state_path, map_location="cpu", allow_root=config.BRAIN_DIR)
         except Exception:
             log.exception("kalshi fly state unreadable; starting from the bootstrap")
             return None
 
     def _state(self) -> dict:
-        return {"bootstrap_id": self.boot_id, "cfg": self.cfg, "bank": self.bank.state(), "lines": self.lines, "sizing": self.sizing, "applied_through": self.applied_through,
+        lines_py = {arm: {k: float(v) for k, v in d.items()} for arm, d in self.lines.items()}
+        return {"bootstrap_id": self.boot_id, "cfg": self.cfg, "bank": self.bank.state(), "lines": lines_py, "sizing": self.sizing, "applied_through": self.applied_through,
                 "learning_frozen": self.learning_frozen, "frozen": self.frozen, "checks_paused_until": self.checks_paused_until, "last_day": self.last_day,
                 "last_hour": self.last_hour,
                 "rollbacks": self.rollbacks, "saved_at": time.time()}
 
     def _write_state(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_name(self.state_path.name + ".tmp"); torch.save(self._state(), tmp); os.replace(tmp, self.state_path)
+        model_io.torch_save(self._state(), self.state_path)
 
     def commit_state(self) -> None:
         """Persist ``state.pt`` after the surrounding database transaction has committed."""
@@ -256,7 +256,7 @@ class KalshiFlyBook:
         """The minute's live part: commands, the fly's scores, the paper books' settlements and the maker's fills (what is
         still held and resting: the plan's inputs), the taker and maker plans decided, and the live mirror's orders on them
         (``_live``). ``after_minute`` books the paper trades, learns and writes the rest."""
-        conn = ctx.conn; self._phase = None
+        conn = ctx.conn; self._phase = None; self._pending_live = None
         self._commands(conn, ctx.m1_epoch)
         scored = self._score(conn, ctx)
         self.beat_no += 1
@@ -275,9 +275,27 @@ class KalshiFlyBook:
             mk = maker.decide_plan(conn, book=P.BOOKS["maker"], run_id=self.run_id, beat_id=beat, ts=ctx.m1, now=ctx.m1_epoch, picks=scored["maker"], quotes=ctx.quotes,
                                    metas=ctx.metas)
         if config.KALSHI_LIVE_ENABLED:
-            live = self._live(ctx, beat, {"taker_entries": tk["entries"] if tk else [], "maker": mk or {"posted": [], "cancels": [], "canceled": 0, "replaced": 0}})
+            live_plan = {"taker_entries": tk["entries"] if tk else [], "maker": mk or {"posted": [], "cancels": [], "canceled": 0, "replaced": 0}}
+            if getattr(ctx, "engine", None) is not None:
+                # Engine commits beats/decisions FIRST, then calls dispatch_live() outside any outer tx/savepoint.
+                self._pending_live = (beat, live_plan)
+            else:
+                live = self._live(ctx, beat, live_plan)
         self._phase = {"m1": ctx.m1, "beat": beat, "scored": scored, "books": books, "tk": tk, "mk": mk, "live": live}
         return {"minute": ctx.m1.isoformat(), "picks": scored["picks"], "live": live}
+
+    def dispatch_live(self, ctx) -> dict | None:
+        """Dispatch live exchange orders AFTER ``on_minute``'s planning transaction has committed (``ctx.conn is None``),
+        so each order's pre-broadcast WAL row and post-response fill commit independently outside any savepoint."""
+        pending = self._pending_live
+        self._pending_live = None
+        if pending is None:
+            return None
+        beat, live_plan = pending
+        live = self._live(ctx, beat, live_plan)
+        if self._phase is not None and self._phase.get("m1") == ctx.m1:
+            self._phase["live"] = live
+        return live
 
     def after_minute(self, ctx) -> dict:
         """The rest of the minute, once the live orders are out: the scored rows stored, the paper trades booked, the books
@@ -333,7 +351,8 @@ class KalshiFlyBook:
         return out
 
     def _live(self, ctx, beat_id: int, plan: dict) -> dict:
-        """The live mirror's orders of the minute, in their own savepoint: a failure must not roll back the paper plan."""
+        """The live mirror's orders of the minute (never wrapped in a multi-order savepoint so per-order WAL writes
+        and already-executed live fills survive any later exception)."""
         missing = config.kalshi_live_prerequisites_missing()
         if missing:
             return {"stage": "live gated: " + ", ".join(missing)}
@@ -342,8 +361,7 @@ class KalshiFlyBook:
             self.mirror = KalshiLiveMirror()
             record_event("info", "kalshi_live", "the Kalshi fly trades the subaccount", {"run_id": self.run_id, "subaccount": config.KALSHI_SUBACCOUNT})
         try:
-            with ctx.conn.transaction():
-                return self.mirror.orders(ctx, run_id=self.run_id, beat_id=beat_id, taker_entries=plan["taker_entries"], maker_plan=plan["maker"])
+            return self.mirror.orders(ctx, run_id=self.run_id, beat_id=beat_id, taker_entries=plan["taker_entries"], maker_plan=plan["maker"])
         except Exception as e:
             log.exception("kalshi live orders failed this minute")
             return {"stage": "live error", "error": f"{type(e).__name__}: {e}"[:300]}
@@ -520,9 +538,16 @@ class KalshiFlyBook:
                     else:
                         log.warning("kalshi fly _learn missing feature vector(s) for propagated y_pred; falling back to non-propagated pathway score")
                 st = self.bank.update(learn_sub, torch.tensor(labels[learn], dtype=torch.float32), now, y_pred=y_pred)
-                stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
-                h = self.hour_stats; h["n"] += stats["n"]; h["sum_delta"] += st["mean_delta"][0] * stats["n"]; h["sum_abs"] += st["mean_abs_delta"][0] * stats["n"]
-                h["step"] += st["step"][0]; h["capped"] += int(st["capped"][0])
+                if st.get("n", 0) > 0 and "mean_delta" in st:
+                    n_eff = int(st["n"])
+                    stats["n"] = n_eff
+                    stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
+                    h = self.hour_stats; h["n"] += n_eff; h["sum_delta"] += st["mean_delta"][0] * n_eff; h["sum_abs"] += st["mean_abs_delta"][0] * n_eff
+                    h["step"] += st["step"][0]; h["capped"] += int(st["capped"][0])
+                else:
+                    stats["n"] = 0
+                    if st.get("skipped_nonfinite"):
+                        stats["skipped_nonfinite"] = int(st["skipped_nonfinite"])
         self.hour_stats["unknown"] += stats["unknown"]
         self.applied_through = now
         return stats
@@ -679,7 +704,11 @@ class KalshiFlyBook:
                     return float(p[3]) if len(p) >= 4 else (float(p[0]) + float(p[2]) + LABEL_LAG_S)
                 # Keep picks settled within or after the calibration window; prune older entries.
                 self.teacher_picks[name] = [p for p in raw_tp if _due_of(p) >= (now - win_s)]
-                tp = [p for p in self.teacher_picks[name] if (now - win_s) <= _due_of(p) <= now]
+                resolved_tickers = {str(r["ticker"]) for r in rows}
+                tp = [
+                    p for p in self.teacher_picks[name]
+                    if (now - win_s) <= _due_of(p) <= now and str(p[1]) in resolved_tickers
+                ]
                 if tp:
                     t_ts = np.array([p[0] for p in tp], dtype=np.float64)
                     t_tk = np.array([p[1] for p in tp], dtype=object)
@@ -691,6 +720,8 @@ class KalshiFlyBook:
                                               prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name],
                                               rule="match", target_trades=target, allow_unfilled=allow_unfilled, return_cap=None)
             else:
+                if rule == "match" and self.teacher is None:
+                    log.warning("kalshi fly _calibrate(%s): rule='match' requested but teacher selector is unavailable; falling back to 'significance'", name)
                 eff_rule = rule if (rule in fly_calibrate.RULES and rule != "match") else "significance"
                 cal = fly_calibrate.calibrate(ts, mint, hold, np.array([r["frozen_score"] for r in rows], dtype=np.float64), lab,
                                               prev_line=self.lines["frozen"][name], prev_sizing=self.sizing["frozen"][name],
@@ -745,10 +776,15 @@ class KalshiFlyBook:
     def _snapshot(self, conn, now: float, good: bool, checks: dict) -> int:
         d = kalshi_fly_state_dir(); d.mkdir(parents=True, exist_ok=True)
         path = d / f"snap_{datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M')}.pt"
-        torch.save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": self.lines, "sizing": self.sizing}, path)
+        lines_py = {arm: {k: float(v) for k, v in ld.items()} for arm, ld in self.lines.items()}
+        model_io.torch_save({"bank": self.bank.state(), "bootstrap_id": self.boot_id, "lines": lines_py, "sizing": self.sizing}, path)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
         note = {"bootstrap_id": self.boot_id, "data": KF.KALSHI_FLY_VERSION, "good": good, "checks": checks, "drift": max((c["drift"] for c in checks.values()), default=0.0),
                 "ic24": {k: c.get("ic") for k, c in checks.items()}}
-        return int(conn.execute("INSERT INTO brain_snapshots (run_id, path, kind, note) VALUES (%s,%s,%s,%s) RETURNING id", (self.run_id, str(path), SNAP_KIND, json.dumps(note, default=str))).fetchone()["id"])
+        return int(conn.execute(
+            "INSERT INTO brain_snapshots (run_id, path, sha256, kind, note) VALUES (%s,%s,%s,%s,%s) RETURNING id",
+            (self.run_id, str(path), sha, SNAP_KIND, json.dumps(note, default=str)),
+        ).fetchone()["id"])
 
     def _commands(self, conn, now: float) -> None:
         r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (COMMAND_KEY,)).fetchone()
@@ -775,16 +811,40 @@ class KalshiFlyBook:
     def _rollback(self, conn, now: float, checks: dict, from_sid: int | None, count: bool = True, name: str | None = None) -> None:
         name = name or self.names[0]; j = self.names.index(name); cols = self.bank.learn[j]
         target = None
-        for r in conn.execute("SELECT id, path, note, ts FROM brain_snapshots WHERE kind = %s AND ts <= %s ORDER BY id DESC",
+        target_bank = None
+        for r in conn.execute("SELECT id, path, sha256, note, ts FROM brain_snapshots WHERE kind = %s AND ts <= %s ORDER BY id DESC",
                               (SNAP_KIND, datetime.fromtimestamp(now - ROLLBACK_MIN_AGE_S, timezone.utc))).fetchall():
-            n = json.loads(r["note"] or "{}")
+            try:
+                n = json.loads(r["note"] or "{}")
+            except ValueError:
+                continue
             ok = n.get("good") or not ((n.get("checks") or {}).get(name) or {}).get("triggers")
-            if ok and n.get("bootstrap_id") == self.boot_id and Path(r["path"]).exists():
-                target = r; break
-        if target is not None:
+            if not (ok and n.get("bootstrap_id") == self.boot_id and Path(r["path"]).exists()):
+                continue
+            try:
+                loaded = model_io.torch_load(
+                    r["path"],
+                    map_location="cpu",
+                    expected_sha256=r.get("sha256"),
+                    allow_root=config.BRAIN_DIR,
+                )
+                st = loaded["bank"]
+                if not isinstance(st, dict) or "D" not in st:
+                    raise ValueError("snapshot missing bank['D']")
+                target = r
+                target_bank = st
+                break
+            except Exception as e:
+                log.warning("kalshi fly rollback skipping invalid/untrusted snapshot #%s (%s): %s", r["id"], r["path"], e)
+                record_event(
+                    "warning", NAME,
+                    f"skipped unreadable/untrusted rollback snapshot #{r['id']}: {type(e).__name__}",
+                    {"snapshot_id": int(r["id"]), "error": str(e)[:200]},
+                )
+                continue
+        if target is not None and target_bank is not None:
             snap = plastic.PlasticBank(self.fly.net, [(0.0, math.inf)], KF.SCALE, learn=self.bank.learn.cpu().numpy(), read=self.bank.read.cpu().numpy())
-            st = torch.load(target["path"], map_location="cpu", weights_only=True)["bank"]
-            snap.D = torch.zeros_like(snap.D); snap.D[:, snap.mask.bool()] = st["D"].to(snap.dev).float()
+            snap.D = torch.zeros_like(snap.D); snap.D[:, snap.mask.bool()] = target_bank["D"].to(snap.dev).float()
             self.bank.D[0][:, cols] = snap.D[0][:, cols]
         else:
             self.bank.D[0][:, cols] = 0.0
