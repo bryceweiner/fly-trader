@@ -144,7 +144,7 @@ def _info(m, price, hhi):
 
 class _Model:
     """A selector whose picks are every row, one strategy, one table."""
-    metrics = {"groups": [], "chains": {"sol": {"n": 40, "mean": 0.1, "random_mean": 0.0, "deployable": True}}}
+    metrics = {"chain": "sol", "groups": [], "chains": {"sol": {"n": 40, "mean": 0.1, "random_mean": 0.0, "deployable": True}}}
     threshold = 0.01; horizon_min = 240; sizing = TABLE; cols = []
     stack = {"strategies": {"ev": {}}}
 

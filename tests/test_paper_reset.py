@@ -9,7 +9,7 @@ from fly_trader.agent import fly_session
 from fly_trader.db.connection import transaction
 from fly_trader.ops import reset
 
-BOOKS = ("paper_selector", "paper_fly", "paper_rh_selector", "paper_rh_fly", "live", "paper_other")
+BOOKS = ("paper_selector", "paper_fly", "paper_rising", "paper_rh_selector", "paper_rh_fly", "live", "paper_other")
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def _count(table, book):
 def test_reset_paper_books_clears_only_the_paper_race_books(seeded, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PG_ARCHIVE_DIR", tmp_path)
     r = reset.reset_paper_books(("sol", "rh"), reason="test")
-    assert r["books"] == ["paper_selector", "paper_fly", "paper_rh_selector", "paper_rh_fly"] and (tmp_path / r["archived_to"].split("/")[-1] / "positions.csv").exists()
+    assert r["books"] == ["paper_selector", "paper_fly", "paper_rising", "paper_rh_selector", "paper_rh_fly"] and (tmp_path / r["archived_to"].split("/")[-1] / "positions.csv").exists()
     for b in r["books"]:
         assert _count("positions", b) == 0 and _count("wealth_marks", b) == 0 and _count("book_state", b) == 0
     for b in ("live", "paper_other"):                                          # the live book and every other book stay

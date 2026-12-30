@@ -986,13 +986,16 @@ class FlyBook:
     @staticmethod
     def _ctx_now(ctx) -> float | None:
         m1_ep = getattr(ctx, "m1_epoch", None)
-        if m1_ep is not None:
+        if isinstance(m1_ep, (int, float)) and not isinstance(m1_ep, bool):
             return float(m1_ep)
         m1 = getattr(ctx, "m1", None)
         if m1 is not None:
-            return float(m1.timestamp()) if hasattr(m1, "timestamp") else float(m1)
+            if hasattr(m1, "timestamp"):
+                return float(m1.timestamp())
+            if isinstance(m1, (int, float)) and not isinstance(m1, bool):
+                return float(m1)
         ts = getattr(ctx, "t_start", None)
-        return float(ts) if ts is not None else None
+        return float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
 
     def _decay_bank(self, now: float | None) -> None:
         if now is None:
