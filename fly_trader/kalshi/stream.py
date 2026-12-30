@@ -520,6 +520,8 @@ class Aggregator:
                         [(tid, oid, tk, side, px, cnt, fee if math.isfinite(fee) else None, taker, act, datetime.fromtimestamp(ts_s, timezone.utc), pp if math.isfinite(pp) else None, raw, oid)
                          for tid, oid, tk, side, px, cnt, fee, taker, act, ts_s, pp, sub, raw in fills if tid and tk])
                 if orders:
+                    # Update exchange-reported fill_count/remaining without touching booked_fill_count
+                    # (booked_fill_count is maintained exclusively by KalshiLiveMirror.maker_fills()).
                     conn.cursor().executemany("UPDATE kalshi_orders SET status = COALESCE(%s, status), fill_count = COALESCE(%s, fill_count), remaining = COALESCE(%s, remaining), "
                                               "response = %s::jsonb, updated_at = now() WHERE order_id = %s",
                                               [(st, fc if math.isfinite(fc) else None, rem if math.isfinite(rem) else None, raw, oid) for oid, st, fc, rem, raw in orders])

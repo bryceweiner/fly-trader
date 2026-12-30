@@ -370,21 +370,35 @@ def test_ret_k04_partial_liquidation_accumulates_pnl_and_maker_fills_uses_delta(
     mirror1 = k_live.KalshiLiveMirror(rest=rest1)
     ctx_liq1 = SimpleNamespace(conn=db_conn, m1=m1, m1_epoch=m1.timestamp(), quotes={"PLIQ-1": (40.0, 42.0)})
     assert mirror1.liquidate(db_conn, ctx_liq1, run, beat) == 1
-    mid_row = db_conn.execute("SELECT status, contracts, payout_cents, realized_cents FROM kalshi_positions WHERE id = %s", (pid1,)).fetchone()
-    # Partial sell 4 @ 40c = 160c proceeds, cost_part=200, fee_part=4, exit_fee=2 -> realized = -46c.
+    mid_row = db_conn.execute("SELECT status, contracts, cost_cents, fee_cents, payout_cents, realized_cents FROM kalshi_positions WHERE id = %s", (pid1,)).fetchone()
+    # Partial sell 4 @ 40c splits into a child 'closed' row (payout=160, cost=200, fee=4, exit_fee=2 -> realized=-46c)
+    # while leaving the remaining 6-contract open parent row cleanly un-polluted (MED-39).
     assert mid_row["status"] == "open" and mid_row["contracts"] == pytest.approx(6.0)
-    assert mid_row["payout_cents"] == pytest.approx(160.0) and mid_row["realized_cents"] == pytest.approx(-46.0)
+    assert mid_row["cost_cents"] == pytest.approx(300.0) and mid_row["fee_cents"] == pytest.approx(6.0)
+    assert mid_row["payout_cents"] is None and mid_row["realized_cents"] is None
+    child1 = db_conn.execute(
+        "SELECT status, contracts, cost_cents, fee_cents, payout_cents, realized_cents FROM kalshi_positions WHERE ticker = 'PLIQ-1' AND status = 'closed'"
+    ).fetchone()
+    assert child1 is not None and child1["contracts"] == pytest.approx(4.0)
+    assert child1["payout_cents"] == pytest.approx(160.0) and child1["realized_cents"] == pytest.approx(-46.0)
+    assert k_paper.realized_cents(db_conn, k_live.BOOKS["taker"]) == pytest.approx(-46.0)
 
     # Final liquidation of remaining 6 @ 45c = 270c proceeds, cost_part=300, fee_part=6, exit_fee=2 -> realized2 = -38c.
     ctx_liq2 = SimpleNamespace(conn=db_conn, m1=m1 + timedelta(minutes=1), m1_epoch=m1.timestamp() + 60, quotes={"PLIQ-1": (45.0, 47.0)})
     assert mirror1.liquidate(db_conn, ctx_liq2, run, beat) == 1
     final_row = db_conn.execute("SELECT status, payout_cents, realized_cents FROM kalshi_positions WHERE id = %s", (pid1,)).fetchone()
-    # Total conservation: proceeds = 160+270 = 430; total cost+fees = 500+10+2+2 = 514; total realized = 430-514 = -84c!
     assert final_row["status"] == "closed"
-    assert final_row["payout_cents"] == pytest.approx(430.0)
-    assert final_row["realized_cents"] == pytest.approx(-84.0)
+    assert final_row["payout_cents"] == pytest.approx(270.0)
+    assert final_row["realized_cents"] == pytest.approx(-38.0)
+    totals1 = db_conn.execute(
+        "SELECT SUM(payout_cents) AS p, SUM(realized_cents) AS r, SUM(cost_cents) AS c, SUM(fee_cents) AS f "
+        "FROM kalshi_positions WHERE ticker = 'PLIQ-1' AND status <> 'open'"
+    ).fetchone()
+    # Total conservation across split rows: proceeds = 160+270 = 430; total cost+fees = 500+10+2+2 = 514; total realized = 430-514 = -84c!
+    assert totals1["p"] == pytest.approx(430.0) and totals1["r"] == pytest.approx(-84.0)
+    assert totals1["c"] == pytest.approx(500.0) and totals1["f"] == pytest.approx(10.0)
 
-    # 2. Partial liquidation -> final settlement via paper.settle() accumulates prior partial realization!
+    # 2. Partial liquidation -> final settlement via paper.settle() conserves total PnL across split rows!
     pid2 = k_paper.open_position(
         db_conn, book=k_live.BOOKS["taker"], ticker="PLIQ-2", side="yes",
         contracts=10.0, cost_cents=500.0, fee_cents=10.0, avg_price=50.0,
@@ -397,10 +411,15 @@ def test_ret_k04_partial_liquidation_accumulates_pnl_and_maker_fills_uses_delta(
     # Remaining 6 contracts settle winning YES (+600c payout, cost=300, fee=6 -> realized2=+294c).
     k_paper.settle(db_conn, book=k_live.BOOKS["taker"], results={"PLIQ-2": "yes"}, ts=m1 + timedelta(hours=1), run_id=run, beat_id=beat)
     settled_row = db_conn.execute("SELECT status, payout_cents, realized_cents FROM kalshi_positions WHERE id = %s", (pid2,)).fetchone()
-    # Total conservation: payout = 160+600 = 760; cost+fees = 500+10+2 = 512; realized = -46 + 294 = +248c!
     assert settled_row["status"] == "settled"
-    assert settled_row["payout_cents"] == pytest.approx(760.0)
-    assert settled_row["realized_cents"] == pytest.approx(248.0)
+    assert settled_row["payout_cents"] == pytest.approx(600.0)
+    assert settled_row["realized_cents"] == pytest.approx(294.0)
+    totals2 = db_conn.execute(
+        "SELECT SUM(payout_cents) AS p, SUM(realized_cents) AS r FROM kalshi_positions WHERE ticker = 'PLIQ-2' AND status <> 'open'"
+    ).fetchone()
+    # Total conservation: payout = 160+600 = 760; cost+fees = 500+10+2 = 512; realized = -46 + 294 = +248c!
+    assert totals2["p"] == pytest.approx(760.0)
+    assert totals2["r"] == pytest.approx(248.0)
 
     # 3. maker_fills() incremental delta against kalshi_orders.fill_count after partial liquidation!
     db_conn.execute(

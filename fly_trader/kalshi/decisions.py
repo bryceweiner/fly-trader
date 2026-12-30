@@ -64,8 +64,10 @@ def maker_fee_cents(price_cents, fee_mult, charged) -> np.ndarray:
 
 def eligible_mask(X: np.ndarray, cols: list[str], to_close_s: np.ndarray) -> np.ndarray:
     c = {n: i for i, n in enumerate(cols)}
-    return ((X[:, c["spread"]] <= config.KALSHI_MAX_SPREAD_CENTS) & (X[:, c["side_ask"]] >= 1.0) & (X[:, c["side_ask"]] <= 99.0)
-            & (X[:, c["side_bid"]] >= 1.0) & (np.expm1(X[:, c["log_oi"]]) >= config.KALSHI_MIN_OPEN_INTEREST)
+    return ((X[:, c["spread"]] > 0.0) & (X[:, c["spread"]] <= config.KALSHI_MAX_SPREAD_CENTS)
+            & (X[:, c["side_bid"]] >= 1.0) & (X[:, c["side_ask"]] <= 99.0)
+            & (X[:, c["side_bid"]] < X[:, c["side_ask"]])
+            & (np.expm1(X[:, c["log_oi"]]) >= config.KALSHI_MIN_OPEN_INTEREST)
             & (np.expm1(X[:, c["log_vol_24h"]]) >= config.KALSHI_MIN_VOLUME_24H)
             & (to_close_s >= config.KALSHI_MIN_MINUTES_TO_CLOSE * 60.0) & (to_close_s <= config.KALSHI_MAX_DAYS_TO_CLOSE * 86400.0))
 

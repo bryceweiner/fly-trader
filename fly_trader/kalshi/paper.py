@@ -44,8 +44,13 @@ def open_cost_cents(conn, book: str) -> float:
 
 
 def resting_cents(conn, book: str) -> float:
-    """Collateral tied up by resting orders (price × count, the maker's cost if filled)."""
-    r = conn.execute("SELECT COALESCE(sum(price_cents * count), 0) AS s FROM kalshi_orders WHERE book = %s AND status = 'resting'", (book,)).fetchone()
+    """Collateral tied up by resting and in-flight buy orders (price × remaining contracts)."""
+    r = conn.execute(
+        "SELECT COALESCE(sum(price_cents * GREATEST(COALESCE(remaining, count), 0)), 0) AS s "
+        "FROM kalshi_orders WHERE book = %s AND status IN ('resting', 'submitted', 'submitting', 'timeout') "
+        "AND COALESCE(action, 'buy') = 'buy'",
+        (book,),
+    ).fetchone()
     return float(r["s"] or 0.0)
 
 
@@ -65,29 +70,57 @@ def side_quote(quotes: dict, ticker: str, side: str) -> tuple[float, float]:
 
 
 def top_of_book(quotes: dict, ticker: str, side: str) -> OrderBook:
-    """The order book from the top of book alone (bid sizes are contracts): what the taker arm walks when no depth is held."""
-    q = quotes.get(ticker) or (None, None, 0.0, 0.0)
-    yb, ya = q[0], q[1]; bs = float(q[2] or 0.0) if len(q) > 2 else 0.0; as_ = float(q[3] or 0.0) if len(q) > 3 else 0.0
-    yes_bids = (BookLevel(int(round(yb)), int(max(bs, 1)) if bs else 10_000),) if yb is not None and 1 <= yb <= 99 else ()
-    no_bids = (BookLevel(int(round(100 - ya)), int(max(as_, 1)) if as_ else 10_000),) if ya is not None and 1 <= ya <= 99 else ()
+    """The order book from the top of book alone (bid sizes are contracts): what the taker arm walks when no depth is held.
+    Rejects crossed/locked quotes (``yb >= ya``) and fails closed to zero depth on missing/zero/non-finite sizes."""
+    q = quotes.get(ticker)
+    if not q or len(q) < 2:
+        return OrderBook(yes_bids=(), no_bids=(), ticker=ticker)
+    try:
+        yb = float(q[0]) if q[0] is not None else math.nan
+        ya = float(q[1]) if q[1] is not None else math.nan
+    except (TypeError, ValueError):
+        return OrderBook(yes_bids=(), no_bids=(), ticker=ticker)
+    if math.isfinite(yb) and math.isfinite(ya) and yb >= ya:
+        return OrderBook(yes_bids=(), no_bids=(), ticker=ticker)
+
+    def _qty(val) -> int:
+        if val is None or isinstance(val, bool):
+            return 0
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return 0
+        if not math.isfinite(fv) or fv <= 0.0:
+            return 0
+        return int(math.floor(fv))
+
+    bs = _qty(q[2]) if len(q) > 2 else 0
+    as_ = _qty(q[3]) if len(q) > 3 else 0
+    yes_px = int(round(yb)) if (math.isfinite(yb) and 1.0 <= yb <= 99.0) else None
+    no_px = int(round(100.0 - ya)) if (math.isfinite(ya) and 1.0 <= ya <= 99.0) else None
+    if yes_px is not None and no_px is not None and yes_px >= 100 - no_px:
+        return OrderBook(yes_bids=(), no_bids=(), ticker=ticker)
+    yes_bids = (BookLevel(yes_px, bs),) if (yes_px is not None and 1 <= yes_px <= 99 and bs > 0) else ()
+    no_bids = (BookLevel(no_px, as_),) if (no_px is not None and 1 <= no_px <= 99 and as_ > 0) else ()
     return OrderBook(yes_bids=yes_bids, no_bids=no_bids, ticker=ticker)
 
 
 def budget_cents(edge: float, line: float, table: list | None, bankroll: float, cash: float, deployed: float) -> tuple[float, str]:
-    """Dollars (in cents) to put behind one pick: the certainty band's Kelly fraction of the bankroll (agent/sizing.py),
-    capped at ``MAX_POSITION_FRACTION`` of the cap, the slate fraction of the cap across every open position, and the cash
-    above the floor."""
+    """Dollars (in cents) to put behind one pick: the certainty band's fractional Kelly (``config.KELLY_FRACTION`` × band
+    Kelly) of the bankroll (agent/sizing.py), capped at ``MAX_POSITION_FRACTION`` of the cap, the slate fraction of the
+    cap across every open position, and the cash above the floor."""
     band = sizing.band_for(table or [], float(edge) - float(line))
     k = float((band or {}).get("kelly") or 0.0)
-    if k <= 0:
+    kf = float(config.KELLY_FRACTION)
+    if not math.isfinite(k) or k <= 0 or not math.isfinite(kf) or kf <= 0:
         return 0.0, "no certainty band with an edge" if not band else f"band at margin ≥ {band['lo']:.3f} has no edge (kelly 0)"
-    want = k * bankroll
+    want = k * kf * bankroll
     cap = cap_cents(); room_slate = cap * config.KALSHI_MAX_SLATE_FRACTION - deployed
     room_cash = cash - config.KALSHI_CASH_FLOOR_USD * 100.0
     size = min(want, cap * MAX_POSITION_FRACTION, room_slate, room_cash)
     if size <= 0:
         return 0.0, "slate full" if room_slate <= 0 else "cash at the floor"
-    return float(size), f"kelly {k:.2f} × bankroll ${bankroll / 100:.2f}" + (" (capped)" if size < want else "")
+    return float(size), f"kelly {k:.2f} × {kf:g} × bankroll ${bankroll / 100:.2f}" + (" (capped)" if size < want else "")
 
 
 def maker_fee_cents(price_cents: float, ticker: str, charged: bool) -> float:

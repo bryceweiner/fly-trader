@@ -237,8 +237,14 @@ def build_event(event_ticker: str, markets: list[dict], metas: dict[str, MarketM
 
 
 def _events_todo(conn, limit: int) -> dict[str, list[dict]]:
-    rows = conn.execute("""SELECT c.ticker, c.candle_path, c.trade_path, c.settled_ts, c.result, m.event_ticker FROM kalshi_corpus c JOIN kalshi_markets m USING (ticker)
-                           WHERE c.status = 'done' AND c.candle_path IS NOT NULL AND c.result IN ('yes', 'no') ORDER BY c.close_time DESC LIMIT %s""", (limit,)).fetchall()
+    rows = conn.execute(
+        """SELECT c.ticker, c.candle_path, c.trade_path, COALESCE(m.settlement_ts, c.settled_ts) AS settled_ts,
+                  c.result, m.event_ticker
+           FROM kalshi_corpus c JOIN kalshi_markets m ON m.ticker = c.ticker
+           WHERE c.status = 'done' AND c.candle_path IS NOT NULL AND c.result IN ('yes', 'no')
+           ORDER BY c.close_time DESC LIMIT %s""",
+        (limit,),
+    ).fetchall()
     by: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by[r["event_ticker"] or r["ticker"]].append(dict(r))
@@ -246,8 +252,14 @@ def _events_todo(conn, limit: int) -> dict[str, list[dict]]:
         return {}
     # an event's markets are built together: pull in its other done markets too
     evs = list(by)
-    more = conn.execute("""SELECT c.ticker, c.candle_path, c.trade_path, c.settled_ts, c.result, m.event_ticker FROM kalshi_corpus c JOIN kalshi_markets m USING (ticker)
-                           WHERE c.status = 'done' AND c.candle_path IS NOT NULL AND c.result IN ('yes', 'no') AND m.event_ticker = ANY(%s)""", (evs,)).fetchall()
+    more = conn.execute(
+        """SELECT c.ticker, c.candle_path, c.trade_path, COALESCE(m.settlement_ts, c.settled_ts) AS settled_ts,
+                  c.result, m.event_ticker
+           FROM kalshi_corpus c JOIN kalshi_markets m ON m.ticker = c.ticker
+           WHERE c.status = 'done' AND c.candle_path IS NOT NULL AND c.result IN ('yes', 'no')
+             AND m.event_ticker = ANY(%s)""",
+        (evs,),
+    ).fetchall()
     for r in more:
         if r["ticker"] not in {x["ticker"] for x in by[r["event_ticker"]]}:
             by[r["event_ticker"]].append(dict(r))

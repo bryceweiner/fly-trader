@@ -298,8 +298,11 @@ def save(fly: KalshiFlyModel, metrics: dict, run_id: str | None = None):
     return F.save(fly, metrics, run_id, kind=KIND, subdir=SUBDIR, version=KALSHI_FLY_VERSION, prefix=PREFIX)
 
 
-def load(path, g=None, device=None) -> KalshiFlyModel:
-    return F.load(path, g if g is not None else graph(), device, model_cls=KalshiFlyModel)
+def load(path, g=None, device=None, *, expected_sha256: str | None = None, allow_root=None) -> KalshiFlyModel:
+    return F.load(
+        path, g if g is not None else graph(), device, model_cls=KalshiFlyModel,
+        expected_sha256=expected_sha256, allow_root=allow_root,
+    )
 
 
 def latest_current(conn) -> dict | None:
