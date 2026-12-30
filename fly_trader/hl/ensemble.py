@@ -169,8 +169,8 @@ def build_expanding_matrices(
         sell_v = work.pivot_table(index="ts", columns="asset", values="sell_vol_usd", aggfunc=lambda s: s.sum(min_count=1)).reindex_like(close)
     else:
         sell_v = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
-    fund = work.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
-    prem = work.pivot_table(index="ts", columns="asset", values="premium_bps", aggfunc="last").reindex_like(close).ffill().fillna(0.0)
+    fund = work.pivot_table(index="ts", columns="asset", values="funding_1h", aggfunc="mean").reindex_like(close).ffill().fillna(0.0)
+    prem = work.pivot_table(index="ts", columns="asset", values="premium_bps", aggfunc="mean").reindex_like(close).ffill().fillna(0.0)
 
     has_warmup = (close.notna().cumsum() >= warmup_bars) & close.notna()
     need = min(min_assets_start, max(2, close.shape[1]))

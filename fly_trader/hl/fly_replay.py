@@ -63,7 +63,9 @@ from .rules_engine import (
 )
 from .validation import (
     ReplayResult,
+    cagr_calmar,
     compute_pbo,
+    cpcv_pbo_from_returns,
     effective_trial_count,
     hansen_spa_pvalue,
     newey_west_tstat,
@@ -71,6 +73,7 @@ from .validation import (
     purged_cpcv_splits,
     record_trial,
     romano_wolf_stepdown,
+    solve_cvar99_weight,
     stationary_bootstrap_ci,
 )
 
@@ -414,6 +417,7 @@ def _replay_hl_fly_portfolio(
     friction_mult: float = 1.0,
     latency_bars: int = 1,
     max_hold_bars: int | None = None,
+    maint_margin_rate: float = 0.05,
 ) -> tuple[ReplayResult, dict]:
     """Discrete-event portfolio simulation for HL Fly decisions (exact same accounting invariants as ``rules_engine.py``)."""
     idx = b["idx"][start_i:end_i]
@@ -431,11 +435,14 @@ def _replay_hl_fly_portfolio(
 
     cash = float(capital_usd)
     total_fees = total_fund = total_imp = total_gross = 0.0
+    liquidation_deficit_usd = 0.0
+    liquidated = False
     n_trades = 0
     ch_counts: dict[str, int] = {}
     exit_counts: dict[str, int] = {}
     pos: dict[int, dict] = {}
     pending_entries: list[tuple[int, int, dict]] = []
+    pending_aocs: list[tuple[int, int]] = []  # (fill_bar_gi, j) scheduled at gi+1 open taker with caps
     eq_curve: list[float] = []
 
     def _cost_rate(notional: float, vol_bar: float, sig_bar: float, *, passive: bool) -> tuple[float, float]:
@@ -451,6 +458,9 @@ def _replay_hl_fly_portfolio(
 
     for li in range(n_t):
         gi = start_i + li
+        if liquidated:
+            eq_curve.append(max(cash, 0.0))
+            continue
         if li % max(1, int(bars_per_day)) == 0 and gi >= 30:
             r_win = b["rets_np"][max(0, gi - 180):gi]
             cur_cov = blended_covariance(r_win)
@@ -465,7 +475,7 @@ def _replay_hl_fly_portfolio(
             if fill_gi < gi or j in pos or not b["valid_np"][gi, j]:
                 continue
             o_px = float(b["o_np"][gi, j])
-            c_prev = float(b["c_np"][gi - 1, j])
+            c_prev = float(b["c_np"][gi - 1, j]) if gi >= 1 else o_px
             if o_px <= 0 or c_prev <= 0:
                 continue
             side = int(dec["side"])
@@ -496,15 +506,15 @@ def _replay_hl_fly_portfolio(
                 w_cand = min(w_cand, cap_b)
                 if w_cand < 0.03:
                     continue
-            w_vec = np.zeros(n_a, dtype=np.float64)
+            w_exist = np.zeros(n_a, dtype=np.float64)
             for jj, pp in pos.items():
-                w_vec[jj] = pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) / eq
-            w_vec[j] = side * w_cand
-            _gl, _nb, cv_f = portfolio_risk_metrics(w_vec, cur_cov, bars_per_day=bars_per_day, betas=cur_betas)
-            if cv_f > cvar_99_limit and cv_f > 1e-9:
-                w_cand *= (cvar_99_limit / cv_f)
-                if w_cand < 0.03:
-                    continue
+                w_exist[jj] = pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) / eq
+            w_cand = solve_cvar99_weight(
+                w_exist, j, side, w_cand, cur_cov,
+                bars_per_day=bars_per_day, cvar_99_limit=cvar_99_limit,
+            )
+            if w_cand < 0.03:
+                continue
             notional = w_cand * eq
             qty = notional / fill_px
             vol_b = float(b["v_np"][gi, j]) if math.isfinite(b["v_np"][gi, j]) else 1e6
@@ -522,10 +532,63 @@ def _replay_hl_fly_portfolio(
                 "tp1_px": (fill_px + 1.0 * a7) if side > 0 else (fill_px - 1.0 * a7),
                 "tp2_px": (fill_px + 2.0 * a7) if side > 0 else (fill_px - 2.0 * a7),
                 "tp1_hit": False, "tp2_hit": False, "aoc_added": False,
-                "channel": dec["channel"],
+                "channel": dec["channel"], "atr7": a7,
             }
             ch_counts[dec["channel"]] = ch_counts.get(dec["channel"], 0) + 1
         pending_entries = still
+
+        # 1b. Execute scheduled winner-only AOC add-ons at gi+1 open as taker with full portfolio risk caps (matching rules_engine & engine)
+        still_aocs: list[tuple[int, int]] = []
+        for fill_gi, j in pending_aocs:
+            if fill_gi > gi:
+                still_aocs.append((fill_gi, j))
+                continue
+            if fill_gi < gi or j not in pos or not b["valid_np"][gi, j]:
+                continue
+            p = pos[j]
+            s = int(p["side"])
+            o_px = float(b["o_np"][gi, j])
+            if not (math.isfinite(o_px) and o_px > 0 and p["tp1_hit"] and (not p["aoc_added"]) and (s * (o_px - p["entry_px"]) > 0)):
+                continue
+            unrl_now = sum(pp["side"] * pp["qty"] * (float(b["o_np"][gi, jj]) - pp["entry_px"]) for jj, pp in pos.items() if math.isfinite(b["o_np"][gi, jj]))
+            eq_now = max(cash + unrl_now, 1.0)
+            gross_now = sum(pp["qty"] * float(b["o_np"][gi, jj]) for jj, pp in pos.items() if math.isfinite(b["o_np"][gi, jj])) / eq_now
+            beta_now = sum(pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) * float(cur_betas[jj]) for jj, pp in pos.items() if math.isfinite(b["o_np"][gi, jj])) / eq_now
+            add_q = min(p["qty"] * 0.5, p["orig_qty"] * 0.5)
+            cur_w_j = (p["qty"] * o_px) / eq_now
+            add_w = min((add_q * o_px) / eq_now, max(0.0, max_asset_w - cur_w_j), max_asset_w * 0.5, max(0.0, max_gross_lev - gross_now))
+            if add_w * eq_now < 10.0:
+                continue
+            b_j = float(cur_betas[j])
+            if abs(beta_now + s * add_w * b_j) > max_abs_beta and abs(b_j) > 1e-6:
+                cap_b = max(0.0, (max_abs_beta - s * math.copysign(1.0, b_j) * beta_now) / abs(b_j))
+                add_w = min(add_w, cap_b)
+                if add_w * eq_now < 10.0:
+                    continue
+            w_exist = np.zeros(n_a, dtype=np.float64)
+            for jj, pp in pos.items():
+                w_exist[jj] = pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) / eq_now
+            add_w = solve_cvar99_weight(
+                w_exist, j, s, add_w, cur_cov,
+                bars_per_day=bars_per_day, cvar_99_limit=cvar_99_limit,
+            )
+            add_not = add_w * eq_now
+            if add_not < 10.0:
+                continue
+            add_q = add_not / o_px
+            vol_b = float(b["v_np"][gi, j]) if math.isfinite(b["v_np"][gi, j]) else 1e6
+            sig_b = float(np.std(b["rets_np"][max(0, gi - 20):gi, j])) if gi >= 5 else 0.02
+            fee, imp = _cost_rate(add_not, vol_b, sig_b, passive=False)
+            old_q = p["qty"]
+            p["entry_px"] = (p["entry_px"] * old_q + o_px * add_q) / (old_q + add_q)
+            p["qty"] = old_q + add_q
+            p["aoc_added"] = True
+            cash -= fee + imp
+            total_fees += fee
+            total_imp += imp
+            n_trades += 1
+            ch_counts["aoc_addon"] = ch_counts.get("aoc_addon", 0) + 1
+        pending_aocs = still_aocs
 
         # 2. Funding accrual on open positions
         for j, p in pos.items():
@@ -567,15 +630,18 @@ def _replay_hl_fly_portfolio(
                 _exit_qty(p["qty"], p["stop_px"], reason, passive=False)
                 del pos[j]
                 continue
-            # 3b. TP1 (50% -> SL to BE+fee buffer)
-            if (not p["tp1_hit"]) and ((hi >= p["tp1_px"]) if s > 0 else (lo <= p["tp1_px"])):
-                _exit_qty(p["qty"] * 0.5, p["tp1_px"], "tp1", passive=use_maker)
+            # 3b. TP1 (50% -> SL to BE+fee buffer).
+            # Under use_maker=True, defer TP1/TP2 triggers strictly to gi > entry_gi (no same-bar high-before-low look-ahead).
+            # Model TP1/TP2 consistently as conservative taker IOC (matching live engine._partial_exit_rules).
+            allow_tp = (not use_maker) or (gi > p["entry_gi"])
+            if allow_tp and (not p["tp1_hit"]) and ((hi >= p["tp1_px"]) if s > 0 else (lo <= p["tp1_px"])):
+                _exit_qty(p["qty"] * 0.5, p["tp1_px"], "tp1", passive=False)
                 p["tp1_hit"] = True
                 be = p["entry_px"] * (1.0 + BE_FEE_BUFFER if s > 0 else 1.0 - BE_FEE_BUFFER)
                 p["stop_px"] = max(p["stop_px"], be) if s > 0 else min(p["stop_px"], be)
             # 3c. TP2 (50% of remaining -> SL to TP1)
-            if p["tp1_hit"] and (not p["tp2_hit"]) and p["qty"] > 1e-12 and ((hi >= p["tp2_px"]) if s > 0 else (lo <= p["tp2_px"])):
-                _exit_qty(p["qty"] * 0.5, p["tp2_px"], "tp2", passive=use_maker)
+            if allow_tp and p["tp1_hit"] and (not p["tp2_hit"]) and p["qty"] > 1e-12 and ((hi >= p["tp2_px"]) if s > 0 else (lo <= p["tp2_px"])):
+                _exit_qty(p["qty"] * 0.5, p["tp2_px"], "tp2", passive=False)
                 p["tp2_hit"] = True
                 p["stop_px"] = max(p["stop_px"], p["tp1_px"]) if s > 0 else min(p["stop_px"], p["tp1_px"])
             # 3d. Close-of-bar runner trail & deterministic invalidations
@@ -598,26 +664,43 @@ def _replay_hl_fly_portfolio(
                 _exit_qty(p["qty"], cl, "max_hold", passive=False)
                 del pos[j]
                 continue
-            # 3e. Winner-only AOC (strictly post-TP1+BE & unrealized > 0)
-            if use_aoc and p["tp1_hit"] and (not p["aoc_added"]) and (s * (cl - p["entry_px"]) > 0):
+            # 3e. Schedule winner-only AOC for gi+1 open taker execution with full caps (strictly post-TP1+BE & unrealized > 0)
+            if use_aoc and (gi + 1 < end_i) and p["tp1_hit"] and (not p["aoc_added"]) and (s * (cl - p["entry_px"]) > 0):
                 aoc_ok = bool(dj.get("aoc_long")) if s > 0 else bool(dj.get("aoc_short"))
-                if aoc_ok:
-                    add_q = min(p["qty"] * 0.5, p["orig_qty"] * 0.5)
-                    add_not = add_q * cl
-                    eq_now = max(cash + sum(pp["side"] * pp["qty"] * (float(b["c_np"][gi, jj]) - pp["entry_px"]) for jj, pp in pos.items() if math.isfinite(b["c_np"][gi, jj])), 1.0)
-                    if add_not >= 10.0 and (add_not / eq_now) <= max_asset_w * 0.5:
-                        fee, imp = _cost_rate(add_not, vol_b, sig_b, passive=use_maker)
-                        old_q = p["qty"]
-                        p["entry_px"] = (p["entry_px"] * old_q + cl * add_q) / (old_q + add_q)
-                        p["qty"] = old_q + add_q
-                        p["aoc_added"] = True
-                        cash -= fee + imp
-                        total_fees += fee
-                        total_imp += imp
-                        n_trades += 1
-                        ch_counts["aoc_addon"] = ch_counts.get("aoc_addon", 0) + 1
+                if aoc_ok and all(jj != j for _, jj in pending_aocs):
+                    pending_aocs.append((gi + 1, j))
 
-        # 4. Schedule new GO entries at gi + lat
+        # 4. Maintenance-margin / bankruptcy liquidation check (prevents negative equity & return sign inversion)
+        unrl = sum(p["side"] * p["qty"] * (float(b["c_np"][gi, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
+        gross_ntl = sum(p["qty"] * float(b["c_np"][gi, j]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
+        eq_now_bar = cash + unrl
+        if eq_now_bar <= 0.0 or (pos and maint_margin_rate > 0.0 and eq_now_bar <= maint_margin_rate * gross_ntl):
+            for jj in list(pos):
+                p = pos[jj]
+                cl_l = float(b["c_np"][gi, jj])
+                if not (math.isfinite(cl_l) and cl_l > 0.0):
+                    cl_l = float(p["entry_px"])
+                vol_l = float(b["v_np"][gi, jj]) if math.isfinite(b["v_np"][gi, jj]) else 1e6
+                sig_l = float(np.std(b["rets_np"][max(0, gi - 20):gi, jj])) if gi >= 5 else 0.02
+                gross_l = p["side"] * p["qty"] * (cl_l - p["entry_px"])
+                fee_l, imp_l = _cost_rate(p["qty"] * cl_l, vol_l, sig_l, passive=False)
+                cash += gross_l - fee_l - imp_l
+                total_gross += gross_l
+                total_fees += fee_l
+                total_imp += imp_l
+                n_trades += 1
+                exit_counts["liquidation"] = exit_counts.get("liquidation", 0) + 1
+                del pos[jj]
+            pending_entries.clear()
+            pending_aocs.clear()
+            if cash < 0.0:
+                liquidation_deficit_usd += -cash
+                cash = 0.0
+            liquidated = True
+            eq_curve.append(max(cash, 0.0))
+            continue
+
+        # 5. Schedule new GO entries at gi + lat
         if gi + lat < end_i:
             for j, asset in enumerate(cols):
                 if j in pos:
@@ -626,13 +709,18 @@ def _replay_hl_fly_portfolio(
                 if dj and dj["side"] != 0:
                     pending_entries.append((gi + lat, j, dj))
 
-        # 5. MTM equity
-        unrl = sum(p["side"] * p["qty"] * (float(b["c_np"][gi, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
-        eq_curve.append(cash + unrl)
+        # 6. MTM equity
+        eq_curve.append(eq_now_bar)
 
     eq_s = pd.Series(eq_curve, index=idx)
     day_eq = eq_s.resample("1D").last().dropna()
-    d_rets = day_eq.pct_change().dropna().to_numpy(dtype=np.float64)
+    day_eq_arr = np.maximum(day_eq.to_numpy(dtype=np.float64), 0.0)
+    d_rets_list: list[float] = []
+    for k_d in range(1, len(day_eq_arr)):
+        prev_e = float(day_eq_arr[k_d - 1])
+        cur_e = float(day_eq_arr[k_d])
+        d_rets_list.append(0.0 if prev_e <= 1e-9 else (cur_e - prev_e) / prev_e)
+    d_rets = np.asarray(d_rets_list, dtype=np.float64)
     n_days = len(d_rets)
     net_pnl = float(eq_curve[-1] - capital_usd) if eq_curve else 0.0
     sd_d = float(np.std(d_rets, ddof=1)) if n_days > 1 else 0.0
@@ -640,15 +728,15 @@ def _replay_hl_fly_portfolio(
     neg_d = d_rets[d_rets < 0]
     dd_sd = float(np.std(neg_d, ddof=1)) if len(neg_d) > 1 else 0.0
     sortino = (float(np.mean(d_rets)) / dd_sd * math.sqrt(365.0)) if dd_sd > 1e-12 else 0.0
-    arr_eq = np.asarray(eq_curve, dtype=np.float64)
+    arr_eq = np.maximum(np.asarray(eq_curve, dtype=np.float64), 0.0)
     peaks = np.maximum.accumulate(arr_eq)
     dd_pct = float(np.max((peaks - arr_eq) / np.maximum(peaks, 1e-9)) * 100.0) if len(arr_eq) else 0.0
-    calmar = (net_pnl / capital_usd * 100.0) / max(dd_pct, 1.0) if n_days > 0 else 0.0
+    calmar = cagr_calmar(eq_curve, n_days, dd_pct, capital_usd=capital_usd, dd_floor_pct=1.0)
     q01 = float(np.quantile(d_rets, 0.01)) if n_days >= 5 else 0.0
     cvar99 = float(-np.mean(d_rets[d_rets <= q01]) * 100.0) if (n_days >= 5 and np.any(d_rets <= q01)) else 0.0
     mean_bps = ((net_pnl / max(capital_usd, 1.0)) * 1e4 / max(n_trades, 1)) if n_trades else 0.0
     unrl_end = sum(p["side"] * p["qty"] * (float(b["c_np"][end_i - 1, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][end_i - 1, j]))
-    cons_err = abs((capital_usd + total_gross + total_fund - total_fees - total_imp + unrl_end) - eq_curve[-1])
+    cons_err = abs((capital_usd + total_gross + total_fund - total_fees - total_imp + liquidation_deficit_usd + unrl_end) - eq_curve[-1])
 
     rep = ReplayResult(
         equity_curve=[round(x, 4) for x in eq_curve],
@@ -667,7 +755,14 @@ def _replay_hl_fly_portfolio(
         max_dd_pct=round(dd_pct, 2),
         cvar_99_pct=round(cvar99, 2),
     )
-    diag = {"ch_counts": ch_counts, "exit_counts": exit_counts, "gross_pnl_usd": round(total_gross, 2), "conservation_err_usd": float(cons_err)}
+    diag = {
+        "ch_counts": ch_counts,
+        "exit_counts": exit_counts,
+        "gross_pnl_usd": round(total_gross, 2),
+        "conservation_err_usd": float(cons_err),
+        "liquidated": liquidated,
+        "liquidation_deficit_usd": round(liquidation_deficit_usd, 4),
+    }
     return rep, diag
 
 
@@ -849,6 +944,12 @@ def run_hl_fly_replay(
         sel_purged_pos = np.flatnonzero(sel_sub_mask & (eg_arr[replay_idx] < sel_end))
     calibrated_after_sel = False
     calibrated_details: list[dict] = [{} for _ in range(C)]
+    # Track per-config open position lockups & gross exposure so replay dopamine tagging fires strictly
+    # on actually entered positions (matching live fly_session.py single-position-per-asset + gross cap).
+    tag_open_until: list[dict[int, tuple[int, float]]] = [{} for _ in range(C)]
+    tag_kelly = float(config.HL_KELLY_FRAC)
+    tag_max_asset = float(config.HL_MAX_ASSET_FRAC)
+    tag_max_gross = float(config.HL_MAX_GROSS_LEV)
 
     for b_i in order_bars:
         if (not calibrated_after_sel) and (b_i >= sel_end):
@@ -864,6 +965,10 @@ def run_hl_fly_replay(
                 calibrated_details[c_i] = th_det
             calibrated_after_sel = True
         now_s = float(bar_ts_np[b_i])
+        # Evict closed positions from per-config replay tag lockups
+        for c_i in range(C):
+            if tag_open_until[c_i]:
+                tag_open_until[c_i] = {jj: info for jj, info in tag_open_until[c_i].items() if info[0] > b_i}
         # Capture dopamine rewards/punishments for trades whose exit bar <= b_i (zero future leakage!)
         tags = pending.pop_due(now_s, device=dev)
         if tags is not None:
@@ -885,6 +990,8 @@ def run_hl_fly_replay(
         u0_b = u0_rep[loc].to(dev)
         k_b = k_rep[loc].to(dev)
         ch_b = xr_ch[loc]
+        # Always decay plastic weights to current bar timestamp before scoring (even on non-update bars!)
+        bank.decay_to(now_s)
         with torch.no_grad():
             y_pred_cb, _m_cb = bank.predict(yd_b, u0_b, k_b, s=ch_b)
             u_cb = u0_b[None] + bank.gamma * torch.einsum("bi,cij->cbj", k_b, bank.D * bank.mask)
@@ -896,7 +1003,8 @@ def run_hl_fly_replay(
             sw_mat[:, loc] = torch.sigmoid(3.0 * sw_raw).float().cpu().numpy()
             bt_mat[:, loc] = torch.sigmoid(3.0 * bt_raw).float().cpu().numpy()
 
-        # Tag ONLY teacher-triggered non-vetoed A+B rows passing the calibrated Sweet/Bitter/cost-floor decision gates
+        # Tag ONLY actually enterable teacher-triggered non-vetoed A+B rows passing calibrated gates,
+        # conflict-free, and respecting open-position lockup & gross leverage caps (matching live fly_session.py).
         row_glob = replay_idx[loc]
         has_t_loc = ds["trig_a"][row_glob] | ds["trig_b"][row_glob]
         ok_tag = has_t_loc & (~ds["veto"][row_glob]) & fin_lbl[row_glob] & (eg_arr[row_glob] > b_i)
@@ -904,6 +1012,7 @@ def run_hl_fly_replay(
             n_loc = len(loc)
             w_tag_np = np.zeros((C, n_loc), dtype=np.float32)
             slf_loc = ds["sl_frac"][row_glob]
+            j_loc = ds["j_idx"][row_glob]
             for c_i in range(C):
                 th_map = cur_theta[c_i]
                 bm_map = cur_bmax[c_i]
@@ -921,7 +1030,28 @@ def run_hl_fly_replay(
                     & (nv >= thr_v)
                     & (exp_bps >= cost_floor_bps)
                 )
-                w_tag_np[c_i, gate_ok] = 1.0
+                # Group passing rows by asset j to enforce single-side conflict resolution, open-position lockup & gross cap
+                by_j: dict[int, list[int]] = {}
+                for p in np.flatnonzero(gate_ok):
+                    by_j.setdefault(int(j_loc[p]), []).append(int(p))
+                gross_now = sum(info[1] for info in tag_open_until[c_i].values())
+                for j_a, p_list in by_j.items():
+                    if j_a in tag_open_until[c_i]:
+                        continue
+                    if len(p_list) != 1:
+                        # Direction conflict (both long & short GO) -> NO_GO, matching live predict_live_decisions
+                        continue
+                    p = p_list[0]
+                    excess = max(0.0, float(nv[p]) - float(thr_v[p]))
+                    conv = min(1.0, max(0.35, 0.35 + excess / 0.20))
+                    atr_f = max(0.004, float(slf_loc[p]) / 1.5)
+                    base_w = min(tag_max_asset, (tag_kelly * 0.04 / atr_f) * conv)
+                    w_est = min(base_w, max(0.0, tag_max_gross - gross_now))
+                    if w_est < 0.03:
+                        continue
+                    w_tag_np[c_i, p] = 1.0
+                    tag_open_until[c_i][j_a] = (int(eg_arr[row_glob[p]]), w_est)
+                    gross_now += w_est
             keep_pos = np.flatnonzero((w_tag_np > 0).any(axis=0))
             if len(keep_pos):
                 w_tag = torch.as_tensor(w_tag_np, dtype=torch.float32, device=dev)
@@ -1036,18 +1166,7 @@ def run_hl_fly_replay(
         neff = effective_trial_count(R_oos)
         spa_p = float(hansen_spa(R_oos, total_evaluated_candidates=total_evaluated))
         rw_surv = romano_wolf_stepdown(R_oos)
-        splits = purged_cpcv_splits(np.arange(min_d_oos, dtype=float), np.arange(min_d_oos, dtype=float) + 2.0, n_groups=6, n_test_groups=2, embargo_s=2.0)
-        if splits:
-            is_m = np.zeros((len(splits), len(eval_reps)))
-            oos_m = np.zeros((len(splits), len(eval_reps)))
-            for si, (tr_s, va_s) in enumerate(splits):
-                for j in range(len(eval_reps)):
-                    xt, xv = R_oos[tr_s, j], R_oos[va_s, j]
-                    is_m[si, j] = float(xt.mean()) / max(float(xt.std()), 1e-9) * math.sqrt(365.0)
-                    oos_m[si, j] = float(xv.mean()) / max(float(xv.std()), 1e-9) * math.sqrt(365.0)
-            pbo_val = float(compute_pbo(is_m, oos_m)["pbo"])
-        else:
-            pbo_val = 0.5
+        pbo_val = float(cpcv_pbo_from_returns(R_oos, n_groups=6, n_test_groups=2, embargo_days=2.0)["pbo"])
     else:
         neff, spa_p, rw_surv, pbo_val = float(total_evaluated), 1.0, [], 0.5
 
@@ -1199,11 +1318,17 @@ def run_hl_fly_replay(
                 hl_model_id = int(row["id"])
             for c_i, r_o in enumerate(eval_reps):
                 al, hl = PLASTIC_CONFIGS[c_i]
+                if c_i == best_ci:
+                    sr_c, lo_c = sr, boot_lo
+                else:
+                    r_c_arr = np.asarray(r_o.daily_returns, dtype=np.float64)
+                    sr_c = psr_dsr(r_c_arr, n_eff=neff)
+                    _, lo_c, _ = stationary_bootstrap_ci(r_c_arr, n_boot=200)
                 record_trial(
                     conn, family=f"{HL_FLY_FAMILY}_{timeframe}_cfg{c_i}",
                     params={"timeframe": timeframe, "alpha": al, "half_life_days": hl if math.isfinite(hl) else None, "theta_exec": cfg_eval_table[c_i]["theta_exec"], "bitter_max": cfg_eval_table[c_i]["bitter_max"]},
-                    res=r_o, psr=sr["psr"], dsr=sr["dsr"], pbo=pbo_val, spa_p=spa_p,
-                    boot_ci_lo=boot_lo, double_fric_bps=0.0, neff=neff,
+                    res=r_o, psr=sr_c["psr"], dsr=sr_c["dsr"], pbo=pbo_val, spa_p=spa_p,
+                    boot_ci_lo=lo_c, double_fric_bps=0.0, neff=neff,
                     promoted=(c_i == best_ci and deployable),
                     reason=reason if c_i == best_ci else f"evaluated in {HL_FLY_FAMILY} [{timeframe}] plastic grid",
                     data_version=HL_FLY_DATA_VERSION, gate_fingerprint=HL_FLY_GATE_FINGERPRINT,

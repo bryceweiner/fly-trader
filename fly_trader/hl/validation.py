@@ -30,7 +30,10 @@ def effective_trial_count(returns_matrix: np.ndarray) -> float:
     if keep.sum() <= 1:
         return 1.0
     Z = (R[:, keep] - R[:, keep].mean(axis=0)) / stds[keep]
-    corr = np.clip((Z.T @ Z) / max(len(Z) - 1, 1), -1.0, 1.0)
+    corr = (Z.T @ Z) / float(len(Z))
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+    corr = np.clip(corr, -1.0, 1.0)
     eig = np.maximum(np.linalg.eigvalsh(corr), 0.0)
     s = float(eig.sum())
     if s <= 1e-12:
@@ -151,6 +154,151 @@ def compute_pbo(is_scores: np.ndarray, oos_scores: np.ndarray) -> dict:
         logits.append(math.log(rank_c / (1.0 - rank_c)))
     pbo = float(np.mean(np.asarray(logits) <= 0.0))
     return {"pbo": pbo, "logits": logits, "median_rank": float(np.median(ranks))}
+
+
+def cpcv_pbo_from_returns(
+    returns_matrix: np.ndarray,
+    *,
+    n_groups: int = 6,
+    n_test_groups: int = 2,
+    embargo_days: float = 2.0,
+    label_horizon_days: float = 2.0,
+    periods_per_year: float = 365.0,
+    min_days: int = 30,
+    default_pbo: float = 0.5,
+) -> dict:
+    """Compute CSCV/CPCV Probability of Backtest Overfitting directly from a ``(T_days, M_trials)`` daily returns matrix."""
+    R = np.asarray(returns_matrix, dtype=np.float64)
+    if R.ndim != 2 or R.shape[0] < int(min_days) or R.shape[1] < 2:
+        return {"pbo": float(default_pbo), "logits": [], "median_rank": 0.5, "n_splits": 0}
+    R = np.nan_to_num(R, nan=0.0, posinf=0.0, neginf=0.0)
+    n_days, n_cols = R.shape
+    t_idx = np.arange(n_days, dtype=np.float64)
+    splits = purged_cpcv_splits(
+        t_idx,
+        t_idx + float(label_horizon_days),
+        n_groups=int(n_groups),
+        n_test_groups=int(n_test_groups),
+        embargo_s=float(embargo_days),
+    )
+    if not splits:
+        return {"pbo": float(default_pbo), "logits": [], "median_rank": 0.5, "n_splits": 0}
+    ann = math.sqrt(float(periods_per_year))
+    is_m = np.zeros((len(splits), n_cols), dtype=np.float64)
+    oos_m = np.zeros((len(splits), n_cols), dtype=np.float64)
+    for si, (tr, va) in enumerate(splits):
+        xt = R[tr]
+        xv = R[va]
+        is_m[si] = (xt.mean(axis=0) / np.maximum(xt.std(axis=0), 1e-9)) * ann
+        oos_m[si] = (xv.mean(axis=0) / np.maximum(xv.std(axis=0), 1e-9)) * ann
+    res = compute_pbo(is_m, oos_m)
+    return {**res, "n_splits": len(splits)}
+
+
+def cagr_calmar(
+    equity_curve: list[float] | np.ndarray,
+    n_days: int,
+    max_dd_pct: float,
+    *,
+    capital_usd: float | None = None,
+    dd_floor_pct: float = 2.0,
+) -> float:
+    """Canonical annualized CAGR-based Calmar ratio: ``CAGR(%) / max(max_dd_pct, dd_floor_pct)``."""
+    if n_days <= 0 or len(equity_curve) == 0:
+        return 0.0
+    start_eq = float(capital_usd if capital_usd is not None else equity_curve[0])
+    end_eq = float(equity_curve[-1])
+    if not (math.isfinite(start_eq) and start_eq > 0.0 and math.isfinite(end_eq)):
+        return 0.0
+    dd_val = float(max_dd_pct) if math.isfinite(float(max_dd_pct)) else 0.0
+    dd_denom = max(dd_val, float(dd_floor_pct))
+    if dd_denom <= 0.0:
+        return 0.0
+    if end_eq <= 0.0:
+        cagr_pct = -100.0
+    else:
+        cagr_pct = ((end_eq / start_eq) ** (365.0 / float(max(int(n_days), 1))) - 1.0) * 100.0
+    if not math.isfinite(cagr_pct):
+        return 0.0
+    return float(cagr_pct / dd_denom)
+
+
+def solve_cvar99_weight(
+    w_existing: np.ndarray,
+    asset_idx: int,
+    side: int,
+    w_cand: float,
+    cov_bar: np.ndarray,
+    *,
+    bars_per_day: float = 1.0,
+    cvar_99_limit: float = 0.05,
+    z_99: float = 2.665,
+) -> float:
+    """Solve exact quadratic ``CVaR99(w_existing + alpha * side * e_j) <= cvar_99_limit`` for ``alpha in [0, w_cand]``.
+
+    Returns the largest feasible unsigned incremental weight ``alpha in [0, w_cand]`` that keeps post-trade
+    portfolio daily CVaR99 ``<= cvar_99_limit``. Rejects (returns ``0.0``) whenever existing portfolio CVaR99 is
+    already at or above ``cvar_99_limit`` and adding in direction ``side`` does not reduce CVaR99 below the limit.
+    """
+    if not (
+        math.isfinite(w_cand) and w_cand > 0.0
+        and math.isfinite(bars_per_day) and bars_per_day > 0.0
+        and math.isfinite(cvar_99_limit) and cvar_99_limit > 0.0
+        and math.isfinite(z_99) and z_99 > 0.0
+    ):
+        return 0.0
+    s = 1.0 if int(side) > 0 else (-1.0 if int(side) < 0 else 0.0)
+    if s == 0.0:
+        return 0.0
+    w0 = np.nan_to_num(np.asarray(w_existing, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    n = len(w0)
+    j = int(asset_idx)
+    if j < 0 or j >= n:
+        return 0.0
+    S_raw = np.nan_to_num(np.asarray(cov_bar, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    if S_raw.shape != (n, n):
+        return float(w_cand)
+    S_d = 0.5 * (S_raw + S_raw.T) * max(float(bars_per_day), 1e-6)
+    limit_var = (float(cvar_99_limit) / float(z_99)) ** 2
+
+    Sw0 = S_d @ w0
+    c = max(0.0, float(w0 @ Sw0))
+    b = float(s * Sw0[j])
+    a = max(0.0, float(S_d[j, j]))
+
+    var_full = a * (w_cand ** 2) + 2.0 * b * w_cand + c
+    if var_full <= limit_var * (1.0 + 1e-12):
+        return float(w_cand)
+
+    if c >= limit_var:
+        # Portfolio already at/above CVaR limit: reject unless hedge reduces CVaR into feasible region [alpha_1, alpha_2]
+        if b >= 0.0 or a <= 1e-18:
+            return 0.0
+        disc = b * b - a * (c - limit_var)
+        if disc < 0.0:
+            return 0.0
+        sq = math.sqrt(disc)
+        alpha_lo = (-b - sq) / a
+        alpha_hi = (-b + sq) / a
+        if w_cand < alpha_lo - 1e-12 or alpha_hi <= 0.0:
+            return 0.0
+        alpha = max(0.0, min(float(w_cand), alpha_hi))
+    else:
+        rem = limit_var - c
+        if a > 1e-18:
+            disc = max(0.0, b * b + a * rem)
+            sq = math.sqrt(disc)
+            alpha_max = (rem / (b + sq)) if b >= 0.0 else ((-b + sq) / a)
+            alpha = max(0.0, min(float(w_cand), alpha_max))
+        elif b > 1e-18:
+            alpha = max(0.0, min(float(w_cand), rem / (2.0 * b)))
+        else:
+            alpha = float(w_cand)
+
+    var_after = a * (alpha ** 2) + 2.0 * b * alpha + c
+    if var_after > limit_var * (1.0 + 1e-9):
+        return 0.0
+    return float(alpha)
 
 
 # ---------------------------------------------------------------- Newey-West HAC, Bootstrap, SPA, RW, MCS, DM
@@ -479,8 +627,7 @@ def replay_portfolio(
     ec_bar = np.asarray(bar_eq, dtype=np.float64)
     pk_bar = np.maximum.accumulate(ec_bar)
     max_dd = float(np.max((pk_bar - ec_bar) / np.maximum(pk_bar, capital_usd))) * 100.0
-    ann_ret = ((eq_curve[-1] - capital_usd) / capital_usd) * (365.0 / max(len(d_rets), 1)) * 100.0
-    calmar = ann_ret / max(max_dd, 2.0)
+    calmar = cagr_calmar(eq_curve, len(d_rets), max_dd, capital_usd=capital_usd, dd_floor_pct=2.0)
     q99 = float(np.quantile(r_arr, 0.01)) if len(r_arr) >= 5 else float(np.min(r_arr)) if len(r_arr) else 0.0
     tail = r_arr[r_arr <= q99]
     cvar99 = float(-np.mean(tail) * 100.0) if len(tail) else 0.0

@@ -28,7 +28,6 @@ from fly_trader.hl import (
     edge as hl_edge,
     engine as hl_engine,
     ensemble as hl_ensemble,
-    intraday as hl_intraday,
     monitor as hl_monitor,
     reconciler as hl_reconciler,
     recorder as hl_recorder,
@@ -330,7 +329,7 @@ def test_hl_validation_hac_and_replay_margin_liquidation():
     assert rep.max_dd_pct >= 50.0
 
 
-def test_hl_artifact_sha256_and_intraday_causality(tmp_path, monkeypatch):
+def test_hl_artifact_sha256_containment(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
     p = tmp_path / "model.joblib"
     payload = {"ok": 1}
@@ -347,14 +346,6 @@ def test_hl_artifact_sha256_and_intraday_causality(tmp_path, monkeypatch):
         assert hl_alpha.load_verified_hl_artifact({"id": 4, "artifact_path": str(outside), "sha256": out_sha}, dict) is None
     finally:
         outside.unlink(missing_ok=True)
-
-    # Intraday _fit_intraday_ridge_meta must raise instead of leaking future bars when end_i - purge < 60.
-    T, N = 160, 4
-    fb = {
-        "n": T, "X": np.zeros((T, N, 4)), "valid_mask": np.ones((T, N), dtype=bool),
-    }
-    with pytest.raises(RuntimeError):
-        hl_intraday._fit_intraday_ridge_meta(fb, np.zeros((T, N)), end_i=80, horizon_bars=32)
 
 
 def test_hl_engine_state_persist_flatten_and_cloid_cap(monkeypatch):

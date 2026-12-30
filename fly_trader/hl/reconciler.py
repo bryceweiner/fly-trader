@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 
 import httpx
 
@@ -65,7 +66,9 @@ def reconcile_live_account(
     wallet: str | None = None,
 ) -> dict:
     """Compare live Hyperliquid ``clearinghouseState`` & ``openOrders`` against ``hl_positions`` / ``hl_order_intents``."""
-    addr = (wallet if wallet is not None else (state.account.wallet if state else config.HL_WALLET_ADDRESS)).strip()
+    state_wallet = (state.account.wallet or "").strip() if state is not None else ""
+    default_acct = (os.getenv("HL_VAULT_ADDRESS", "").strip() or str(config.HL_WALLET_ADDRESS or "").strip())
+    addr = (wallet if wallet is not None else (state_wallet or default_acct)).strip()
     if not addr:
         return {"ok": True, "skipped": True, "reason": "HL_WALLET_ADDRESS unset"}
 

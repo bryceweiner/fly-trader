@@ -77,7 +77,6 @@ HL_TRUSTED_TYPES: tuple[str, ...] = (
     "fly_trader.hl.alpha.HLV2AlphaModel",
     "fly_trader.hl.ensemble.HLV3EnsembleModel",
     "fly_trader.hl.rules_engine.HLV2RulesModel",
-    "fly_trader.hl.intraday.HLV2IntradayModel",
     "fly_trader.hl.features.RobustZScaler",
     "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
 )
@@ -766,10 +765,14 @@ def train_and_validate(
         fails.append(f"2x-friction PnL ${rep_2x.net_pnl_usd:.2f} <= 0")
     if pbo_res["pbo"] >= PBO_MAX:
         fails.append(f"PBO {pbo_res['pbo']:.2f} >= {PBO_MAX:.2f}")
+    if stat_r["psr"] < DSR_MIN:
+        fails.append(f"PSR {stat_r['psr']:.2f} < {DSR_MIN:.2f}")
     if stat_r["dsr"] < DSR_MIN:
         fails.append(f"DSR {stat_r['dsr']:.2f} < {DSR_MIN:.2f}")
     if spa_p > SPA_P_MAX:
         fails.append(f"SPA p={spa_p:.3f} > {SPA_P_MAX:.2f}")
+    if best_j not in rw_pass:
+        fails.append("did not survive Romano-Wolf FWER 5%")
     if boot_lo <= 0:
         fails.append(f"bootstrap CI lower {boot_lo:.6f} <= 0")
     if best_rep.sharpe <= 0:

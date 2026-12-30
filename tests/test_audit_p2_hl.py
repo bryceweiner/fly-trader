@@ -36,7 +36,6 @@ from fly_trader.hl import engine as hl_engine
 from fly_trader.hl import ensemble as hl_ensemble
 from fly_trader.hl import fly as hl_fly
 from fly_trader.hl import fly_replay as hl_fly_replay
-from fly_trader.hl import intraday as hl_intraday
 from fly_trader.hl import risk as hl_risk
 from fly_trader.hl import router as hl_router
 from fly_trader.hl import rules_engine as hl_rules
@@ -800,6 +799,9 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
     orig_cancel = eng.cancel_all_orders
     eng.cancel_all_orders = lambda *, reason="": (cancels.append(reason), orig_cancel(reason=reason))[1]
 
+    with transaction() as conn:
+        _r_max_ev = conn.execute("SELECT COALESCE(MAX(id), 0) AS mx FROM circuit_events").fetchone()
+        _max_ev_id = int(_r_max_ev["mx"]) if _r_max_ev else 0
     try:
         rails.reset_circuit(kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
         # 1. WS drop -> cancel_all_orders MUST fire!
@@ -817,7 +819,7 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
         assert cancels[-1] == "operator_pause"
 
         # 3a. Tier-3 daily loss on a SHADOW book must flatten itself WITHOUT tripping live Circuit 5!
-        rails.reset_circuit(kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
+        rails.set_entries_paused(False, circuit_id=rails.HYPERLIQUID_CIRCUIT)
         eng.live_mode = False
         eng.day_start_eq = 1000.0
         eng.cash = 900.0  # -10% drawdown <= -HL_DAILY_LOSS_PCT
@@ -863,8 +865,10 @@ def test_engine_safety_rails_cancel_on_pause_tier3_kill_switch_and_schedule_canc
     finally:
         if eng.watchdog is not None:
             eng.watchdog.stop()
+        rails.set_entries_paused(False, circuit_id=rails.HYPERLIQUID_CIRCUIT)
         rails.reset_circuit(kill=True, circuit_id=rails.HYPERLIQUID_CIRCUIT)
         with transaction() as conn:
+            conn.execute("DELETE FROM circuit_events WHERE id > %s", (_max_ev_id,))
             for tbl in ("hl_equity", "hl_drift_events"):
                 conn.execute(f"DELETE FROM {tbl} WHERE book = %s", (book,))
             conn.execute("DELETE FROM ui_settings WHERE key = %s", (hl_engine._state_key("cursor", book),))
@@ -935,7 +939,7 @@ def test_rules_engine_7d_epoch_anchored_no_window_drift():
     assert not origin_warns, f"unexpected resample origin RuntimeWarning: {origin_warns}"
 
 
-def test_intraday_strictly_drops_forming_15m_candle_stub():
+def test_rules_15m_strictly_drops_forming_15m_candle_stub():
     # Build 120 completed 15m bars (= 1800 1m bars) ending cleanly at 2025-02-01T12:00:00Z,
     # PLUS a still-forming 5-minute stub inside [12:00, 12:15) when as_of = 12:05:00Z.
     t_end_complete = pd.Timestamp("2025-02-01T12:00:00Z")
@@ -956,20 +960,14 @@ def test_intraday_strictly_drops_forming_15m_candle_stub():
     df_1m = pd.DataFrame(rows)
     as_of = pd.Timestamp("2025-02-01T12:05:00Z")
 
-    mats = hl_intraday.build_15m_mtf_panel_from_1m(df_1m, as_of=as_of, drop_incomplete=True)
+    mats = hl_rules.resample_panel_ohlcv(df_1m, "15min", as_of=as_of, drop_incomplete=True)
     last_bar_ts = mats["close"].index[-1]
     assert last_bar_ts == pd.Timestamp("2025-02-01T11:45:00Z")
     assert (last_bar_ts + pd.Timedelta("15min")) <= as_of
 
-    # Also verify HLV2IntradayModel.predict_target_weights drops the forming 12:00 stub automatically!
-    sc = hl_intraday.RobustZScaler(clip=4.0).fit(np.zeros((10, len(hl_intraday.SIGNAL_NAMES))))
-    model = hl_intraday.HLV2IntradayModel(
-        assets=["BTC", "ETH", "SOL"],
-        model_state={"sc": sc, "coef": np.zeros(len(hl_intraday.SIGNAL_NAMES)), "meta_sc": None, "meta_clf": None, "p_min": 0.5},
-        rebal_bars=1,
-    )
-    model.predict_target_weights(df_1m, as_of=as_of)
-    assert model.last_snapshot["bar_ts"] == pd.Timestamp("2025-02-01T11:45:00Z").isoformat()
+    model = hl_rules.HLV2RulesModel(assets=["BTC", "ETH", "SOL"], timeframe="15min")
+    _decs, meta = model.predict_live_decisions(df_1m, as_of=as_of)
+    assert meta["bar_ts"] == pd.Timestamp("2025-02-01T11:45:00Z").isoformat()
 
 
 def test_hl_spot_rejects_partial_1h_finalize_and_recovers_entry_hour_1m_sl(tmp_path, monkeypatch):

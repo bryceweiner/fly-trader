@@ -38,7 +38,7 @@ import torch.nn.functional as Fn
 
 from .. import config
 from ..brain import device as brain_device
-from ..brain.connectome import Connectome, EFFERENT_POP, SubConnectome
+from ..brain.connectome import Connectome, SubConnectome
 from ..brain.plastic import assign_channels
 from ..db.connection import transaction
 from ..train import model_io
@@ -451,22 +451,25 @@ def compute_directional_labels(
             hi, lo, cl = float(h_np[gi, j]), float(l_np[gi, j]), float(c_np[gi, j])
             # Funding accrued on remaining notional each bar held
             pnl_frac += -s * rem * _fin(f_np[gi, j], 0.0) * bar_hrs
-            # Conservative SL-first tie-break
+            # Conservative SL-first tie-break (always active on entry bar & subsequent bars)
             if (lo <= stop_px) if s > 0 else (hi >= stop_px):
                 pnl_frac += rem * (s * (stop_px - entry_px) / entry_px - out_taker)
                 rem = 0.0
                 closed_gi = gi
                 break
+            # Under use_maker=True, defer TP1/TP2 triggers strictly to gi > ent_gi (no same-bar high-before-low look-ahead).
+            # Model TP1/TP2 consistently as conservative taker IOC (matching live engine._partial_exit_rules).
+            allow_tp = (not use_maker) or (gi > ent_gi)
             # Stepped TP1 (50% -> SL to BE+fee)
-            if (not tp1_hit) and ((hi >= tp1_px) if s > 0 else (lo <= tp1_px)):
-                pnl_frac += 0.5 * rem * (s * (tp1_px - entry_px) / entry_px - (out_maker if use_maker else out_taker))
+            if allow_tp and (not tp1_hit) and ((hi >= tp1_px) if s > 0 else (lo <= tp1_px)):
+                pnl_frac += 0.5 * rem * (s * (tp1_px - entry_px) / entry_px - out_taker)
                 rem *= 0.5
                 tp1_hit = True
                 be = entry_px * (1.0 + BE_FEE_BUFFER if s > 0 else 1.0 - BE_FEE_BUFFER)
                 stop_px = max(stop_px, be) if s > 0 else min(stop_px, be)
             # Stepped TP2 (50% of remaining -> SL to TP1)
-            if tp1_hit and (not tp2_hit) and ((hi >= tp2_px) if s > 0 else (lo <= tp2_px)):
-                pnl_frac += 0.5 * rem * (s * (tp2_px - entry_px) / entry_px - (out_maker if use_maker else out_taker))
+            if allow_tp and tp1_hit and (not tp2_hit) and ((hi >= tp2_px) if s > 0 else (lo <= tp2_px)):
+                pnl_frac += 0.5 * rem * (s * (tp2_px - entry_px) / entry_px - out_taker)
                 rem *= 0.5
                 tp2_hit = True
                 stop_px = max(stop_px, tp1_px) if s > 0 else min(stop_px, tp1_px)
@@ -547,7 +550,6 @@ class HLFlyNet(nn.Module):
         self.register_buffer("bitter_rows", torch.arange(*g.pop_ranges["GRN_BITTER"], device=dev, dtype=torch.long))
         ctx_parts = [torch.arange(*g.pop_ranges[p], device=dev, dtype=torch.long) for p in CTX_POPS if p in g.pop_ranges]
         self.register_buffer("ctx_rows", torch.cat(ctx_parts))
-        self.register_buffer("eff_rows", torch.arange(*g.pop_ranges[EFFERENT_POP], device=dev, dtype=torch.long))
 
         # Mushroom body block (KC -> MBON_APP / MBON_AV / MBON_OTHER)
         (self.kc0, self.kc1) = g.pop_ranges["KC"]
@@ -589,18 +591,8 @@ class HLFlyNet(nn.Module):
         self.theta_bitter = nn.Parameter(_inv_softplus(bt_init + 0.05 * torch.rand_like(bt_init)))
         self.w_ctx = nn.Parameter(torch.randn(len(self.ctx_rows), self.n_ctx, device=dev) / math.sqrt(max(self.n_ctx, 1)) * 0.5)
 
-        n_eff = len(self.eff_rows)
-        self.eff_norm = nn.BatchNorm1d(n_eff).to(dev)
         self.mb_norm = nn.BatchNorm1d(self.n_mbon, affine=False).to(dev)
-        self.dec = nn.Sequential(
-            nn.Linear(n_eff, hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden, hidden),
-            nn.GELU(),
-        ).to(dev)
         self.n_strategies = int(n_strategies)
-        self.heads = nn.ModuleList([nn.Linear(hidden, 1) for _ in range(self.n_strategies)]).to(dev)
 
         # Real FlyWire DAN_PAM / DAN_PPL1 compartment assignment across strategies
         comp = getattr(g, "mbon_compartment", None)
@@ -670,8 +662,8 @@ class HLFlyNet(nn.Module):
         D: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h, k, u = self._propagate(xs, xb, xc, D=D)
-        z = self.dec(self.eff_norm(h.index_select(0, self.eff_rows).T))
-        return torch.cat([hd(z) for hd in self.heads], dim=1), u.T, k.T, h.T
+        y_zero = torch.zeros(xs.shape[0], self.n_strategies, dtype=u.dtype, device=self.dev)
+        return y_zero, u.T, k.T, h.T
 
     def decompose_scores(
         self,
@@ -772,14 +764,22 @@ class HLFlyModel:
         ch_idx: np.ndarray,
         D: torch.Tensor | None = None,
         batch: int | None = None,
+        teacher_prior: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         self.net.eval()
         if len(xs) == 0:
             z = np.zeros(0, dtype=np.float32)
             return {"net_score": z, "sweet_score": z, "bitter_score": z, "sweet_raw": z, "bitter_raw": z}
-        y, u, k, _ = self.parts_and_h(xs, xb, xc, D=None, batch=batch)
-        ci = torch.as_tensor(ch_idx, dtype=torch.long, device=y.device)
-        y_sel = y[torch.arange(len(ci), device=y.device), ci]
+        _y, u, k, _ = self.parts_and_h(xs, xb, xc, D=None, batch=batch)
+        ci = torch.as_tensor(ch_idx, dtype=torch.long, device=u.device)
+        if teacher_prior is not None:
+            y_sel = torch.as_tensor(
+                np.asarray(teacher_prior, dtype=np.float32) * self.net.scale,
+                dtype=torch.float32,
+                device=u.device,
+            )
+        else:
+            y_sel = torch.zeros(len(ci), dtype=torch.float32, device=u.device)
         d = self.net.decompose_scores(y_sel, u, k, ci, D=D, use_running_stats=True)
         return {kk: vv.float().cpu().numpy() for kk, vv in d.items()}
 
@@ -794,17 +794,7 @@ class HLFlyModel:
         """Run the canonical Sweet/Bitter Go/No-Go gate on the latest completed bar of ``panel``."""
         import pandas as pd
 
-        if self.timeframe == "4h":
-            work = panel
-            if as_of is not None and not panel.empty:
-                cutoff = pd.Timestamp(as_of)
-                cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
-                work = panel.copy()
-                work["ts"] = pd.to_datetime(work["ts"], utc=True)
-                work = work[(work["ts"] + pd.Timedelta("4h")) <= cutoff]
-            mats = _pivot_ohlcv(work)
-        else:
-            mats = resample_panel_ohlcv(panel, self.timeframe, as_of=as_of, drop_incomplete=(as_of is not None))
+        mats = resample_panel_ohlcv(panel, self.timeframe, as_of=as_of, drop_incomplete=(as_of is not None))
         b = compute_rules_bundle(mats, timeframe=self.timeframe)
         t_last = len(b["idx"]) - 1
         if t_last < 40:
@@ -1021,7 +1011,15 @@ def load_bootstrap(
     gg = g if g is not None else graph()
     dev = torch.device(device) if device is not None else brain_device.resolve()
     net = HLFlyNet(gg, n_strategies=len(d.get("channels") or CHANNELS), device=dev)
-    net.load_state_dict(d["state_dict"], strict=True)
+    # Strip legacy untrained efferent decoder keys (eff_rows/eff_norm.*/dec.*/heads.*) so existing
+    # saved checkpoints load cleanly with strict=True on all active parameters and buffers.
+    legacy_prefixes = ("eff_norm.", "dec.", "heads.")
+    raw_sd = d["state_dict"]
+    filtered_sd = {
+        k: v for k, v in raw_sd.items()
+        if k != "eff_rows" and not k.startswith(legacy_prefixes)
+    }
+    net.load_state_dict(filtered_sd, strict=True)
     net.eval()
     return HLFlyModel(
         net=net,
