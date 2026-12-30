@@ -541,7 +541,7 @@ def scan_asset(
             price *= hop_price(h, int(last[1]))
         if price is not None and math.isfinite(price) and price > 0:
             is_st = bool(stable_asset and asset.lower() == stable_asset.lower())
-            spx = None if is_st else (stable_px_fn(end) if stable_px_fn is not None else None)
+            spx = None if is_st else (stable_px_fn(m) if stable_px_fn is not None else None)
             p_usd = usd_from_native(price, spx, is_stable=is_st)
             rows.append((asset, m, price, p_usd, n_obs, stale))
     if rows:
@@ -581,7 +581,7 @@ def run_once(
     bt_times = blocktime_times_fn or blocktime.times
     out: dict = {}
     s_tbl, a_tbl, p_tbl, t_tbl = spec.t("scan"), spec.t("assets"), spec.t("pools"), spec.t("tokens")
-    lp_col = "is_pons" if spec.chain == "rh" else "is_launchpad"
+    lp_col = spec.lp_col
     with transaction() as conn:
         top = conn.execute(f"SELECT block, detail FROM {s_tbl} WHERE name = %s", (spec.cursor_name,)).fetchone()
         rows = conn.execute(

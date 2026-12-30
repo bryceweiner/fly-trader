@@ -31,10 +31,11 @@ def skill_version(spec: EvmChainSpec) -> str:
 def legs(conn, spec: EvmChainSpec, d: date) -> pd.DataFrame:
     t0 = datetime(d.year, d.month, d.day, tzinfo=timezone.utc); t1 = t0 + timedelta(days=1)
     s_tbl, p_tbl, a_tbl = spec.t("swaps"), spec.t("pools"), spec.t("assets")
+    pool_filter = "" if spec.chain == "rh" else " AND p.indexed"
     rows = conn.execute(
         f"SELECT s.token AS mint, s.trader, s.ts, s.side, s.quote_raw, a.decimals AS qdec, s.price_q, s.pool_id, p.quote_asset "
         f"FROM {s_tbl} s JOIN {p_tbl} p ON p.pool_id = s.pool_id JOIN {a_tbl} a ON a.asset = p.quote_asset "
-        f"WHERE s.ts >= %s AND s.ts < %s AND s.trader IS NOT NULL AND s.price_q > 0 AND p.indexed", (t0, t1)).fetchall()
+        f"WHERE s.ts >= %s AND s.ts < %s AND s.trader IS NOT NULL AND s.price_q > 0{pool_filter}", (t0, t1)).fetchall()
     df = pd.DataFrame(rows)
     if df.empty:
         return df
@@ -51,8 +52,9 @@ def legs(conn, spec: EvmChainSpec, d: date) -> pd.DataFrame:
     return df[["mint", "trader", "ts", "side", "sol", "price"]]
 
 
-def build_wallet_day(spec: EvmChainSpec, d: date) -> int:
-    day_dir, _, mat_dir, feat_dir = dirs(spec)
+def build_wallet_day(spec: EvmChainSpec, d: date, *, day_dir: Path | None = None, mat_dir: Path | None = None, feat_dir: Path | None = None) -> int:
+    d_day, _, d_mat, d_feat = dirs(spec)
+    day_dir = day_dir or d_day; mat_dir = mat_dir or d_mat; feat_dir = feat_dir or d_feat
     nxt = d + timedelta(days=1)
     aggs = [mat_dir / f"{x.isoformat()}.parquet" for x in (d, nxt)]
     parts = [feat_dir / x.isoformat() / "part.parquet" for x in (d, nxt)]
@@ -83,16 +85,17 @@ def build_wallet_day(spec: EvmChainSpec, d: date) -> int:
     return tab.num_rows
 
 
-def write_table(spec: EvmChainSpec, d: date) -> bool:
-    day_dir, skill_dir, _, _ = dirs(spec)
+def write_table(spec: EvmChainSpec, d: date, *, day_dir: Path | None = None, skill_dir: Path | None = None) -> bool:
+    d_day, d_skill, _, _ = dirs(spec)
+    day_dir = day_dir or d_day; skill_dir = skill_dir or d_skill
     c = ws.skill_config()
     if not c:
         return False
     return ws.write_table(d, int(c["h"]), int(c["L"]), out_dir=skill_dir, day_dir=day_dir)
 
 
-def table_for(spec: EvmChainSpec, d: date) -> dict | None:
-    _, skill_dir, _, _ = dirs(spec)
+def table_for(spec: EvmChainSpec, d: date, *, skill_dir: Path | None = None) -> dict | None:
+    skill_dir = skill_dir or dirs(spec)[1]
     f = skill_dir / f"{d.isoformat()}.parquet"
     if not f.exists():
         return None
@@ -100,8 +103,8 @@ def table_for(spec: EvmChainSpec, d: date) -> dict | None:
     return dict(zip(t.column("wallet").to_pylist(), t.column("bucket").to_pylist()))
 
 
-def load_today(spec: EvmChainSpec) -> dict | None:
-    _, skill_dir, _, _ = dirs(spec)
+def load_today(spec: EvmChainSpec, *, skill_dir: Path | None = None) -> dict | None:
+    skill_dir = skill_dir or dirs(spec)[1]
     today = datetime.now(timezone.utc).date()
     f = skill_dir / f"{today.isoformat()}.parquet"
     if not f.exists():
@@ -119,8 +122,8 @@ def load_today(spec: EvmChainSpec) -> dict | None:
     return st["table"]
 
 
-def window_ready(spec: EvmChainSpec, d: date, L: int) -> bool:
-    day_dir, _, _, _ = dirs(spec)
+def window_ready(spec: EvmChainSpec, d: date, L: int, *, day_dir: Path | None = None) -> bool:
+    day_dir = day_dir or dirs(spec)[0]
     have = sorted(day_dir.glob("????-??-??.parquet")) if day_dir.exists() else []
     if not have:
         return False
@@ -129,8 +132,9 @@ def window_ready(spec: EvmChainSpec, d: date, L: int) -> bool:
     return bool(need) and all((day_dir / f"{x.isoformat()}.parquet").exists() for x in need)
 
 
-def daily(spec: EvmChainSpec, through: date | None = None) -> int:
-    day_dir, skill_dir, _, _ = dirs(spec)
+def daily(spec: EvmChainSpec, through: date | None = None, *, day_dir: Path | None = None, skill_dir: Path | None = None) -> int:
+    d_day, d_skill, _, _ = dirs(spec)
+    day_dir = day_dir or d_day; skill_dir = skill_dir or d_skill
     c = ws.skill_config()
     have = sorted(day_dir.glob("????-??-??.parquet")) if day_dir.exists() else []
     if not c or not have:
@@ -140,7 +144,7 @@ def daily(spec: EvmChainSpec, through: date | None = None) -> int:
     last = through or (datetime.now(timezone.utc).date() + timedelta(days=1))
     while d <= last:
         f = skill_dir / f"{d.isoformat()}.parquet"
-        if (not f.exists() or ws.table_version(f) != v) and window_ready(spec, d, int(c["L"])) and write_table(spec, d):
+        if (not f.exists() or ws.table_version(f) != v) and window_ready(spec, d, int(c["L"]), day_dir=day_dir) and write_table(spec, d, day_dir=day_dir, skill_dir=skill_dir):
             n += 1
         d += timedelta(days=1)
     return n

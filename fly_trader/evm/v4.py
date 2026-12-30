@@ -65,8 +65,10 @@ def token_price_in_quote(sqrt_price_x96: int, token_is_0: bool, dec_token: int, 
 
 def virtual_reserves(sqrt_price_x96: int, liquidity: int) -> tuple[float, float]:
     """(x raw currency0, y raw currency1) of the constant-product equivalent at this price."""
+    if liquidity <= 0 or sqrt_price_x96 <= 0:
+        return (0.0, 0.0)
     s = sqrt_price_x96 / Q96
-    return (liquidity / s if s > 0 else float("inf"), liquidity * s)
+    return (liquidity / s, liquidity * s)
 
 
 def quote_reserve(sqrt_price_x96: int, liquidity: int, token_is_0: bool, dec_quote: int) -> float:

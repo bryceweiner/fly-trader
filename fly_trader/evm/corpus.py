@@ -17,13 +17,19 @@ from .spec import EvmChainSpec
 
 log = logging.getLogger(__name__)
 EVM_AGG_VERSION = 4
+RH_AGG_VERSION = 3
 AGG_COLS = ["mint", "ts", "open", "high", "low", "close", "buy_sol", "sell_sol", "n_buys", "n_sells", "n_traders", "resq_sol", "fee_rate",
             "n_buyers", "wash_sol", "wash_buy_sol", "top_sell_sol", "insider_sell_sol",
             "buy_sq_sol", "sell_sq_sol", "whale_buy_sol", "whale_sell_sol", "skill_buy", "skill_sell"]
 
 
-def aggregate(spec: EvmChainSpec, d: date) -> int:
-    _, _, mat_dir, _ = wallet_skill.dirs(spec)
+def _agg_meta_key_ver(spec: EvmChainSpec) -> tuple[str, int]:
+    return ("fly_rh_agg", RH_AGG_VERSION) if spec.chain == "rh" else ("fly_evm_agg", EVM_AGG_VERSION)
+
+
+def aggregate(spec: EvmChainSpec, d: date, *, mat_dir=None) -> int:
+    _, _, d_mat, _ = wallet_skill.dirs(spec)
+    mat_dir = mat_dir or d_mat
     t0 = int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
     skill = wallet_skill.table_for(spec, d)
     with transaction() as conn:
@@ -36,9 +42,10 @@ def aggregate(spec: EvmChainSpec, d: date) -> int:
     schema = pa.schema([("mint", pa.string()), ("ts", pa.timestamp("us", tz="UTC"))]
                        + [(c, pa.float64()) for c in AGG_COLS[2:-2]]
                        + [("skill_buy", pa.list_(pa.float64())), ("skill_sell", pa.list_(pa.float64()))])
+    agg_key, agg_ver = _agg_meta_key_ver(spec)
     t = pa.Table.from_pylist(recs, schema=schema).replace_schema_metadata({
         b"fly_version": str(mature.AGG_VERSION).encode(), b"fly_chain": spec.chain.encode(),
-        b"fly_evm_agg": str(EVM_AGG_VERSION).encode(), b"fly_skill": wallet_skill.skill_version(spec).encode(),
+        agg_key.encode(): str(agg_ver).encode(), b"fly_skill": wallet_skill.skill_version(spec).encode(),
     })
     tmp = mat_dir / f"{d.isoformat()}.parquet.tmp"; pq.write_table(t, tmp, compression="zstd"); tmp.replace(mat_dir / f"{d.isoformat()}.parquet")
     return len(recs)
@@ -47,6 +54,12 @@ def aggregate(spec: EvmChainSpec, d: date) -> int:
 def _meta_extra(spec: EvmChainSpec) -> tuple[dict, dict, dict]:
     k = spec.k()
     m_tbl, mn_tbl, s_tbl = spec.t("meta"), spec.t("minutes"), spec.t("swaps")
+    if spec.chain == "rh":
+        with transaction() as conn:
+            g = conn.execute(f"SELECT mint, graduated_at, supply FROM {m_tbl}").fetchall()
+        grads = {r["mint"]: r["graduated_at"] for r in g}
+        extra = {m: {"ec_size": 0.1 * k, "pool_fee": spec.hook_fee()} for m in grads}
+        return grads, {r["mint"]: float(r["supply"]) if r["supply"] else 1e9 for r in g}, extra
     with transaction() as conn:
         g = conn.execute(
             f"SELECT m.mint, m.graduated_at, m.supply, COALESCE(sw.fee_frac, mf.fee_rate) AS launch_fee_rate "
@@ -79,20 +92,24 @@ def _quiet() -> None:
         time.sleep(1.0)
 
 
-def build_day(spec: EvmChainSpec, d: date, meta: tuple | None = None) -> int:
-    _, _, mat_dir, feat_dir = wallet_skill.dirs(spec)
+def build_day(spec: EvmChainSpec, d: date, meta: tuple | None = None, *, mat_dir=None, feat_dir=None) -> int:
+    _, _, d_mat, d_feat = wallet_skill.dirs(spec)
+    mat_dir = mat_dir or d_mat; feat_dir = feat_dir or d_feat
     grads, supplies, extra = meta if meta is not None else _meta_extra(spec)
+    agg_key, agg_ver = _agg_meta_key_ver(spec)
     return mature.build_day(d, grads=grads, supplies=supplies, src_dir=mat_dir, out_dir=feat_dir,
                             program_label=spec.market.program_label, meta_extra=extra,
-                            extra_md={"fly_chain": spec.chain, "fly_evm_agg": EVM_AGG_VERSION},
+                            extra_md={"fly_chain": spec.chain, agg_key: agg_ver},
                             unit_scale=1.0 / spec.k())
 
 
-def part_current(spec: EvmChainSpec, path) -> bool:
-    if not mature.part_current(path):
+def part_current(spec: EvmChainSpec, path, *, src_dir=None) -> bool:
+    eff_src = src_dir if src_dir is not None else wallet_skill.dirs(spec)[2]
+    if not mature.part_current(path, src_dir=eff_src):
         return False
     md = pq.read_schema(path).metadata or {}
-    return md.get(b"fly_chain") == spec.chain.encode() and int(md.get(b"fly_evm_agg", b"0")) == EVM_AGG_VERSION
+    agg_key, agg_ver = _agg_meta_key_ver(spec)
+    return md.get(b"fly_chain") == spec.chain.encode() and int(md.get(agg_key.encode(), b"0")) == agg_ver
 
 
 def complete_through(spec: EvmChainSpec) -> date | None:

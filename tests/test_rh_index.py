@@ -20,7 +20,7 @@ def test_pons_decoders_on_real_logs():
     assert buy["side"] == 1 and sell["side"] == -1
     assert abs(buy["fee_raw"] / buy["quote_raw"] - 0.01) < 1e-9 and abs(sell["fee_raw"] / sell["quote_raw"] - 0.01) < 0.002   # the curve's 1 % fee
     reg = pons.decode(LOGS["PoolRegistered"])
-    key = U.pool_key(*sorted([reg["quote_asset"], reg["token"]], key=lambda a: int(a, 16)))
+    key = U.pool_key(*sorted([reg["quote_asset"], reg["token"]], key=lambda a: int(a, 16)), hooks=config.PONS_HOOK)
     assert U.pool_id(key) == reg["pool_id"]                                              # the hook's id is keccak(PoolKey)
     grad = pons.decode(LOGS["PoolGraduated"]); fee = pons.decode(LOGS["HookFeeCollected"])
     assert grad["pair_amount_raw"] > 0 and fee["fee_raw"] >= 0 and fee["pool_id"].startswith("0x")

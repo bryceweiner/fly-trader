@@ -67,7 +67,17 @@ class EvmChainRpc(EvmRpc):
         try:
             r = self._client.post(self.url, json=body)
             status = r.status_code; r.raise_for_status()
-            got = {x.get("id"): x for x in (r.json() or [])}
+            payload = r.json()
+            if isinstance(payload, dict):
+                if payload.get("error"):
+                    err = "EvmRpcError"
+                    raise EvmRpcError("batch", payload["error"])
+                err = "UnexpectedPayload"
+                raise EvmRpcError("batch", {"message": f"unexpected batch dict response: {str(payload)[:160]}"})
+            if not isinstance(payload, list):
+                err = "UnexpectedPayload"
+                raise EvmRpcError("batch", {"message": f"unexpected batch response type: {type(payload).__name__}"})
+            got = {x.get("id"): x for x in payload if isinstance(x, dict)}
             out = []
             for i, (m, _) in enumerate(calls):
                 x = got.get(base + i)
@@ -79,6 +89,10 @@ class EvmChainRpc(EvmRpc):
                     out.append(x.get("result"))
             ok = True
             return out
+        except EvmRpcError:
+            if err is None:
+                err = "EvmRpcError"
+            raise
         except Exception as e:
             err = type(e).__name__
             raise EvmRpcError("batch", {"message": err + (f" {status}" if status else "")}) from None

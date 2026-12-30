@@ -87,7 +87,8 @@ def train(
     all_sls = tuple(sorted(set(selectable_sls) | set(mr_1h.SL_DIAGNOSTIC)))
 
     split_ts = int(datetime.fromisoformat(f"{split_day}T00:00:00+00:00").timestamp())
-    dev_sigs = [s for s in sigs if int(s["sig_end"]) < split_ts]
+    max_hold_h = max(int(sp["max_hold_h"]) for sp in mr_1h.STRAT_SPECS.values())
+    dev_sigs = [s for s in sigs if int(s["sig_end"]) < split_ts - max_hold_h * 3600]
     hld_sigs = [s for s in sigs if int(s["sig_end"]) >= split_ts]
 
     candidates: list[dict] = []

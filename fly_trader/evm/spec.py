@@ -110,6 +110,11 @@ class EvmChainSpec:
         return f"{self.prefix}{suffix}"
 
     @property
+    def lp_col(self) -> str:
+        """Launchpad boolean column in ``{prefix}pools`` (``'is_pons'`` on RH, ``'is_launchpad'`` on other EVM chains)."""
+        return "is_pons" if self.chain == "rh" else "is_launchpad"
+
+    @property
     def cursor_name(self) -> str:
         return self.chain
 
@@ -197,6 +202,7 @@ def _ensure_loaded() -> None:
 
 
 def _register_rh_spec() -> EvmChainSpec:
+    from ..rh.pons import PonsAdapter
     return register_spec(EvmChainSpec(
         chain="rh", prefix="rh_", u="eth", native_class="eth",
         asset_classes=("eth", "stable", "btc", "stock"),
@@ -214,11 +220,12 @@ def _register_rh_spec() -> EvmChainSpec:
         _bot_key_env="RH_BOT_PRIVATE_KEY", _bot_address="RH_BOT_ADDRESS", _funding_addresses="RH_FUNDING_ADDRESSES",
         _v4_state_view="V4_STATE_VIEW",
         ur_has_hop_price=False,
+        adapter=PonsAdapter(),
         dust_native=1e-6,
     ))
 
 
-_RH_SPOT_MARKET = replace(
+RH_SPOT_MARKET = replace(
     markets.RH,
     circuit_id=markets.RH_SPOT_CIRCUIT,
     selector_book="paper_rh_mr",
@@ -230,6 +237,7 @@ _RH_SPOT_MARKET = replace(
     _capital="RH_SPOT_CAPITAL_ETH",
     _kill_drawdown="RH_SPOT_KILL_SWITCH_DRAWDOWN",
 )
+_RH_SPOT_MARKET = RH_SPOT_MARKET
 _RH_SPOT_SPEC: EvmChainSpec | None = None
 
 

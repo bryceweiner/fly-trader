@@ -11,19 +11,21 @@ HDR_MAX = 400_000
 _CACHE: dict[str, dict] = {}
 
 
-def _cache_for(rpc) -> dict | None:
+def _cache_for(rpc, *, cache: dict[str, dict] | None = None) -> dict | None:
+    store = _CACHE if cache is None else cache
     src = getattr(rpc, "blocks", rpc)
     url = getattr(src, "url", None)
     if not url:
         return None
-    c = _CACHE.setdefault(url, {"starts": {}, "hdr": {}})
+    c = store.setdefault(url, {"starts": {}, "hdr": {}})
     if len(c["hdr"]) > HDR_MAX:
         c["hdr"].clear()
     return c
 
 
-def evict_from(block_num: int, rpc=None) -> int:
+def evict_from(block_num: int, rpc=None, *, cache: dict[str, dict] | None = None) -> int:
     """Purge all cached header timestamps and minute-start boundaries at or after ``block_num`` (called on reorg)."""
+    store = _CACHE if cache is None else cache
     cut = int(block_num)
     targets: list[dict] = []
     if rpc is not None:
@@ -31,11 +33,11 @@ def evict_from(block_num: int, rpc=None) -> int:
         raw = getattr(rpc, "_rpc", None)
         for obj in (rpc, raw, getattr(rpc, "blocks", None), getattr(raw, "blocks", None) if raw is not None else None):
             url = getattr(obj, "url", None)
-            if url and url in _CACHE and url not in seen_urls:
+            if url and url in store and url not in seen_urls:
                 seen_urls.add(url)
-                targets.append(_CACHE[url])
+                targets.append(store[url])
     if not targets:
-        targets = list(_CACHE.values())
+        targets = list(store.values())
     removed = 0
     for c in targets:
         hdr = c.get("hdr")
@@ -53,14 +55,18 @@ def evict_from(block_num: int, rpc=None) -> int:
     return removed
 
 
-def _fetch(rpc, blocks: list[int], cache: dict[int, int]) -> None:
+def _fetch(rpc, blocks: list[int], cache: dict[int, int], *, batch_size: int | None = None, pause_fn=None) -> None:
     need = [b for b in sorted(set(blocks)) if b not in cache]
     src = getattr(rpc, "blocks", rpc)
-    for i in range(0, len(need), BATCH):
-        chunk = need[i:i + BATCH]
+    step = BATCH if batch_size is None else int(batch_size)
+    for i in range(0, len(need), step):
+        chunk = need[i:i + step]
         res = src.batch([("eth_getBlockByNumber", [hex(b), False]) for b in chunk])
         if src is rpc:
-            scan.pause(getattr(rpc, "spec", None))
+            if pause_fn is not None:
+                pause_fn()
+            else:
+                scan.pause(getattr(rpc, "spec", None))
         for b, r in zip(chunk, res):
             if not isinstance(r, dict) or not r.get("timestamp"):
                 raise RuntimeError(f"no block {b} from the RPC")
@@ -85,13 +91,13 @@ def _from_starts(hdr: dict[int, int], lo: int, hi: int, starts: list[tuple[int, 
     return out
 
 
-def times(rpc, lo: int, hi: int, wanted: list[int], sample: int = SAMPLE) -> dict[int, float]:
+def times(rpc, lo: int, hi: int, wanted: list[int], sample: int = SAMPLE, *, batch_size: int | None = None, pause_fn=None, cache: dict[str, dict] | None = None) -> dict[int, float]:
     if not wanted:
         return {}
-    shared = _cache_for(rpc)
+    shared = _cache_for(rpc, cache=cache)
     cache: dict[int, int] = shared["hdr"] if shared else {}
     if shared is not None:
-        _fetch(rpc, [lo, hi], cache)
+        _fetch(rpc, [lo, hi], cache, batch_size=batch_size, pause_fn=pause_fn)
         mlo, mhi = cache[lo] // 60, cache[hi] // 60
         st = shared["starts"]
         if all(m * 60 in st for m in range(mlo + 1, mhi + 1)):
@@ -99,7 +105,7 @@ def times(rpc, lo: int, hi: int, wanted: list[int], sample: int = SAMPLE) -> dic
     grid = list(range(lo, hi + 1, sample))
     if grid[-1] != hi:
         grid.append(hi)
-    _fetch(rpc, grid, cache)
+    _fetch(rpc, grid, cache, batch_size=batch_size, pause_fn=pause_fn)
     searches = []
     for a, b in zip(grid, grid[1:]):
         ma, mb = cache[a] // 60, cache[b] // 60
@@ -107,7 +113,7 @@ def times(rpc, lo: int, hi: int, wanted: list[int], sample: int = SAMPLE) -> dic
             searches.append([a, b, m * 60])
     while any(s[1] - s[0] > 1 for s in searches):
         mids = [(s[0] + s[1]) // 2 for s in searches if s[1] - s[0] > 1]
-        _fetch(rpc, mids, cache)
+        _fetch(rpc, mids, cache, batch_size=batch_size, pause_fn=pause_fn)
         for s in searches:
             if s[1] - s[0] > 1:
                 mid = (s[0] + s[1]) // 2

@@ -38,18 +38,18 @@ def _history(conn, spec: EvmChainSpec, creator: str | None, since, g, mint: str)
 
 def build(conn, spec: EvmChainSpec, token: str) -> dict | None:
     t_tbl, a_tbl, s_tbl, i_tbl = spec.t("tokens"), spec.t("assets"), spec.t("swaps"), spec.t("insiders")
+    is_rh = (spec.chain == "rh")
     t = conn.execute(f"SELECT t.*, a.decimals AS qdec FROM {t_tbl} t JOIN {a_tbl} a ON a.asset = t.quote_asset WHERE t.token = %s AND t.status = 'graduated'",
                      (token,)).fetchone()
     if not t or t["graduated_at"] is None:
         return None
     qdec = int(t["qdec"])
-    supply = _qty(t["supply_raw"], 18) or 1e9
+    supply = 1e9 if is_rh else (_qty(t["supply_raw"], 18) or 1e9)
     b_launch, _ = prices.base_native(conn, spec, t["quote_asset"], t["launch_ts"]) if t["launch_ts"] else (None, True)
     b_grad, _ = prices.base_native(conn, spec, t["quote_asset"], t["graduated_at"])
     dev_tokens = _qty(t["dev_tokens_raw"], 18)
-    # Seed reserve at graduation: grad_quote_raw when provided, else virtual quote reserve at the graduation swap
     rq0_q = _qty(t["grad_quote_raw"], qdec) if t["grad_quote_raw"] is not None else None
-    if rq0_q is None and t["grad_block"] is not None:
+    if rq0_q is None and not is_rh and t["grad_block"] is not None:
         r_sw = conn.execute(f"SELECT resq_q FROM {s_tbl} WHERE token = %s AND block <= %s AND resq_q IS NOT NULL ORDER BY block DESC, log_index DESC LIMIT 1",
                             (token, t["grad_block"])).fetchone()
         rq0_q = float(r_sw["resq_q"]) if r_sw else None
@@ -61,16 +61,22 @@ def build(conn, spec: EvmChainSpec, token: str) -> dict | None:
            "rq0": rq0_q * b_grad if b_grad is not None and rq0_q is not None else None}
     c, g = t["creator"], t["graduated_at"]
     out.update(_history(conn, spec, c, t["launch_ts"] or g, g, token))
-    # Pre-graduation curve facts directly from the token's own swaps up to grad_block (direct-to-v4 launches like Montra)
+    if is_rh and not t["launch_ts"]:
+        out["prior_launches"] = None
     wallets: dict[str, list] = {}
-    for x in conn.execute(f"SELECT block, trader, side, token_raw FROM {s_tbl} WHERE token = %s AND ts <= %s AND trader IS NOT NULL ORDER BY block, log_index",
-                          (token, g)).fetchall():
-        w = wallets.setdefault(x["trader"], [None, 0.0, 0.0]); q = float(x["token_raw"] or 0) / TOKEN
+    if is_rh:
+        curve_rows = conn.execute("SELECT block, trader, side, tokens_raw AS tok_raw FROM rh_curve_trades WHERE token = %s AND ts <= %s ORDER BY block, log_index",
+                                  (token, g)).fetchall()
+    else:
+        curve_rows = conn.execute(f"SELECT block, trader, side, token_raw AS tok_raw FROM {s_tbl} WHERE token = %s AND ts <= %s AND trader IS NOT NULL ORDER BY block, log_index",
+                                  (token, g)).fetchall()
+    for x in curve_rows:
+        w = wallets.setdefault(x["trader"], [None, 0.0, 0.0]); q = float(x["tok_raw"] or 0) / TOKEN
         if x["side"] > 0:
             w[0] = x["block"] if w[0] is None else w[0]; w[1] += q
         else:
             w[2] += q
-    if t["curve_indexed"] or wallets:
+    if t["curve_indexed"] or (not is_rh and wallets):
         facts, insiders = curve_facts(t["launch_block"], c, supply, 0.0, wallets)
         out.update(facts); out["curve_known"] = 1.0
         for w, kind in insiders:
@@ -112,29 +118,38 @@ def write_v4(conn, spec: EvmChainSpec, token: str) -> bool:
     return True
 
 
-def run_once(spec: EvmChainSpec, limit: int = 500) -> dict:
+def run_once(spec: EvmChainSpec, limit: int = 500, *, build_fn=None) -> dict:
     n_new = n_out = 0
     t_tbl, m_tbl, mn_tbl, p_tbl = spec.t("tokens"), spec.t("meta"), spec.t("minutes"), spec.t("pools")
+    is_rh = (spec.chain == "rh")
+    curve_guard = " AND (t.curve_indexed OR t.curve IS NULL OR t.launch_block IS NULL OR COALESCE(t.curve_until, t.grad_block) IS NULL)" if is_rh else ""
     with transaction() as conn:
         todo = conn.execute(f"SELECT t.token FROM {t_tbl} t LEFT JOIN {m_tbl} m ON m.mint = t.token "
-                            f"WHERE t.status = 'graduated' AND t.graduated_at IS NOT NULL AND m.mint IS NULL "
+                            f"WHERE t.status = 'graduated' AND t.graduated_at IS NOT NULL AND m.mint IS NULL{curve_guard} "
                             f"ORDER BY t.graduated_at LIMIT %s", (limit,)).fetchall()
         for r in todo:
-            row = build(conn, spec, r["token"])
+            row = build_fn(conn, r["token"]) if build_fn is not None else build(conn, spec, r["token"])
             if row is None:
                 continue
             conn.execute(f"INSERT INTO {m_tbl} ({', '.join(COLS)}) VALUES ({', '.join(['%s'] * len(COLS))}) ON CONFLICT (mint) DO NOTHING",
                          [row.get(k) for k in COLS])
             n_new += 1
-        due = conn.execute(
-            f"SELECT m.mint, m.graduated_at FROM {m_tbl} m WHERE m.own_dd60 IS NULL AND m.graduated_at IS NOT NULL "
-            f"AND m.graduated_at + interval '61 minutes' <= (SELECT max(ts) FROM {mn_tbl}) "
-            f"AND (m.source = %s OR (m.source = 'v4' AND NOT EXISTS ("
-            f"SELECT 1 FROM {p_tbl} p WHERE p.token = m.mint AND p.indexed AND NOT p.is_launchpad "
-            f"AND p.live_from IS NOT NULL AND coalesce(p.ready_through, p.init_block - 1) < p.live_from - 1))) "
-            f"LIMIT %s",
-            (spec.launchpad_kind, limit),
-        ).fetchall()
+        if is_rh:
+            due = conn.execute(
+                f"SELECT m.mint, m.graduated_at FROM {m_tbl} m WHERE m.own_dd60 IS NULL AND m.source = %s "
+                f"AND m.graduated_at + interval '61 minutes' <= (SELECT max(ts) FROM {mn_tbl}) LIMIT %s",
+                (spec.launchpad_kind, limit),
+            ).fetchall()
+        else:
+            due = conn.execute(
+                f"SELECT m.mint, m.graduated_at FROM {m_tbl} m WHERE m.own_dd60 IS NULL AND m.graduated_at IS NOT NULL "
+                f"AND m.graduated_at + interval '61 minutes' <= (SELECT max(ts) FROM {mn_tbl}) "
+                f"AND (m.source = %s OR (m.source = 'v4' AND NOT EXISTS ("
+                f"SELECT 1 FROM {p_tbl} p WHERE p.token = m.mint AND p.indexed AND NOT p.{spec.lp_col} "
+                f"AND p.live_from IS NOT NULL AND coalesce(p.ready_through, p.init_block - 1) < p.live_from - 1))) "
+                f"LIMIT %s",
+                (spec.launchpad_kind, limit),
+            ).fetchall()
         for r in due:
             o = outcomes(conn, spec, r["mint"], r["graduated_at"])
             if o is not None:

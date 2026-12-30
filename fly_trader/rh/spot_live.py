@@ -19,7 +19,6 @@ import json
 import logging
 import math
 import time
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from .. import config
@@ -27,10 +26,10 @@ from ..agent import live_first, live_mirror, rails
 from ..agent.live_mirror import GAP_MAX, GAP_TRADES, MARK_WAIT_S, SWEEP_S, LiveMirrorBase
 from ..db.connection import transaction
 from ..evm.live import RECOVER_S, has_unsettled_db, unsettled_buy_mints
-from ..evm.spec import rh_spot_spec
+from ..evm.spec import RH_SPOT_MARKET as SPOT_MARKET, rh_spot_spec
 from ..evm.wallet import chain_lock
 from ..execution import ledger
-from ..markets import RH, RH_SPOT_CIRCUIT
+from ..markets import RH_SPOT_CIRCUIT
 from . import mr_1h, spot_accounting as A
 from .live import RECONCILE_S, SWEEP_GIVE_UP, pool_of
 from .spot_exec import ZERO, RhRequest, RhSpotExecutor
@@ -38,18 +37,6 @@ from .spot_exec import ZERO, RhRequest, RhSpotExecutor
 log = logging.getLogger(__name__)
 BOOK, MIRROR = "live_rh_spot", "paper_rh_mr"
 CIRCUIT = RH_SPOT_CIRCUIT
-SPOT_MARKET = replace(
-    RH,
-    circuit_id=RH_SPOT_CIRCUIT,
-    selector_book=MIRROR,
-    fly_book=MIRROR,
-    live_book=BOOK,
-    handover_key="rh_spot_handover",
-    fly_status_key="rh_mr_status",
-    selector_status_key="rh_mr_status",
-    _capital="RH_SPOT_CAPITAL_ETH",
-    _kill_drawdown="RH_SPOT_KILL_SWITCH_DRAWDOWN",
-)
 
 
 class RhSpotLiveMirror(LiveMirrorBase):
@@ -213,10 +200,11 @@ class RhSpotLiveMirror(LiveMirrorBase):
             quote_asset=(p.get("quote_asset") or (pool or {}).get("quote_asset") or ZERO),
             amount_in=int(p["qty"]),
             slippage_bps=slip,
-            max_slippage_bps=config.SLIPPAGE_FORCED_BPS,
+            max_slippage_bps=max(float(slip), float(config.SLIPPAGE_FORCED_BPS)),
             pool=pool,
             decision_id=did,
             position_id=int(p["id"]),
+            strategy=p.get("strategy"),
             forced_kind=forced_kind,
             decimals=int(p.get("decimals") or 18),
         ))
@@ -257,10 +245,24 @@ class RhSpotLiveMirror(LiveMirrorBase):
         inflight = self._pending_tokens()
         selling = self._selling_tokens()
         held_mints = {self._key(p["mint"]) for p in opens if self._key(p["mint"]) not in selling} | (inflight - selling)
+        cand_mints = sorted({self._key(e["mint"]) for e in entries} | {self._key(f["e"]["mint"]) for f in self.failed.values()})
+        if cand_mints:
+            held_mints |= self._unsettled_buy_mints(conn, cand_mints, m1)
         n_open_cur = len(opens) + sum(
             1 for r in list(self.sent.values())
             if self._key(r["e"]["mint"]) not in {self._key(p["mint"]) for p in opens}
         )
+
+        def _defer_or_run(fn) -> None:
+            batch = self._active_batch()
+            if batch is None:
+                fn()
+            else:
+                n_cur = len(batch["reqs"])
+                batch["after_flush"].append((n_cur, n_cur, fn))
+
+        def _commit_mark(c=ctx, b=beat_id) -> None:
+            self.due_mark = self.mark_ctx = (c, b)
 
         # ---- TRAINING-WHEELS HARD GATE (enforced on EVERY live buy and retry, BEFORE sizing or submitting)
         ok_live, why_live, _dep = mr_1h.can_trade_live(conn)
@@ -274,17 +276,19 @@ class RhSpotLiveMirror(LiveMirrorBase):
         )
         n_enter = n_retry = 0
         skipped: list[tuple[str, str]] = []
+        pending_popped_failed: set[int] = set()
 
         if not ok_live:
             for did, f in list(self.failed.items()):
                 e = f["e"]
-                self.failed.pop(did, None)
+                pending_popped_failed.add(did)
+                _defer_or_run(lambda d=did: self.failed.pop(d, None))
                 skipped.append((self._key(e["mint"]), why_live))
                 self._blocked(conn, ctx, run_id, beat_id, e, "training_wheels", why_live, 0.0, retry=True)
             for e in entries:
                 skipped.append((self._key(e["mint"]), why_live))
                 self._blocked(conn, ctx, run_id, beat_id, e, "training_wheels", why_live, 0.0)
-            self.due_mark = self.mark_ctx = (ctx, beat_id)
+            _defer_or_run(_commit_mark)
             return {
                 "stage": "paper only (training wheels)",
                 self.WALLET: getattr(self, self.WALLET),
@@ -306,7 +310,8 @@ class RhSpotLiveMirror(LiveMirrorBase):
                 mint = self._key(e["mint"])
                 over = self._retry_over(conn, ctx, did, f)
                 if over:
-                    self.failed.pop(did)
+                    pending_popped_failed.add(did)
+                    _defer_or_run(lambda d=did: self.failed.pop(d, None))
                     skipped.append((mint, "retries exhausted"))
                     self._blocked(conn, ctx, run_id, beat_id, e, "retries exhausted", f"{over}; last error: {(f.get('error') or '')[:200]}", tries=f["tries"])
                     continue
@@ -327,9 +332,12 @@ class RhSpotLiveMirror(LiveMirrorBase):
                     skipped.append((mint, why_out))
                     self._blocked(conn, ctx, run_id, beat_id, e, rail or "sizing", f"retry not sent: {why_out}", size, retry=True)
                     continue
-                if self._buy(e, size, route, retry=f["tries"]):
-                    self.failed.pop(did)
-                    self.sent[did] = {**f, "e": e, "tries": f["tries"] + 1}
+                next_sent = {**f, "e": e, "tries": f["tries"] + 1, "mono_ts": time.monotonic()}
+                def _commit_retry(d=did, val=next_sent):
+                    self.failed.pop(d, None)
+                    self.sent[d] = val
+                if self._submit_buy(e, size, route, retry=f["tries"], on_commit=_commit_retry):
+                    pending_popped_failed.add(did)
                     n_enter += 1
                     n_retry += 1
                     n_open_cur += 1
@@ -365,26 +373,27 @@ class RhSpotLiveMirror(LiveMirrorBase):
                     skipped.append((mint, blocked or why))
                     self._blocked(conn, ctx, run_id, beat_id, e, blocked or "sizing", why, size)
                     continue
-                if self._buy(e, size, route):
+                ent_sent = {"e": e, "ts": m1, "tries": 1, "mono_ts": time.monotonic()}
+                if self._submit_buy(e, size, route, on_commit=lambda d=e["decision_id"], val=ent_sent: self.sent.__setitem__(d, val)):
                     n_enter += 1
                     n_open_cur += 1
                     open_exp_cur += size
                     cash -= size
                     held_mints.add(mint)
-                    self.sent[e["decision_id"]] = {"e": e, "ts": m1, "tries": 1}
                     self._targeted(conn, e)
                 else:
                     skipped.append((mint, "held"))
                     self._blocked(conn, ctx, run_id, beat_id, e, "held", "an order of this token is queued or in flight", size)
 
-        self.due_mark = self.mark_ctx = (ctx, beat_id)
+        _defer_or_run(_commit_mark)
         return {
             "stage": "trading live",
             self.WALLET: getattr(self, self.WALLET),
             "entered": n_enter, "retried": n_retry, "added": 0, "catchups": 0,
             "exited": ex["exited"], "liquidated": ex["liquidated"],
             "in_flight": len(inflight), "blocked": blocked, "skipped": skipped[:10],
-            "failed_orders": sum(1 for r in drained if not r.ok), "awaiting_retry": len(self.failed),
+            "failed_orders": sum(1 for r in drained if not r.ok),
+            "awaiting_retry": sum(1 for k in self.failed if k not in pending_popped_failed),
         }
 
     def minute(self, ctx, *, run_id: str, beat_id: int, entries: list, rebuy: dict | None = None) -> dict:
@@ -442,6 +451,8 @@ class RhSpotLiveMirror(LiveMirrorBase):
                     self.last_reconcile = now
                     with transaction() as conn:
                         self.last_reconciled = A.reconcile(conn, self.wallet)
+            except Exception as e:
+                log.warning("live rh spot reconcile failed: %s", str(e)[:160])
             finally:
                 self.wallet.lock.release()
 
