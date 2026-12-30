@@ -54,6 +54,7 @@ class Watch:
     def __init__(self, quote_fn=None):
         self.lock = threading.Lock()
         self.held: dict[str, tuple[float, float]] = {}          # mint -> (first open position's entry, epoch s; its entry price)
+        self.held_entries: dict[str, list[tuple[float, float]]] = {}  # mint -> all open positions' (opened_at epoch s, entry_price)
         self.chain_of: dict[str, str] = {}                      # mint -> actual chain of the open position(s)
         self.pool_of: dict[str, set[str] | str | None] = {}     # mint -> expected pool address(es) of open position(s)
         self.ticks: dict[str, deque] = {}                       # mint -> (epoch s, price) of the last WINDOW_S
@@ -134,6 +135,9 @@ class Watch:
                     high = max(finite_prices) if finite_prices else 0.0
                     if h[0] >= ts - WINDOW_S and h[1] > 0:
                         high = max(high, h[1])
+                    for t_i, px_i in self.held_entries.get(mint, ()):
+                        if math.isfinite(t_i) and math.isfinite(px_i) and ts - WINDOW_S <= t_i <= ts and px_i > 0:
+                            high = max(high, px_i)
                     if math.isfinite(high) and high > 0:
                         c = self.crashes.get(mint)
                         known = c is not None and c[0] >= h[0]     # this holding's crash, its live sale maybe not done yet
@@ -188,18 +192,34 @@ class Watch:
                 rows = conn.execute("""SELECT mint, COALESCE(chain, 'sol') AS chain,
                                               min(extract(epoch FROM opened_at)) AS t0,
                                               (array_agg(entry_price ORDER BY opened_at))[1] AS px,
+                                              array_agg(extract(epoch FROM opened_at) ORDER BY opened_at) AS ts_list,
+                                              array_agg(entry_price ORDER BY opened_at) AS px_list,
                                               array_agg(DISTINCT pool) FILTER (WHERE pool IS NOT NULL AND pool <> '') AS pools
                                        FROM positions WHERE status = 'open' AND COALESCE(chain, 'sol') = ANY(%s)
                                        GROUP BY mint, COALESCE(chain, 'sol')""",
                                     (list(markets.chains_with("crash_exit")),)).fetchall()
             held: dict[str, tuple[float, float]] = {}
+            held_entries: dict[str, list[tuple[float, float]]] = {}
             chain_of: dict[str, str] = {}
             pool_of: dict[str, set[str]] = {}
             for r in rows:
                 t0 = float(r["t0"])
                 px = float(r["px"] or 0.0)
                 if math.isfinite(t0) and math.isfinite(px):
+                    entries: list[tuple[float, float]] = []
+                    for t_raw, p_raw in zip(r.get("ts_list") or (), r.get("px_list") or ()):
+                        if t_raw is None or p_raw is None:
+                            continue
+                        try:
+                            ti, pi = float(t_raw), float(p_raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(ti) and math.isfinite(pi):
+                            entries.append((ti, pi))
+                    if not entries:
+                        entries.append((t0, px))
                     held[r["mint"]] = (t0, px)
+                    held_entries[r["mint"]] = entries
                     chain_of[r["mint"]] = str(r["chain"] or "sol")
                     raw_pools = r.get("pools")
                     if raw_pools:
@@ -210,6 +230,7 @@ class Watch:
             wall_cut = time.time() - KEEP_S
             with self.lock:
                 self.held = held
+                self.held_entries = held_entries
                 self.chain_of = chain_of
                 self.pool_of = pool_of
                 for m in [m for m in self.ticks if m not in held]:

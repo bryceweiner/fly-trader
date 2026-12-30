@@ -887,17 +887,14 @@ def test_withdraw_persists_pending_flow_before_broadcast_and_updates_on_settleme
         assert f_pend["status"] == "pending" and t_unk["status"] == "broadcast_unknown"
 
 
-# ================================================================ 8. [GAP-02 / STRUCT-08] RhSpotLiveMirror.after()/gap() wired + atomic state helper
+# ================================================================ 8. [GAP-02 / STRUCT-08] RhSpotLiveMirror.after()/gap() wired + no dead state.tmp
 def test_rh_mr_session_wires_spot_mirror_after_dead_bag_and_gap_and_atomic_write(clean_db, monkeypatch, tmp_path):
-    # Static check: no static 'state.tmp' in rh_mr_session.py
+    # Static check: no static 'state.tmp' and dead _atomic_write_json removed (CLEAN-04)
     src = Path(inspect.getsourcefile(rh_mr_session)).read_text(encoding="utf-8")
     assert "state.tmp" not in src
-    out_file = tmp_path / "rh_mr_state.json"
-    rh_mr_session._atomic_write_json(out_file, {"ok": True, "v": 1})
-    assert json.loads(out_file.read_text(encoding="utf-8")) == {"ok": True, "v": 1}
-    assert list(tmp_path.iterdir()) == [out_file]  # no leftover .tmp files
+    assert not hasattr(rh_mr_session, "_atomic_write_json")
 
-    # Wire check: RhMrBook.on_minute invokes m_live.after() which closes live_rh_spot dead-bags AND calls gap() on Circuit 6!
+    # Wire check: RhMrBook.on_minute (live_phase) + after_minute (paper_phase) invokes m_live.after() which closes live_rh_spot dead-bags AND calls gap() on Circuit 6!
     art = {"kind": mr_1h.SNAPSHOT_KIND, "selected": {"strategy": "rsi2_no_trend", "stop_loss_frac": 0.0}}
     snap = {"id": 999, "path": "/tmp/fake.json", "sha256": "0" * 64, "note": {"deployable": True}}
     book = rh_mr_session.RhMrBook(snapshot=snap, artifact=art, live=True)
@@ -945,8 +942,11 @@ def test_rh_mr_session_wires_spot_mirror_after_dead_bag_and_gap_and_atomic_write
             quote_class=lambda m: "eth", cost_label=lambda m, lbl: "pons",
             high=lambda m: None, lag_s=0.0, trade=True,
         )
-        res = book.on_minute(ctx)
+        book.on_minute(ctx)
+        res = book.after_minute(ctx)
         dead_row = conn.execute("SELECT status, forced_exit_kind FROM positions WHERE id = %s", (dead_pid,)).fetchone()
+    with transaction() as conn:
+        conn.execute("DELETE FROM runs WHERE run_id = %s", (book.run_id,))
     assert res.get("live_after") is not None
     assert res["live_after"]["dead_bags"] == 1
     assert dead_row["status"] == "closed" and dead_row["forced_exit_kind"] == "dead_bag"

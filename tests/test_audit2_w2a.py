@@ -769,7 +769,8 @@ def test_high10_and_high19_rh_mr_session_ref_price_paper_halt_defer_and_tp(monke
     monkeypatch.setattr(rh_mr_session.rails, "check_book_drawdown", lambda *a, **k: False)
 
     with transaction() as conn:
-        conn.execute("INSERT INTO runs (run_id, kind, status) VALUES (%s, 'paper', 'running')", (book.run_id,))
+        run_row = conn.execute("SELECT kind, status FROM runs WHERE run_id = %s", (book.run_id,)).fetchone()
+        assert run_row == {"kind": "rh_mr", "status": "running"}
         ctx = SimpleNamespace(
             conn=conn, m1=T0, m1_epoch=T0.timestamp(), t_start=T0.timestamp() - 60.0, lag_s=1.0, trade=True,
             agg={mint: {"open": 0.01, "high": 0.01, "low": 0.01, "close": 0.01, "buy": 0.1, "sell": 0.1, "resq": 10.0, "pool": "0xpool", "fee_rate": 0.003}},
@@ -777,7 +778,7 @@ def test_high10_and_high19_rh_mr_session_ref_price_paper_halt_defer_and_tp(monke
             quote_class=lambda _m: "weth", cost_label=lambda _m, _l=None: "rh_v3", fee=lambda _m: 0.003,
             mcap=lambda _m, _p: 100.0, last_resq=lambda _m: 10.0, high=lambda _m: 0.02,
         )
-        # Run inside an outer defer scope (like minute_engine.paper_phase)
+        # Run inside an outer defer scope (like minute_engine.live_phase)
         with live_mirror.defer_submits_scope() as outer_batches:
             res = book.on_minute(ctx)
             # Not flushed yet until outer commit!
@@ -797,7 +798,11 @@ def test_high10_and_high19_rh_mr_session_ref_price_paper_halt_defer_and_tp(monke
         # Flushing outer scope dispatches the buffered live intent
         live_mirror.flush_deferred_scope(outer_batches)
         assert len(_sub) == 1
+        res_after = book.after_minute(ctx)
+        assert res_after["entered"] == 0
         conn.rollback()
+    with transaction() as conn:
+        conn.execute("DELETE FROM runs WHERE run_id = %s", (book.run_id,))
 
 
 # ---------------------------------------------------------------------------
@@ -1373,13 +1378,13 @@ def test_low03f_fly_load_sha256_and_mps_lock(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# CLEAN-02: Canonical LiveMirrorBase.gap(self, conn, days: int = 7) -> dict
+# CLEAN-02 / HIGH-05: Canonical LiveMirrorBase.gap(self, conn, days: int | None = None) -> dict
 # ---------------------------------------------------------------------------
 
 def test_clean02_canonical_live_mirror_gap(monkeypatch):
     sig = inspect.signature(live_mirror.LiveMirrorBase.gap)
     assert list(sig.parameters) == ["self", "conn", "days"]
-    assert sig.parameters["days"].default == 7
+    assert sig.parameters["days"].default is None
     assert "gap" not in fly_live.LiveMirror.__dict__  # inherited from LiveMirrorBase
 
     monkeypatch.setattr(live_mirror, "GAP_TRADES", 2)

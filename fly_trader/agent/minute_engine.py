@@ -543,7 +543,7 @@ class MinuteEngine:
             return
         try:
             closes = {m: float(a["close"]) for m, a in agg.items()}
-            rid = next((getattr(b, "run_id", None) for b in live_books), None)
+            rid = next((getattr(b, "run_id", None) for b in live_books if getattr(b, "name", "") != "rh_mr"), None)
             n_sl = live_first.chain_stop_losses(self.spec.chain, m1_epoch, closes, self.live, rid)
             if n_sl:
                 log.info("%s: %d live stop-loss sale(s) sent", self.spec.chain, n_sl)
@@ -572,7 +572,10 @@ class MinuteEngine:
         out: dict = {"minute": m1.isoformat()}
         live_books = [b for b in self.my_books() if getattr(b, "LIVE", False)]
         if trade and live_books:
-            live_first.prefetch(self.spec.chain, self.live, m1_epoch)      # the wallet's balance, read beside the features and scores
+            if any(getattr(b, "name", "") != "rh_mr" for b in live_books):
+                live_first.prefetch(self.spec.chain, self.live, m1_epoch)      # the wallet's balance, read beside the features and scores
+            if self.spec.chain == "rh" and any(getattr(b, "name", "") == "rh_mr" for b in live_books):
+                live_first.prefetch("rh_spot", self.live, m1_epoch)
         # Step 1: read candle aggregates & check spot / open live exposure in a short read transaction, closed BEFORE protective exits
         with transaction() as conn:
             agg = self._aggregate(conn, m0, m1)
@@ -611,7 +614,7 @@ class MinuteEngine:
     def paper_phase(self, ctx: Minute, out: dict) -> dict:
         """The rest of the minute, once every chain's live orders are out: the live books' paper trades, learning and
         bookkeeping (``after_minute``), then every other book's minute, each in its own savepoint.
-        Wrapped in ``defer_submits_scope()`` so any book that schedules live orders in ``paper_phase`` (e.g. ``RhMrBook``)
+        Wrapped in ``defer_submits_scope()`` so any book that schedules live orders in ``paper_phase``
         never broadcasts swaps before Postgres commits or from a rolled-back savepoint."""
         held: set[str] = set()
         with live_mirror.defer_submits_scope() as deferred:
@@ -721,6 +724,14 @@ def sync_live_owners(books: list, *, conn=None, seat_by_chain: dict[str, bool] |
             b.LIVE = bool(b._can_live and config.LIVE_WITHOUT_HANDOVER and not (has_seat and ch in fly_chains))
         elif _is_fly_book(b):
             b.LIVE = bool(has_seat or (config.LIVE_WITHOUT_HANDOVER and ch not in sel_chains))
+        elif getattr(b, "name", "") == "rh_mr":
+            live_on = bool(getattr(b, "live_enabled", False))
+            if not live_on:
+                try:
+                    live_on = live_first.has_open_rh_spot(conn) if conn is not None else live_first.has_open_rh_spot()
+                except Exception:
+                    live_on = False
+            b.LIVE = live_on
 
 
 def admit_books(engine: MinuteEngine, live: bool) -> list:

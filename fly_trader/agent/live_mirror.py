@@ -49,6 +49,7 @@ from .paper_trading import at_stop_loss, at_take_profit, cooling
 
 _mod_log = logging.getLogger(__name__)
 _SUBMIT_TLS = threading.local()
+_MARK_SKIP = object()
 
 
 def _new_batch() -> dict:
@@ -157,7 +158,11 @@ def gap(conn, *, book: str | None = None, live: str | None = None, mirror: str |
     rows = conn.execute(f"""SELECT l.realized_sol / NULLIF(l.cost_sol, 0) AS rl, p.realized_sol / NULLIF(p.cost_sol, 0) AS rp,
                                    l.closed_at AS closed_at
                             FROM positions l JOIN positions p ON p.entry_decision_id = l.entry_decision_id AND p.book = %s AND p.status = 'closed'
-                            WHERE l.book = %s AND l.status = 'closed' AND l.entry_decision_id IS NOT NULL AND COALESCE(l.forced_exit_kind, '') <> 'operator'
+                            WHERE l.book = %s AND l.status = 'closed' AND l.entry_decision_id IS NOT NULL
+                              AND COALESCE(l.forced_exit_kind, '') NOT IN ('operator', 'aborted')
+                              AND COALESCE(p.forced_exit_kind, '') <> 'aborted'
+                              AND l.cost_sol > 0 AND p.cost_sol > 0
+                              AND l.realized_sol IS NOT NULL AND p.realized_sol IS NOT NULL
                               {taken}
                               AND NOT EXISTS (SELECT 1 FROM decisions a WHERE a.kind = ANY(%s) AND (a.detail->>'of_entry')::bigint = l.entry_decision_id)
                             ORDER BY l.closed_at DESC LIMIT %s""", (mirror, book, add_kinds, trades)).fetchall()
@@ -224,6 +229,7 @@ class LiveMirrorBase:
         self.due_mark: tuple | None = None    # (the minute, its beat id): the wealth mark waiting for an idle queue (``idle``)
         self.mark_ctx: tuple | None = None    # the latest minute's, marked again after each order (``_after_order``)
         self.mark_lock = threading.Lock()     # the queue's thread and the engine's both mark
+        self._prepared_wealth = None
         self.last_mark: dict | None = None
         setattr(self, self.WALLET, None)
         self.sale_waits: dict[int, list] = {}   # decision id -> [Event, result, created_monotonic]
@@ -548,7 +554,10 @@ class LiveMirrorBase:
         unsettled = {self._key(r["mint"]) for r in conn.execute(
             """SELECT DISTINCT output_mint AS mint FROM orders
                WHERE book = %s AND side = 'buy' AND output_mint = ANY(%s)
-                 AND status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown')""",
+                 AND (status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown')
+                      OR (status = 'confirmed'
+                          AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.order_id = orders.id
+                                          AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed'))))""",
             (self.book, mints)).fetchall()}
         return unknown | unsettled
 
@@ -784,7 +793,9 @@ class LiveMirrorBase:
         ex = self.exits(conn, m1=m1, run_id=run_id, beat_id=beat_id)
         # a token whose only order is its sale is not held: a buy queues behind the sale (paper sold and bought it again)
         opens = ledger.open_positions(conn, self.book); inflight = self._pending_tokens(); selling = self._selling_tokens()
-        held_mints = {self._key(p["mint"]) for p in opens if self._key(p["mint"]) not in selling} | (inflight - selling)
+        check_mints = list({e["mint"] for e in entries} | {f["e"]["mint"] for f in self.failed.values()})
+        unsettled_buys = self._unsettled_buy_mints(conn, check_mints, m1) if check_mints else set()
+        held_mints = {self._key(p["mint"]) for p in opens if self._key(p["mint"]) not in selling} | (inflight - selling) | unsettled_buys
         c = rails.load_circuit(conn, self.market.circuit_id)
         blocked = "kill switch" if c.kill_switch else "circuit tripped" if rails.breaker_blocks(c) else "paused" if c.entries_paused else None
         n_enter = n_retry = n_add = n_catchup = 0; skipped = []
@@ -853,7 +864,7 @@ class LiveMirrorBase:
                     p = next((q for q in opens if self._key(q["mint"]) == mint), None)
                     route = self._route(conn, e)
                     rail = blocked or ("add: no such position" if p is None or p.get("entry_decision_id") != e["of_entry"] else None) \
-                        or ("held" if mint in inflight else None) or ("v4 paper only" if self._v4_refused(e) else None) \
+                        or ("held" if (mint in inflight or mint in unsettled_buys) else None) or ("v4 paper only" if self._v4_refused(e) else None) \
                         or ("base mark stale" if self._base_stale(conn, route) else None) or rot_rail
                     size, why = (0.0, "") if rail else self._size(e, line, table, bankroll, budget.remaining_cash, e["info"]["resq"], **self._stake(e), held_cost=float(p["cost_sol"]), rotator_mult=rot_mult)
                     if rail or size <= 0 or not budget.can_approve(size):
@@ -934,7 +945,7 @@ class LiveMirrorBase:
                 "exited": ex["exited"], "liquidated": ex["liquidated"], "in_flight": len(inflight), "blocked": blocked, "skipped": skipped[:10],
                 "failed_orders": sum(1 for r in drained if not r.ok), "awaiting_retry": len(set(self.failed) - pending_popped_failed)}
 
-    def gap(self, conn, days: int = 7) -> dict:
+    def gap(self, conn, days: int | None = None) -> dict:
         """Live vs the active live-seat paper book (``handover.active_paper_book(conn, self.market.chain)``:
         selector book when selector holds the seat, fly book when fly holds the seat); pauses entries on this
         market's circuit when live trails by more than ``GAP_MAX`` per trade."""
@@ -997,6 +1008,11 @@ class LiveMirrorBase:
         if w is not None:                        # an operator's Sell Now waiting for this sale (``sell_now``)
             w[1] = res; w[0].set()
 
+    def _prepare_wealth(self, ctx):
+        """Optional pre-transaction hook executed by ``mark_due()`` before opening a Postgres transaction or acquiring
+        row locks on open ``positions``. Return ``_MARK_SKIP`` to skip the mark without opening a DB transaction."""
+        return None
+
     def mark_due(self, conn=None, force: bool = False) -> dict | None:
         """The waiting minute's wealth mark (the chain's ``_wealth`` at the minute's prices) and the kill switch on the
         book's peak. ``force``: the latest minute again, marked or not (an order moved the wallet). None when an order was
@@ -1004,11 +1020,22 @@ class LiveMirrorBase:
         pending = self.due_mark if self.due_mark is not None else (self.mark_ctx if force else None)
         if pending is None:
             return None
-        if conn is None:
-            with transaction() as c:
-                return self.mark_due(c, force=force)
         with self.mark_lock:
-            return self._mark_minute(conn, *pending)
+            pending = self.due_mark if self.due_mark is not None else (self.mark_ctx if force else None)
+            if pending is None:
+                return None
+            prepared = self._prepare_wealth(pending[0]) if conn is None else None
+            if prepared is _MARK_SKIP:
+                self.due_mark = None
+                return None
+            self._prepared_wealth = prepared
+            try:
+                if conn is None:
+                    with transaction() as c:
+                        return self._mark_minute(c, *pending)
+                return self._mark_minute(conn, *pending)
+            finally:
+                self._prepared_wealth = None
 
     def _mark_minute(self, conn, ctx, beat_id: int) -> dict | None:
         ctx = copy.copy(ctx); ctx.conn = conn; m1 = ctx.m1         # the minute's prices, read on this transaction

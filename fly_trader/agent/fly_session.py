@@ -258,6 +258,8 @@ class FlyBook:
                     s_i = int(s_k)
                     if 0 <= s_i < self.bank.learn.shape[0]:
                         self.bank.alpha[:, self.bank.learn[s_i] & ~self.bank.fill[s_i]] *= float(rho)
+                        if hasattr(self.bank, "_fill_rate_x") and s_i < len(self.bank._fill_rate_x):
+                            self.bank._fill_rate_x[s_i] = float(rho)
                 self._channel_rates(outcome=False)
                 self.fill_choice = False
         return True
@@ -820,9 +822,11 @@ class FlyBook:
                         live_entries, live_rebuy = [], {}
                     else:
                         live_plan = paper_trading.plan_minute(ctx, book=self.market.selector_book, run_id=self.run_id, beat_no=self.beat_no,
-                                                              broker=PaperBroker(self.market.selector_book), kind="selector", mints=ctx.mints, infos=ctx.infos,
+                                                              broker=PaperBroker(self.market.selector_book),
+                                                              kind=("selector" if self.chain == "sol" else f"selector_{self.chain}"),
+                                                              mints=ctx.mints, infos=ctx.infos,
                                                               scores=td_seat["score"], threshold=td_seat["threshold"], table=None,
-                                                              horizon_s=self.holds[self.names[0]], flat=config.FLY_SIZING == "flat",
+                                                              horizon_s=self.holds[self.names[0]], flat=False,
                                                               rows=paper_trading.Rows.of(td_seat),
                                                               live_bypass_rotator=bool(self.market.has("strategy_rotator")),
                                                               reuse_beat_id=plan["beat_id"], live_only_plan=True,
@@ -979,7 +983,25 @@ class FlyBook:
     def _empty_stats() -> dict:
         return {"n": 0, "sum_delta": 0.0, "sum_abs": 0.0, "step": 0.0, "capped": 0, "unknown": 0, "fill_n": 0, "fill_sum_delta": 0.0}
 
-    def _eval_outcome_e2e(self, tags: plastic.Tags, x_rows: list[np.ndarray | None], now: float) -> torch.Tensor | None:
+    @staticmethod
+    def _ctx_now(ctx) -> float | None:
+        m1_ep = getattr(ctx, "m1_epoch", None)
+        if m1_ep is not None:
+            return float(m1_ep)
+        m1 = getattr(ctx, "m1", None)
+        if m1 is not None:
+            return float(m1.timestamp()) if hasattr(m1, "timestamp") else float(m1)
+        ts = getattr(ctx, "t_start", None)
+        return float(ts) if ts is not None else None
+
+    def _decay_bank(self, now: float | None) -> None:
+        if now is None:
+            return
+        fn = getattr(self.bank, "decay_to", None)
+        if fn is not None:
+            fn(float(now))
+
+    def _eval_outcome_e2e(self, tags: plastic.Tags, x_rows: list[np.ndarray | None], now: float, *, decayed: bool = False) -> torch.Tensor | None:
         """Recompute fresh, outcome-only end-to-end predictions at capture time ``now`` using
         ``D_out = self.bank._only(~self.bank.fill.any(0))[0]`` (excluding fill columns and matching
         ``train/fly_replay.py:_eval_tags_e2e``). Falls back cleanly to ``bank.pathway_scores(...)``
@@ -987,7 +1009,8 @@ class FlyBook:
         bank_D = getattr(self.bank, "D", None)
         if bank_D is None or not hasattr(self.bank, "_only"):
             return None
-        self.bank.decay_to(now)
+        if not decayed:
+            self._decay_bank(now)
         fill_any = self.bank.fill.any(0)
         D_out = self.bank._only(~fill_any)[0]
         if not bool((D_out != 0).any()):
@@ -1024,6 +1047,7 @@ class FlyBook:
         position still open waits for its sale, up to ``OUTCOME_WAIT_S``), else the label. A row the wallet bought too
         then teaches the fill pathway what the real fills added (live − outcome): at once when the live position has
         closed, else from ``pending_fill`` once it does (never, past ``FILL_WAIT_S``)."""
+        self._decay_bank(now)
         tags = self.pending.pop_due(now, device=self.bank.dev)
         waiting = self.pending_fill.pop_due(now, device=self.bank.dev)
         stats: dict = {"n": 0, "unknown": 0}; keys: list = []; fill_keys: list = []
@@ -1053,7 +1077,7 @@ class FlyBook:
             if ok.any():
                 sub_tags = tags.subset(ok)
                 x_sub = [x_all[i] for i in np.flatnonzero(ok)]
-                yp_ok = self._eval_outcome_e2e(sub_tags, x_sub, now)
+                yp_ok = self._eval_outcome_e2e(sub_tags, x_sub, now, decayed=True)
                 st = self._teach(sub_tags, r[ok], now, "outcome", y_pred=yp_ok)
                 if st is not None:
                     stats.update(mean_delta=st["mean_delta"][0], mean_abs_delta=st["mean_abs_delta"][0], step=st["step"][0], capped=bool(st["capped"][0]))
@@ -1165,15 +1189,19 @@ class FlyBook:
         runs ONLY the single plastic forward pass + ``fly_decide()`` before ``_go_live()``; defers the second
         ``D=0`` shadow pass, ``_capture(H, ...)``, LightGBM ``_teacher_allow()``, ``PendingTags``, and
         ``_scored_rows`` to ``after_minute()``."""
+        now_s = self._ctx_now(ctx)
         n = len(ctx.mints)
         if not n:
+            with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+                self._decay_bank(now_s)
             empty = {"strategy": np.full(0, None, dtype=object), "score": np.full(0, -1.0), "hold_s": np.zeros(0),
                      "threshold": np.full(0, np.inf), "tables": []}
             return {"decision": empty, "picks": 0}
         X = ctx.X[:, self.idx]
-        bank_D = getattr(self.bank, "D", None)
-        has_plastic_D = bool(bank_D is not None and bool((bank_D[0] != 0).any()))
         with self.fly_lock:
+            self._decay_bank(now_s)
+            bank_D = getattr(self.bank, "D", None)
+            has_plastic_D = bool(bank_D is not None and bool((bank_D[0] != 0).any()))
             if has_plastic_D:
                 Y_p, u_p, k_p = self.fly.parts_all(X, D=bank_D[0])
             else:
@@ -1209,6 +1237,7 @@ class FlyBook:
           identically to ``_score()``). Everything else waits for ``after_minute()``."""
         if not config.FLY_TEACHER_GATE:
             return self._decide_autonomous(ctx)
+        now_s = self._ctx_now(ctx)
         n = len(ctx.mints)
         if not n:
             return self._score(ctx.conn, ctx)
@@ -1221,9 +1250,10 @@ class FlyBook:
         if len(need):
             Xn = ctx.X[need]
             X_sub = Xn[:, self.idx]
-            bank_D = getattr(self.bank, "D", None)
-            has_plastic_D = bool(config.FLY_SCORE == "own" and bank_D is not None and bool((bank_D[0] != 0).any()))
             with self.fly_lock:                               # another chain's live phase may be scoring on the same model
+                self._decay_bank(now_s)
+                bank_D = getattr(self.bank, "D", None)
+                has_plastic_D = bool(config.FLY_SCORE == "own" and bank_D is not None and bool((bank_D[0] != 0).any()))
                 if has_plastic_D:
                     Y_p, u_p, _k_p = self.fly.parts_all(X_sub, D=bank_D[0])
                     Y, u0, k = self.fly.parts_all(X_sub)
@@ -1243,6 +1273,9 @@ class FlyBook:
                             sc, _ = self.bank.predict(y, u0[li], k[li], s=s); sc = sc[0]
                         fr = self.bank.frozen(y, u0[li], s=s)
                     V[need[q], j] = sc.float().cpu().numpy(); F[need[q], j] = fr.float().cpu().numpy()
+        else:
+            with (getattr(self, "fly_lock", None) or contextlib.nullcontext()):
+                self._decay_bank(now_s)
         self._live_pass = (ctx.m1, td, tv)
         d = self._gated(ctx, V, F, td)
         return {"decision": d, "picks": int(d["allow"].sum())}
@@ -1251,6 +1284,7 @@ class FlyBook:
         """Every eligible row scored by the plastic fly and its shadow and tagged, and the minute's decision. ``live_pass``:
         (teacher decision, teacher scores) the live phase already decided on (``_decide``), reused. ``auto_parts``:
         (Y_p, u_p, k_p, has_plastic_D) from ``_decide_autonomous``, reused when full-brain capture is not needed."""
+        self._decay_bank(self._ctx_now(ctx))
         n = len(ctx.mints); empty = {"strategy": np.full(n, None, dtype=object), "score": np.full(n, -1.0), "hold_s": np.zeros(n), "threshold": np.full(n, np.inf),
                                      "tables": [[] for _ in range(n)]}
         if not n:

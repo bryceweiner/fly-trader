@@ -14,11 +14,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
-import tempfile
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
 from .. import config, markets
 from ..db.apilog import record_event
@@ -63,28 +60,18 @@ class NoMrModel(RuntimeError):
     """No current ``rh_mr_1h`` snapshot exists."""
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    """Atomically write JSON to ``path`` using a unique temp file + fsync + os.replace (never a static ``.tmp``)."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", prefix=f".{path.name}.", suffix=".tmp",
-            dir=str(path.parent), delete=False,
-        ) as f:
-            tmp_path = f.name
-            json.dump(payload, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                log.debug("rh_mr: failed to clean up temp file %s", tmp_path, exc_info=True)
+def _finite_pos_price(*candidates) -> float:
+    """Return the first finite positive float from ``candidates``, else ``0.0``."""
+    for raw in candidates:
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return 0.0
 
 
 class RhMrBook:
@@ -119,6 +106,7 @@ class RhMrBook:
         self.snapshot_id = int(snapshot["id"])
         self.deployable = bool(is_deployable)
         self.live_enabled = bool(live)
+        self.LIVE = bool(live)
         self.strategy = strat
         self.spec = mr_1h.STRAT_SPECS[strat]
         self.hold_s = float(self.spec.max_hold_h * 3600)
@@ -141,7 +129,14 @@ class RhMrBook:
         self.pending_entries: dict[str, dict] = {}   # mint -> {"sig_end", "expire_s", "dist", "rt_est", "quote_class"}
         self.pending_exits: dict[str, int] = {}      # mint -> ex_end epoch s (target exit emitted at hour close)
         self._attached = False
-        self._last_check = 0.0
+        self._phase: dict | None = None
+        with transaction() as conn:
+            conn.execute(
+                "INSERT INTO runs (run_id, kind, config, brain_snapshot_id, status) VALUES (%s,%s,%s,%s,'running')",
+                (self.run_id, "rh_mr",
+                 json.dumps({"book": BOOK, "live_book": LIVE_BOOK, "strategy": self.strategy, "chain": self.chain}, default=str),
+                 self.snapshot_id),
+            )
 
     def write_startup_status(self) -> None:
         try:
@@ -239,11 +234,14 @@ class RhMrBook:
         self.stop_loss_frac = raw_sl if (0.0 < raw_sl < 1.0) else None
         self.pending_entries.clear()
         self.pending_exits = {m: ts for m, ts in self.pending_exits.items() if m in open_mints_all}
+        with transaction() as conn:
+            conn.execute("UPDATE runs SET brain_snapshot_id = %s WHERE run_id = %s", (self.snapshot_id, self.run_id))
         self.write_startup_status()
         record_event("info", "rh_mr", f"reloaded rh_mr_1h snapshot #{self.snapshot_id} ({strat}, sl={self.stop_loss_frac}, deployable={self.deployable})")
 
     def finish(self) -> None:
-        pass
+        with transaction() as conn:
+            conn.execute("UPDATE runs SET ended_at = now(), status = 'finished' WHERE run_id = %s", (self.run_id,))
 
     def _record_eval(self, ev: mr_1h.BarEvaluation, open_mints: set[str]) -> None:
         if ev.exits.get(self.strategy) and ev.mint in open_mints:
@@ -252,14 +250,19 @@ class RhMrBook:
         if sig is not None and ev.mint not in open_mints:
             self.pending_entries[ev.mint] = {
                 "sig_end": ev.sig_end,
-                "expire_s": ev.sig_end + 3660,
+                "expire_s": ev.sig_end + 3600,
                 "dist": sig["dist"],
                 "rt_est": sig["rt_est"],
                 "quote_class": ev.quote_class,
             }
 
     def on_minute(self, ctx) -> dict:
+        """Live-first minute step (CLAUDE.md): when ``self.LIVE`` is True, runs inside ``MinuteEngine.live_phase``
+        (updating hourly state, executing live exits & ``submit_entries`` ahead of ``fly_rh.after_minute`` and
+        ``paper_phase``) while deferring paper fills/exits/bookkeeping/marks to ``after_minute``. When ``self.LIVE``
+        is False (paper-only), immediately delegates to ``after_minute`` in the same call."""
         conn, m1, m1_epoch = ctx.conn, ctx.m1, float(ctx.m1_epoch)
+        self._phase = None
         opens = ledger.open_positions(conn, BOOK)
         open_by_mint = {p["mint"]: p for p in opens}
         open_mints = set(open_by_mint)
@@ -305,10 +308,12 @@ class RhMrBook:
             self.pending_exits.pop(m, None)
 
         if not ctx.trade:
+            self._phase = {"m1": m1, "warm": True}
             return {"entered": 0, "exited": 0, "warm": True}
 
         # 2. Live exits FIRST under nested defer_submits_scope() + savepoint so live swaps are never broadcast
         # from an uncommitted/rolled-back transaction.
+        lag_now = ctx.current_lag_s() if hasattr(ctx, "current_lag_s") else ctx.lag_s
         live_target_mints: set[str] = set()
         for lp in live_opens:
             lm = lp["mint"]
@@ -329,8 +334,9 @@ class RhMrBook:
             try:
                 with live_mirror.defer_submits_scope() as sub_def:
                     with conn.transaction():
-                        m_live.stop_losses(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
-                        m_live.take_profits(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
+                        if lag_now <= config.ENTRY_MAX_LAG_S:
+                            m_live.stop_losses(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
+                            m_live.take_profits(conn, m1=m1, prices=ctx.prices, run_id=self.run_id, beat_id=beat_id)
                         if live_target_mints:
                             m_live.mr_target_exits(conn, m1=m1, targets=live_target_mints, run_id=self.run_id, beat_id=beat_id)
                         m_live.exits(conn, m1=m1, run_id=self.run_id, beat_id=beat_id)
@@ -356,7 +362,7 @@ class RhMrBook:
                     why, sell_px = "mr_target", ctx.prices[m]
             if hit is None and why is None:
                 continue
-            px = sell_px or float(p.get("last_mark_price") or p["entry_price"])
+            px = _finite_pos_price(sell_px, p.get("last_mark_price"), p.get("entry_price"))
             rq_exit = ctx.resqs.get(m) or ctx.last_resq(m)
             qc = ctx.quote_class(m) if hasattr(ctx, "quote_class") else None
             lbl = ctx.cost_label(m, p.get("program_label"))
@@ -378,7 +384,6 @@ class RhMrBook:
 
         # 4. Plan & quote entries AHEAD of paper fills.
         # Live RH Spot entries are decoupled from paper-only book_halted(paper_rh_mr) (live has Circuit 6 rails).
-        n_enter = 0
         live_entries: list[dict] = []
         planned_paper_buys: list[tuple[int, str, dict, float, float, float, str | None, str | None, float | None, float | None]] = []
         paper_on = bool(config.RH_SPOT_ENABLED)
@@ -484,24 +489,59 @@ class RhMrBook:
 
         # 5. Forward new entries (and keep draining/retrying/marking on active minutes) to live_rh_spot AHEAD of paper fills,
         # wrapped in nested defer_submits_scope() + savepoint so failed/rolled-back transactions never leak live orders.
+        live_res: dict | None = None
         if live_ok_prereq and m_live is not None and (live_entries or m_live.failed or m_live.sent or live_opens):
             try:
                 with live_mirror.defer_submits_scope() as sub_def:
                     with conn.transaction():
-                        m_live.submit_entries(conn, ctx, run_id=self.run_id, beat_id=beat_id, entries=live_entries)
+                        live_res = m_live.submit_entries(conn, ctx, run_id=self.run_id, beat_id=beat_id, entries=live_entries)
                 if not outer_defer:
                     live_mirror.flush_deferred_scope(sub_def)
             except Exception:
                 log.exception("rh_spot: live entry submission failed on %s", m1.isoformat())
 
+        self._phase = {
+            "m1": m1,
+            "beat_id": beat_id,
+            "ts_s": ts_s,
+            "planned_paper_exits": planned_paper_exits,
+            "planned_paper_buys": planned_paper_buys,
+            "open_mints": open_mints,
+            "live_open_mints": live_open_mints,
+            "m_live": m_live,
+            "live_res": live_res,
+        }
+        if not self.LIVE:
+            return self.after_minute(ctx)
+        return {"minute": m1.isoformat(), "entered": 0, "exited": 0, "live": live_res, "deployable": self.deployable}
+
+    def after_minute(self, ctx) -> dict:
+        """Paper exits/fills, live bookkeeping (dead-bags + Circuit 6 gap), and wealth marks after every chain's live
+        phase has committed and flushed (``MinuteEngine.paper_phase``)."""
+        conn, m1 = ctx.conn, ctx.m1
+        ph = self._phase if (self._phase is not None and self._phase["m1"] == m1) else None
+        self._phase = None
+        if ph is None:
+            return {"entered": 0, "exited": 0, "deployable": self.deployable}
+        if ph.get("warm"):
+            return {"entered": 0, "exited": 0, "warm": True}
+
+        beat_id = ph["beat_id"]
+        ts_s = ph["ts_s"]
+        open_mints = ph["open_mints"]
+        live_open_mints = ph["live_open_mints"]
+        m_live = ph["m_live"]
+
         # 6. Book paper exits and paper fills AFTER live decisions/submits.
         n_exit = 0
-        for p, held, why, sell_px, rq_exit, qc, lbl, mr_exit_cost in planned_paper_exits:
+        for p, held, why, sell_px, rq_exit, qc, lbl, mr_exit_cost in ph["planned_paper_exits"]:
             m = p["mint"]
-            px = sell_px or float(p.get("last_mark_price") or p["entry_price"])
+            px = _finite_pos_price(sell_px, p.get("last_mark_price"), p.get("entry_price"))
+            entry_px = _finite_pos_price(p.get("entry_price"))
+            ret_pct = (px / entry_px - 1.0) if (entry_px > 0.0 and px > 0.0) else 0.0
             reason = (
-                f"stop loss: {px / float(p['entry_price']) - 1:+.0%} (its -{float(p['stop_loss_frac']):.0%} stop)" if why == "stop_loss"
-                else f"took profit: {px / float(p['entry_price']) - 1:+.0%} (its ×{float(p['take_profit_x']):g} line)" if why == "take_profit"
+                f"stop loss: {ret_pct:+.0%} (its -{float(p['stop_loss_frac']):.0%} stop)" if why == "stop_loss"
+                else f"took profit: {ret_pct:+.0%} (its ×{float(p['take_profit_x']):g} line)" if why == "take_profit"
                 else f"MR target exit ({self.strategy})" if why == "mr_target"
                 else f"held {held / 60:.0f} min"
             )
@@ -524,7 +564,8 @@ class RhMrBook:
             open_mints.discard(m)
             n_exit += 1
 
-        for did, m, a, sz_eth, px, rq_val, lbl, qc, mcap, fee in planned_paper_buys:
+        n_enter = 0
+        for did, m, a, sz_eth, px, rq_val, lbl, qc, mcap, fee in ph["planned_paper_buys"]:
             fill = self.broker.buy(
                 conn, decision_id=did, mint=m, pool=a.get("pool"), size_sol=sz_eth, price=px,
                 res_quote_sol=rq_val, mcap_sol=mcap, decimals=18, program_label=lbl,
@@ -555,19 +596,30 @@ class RhMrBook:
                 )
                 live_after = {"bookkeeping": f"failed: {type(e).__name__}"}
 
-        # 4. Mark positions & wealth
+        # 7. Mark positions & wealth with finite price sanitization + canonical ledger.record_wealth_mark
         ledger.mark_positions(conn, BOOK, ctx.prices, {}, m1)
         opens_now = ledger.open_positions(conn, BOOK)
         gross_v = exit_cost = exposure = 0.0
         for p in opens_now:
-            px = float(p.get("last_mark_price") or p["entry_price"])
+            px = _finite_pos_price(p.get("last_mark_price"), p.get("entry_price"))
             d = p.get("decimals")
             gross = int(p["qty"]) / 10 ** (18 if d is None else int(d)) * px
+            if not math.isfinite(gross) or gross < 0.0:
+                gross = 0.0
             rq = ctx.resqs.get(p["mint"]) or ctx.last_resq(p["mint"])
             qc = ctx.quote_class(p["mint"]) if hasattr(ctx, "quote_class") else None
             gross_v += gross
-            exposure += float(p["cost_sol"])
-            exit_cost += gross * mr_1h.side_cost_eth(gross, rq or 0.0, px, ctx.fee(p["mint"]), qc) if (rq and rq > 0) else gross
+            cost_v = float(p.get("cost_sol") or 0.0)
+            if math.isfinite(cost_v) and cost_v > 0.0:
+                exposure += cost_v
+            if gross > 0.0:
+                rq_f = _finite_pos_price(rq)
+                if rq_f > 0.0 and px > 0.0:
+                    sc = mr_1h.side_cost_eth(gross, rq_f, px, ctx.fee(p["mint"]), qc)
+                    ec = gross * sc if (math.isfinite(sc) and sc >= 0.0) else gross
+                else:
+                    ec = gross
+                exit_cost += min(gross, ec) if math.isfinite(ec) else gross
         cash_now = ledger.paper_cash(conn, BOOK)
         wealth = cash_now + gross_v - exit_cost
         rebase = rails.book_rebase_at(conn, BOOK)
@@ -575,17 +627,30 @@ class RhMrBook:
             "SELECT max(wealth) AS pk FROM wealth_marks WHERE book = %s AND (%s::timestamptz IS NULL OR ts > %s)",
             (BOOK, rebase, rebase),
         ).fetchone()
-        peak = max(float(peak_row["pk"] or 0.0), wealth)
-        conn.execute(
-            "INSERT INTO wealth_marks (beat_id, book, ts, sol_free, positions_value, exit_cost, wealth, peak, drawdown, exposure, n_open) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (beat_id, BOOK, m1, cash_now, gross_v - exit_cost, exit_cost, wealth, peak,
-             (1.0 - wealth / peak) if peak > 0 else 0.0, exposure, len(opens_now)),
+        pk_raw = float(peak_row["pk"] or 0.0) if peak_row else 0.0
+        pk_val = pk_raw if math.isfinite(pk_raw) else 0.0
+        peak = max(pk_val, wealth) if math.isfinite(wealth) else pk_val
+        drawdown = (1.0 - wealth / peak) if (math.isfinite(wealth) and peak > 0.0) else 0.0
+        ledger.record_wealth_mark(
+            conn,
+            beat_id=beat_id,
+            book=BOOK,
+            ts=m1,
+            sol_free=cash_now,
+            positions_value=gross_v - exit_cost,
+            exit_cost=exit_cost,
+            wealth=wealth,
+            peak=peak,
+            drawdown=drawdown,
+            exposure=exposure,
+            n_open=len(opens_now),
         )
         rails.check_book_drawdown(conn, BOOK, wealth, peak, drawdown=float(config.RH_SPOT_KILL_SWITCH_DRAWDOWN), unit=self.market.unit)
         keep_mints = open_mints | {p["mint"] for p in ledger.open_positions(conn, LIVE_BOOK)}
         self.hourly.evict_idle(ts_s - 4 * 86400, keep_mints)
         res = {"entered": n_enter, "exited": n_exit, "open": len(opens_now), "wealth": wealth, "deployable": self.deployable}
+        if ph.get("live_res") is not None:
+            res["live"] = ph["live_res"]
         if live_after is not None:
             res["live_after"] = live_after
         return res
