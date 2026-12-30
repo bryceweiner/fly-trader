@@ -153,6 +153,51 @@ def _json_dumps(obj: dict) -> str:
     return json.dumps(obj, allow_nan=False)
 
 
+def _active_runtime_overrides() -> dict | set | frozenset | None:
+    """Return active runtime config overrides when optional ``ops.runtime_overrides`` exists, else ``None``."""
+    try:
+        from ..ops import runtime_overrides as _ro
+    except ImportError:
+        return None
+    try:
+        ov = _ro.active_overrides()
+    except Exception as e:
+        log.warning("hl_spot_mr_session failed reading active_overrides: %s", e)
+        return {}
+    if isinstance(ov, (dict, set, frozenset)):
+        return ov
+    return {}
+
+
+def _override_int(ov: dict | set | frozenset | None, key: str, fallback: int, *, min_val: int = 1) -> int:
+    if isinstance(ov, dict) and key in ov:
+        val = ov[key]
+        if isinstance(val, dict) and "value" in val:
+            val = val["value"]
+        if val is not None and not isinstance(val, bool):
+            try:
+                return max(min_val, int(val))
+            except (TypeError, ValueError):
+                pass
+    return max(min_val, int(fallback))
+
+
+def _override_float(ov: dict | set | frozenset | None, key: str, fallback: float, *, min_val: float = 0.0) -> float:
+    if isinstance(ov, dict) and key in ov:
+        val = ov[key]
+        if isinstance(val, dict) and "value" in val:
+            val = val["value"]
+        if val is not None and not isinstance(val, bool):
+            try:
+                f = float(val)
+                if math.isfinite(f):
+                    return max(min_val, f)
+            except (TypeError, ValueError):
+                pass
+    fb = float(fallback)
+    return max(min_val, fb) if math.isfinite(fb) else min_val
+
+
 class HlSpotMrSession:
     """Causal live-stream paper runner for HL Spot strategies (``paper_hl_spot``)."""
 
@@ -182,10 +227,19 @@ class HlSpotMrSession:
 
         self.timeframe: str = "1h"
         self.tf_spec: mr_1h.TimeframeSpec = mr_1h.TIMEFRAME_SPECS["1h"]
-        self.top_n: int = int(config.HL_SPOT_MR_TOP_N)
-        self.min_vol24_usd: float = float(config.HL_SPOT_MR_MIN_VOL24_USD)
+        self.top_n: int = max(1, int(config.HL_SPOT_MR_TOP_N))
+        self.min_vol24_usd: float = max(0.0, float(config.HL_SPOT_MR_MIN_VOL24_USD))
         self.fee_hurdle_mult: float = float(config.HL_SPOT_MR_FEE_HURDLE_MULT)
         self.sl_cooldown_bars: int = int(config.HL_SPOT_MR_SL_COOLDOWN_BARS)
+
+        self._snap_max_positions: int | None = None
+        self._snap_risk_budget: float | None = None
+        self._snap_top_n: int | None = None
+        self._snap_min_vol24_usd: float | None = None
+        self._cfg_at_snap_max_positions: int | None = None
+        self._cfg_at_snap_risk_budget: float | None = None
+        self._cfg_at_snap_top_n: int | None = None
+        self._cfg_at_snap_min_vol24_usd: float | None = None
 
         self.snapshot: dict | None = None
         self.artifact: dict | None = None
@@ -205,6 +259,8 @@ class HlSpotMrSession:
             min_vol24_usd=self.min_vol24_usd,
             top_n=self.top_n,
         )
+        self._ws_session_id: int = 0
+        self._forming_bars: dict[tuple[str, int], dict] = {}
         self._l2: dict[str, dict] = {}
         self._last_close: dict[str, float] = {}
         self._last_liq: dict[str, dict] = {}
@@ -280,6 +336,18 @@ class HlSpotMrSession:
         with self._lock:
             self._hydrate_history_locked()
 
+    def on_ws_connect(self, ws_session_id: int) -> None:
+        """Start a new continuous WebSocket session and clear any unconfirmed forming bars from prior sessions."""
+        with self._lock:
+            self._forming_bars.clear()
+            self._ws_session_id = int(ws_session_id)
+
+    def on_ws_disconnect(self) -> None:
+        """Clear all unconfirmed forming WS bars on disconnect so stale snapshots are never promoted."""
+        with self._lock:
+            self._forming_bars.clear()
+            self._ws_session_id += 1
+
     # ------------------------------------------------------------ init & reload
     def _init_locked(self) -> None:
         with transaction() as conn:
@@ -301,9 +369,105 @@ class HlSpotMrSession:
         self.deployable = False
         self.waiting_for_model = True
         self.pending_entries.clear()
+        self._snap_max_positions = None
+        self._snap_risk_budget = None
+        self._snap_top_n = None
+        self._snap_min_vol24_usd = None
+        self._cfg_at_snap_max_positions = None
+        self._cfg_at_snap_risk_budget = None
+        self._cfg_at_snap_top_n = None
+        self._cfg_at_snap_min_vol24_usd = None
+        self._sync_runtime_config_locked()
+
+    def _sync_runtime_config_locked(self) -> None:
+        """Sync runtime config & optional ``ops.runtime_overrides`` cleanly without sticky overrides.
+
+        Honors explicit constructor overrides (``_max_positions_override``, ``_risk_budget_override``),
+        applies live overrides for ``HL_SPOT_MR_MAX_POSITIONS``, ``HL_SPOT_MR_RISK_BUDGET``,
+        ``HL_SPOT_MR_TOP_N``, and ``HL_SPOT_MR_MIN_VOL24_USD``, cleanly reverts to baseline when cleared,
+        and keeps ``self.hourly.{order_usd, top_n, min_vol24_usd}`` synchronized.
+        """
+        ov = _active_runtime_overrides()
+
+        if self._max_positions_override is None:
+            cfg_mp = max(1, int(config.HL_SPOT_MR_MAX_POSITIONS))
+            if ov is not None and "HL_SPOT_MR_MAX_POSITIONS" in ov:
+                if self._cfg_at_snap_max_positions is not None and cfg_mp != self._cfg_at_snap_max_positions:
+                    new_mp = cfg_mp
+                else:
+                    new_mp = _override_int(ov, "HL_SPOT_MR_MAX_POSITIONS", cfg_mp, min_val=1)
+            else:
+                if self._cfg_at_snap_max_positions is None and self._snap_max_positions is not None:
+                    self._cfg_at_snap_max_positions = cfg_mp
+                if self._snap_max_positions is not None and cfg_mp == self._cfg_at_snap_max_positions:
+                    new_mp = self._snap_max_positions
+                else:
+                    new_mp = cfg_mp
+            self.max_positions = max(1, int(new_mp))
+
+        if self._risk_budget_override is None:
+            cfg_rb_raw = float(config.HL_SPOT_MR_RISK_BUDGET)
+            cfg_rb = max(0.0, cfg_rb_raw) if math.isfinite(cfg_rb_raw) else 0.0
+            if ov is not None and "HL_SPOT_MR_RISK_BUDGET" in ov:
+                if self._cfg_at_snap_risk_budget is not None and not math.isclose(
+                    cfg_rb, self._cfg_at_snap_risk_budget, rel_tol=0.0, abs_tol=1e-12
+                ):
+                    new_rb = cfg_rb
+                else:
+                    new_rb = _override_float(ov, "HL_SPOT_MR_RISK_BUDGET", cfg_rb, min_val=0.0)
+            else:
+                if self._cfg_at_snap_risk_budget is None and self._snap_risk_budget is not None:
+                    self._cfg_at_snap_risk_budget = cfg_rb
+                if self._snap_risk_budget is not None and math.isclose(
+                    cfg_rb, self._cfg_at_snap_risk_budget, rel_tol=0.0, abs_tol=1e-12
+                ):
+                    new_rb = self._snap_risk_budget
+                else:
+                    new_rb = cfg_rb
+            self.risk_budget = max(0.0, float(new_rb))
+
+        cfg_top_n = max(1, int(config.HL_SPOT_MR_TOP_N))
+        if ov is not None and "HL_SPOT_MR_TOP_N" in ov:
+            if self._cfg_at_snap_top_n is not None and cfg_top_n != self._cfg_at_snap_top_n:
+                new_top_n = cfg_top_n
+            else:
+                new_top_n = _override_int(ov, "HL_SPOT_MR_TOP_N", cfg_top_n, min_val=1)
+        else:
+            if self._cfg_at_snap_top_n is None and self._snap_top_n is not None:
+                self._cfg_at_snap_top_n = cfg_top_n
+            if self._snap_top_n is not None and cfg_top_n == self._cfg_at_snap_top_n:
+                new_top_n = self._snap_top_n
+            else:
+                new_top_n = cfg_top_n
+        self.top_n = max(1, int(new_top_n))
+
+        cfg_v24_raw = float(config.HL_SPOT_MR_MIN_VOL24_USD)
+        cfg_v24 = max(0.0, cfg_v24_raw) if math.isfinite(cfg_v24_raw) else 0.0
+        if ov is not None and "HL_SPOT_MR_MIN_VOL24_USD" in ov:
+            if self._cfg_at_snap_min_vol24_usd is not None and not math.isclose(
+                cfg_v24, self._cfg_at_snap_min_vol24_usd, rel_tol=0.0, abs_tol=1e-9
+            ):
+                new_v24 = cfg_v24
+            else:
+                new_v24 = _override_float(ov, "HL_SPOT_MR_MIN_VOL24_USD", cfg_v24, min_val=0.0)
+        else:
+            if self._cfg_at_snap_min_vol24_usd is None and self._snap_min_vol24_usd is not None:
+                self._cfg_at_snap_min_vol24_usd = cfg_v24
+            if self._snap_min_vol24_usd is not None and math.isclose(
+                cfg_v24, self._cfg_at_snap_min_vol24_usd, rel_tol=0.0, abs_tol=1e-9
+            ):
+                new_v24 = self._snap_min_vol24_usd
+            else:
+                new_v24 = cfg_v24
+        self.min_vol24_usd = max(0.0, float(new_v24))
+
+        self.hourly.order_usd = (_MAX_GROSS_FRAC * self.capital_usd) / self.max_positions
+        self.hourly.top_n = self.top_n
+        self.hourly.min_vol24_usd = self.min_vol24_usd
 
     def _apply_snapshot_config_locked(self, art: dict, sel: dict) -> bool:
         cfg = art.get("config") if isinstance(art.get("config"), dict) else {}
+        ov = _active_runtime_overrides()
 
         raw_tf = str(sel.get("timeframe") or cfg.get("timeframe") or "1h").strip()
         tf_spec = mr_1h.TIMEFRAME_SPECS.get(raw_tf)
@@ -313,31 +477,51 @@ class HlSpotMrSession:
         self.timeframe = raw_tf
         self.tf_spec = tf_spec
 
+        self._snap_max_positions = None
         if self._max_positions_override is None:
             cfg_mp = cfg.get("max_positions")
             if cfg_mp is not None and not isinstance(cfg_mp, bool):
                 try:
-                    self.max_positions = max(1, int(cfg_mp))
+                    self._snap_max_positions = max(1, int(cfg_mp))
                 except (TypeError, ValueError):
-                    self.max_positions = max(1, int(config.HL_SPOT_MR_MAX_POSITIONS))
-            else:
-                self.max_positions = max(1, int(config.HL_SPOT_MR_MAX_POSITIONS))
+                    self._snap_max_positions = None
+            self._cfg_at_snap_max_positions = (
+                None if (ov is not None and "HL_SPOT_MR_MAX_POSITIONS" in ov)
+                else max(1, int(config.HL_SPOT_MR_MAX_POSITIONS))
+            )
 
+        self._snap_risk_budget = None
         if self._risk_budget_override is None:
             rb = _nonneg_float(cfg.get("risk_budget"), default=-1.0)
-            self.risk_budget = rb if rb > 0.0 else max(0.0, float(config.HL_SPOT_MR_RISK_BUDGET))
+            if rb > 0.0:
+                self._snap_risk_budget = float(rb)
+            cfg_rb_raw = float(config.HL_SPOT_MR_RISK_BUDGET)
+            self._cfg_at_snap_risk_budget = (
+                None if (ov is not None and "HL_SPOT_MR_RISK_BUDGET" in ov)
+                else (max(0.0, cfg_rb_raw) if math.isfinite(cfg_rb_raw) else 0.0)
+            )
 
+        self._snap_top_n = None
         cfg_top_n = cfg.get("top_n")
         if cfg_top_n is not None and not isinstance(cfg_top_n, bool):
             try:
-                self.top_n = max(1, int(cfg_top_n))
+                self._snap_top_n = max(1, int(cfg_top_n))
             except (TypeError, ValueError):
-                self.top_n = max(1, int(config.HL_SPOT_MR_TOP_N))
-        else:
-            self.top_n = max(1, int(config.HL_SPOT_MR_TOP_N))
+                self._snap_top_n = None
+        self._cfg_at_snap_top_n = (
+            None if (ov is not None and "HL_SPOT_MR_TOP_N" in ov)
+            else max(1, int(config.HL_SPOT_MR_TOP_N))
+        )
 
+        self._snap_min_vol24_usd = None
         cfg_v24 = _nonneg_float(cfg.get("min_vol24_usd"), default=-1.0)
-        self.min_vol24_usd = cfg_v24 if cfg_v24 >= 0.0 else float(config.HL_SPOT_MR_MIN_VOL24_USD)
+        if cfg_v24 >= 0.0:
+            self._snap_min_vol24_usd = float(cfg_v24)
+        cfg_v24_raw = float(config.HL_SPOT_MR_MIN_VOL24_USD)
+        self._cfg_at_snap_min_vol24_usd = (
+            None if (ov is not None and "HL_SPOT_MR_MIN_VOL24_USD" in ov)
+            else (max(0.0, cfg_v24_raw) if math.isfinite(cfg_v24_raw) else 0.0)
+        )
 
         cfg_hm = _pos_float(cfg.get("fee_hurdle_mult"))
         self.fee_hurdle_mult = cfg_hm if cfg_hm is not None else float(config.HL_SPOT_MR_FEE_HURDLE_MULT)
@@ -351,22 +535,20 @@ class HlSpotMrSession:
         else:
             self.sl_cooldown_bars = max(0, int(config.HL_SPOT_MR_SL_COOLDOWN_BARS))
 
-        order_usd = (_MAX_GROSS_FRAC * self.capital_usd) / self.max_positions
         if tf_changed:
             self.hourly = mr_1h.HourlyBarState(
                 timeframe=self.timeframe,
-                order_usd=order_usd,
+                order_usd=(_MAX_GROSS_FRAC * self.capital_usd) / self.max_positions,
                 fee_hurdle_mult=self.fee_hurdle_mult,
                 min_vol24_usd=self.min_vol24_usd,
                 top_n=self.top_n,
             )
+            self._forming_bars.clear()
             self._warm_pairs.clear()
             self._last_liq.clear()
         else:
-            self.hourly.top_n = self.top_n
-            self.hourly.min_vol24_usd = self.min_vol24_usd
             self.hourly.fee_hurdle_mult = self.fee_hurdle_mult
-            self.hourly.order_usd = order_usd
+        self._sync_runtime_config_locked()
         return tf_changed
 
     def _load_snapshot_locked(self, conn, *, is_reload: bool) -> bool:
@@ -766,6 +948,7 @@ class HlSpotMrSession:
         return breaches
 
     def _hydrate_history_locked(self) -> None:
+        self._forming_bars.clear()
         if self.timeframe == "1h":
             bars_by_pair = mr_1h.load_hourly_parquet(history_dir=self.history_dir)
             already_native = False
@@ -1180,6 +1363,7 @@ class HlSpotMrSession:
         *,
         now_ms: int | None = None,
         exits_only: bool = False,
+        ws_session_id: int | None = None,
     ) -> dict:
         """Process a batch of ``(stream, row)`` tuples from ``hl_spot.stream`` (supports empty heartbeat calls).
 
@@ -1188,6 +1372,14 @@ class HlSpotMrSession:
         while bar accumulation/finalization and new entries are strictly suppressed.
         """
         with self._lock:
+            if ws_session_id is not None:
+                sid = int(ws_session_id)
+                if sid != self._ws_session_id:
+                    self._forming_bars.clear()
+                    self._ws_session_id = sid
+            if exits_only and self._forming_bars:
+                self._forming_bars.clear()
+
             now_mono = time.monotonic()
             reloaded = False
             if not exits_only and (now_mono - self._last_reload_mono) >= _RELOAD_INTERVAL_S:
@@ -1200,6 +1392,8 @@ class HlSpotMrSession:
                         self._hydrate_history_locked()
                 except Exception as e:
                     log.warning("hl_spot_mr_session periodic snapshot reload failed: %s", e)
+
+            self._sync_runtime_config_locked()
 
             eff_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
             batch_candles: dict[str, list[dict]] = {}
@@ -1305,13 +1499,15 @@ class HlSpotMrSession:
                         ts_ms = int(row["ts_ms"])
                     except (KeyError, TypeError, ValueError):
                         continue
-                    if ts_ms <= 0:
+                    if ts_ms <= 0 or (ts_ms % int(self.tf_spec.iv_ms)) != 0:
                         continue
                     o_px = _pos_float(row.get("open"))
                     h_px = _pos_float(row.get("high"))
                     l_px = _pos_float(row.get("low"))
                     c_px = _pos_float(row.get("close"))
                     if o_px is None or h_px is None or l_px is None or c_px is None or h_px < l_px:
+                        continue
+                    if h_px + 1e-12 < max(o_px, c_px) or l_px - 1e-12 > min(o_px, c_px):
                         continue
                     vol_usd = _finite_float(row.get("vol_usd"))
                     if vol_usd is None or vol_usd < 0.0:
@@ -1322,33 +1518,97 @@ class HlSpotMrSession:
                     except (TypeError, ValueError):
                         n_trades = 0
                     hl_coin = str(row.get("hl_coin") or pair).strip()
-                    if not exits_only:
-                        self.hourly.push_official_closed_bar(
-                            pair,
-                            hl_coin,
-                            ts_ms,
-                            open_px=o_px,
-                            high_px=h_px,
-                            low_px=l_px,
-                            close_px=c_px,
-                            vol_usd=vol_usd,
-                            n_trades=n_trades,
-                        )
-                    self._last_close[pair] = float(c_px)
                     close_ts_raw = row.get("close_ts_ms")
                     close_ts_ms = (
                         int(close_ts_raw)
                         if (close_ts_raw is not None and not isinstance(close_ts_raw, bool))
                         else (ts_ms + int(self.tf_spec.iv_ms) - 1)
                     )
-                    if pair in self._open and close_ts_ms >= self._open[pair]["opened_at_ms"]:
-                        self._open[pair]["mark_px"] = float(c_px)
+
+                    if stream_name == "candles_closed":
+                        # Explicitly exchange-confirmed closed candle (e.g. REST candleSnapshot).
+                        if not exits_only:
+                            for k in [k for k in self._forming_bars if k[0] == pair and k[1] <= ts_ms]:
+                                self._forming_bars.pop(k, None)
+                            self.hourly.push_official_closed_bar(
+                                pair,
+                                hl_coin,
+                                ts_ms,
+                                open_px=o_px,
+                                high_px=h_px,
+                                low_px=l_px,
+                                close_px=c_px,
+                                vol_usd=vol_usd,
+                                n_trades=n_trades,
+                            )
+                        self._last_close[pair] = float(c_px)
+                        if pair in self._open and close_ts_ms >= self._open[pair]["opened_at_ms"]:
+                            self._open[pair]["mark_px"] = float(c_px)
+                    else:
+                        # Hyperliquid WS candle updates are unclosed forming ticks (no isClosed flag).
+                        # Buffer per (pair, ts_ms) and ONLY promote bucket T as exchange_confirmed once
+                        # a strictly newer bucket T_next > T arrives on the same continuous WS session.
+                        st_pair = self.hourly._pairs.get(pair)
+                        already_finalized = (
+                            st_pair is not None
+                            and st_pair.last_bar_ts_ms is not None
+                            and ts_ms <= st_pair.last_bar_ts_ms
+                        )
+                        has_newer_forming = any(
+                            p == pair and b_ts > ts_ms for (p, b_ts) in self._forming_bars
+                        )
+                        if not exits_only and not already_finalized and not has_newer_forming:
+                            older_keys = sorted(
+                                k for k in self._forming_bars if k[0] == pair and k[1] < ts_ms
+                            )
+                            for k in older_keys:
+                                prev_bar = self._forming_bars.pop(k)
+                                if (
+                                    prev_bar["ws_session_id"] == self._ws_session_id
+                                    and prev_bar["timeframe"] == self.timeframe
+                                ):
+                                    self.hourly.push_official_closed_bar(
+                                        pair,
+                                        prev_bar["hl_coin"],
+                                        int(prev_bar["ts_ms"]),
+                                        open_px=prev_bar["open"],
+                                        high_px=prev_bar["high"],
+                                        low_px=prev_bar["low"],
+                                        close_px=prev_bar["close"],
+                                        vol_usd=prev_bar["vol_usd"],
+                                        n_trades=prev_bar["n_trades"],
+                                    )
+                            self._forming_bars[(pair, ts_ms)] = {
+                                "pair": pair,
+                                "hl_coin": hl_coin,
+                                "ts_ms": ts_ms,
+                                "timeframe": self.timeframe,
+                                "ws_session_id": self._ws_session_id,
+                                "open": float(o_px),
+                                "high": float(h_px),
+                                "low": float(l_px),
+                                "close": float(c_px),
+                                "vol_usd": float(vol_usd),
+                                "n_trades": int(n_trades),
+                            }
+                        if not already_finalized and not has_newer_forming:
+                            self._last_close[pair] = float(c_px)
+                            if pair in self._open and close_ts_ms >= self._open[pair]["opened_at_ms"]:
+                                self._open[pair]["mark_px"] = float(c_px)
 
             # Finalize any UTC bars completed by eff_now_ms (suppressed while exits_only=True).
             if not exits_only:
                 evals.extend(self.hourly.finalize_due(float(eff_now_ms) / 1000.0, grace_s=_GRACE_S))
                 for ev in evals:
                     self._record_eval_locked(ev)
+                if self._forming_bars:
+                    for k in [
+                        k for k in self._forming_bars
+                        if (st_p := self.hourly._pairs.get(k[0])) is not None
+                        and st_p.last_bar_ts_ms is not None
+                        and k[1] <= st_p.last_bar_ts_ms
+                    ]:
+                        self._forming_bars.pop(k, None)
 
             # Drop stale or already-open pending entries (2-minute TTL).
             for p_drop in [

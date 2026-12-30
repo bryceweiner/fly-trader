@@ -1328,7 +1328,12 @@ class HourlyBarState:
         vol_usd: float,
         n_trades: int = 0,
     ) -> bool:
-        """Accept an official exchange-confirmed closed ``self.timeframe`` candle into ``pending_closed``."""
+        """Accept an official exchange-confirmed closed ``self.timeframe`` candle into ``pending_closed``.
+
+        Callers MUST only invoke this once bucket ``ts_ms`` is confirmed closed on the exchange (e.g.
+        when a strictly newer bucket arrives on the same continuous WS session, or from REST
+        ``candleSnapshot``). Never pass unclosed forming WS ``candle`` ticks directly here.
+        """
         if not all(math.isfinite(x) for x in (open_px, high_px, low_px, close_px, vol_usd)):
             return False
         if not (open_px > 0.0 and high_px > 0.0 and low_px > 0.0 and close_px > 0.0 and high_px >= low_px):
@@ -1341,15 +1346,23 @@ class HourlyBarState:
         st = self._get(pair, hl_coin)
         if st.last_bar_ts_ms is not None and ts_i <= st.last_bar_ts_ms:
             return False
-        # Clear any partial forming state for this same or older bucket so the official bar supersedes it cleanly.
-        if st.min_ts_ms >= 0 and (st.min_ts_ms // self.iv_ms) * self.iv_ms <= ts_i:
-            st.last_folded_min_ts_ms = max(st.last_folded_min_ts_ms, st.min_ts_ms)
-            st.min_ts_ms = -1
-            st.min_exchange_confirmed = False
-        if st.cur_h_ms is not None and st.cur_h_ms <= ts_i:
-            st.cur_h_ms = None
-            st.cur_min_count = 0
-            st.cur_exchange_confirmed = False
+        # Fold/park any strictly older 1m bucket first, then supersede only this exact closed bucket.
+        if st.min_ts_ms >= 0:
+            min_b_ms = (st.min_ts_ms // self.iv_ms) * self.iv_ms
+            if min_b_ms < ts_i:
+                self._fold_active_minute(st)
+            elif min_b_ms == ts_i:
+                st.last_folded_min_ts_ms = max(st.last_folded_min_ts_ms, st.min_ts_ms)
+                st.min_ts_ms = -1
+                st.min_exchange_confirmed = False
+        if st.cur_h_ms is not None:
+            if st.cur_h_ms < ts_i:
+                self._park_cur(st)
+            elif st.cur_h_ms == ts_i:
+                st.cur_h_ms = None
+                st.cur_min_count = 0
+                st.cur_exchange_confirmed = False
+        st.last_folded_min_ts_ms = max(st.last_folded_min_ts_ms, ts_i + self.iv_ms - 60_000)
         bar = _ClosedBar(
             ts_ms=ts_i,
             open=float(open_px),
