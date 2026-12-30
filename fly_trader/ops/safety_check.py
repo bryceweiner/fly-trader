@@ -28,6 +28,7 @@ WORKER_CHAINS: dict[str, set[str]] = {
     "hl_engine": {"hl"},
     "hl_spot_stream": {"hl_spot"},
     "kalshi_runner": {"kalshi"},
+    "kalshi_stream": {"kalshi"},
     "vault": {"sol", "rh"},
 }
 
@@ -214,10 +215,11 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
                         out["safe_paper_open"] += 1
 
         if _want_chain("kalshi") and _table_exists(c, "kalshi_positions"):
-            if _table_exists(c, "kalshi_corpus"):
+            if _table_exists(c, "kalshi_markets"):
                 sql = (
-                    "SELECT kp.id, kp.book, kp.ticker, kc.close_time "
-                    "FROM kalshi_positions kp LEFT JOIN kalshi_corpus kc ON kc.ticker = kp.ticker "
+                    "SELECT kp.id, kp.book, kp.ticker, "
+                    "COALESCE(km.expected_expiration_time, km.close_time) AS close_time "
+                    "FROM kalshi_positions kp LEFT JOIN kalshi_markets km ON km.ticker = kp.ticker "
                     "WHERE kp.status = 'open'"
                 )
             else:
@@ -333,6 +335,9 @@ def positions_near_exit(workers: Sequence[str] | None = None, within_min: int = 
             ("hl", "hl_order_intents",
              "SELECT count(*) AS n FROM hl_order_intents WHERE book LIKE 'live%' AND state IN ('pending', 'sent', 'acked', 'partial', 'unknown')",
              "hl_open_intents"),
+            ("kalshi", "kalshi_orders",
+             "SELECT count(*) AS n FROM kalshi_orders WHERE book LIKE 'live%' AND status IN ('submitting', 'timeout', 'submitted', 'resting')",
+             "kalshi_live_orders"),
         ]
         for ch, tbl, sql, label in inflight_queries:
             if not _want_chain(ch) or not _table_exists(c, tbl):

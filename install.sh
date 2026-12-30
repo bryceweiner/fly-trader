@@ -22,22 +22,88 @@ _cleanup_tmps() {
 }
 trap _cleanup_tmps EXIT
 
-# .env is bind-mounted into the running container as a single file, so it is rewritten in place (the same inode), never
-# replaced by a rename: the container would keep the old file, and what it appends there (the wallet key) would be lost.
-env_get() { K="$1" awk 'BEGIN { k = ENVIRON["K"] "=" } index($0, k) == 1 { val = substr($0, length(k) + 1); found = 1 } END { if (found) print val }' .env; }
-env_set() {
-  local tmp; tmp=$(mktemp)
-  _INSTALL_TMPS+=("$tmp")
-  K="$1" V="$2" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] } index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next } { print } END { if (!done) print k "=" v }' .env >"$tmp"
-  cat "$tmp" >.env; rm -f "$tmp"
+# When a container is running with .env bind-mounted as a single file, rewrite in place (preserving inode) WITHOUT
+# pre-truncating on open (dd conv=notrunc + exact-size truncate) so an interruption never leaves .env at 0 bytes;
+# otherwise use atomic same-filesystem rename (mv). Supports optional leading 'export ' prefixes.
+_env_is_bind_mounted() {
+  [ -f .env ] || return 1
+  if [ "${_ENV_INPLACE:-0}" = "1" ]; then
+    return 0
+  fi
+  command -v docker >/dev/null 2>&1 && [ -n "$(docker compose ps -q --status running fly 2>/dev/null || true)" ]
+}
+_env_truncate_to() {
+  local target=$1 sz=$2
+  if command -v truncate >/dev/null 2>&1; then
+    truncate -s "$sz" "$target"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))' "$target" "$sz"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'truncate($ARGV[0], $ARGV[1]) or die $!' "$target" "$sz"
+  else
+    dd if="$target" of="${target}.trunc.tmp" bs=1 count="$sz" 2>/dev/null && mv -f "${target}.trunc.tmp" "$target"
+  fi
+}
+_env_write_file() {
+  local tmp=$1 sz
+  chmod 600 "$tmp" 2>/dev/null || true
+  if _env_is_bind_mounted; then
+    sz=$(wc -c < "$tmp" | tr -d '[:space:]')
+    dd if="$tmp" of=.env conv=notrunc bs=65536 2>/dev/null
+    _env_truncate_to .env "$sz"
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" .env
+  fi
   chmod 600 .env 2>/dev/null || true
 }
-env_remove_empty() {
-  local tmp; tmp=$(mktemp)
+env_get() {
+  K="$1" awk '
+    BEGIN { k = ENVIRON["K"] "=" }
+    {
+      line = $0
+      sub(/^[[:space:]]*export[[:space:]]+/, "", line)
+      if (index(line, k) == 1) { val = substr(line, length(k) + 1); found = 1 }
+    }
+    END { if (found) print val }
+  ' .env
+}
+env_set() {
+  local tmp; tmp=$(mktemp ./.env.tmp.XXXXXX)
   _INSTALL_TMPS+=("$tmp")
-  K="$1" awk 'BEGIN { k = ENVIRON["K"] } index($0, k "=") == 1 && length($0) == length(k) + 1 { next } { print }' .env >"$tmp"
-  cat "$tmp" >.env; rm -f "$tmp"
-  chmod 600 .env 2>/dev/null || true
+  K="$1" V="$2" awk '
+    BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
+    {
+      line = $0
+      prefix = ""
+      if (match(line, /^[[:space:]]*export[[:space:]]+/)) {
+        prefix = substr(line, 1, RLENGTH)
+        line = substr(line, RLENGTH + 1)
+      }
+      if (index(line, k "=") == 1) {
+        if (!done) print prefix k "=" v
+        done = 1
+        next
+      }
+      print $0
+    }
+    END { if (!done) print k "=" v }
+  ' .env >"$tmp"
+  _env_write_file "$tmp"
+}
+env_remove_empty() {
+  local tmp; tmp=$(mktemp ./.env.tmp.XXXXXX)
+  _INSTALL_TMPS+=("$tmp")
+  K="$1" awk '
+    BEGIN { k = ENVIRON["K"] }
+    {
+      line = $0
+      sub(/^[[:space:]]*export[[:space:]]+/, "", line)
+      if (index(line, k "=") == 1 && substr(line, length(k) + 2) ~ /^[[:space:]]*$/) { next }
+      print $0
+    }
+  ' .env >"$tmp"
+  _env_write_file "$tmp"
 }
 
 # --------------------------------------------------------------------------------------------- where, and Docker
@@ -108,13 +174,29 @@ grep -q $'\r' docker/entrypoint.sh docker/bootstrap.sh && die "docker/*.sh have 
 # ----------------------------------------------------------------------------------------------- the API keys
 [ -f .env ] || { cp .env.example .env; chmod 600 .env; echo "created .env from .env.example"; }
 
-# 200: accepted; 401/403: refused; anything else (offline, rate-limited, an outage): not judged
-helius_status() { curl -s -o /dev/null -m 15 -w '%{http_code}' -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' "https://mainnet.helius-rpc.com/?api-key=$1" || true; }
-jupiter_status() { curl -s -o /dev/null -m 15 -w '%{http_code}' -H "x-api-key: $1" \
-  "https://api.jup.ag/tokens/v2/search?query=So11111111111111111111111111111111111111112" || true; }
-envio_status() { curl -s -o /dev/null -m 15 -w '%{http_code}' -H "Authorization: Bearer $1" \
-  "https://robinhood.hypersync.xyz/height" || true; }
+# 200: accepted; 401/403: refused; anything else (offline, rate-limited, an outage): not judged.
+# Pass credentials via curl -K - on stdin so API keys never appear in process argv / ps output.
+_curl_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '%s' "$s"
+}
+helius_status() {
+  local k; k=$(_curl_escape "$1")
+  printf 'url = "https://mainnet.helius-rpc.com/?api-key=%s"\nheader = "Content-Type: application/json"\n' "$k" \
+    | curl -s -o /dev/null -m 15 -w '%{http_code}' -K - -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' || true
+}
+jupiter_status() {
+  local k; k=$(_curl_escape "$1")
+  printf 'header = "x-api-key: %s"\nurl = "https://api.jup.ag/tokens/v2/search?query=So11111111111111111111111111111111111111112"\n' "$k" \
+    | curl -s -o /dev/null -m 15 -w '%{http_code}' -K - || true
+}
+envio_status() {
+  local k; k=$(_curl_escape "$1")
+  printf 'header = "Authorization: Bearer %s"\nurl = "https://robinhood.hypersync.xyz/height"\n' "$k" \
+    | curl -s -o /dev/null -m 15 -w '%{http_code}' -K - || true
+}
 
 ask_key() {  # NAME label signup-url check
   local name=$1 label=$2 where=$3 check=$4 v code tries=0
@@ -218,7 +300,7 @@ wait_healthy
 # ----------------------------------------------------------------------------------------------- bot wallets
 need_recreate=0
 pub=""
-if grep -q '^BOT_PRIVATE_KEY=' .env; then
+if grep -qE '^[[:space:]]*(export[[:space:]]+)?BOT_PRIVATE_KEY=' .env; then
   [ -n "$(env_get BOT_PRIVATE_KEY)" ] || die ".env has an empty BOT_PRIVATE_KEY= line: delete that line and run ./install.sh again"
   say "Solana bot wallet (already in .env)"
   docker compose exec -T fly fly-trader wallet show || true
@@ -231,9 +313,10 @@ else
 fi
 
 rh_pub=""
-if [ "$RH_CUR" = "1" ] && ! grep -q '^RH_BOT_PRIVATE_KEY=.' .env; then
+if [ "$RH_CUR" = "1" ] && ! grep -qE '^[[:space:]]*(export[[:space:]]+)?RH_BOT_PRIVATE_KEY=.' .env; then
   if ask_yes_no "Create a Robinhood Chain bot wallet now (writes RH_BOT_PRIVATE_KEY to .env)?" y; then
     env_remove_empty RH_BOT_PRIVATE_KEY
+    env_remove_empty RH_BOT_ADDRESS
     rh_out=$(docker compose exec -T fly fly-trader rh-wallet new | tail -n 1) || die "rh-wallet new failed"
     rh_pub=$(env_get RH_BOT_ADDRESS)
     echo "$rh_out"
@@ -242,9 +325,10 @@ if [ "$RH_CUR" = "1" ] && ! grep -q '^RH_BOT_PRIVATE_KEY=.' .env; then
 fi
 
 ely_pub=""
-if [ "$ELY_CUR" = "1" ] && ! grep -q '^ELY_BOT_PRIVATE_KEY=.' .env; then
+if [ "$ELY_CUR" = "1" ] && ! grep -qE '^[[:space:]]*(export[[:space:]]+)?ELY_BOT_PRIVATE_KEY=.' .env; then
   if ask_yes_no "Create an Elysium bot wallet now (writes ELY_BOT_PRIVATE_KEY to .env)?" y; then
     env_remove_empty ELY_BOT_PRIVATE_KEY
+    env_remove_empty ELY_BOT_ADDRESS
     ely_out=$(docker compose exec -T fly fly-trader ely-wallet new | tail -n 1) || die "ely-wallet new failed"
     ely_pub=$(env_get ELY_BOT_ADDRESS)
     echo "$ely_out"

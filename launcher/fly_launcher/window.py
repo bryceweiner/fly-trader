@@ -163,7 +163,7 @@ class ConfigWindow(QMainWindow):
             ("Stop", "danger", lambda: self._run_stack_action("Stop stack", docker_ctl.stop_stack, guard=True)),
             ("Restart", "", lambda: self._run_stack_action("Restart trader", docker_ctl.restart_fly, guard=True)),
             ("Recreate (Apply .env)", "", lambda: self._run_stack_action("Recreate trader", docker_ctl.recreate_fly, guard=True)),
-            ("Rebuild & Restart", "primary", lambda: self._run_stack_action("Rebuild & Restart", docker_ctl.build_and_start, guard=True)),
+            ("Rebuild & Restart", "primary", lambda: self._run_stack_action("Rebuild & Restart", self._rebuild_stack, guard=True)),
         ):
             b = QPushButton(label)
             if obj_name:
@@ -671,6 +671,11 @@ class ConfigWindow(QMainWindow):
             self.update_action_btn.setObjectName("")
         self.update_action_btn.style().unpolish(self.update_action_btn)
         self.update_action_btn.style().polish(self.update_action_btn)
+
+    def _rebuild_stack(self, repo_dir: Path) -> tuple[bool, str]:
+        if (Path(repo_dir) / ".git").exists():
+            return docker_ctl.sync_and_build(repo_dir)
+        return docker_ctl.build_and_start(repo_dir)
 
     def _on_update_action(self) -> None:
         upd = self._last_update

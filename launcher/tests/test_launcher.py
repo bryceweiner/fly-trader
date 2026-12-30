@@ -633,3 +633,104 @@ def test_updates_hf_repo_validation_redirect_guard_and_remote_failure(tmp_path, 
     assert u.state == "unknown" and u.severity == "warn"
 
 
+def test_audit3_p1d_launcher_scrub_validation_rebuild_guard_and_clone_watchdog(tmp_path, monkeypatch):
+    """MED-31, MED-35, LOW-10: path-auth RPC/DB scrubbing, COMPOSE_FILE/HF_REPO/UPDATE_INTERVAL_S validation,
+    rebuild_and_restart git sync + tray guard=True, and clone_repository watchdog timeout on silent stall."""
+    # 1. MED-35: SECRET_KEYS synced with fly_trader.config.SECRET_ENV_NAMES & scrubs path-authenticated RPC/DB URLs
+    from fly_trader import config as ft_config
+    missing = set(ft_config.SECRET_ENV_NAMES) - set(env_file.SECRET_KEYS)
+    assert missing == set(), f"launcher SECRET_KEYS missing: {missing}"
+
+    sol_rpc = "https://my-node.solana-mainnet.quiknode.pro/supersecretpathtoken12345/"
+    rh_rpc = "https://rh.quiknode.pro/rhsecretpathtoken99999/"
+    ely_rpc = "https://ely.example.com/v2/elysecretpathtoken77777"
+    db_url = "postgresql://fly:dbpass999@db:5432/fly_trader"
+    hc_url = "https://hc-ping.com/11112222-3333-4444-5555-666677778888"
+    env_vals = {
+        "HELIUS_API_KEY": "helius_12345678",
+        "JUPITER_API_KEY": "jupiter_12345678",
+        "SOLANA_RPC_URL": sol_rpc,
+        "RH_RPC_URL": rh_rpc,
+        "ELY_RPC_URL": ely_rpc,
+        "DATABASE_URL": db_url,
+        "HEALTHCHECK_URL": hc_url,
+    }
+    raw_log = f"err {sol_rpc} and {sol_rpc.rstrip('/')} and {rh_rpc} and {ely_rpc} and {db_url} and {hc_url}"
+    scrubbed = env_file.scrub_text(raw_log, env_vals)
+    for tok in ("supersecretpathtoken12345", "rhsecretpathtoken99999", "elysecretpathtoken77777", "dbpass999", "11112222-3333"):
+        assert tok not in scrubbed
+
+    # 2. MED-35: validate_settings validates COMPOSE_FILE, HF_REPO, UPDATE_INTERVAL_S
+    bad_errs = env_file.validate_settings({
+        "HELIUS_API_KEY": "helius_12345678",
+        "JUPITER_API_KEY": "jupiter_12345678",
+        "COMPOSE_FILE": "docker-compose.yml,docker-compose.typo.yml",
+        "HF_REPO": "../../evil",
+        "UPDATE_INTERVAL_S": "0",
+    })
+    assert any("COMPOSE_FILE" in e for e in bad_errs)
+    assert any("HF_REPO" in e for e in bad_errs)
+    assert any("UPDATE_INTERVAL_S" in e for e in bad_errs)
+
+    bad_neg = env_file.validate_settings({
+        "HELIUS_API_KEY": "helius_12345678",
+        "JUPITER_API_KEY": "jupiter_12345678",
+        "COMPOSE_FILE": "docker-compose.yml:docker-compose.cuda.yml",
+        "HF_REPO": "bryceweiner/fly-trader",
+        "UPDATE_INTERVAL_S": "-10",
+    })
+    assert len(bad_neg) == 1 and "UPDATE_INTERVAL_S" in bad_neg[0]
+
+    ok_errs = env_file.validate_settings({
+        "HELIUS_API_KEY": "helius_12345678",
+        "JUPITER_API_KEY": "jupiter_12345678",
+        "COMPOSE_FILE": "docker-compose.yml:docker-compose.cuda.yml",
+        "HF_REPO": "bryceweiner/fly-trader",
+        "UPDATE_INTERVAL_S": "3600",
+    })
+    assert ok_errs == []
+
+    # 3. MED-31: rebuild_and_restart uses sync_and_build when .git exists and falls back only when .git is absent
+    called: list[str] = []
+    monkeypatch.setattr(docker_ctl, "sync_and_build", lambda d, run=docker_ctl._default_run: called.append("sync") or (True, "synced"))
+    monkeypatch.setattr(docker_ctl, "build_and_start", lambda d, run=docker_ctl._default_run: called.append("build") or (True, "built"))
+    git_repo = tmp_path / "git_repo"
+    (git_repo / ".git").mkdir(parents=True)
+    assert docker_ctl.rebuild_and_restart(git_repo) == (True, "synced")
+    assert called == ["sync"]
+    no_git_repo = tmp_path / "no_git_repo"
+    no_git_repo.mkdir()
+    assert docker_ctl.rebuild_and_restart(no_git_repo) == (True, "built")
+    assert called == ["sync", "build"]
+
+    # Static AST/source verification for window.py & tray.py wiring (works even without PySide6)
+    win_src = (Path(__file__).resolve().parents[1] / "fly_launcher" / "window.py").read_text(encoding="utf-8")
+    tray_src = (Path(__file__).resolve().parents[1] / "fly_launcher" / "tray.py").read_text(encoding="utf-8")
+    assert "docker_ctl.sync_and_build" in win_src
+    assert 'self._run_stack_action("Rebuild & Restart", self._rebuild_stack, guard=True)' in win_src
+    assert 'self.window._run_stack_action("Rebuild & Restart", self.window._rebuild_stack, guard=True)' in tray_src
+    assert "docker_ctl.build_and_start" not in tray_src
+    assert "guard=False" not in tray_src
+
+    # 4. LOW-10: clone_repository watchdog kills silent stalling subprocess promptly and uses stdout=DEVNULL
+    import sys
+    import time as _time
+
+    seen_kwargs: list[dict] = []
+    real_popen = subprocess.Popen
+
+    def _stalling_popen(cmd, **kw):
+        seen_kwargs.append(dict(kw))
+        return real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kw)
+
+    monkeypatch.setattr(docker_ctl, "_CLONE_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(docker_ctl.subprocess, "Popen", _stalling_popen)
+    t0 = _time.monotonic()
+    ok_c, msg_c = docker_ctl.clone_repository(tmp_path / "stall_clone", progress_cb=lambda p, d: None)
+    elapsed = _time.monotonic() - t0
+    assert ok_c is False and "timed out" in msg_c
+    assert elapsed < 3.0, f"watchdog failed to unblock silent stall promptly (took {elapsed:.2f}s)"
+    assert seen_kwargs and seen_kwargs[0].get("stdout") == subprocess.DEVNULL
+
+
+

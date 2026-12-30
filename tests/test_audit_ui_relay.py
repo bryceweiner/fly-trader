@@ -536,9 +536,8 @@ def test_tools_and_scripts_hardening(tmp_path):
         mk._lit("hello\x00world")
     assert mk._lit("it's") == "'it''s'"
 
-    # vendor_kalshi no longer hardcodes local home paths
-    vk_src = (ROOT / "tools" / "vendor_kalshi.py").read_text()
-    assert not re.search(r"/(?:Users|home)/", vk_src)
+    # orphaned vendor_kalshi.py deleted (CLEAN-06)
+    assert not (ROOT / "tools" / "vendor_kalshi.py").exists()
 
     # kalshi_*.sh dead stubs removed (CLEAN-03)
     for name in ("kalshi_fly_after_selector.sh", "kalshi_selector_run.sh", "kalshi_selector_when_room.sh"):

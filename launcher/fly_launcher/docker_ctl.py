@@ -8,22 +8,18 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .env_file import EnvDocument, scrub_text
+from .env_file import ALLOWED_COMPOSE_FILES, EnvDocument, scrub_text
 
 Runner = Callable[..., subprocess.CompletedProcess]
 DEFAULT_REPO_URL = "https://github.com/bryceweiner/fly-trader.git"
 DEFAULT_REPO_BRANCH = "distribution"
-ALLOWED_COMPOSE_FILES: frozenset[str] = frozenset({
-    "docker-compose.yml",
-    "docker-compose.cuda.yml",
-    "docker-compose.rocm.yml",
-    "docker/compose.volumes.yml",
-})
+_CLONE_TIMEOUT_S = 600.0
 
 
 @dataclass(frozen=True)
@@ -510,6 +506,13 @@ def sync_and_build(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, st
     return ok_build, combined
 
 
+def rebuild_and_restart(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
+    """Fast-forward a git checkout via ``sync_and_build``; fall back to ``build_and_start`` only if no ``.git`` dir exists."""
+    if (Path(repo_dir) / ".git").exists():
+        return sync_and_build(repo_dir, run=run)
+    return build_and_start(repo_dir, run=run)
+
+
 def build_and_start(repo_dir: Path, run: Runner = _default_run) -> tuple[bool, str]:
     return _exec_compose(repo_dir, ("up", "-d", "--build"), run=run, timeout=1800)
 
@@ -594,7 +597,7 @@ def clone_repository(
     last_pct = 0
     if progress_cb is not None and run is _default_run:
         ensure_cli_path()
-        kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "bufsize": 0}
+        kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "bufsize": 0}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
@@ -603,17 +606,26 @@ def clone_repository(
             return False, f"{type(e).__name__}: {e}"
         buf = bytearray()
         tail_lines: list[str] = []
-        deadline = time.monotonic() + 600.0
+        timed_out = threading.Event()
+
+        def _watchdog_kill() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(_CLONE_TIMEOUT_S, _watchdog_kill)
+        timer.daemon = True
+        timer.start()
         try:
             assert proc.stderr is not None
             while True:
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    proc.wait(timeout=10)
-                    return False, "git clone timed out after 10 minutes."
+                if timed_out.is_set():
+                    break
                 chunk = proc.stderr.read(512)
                 if not chunk:
-                    if proc.poll() is not None:
+                    if proc.poll() is not None or timed_out.is_set():
                         break
                     continue
                 buf.extend(chunk)
@@ -631,6 +643,12 @@ def clone_repository(
                         tail_lines.append(line)
                         if len(tail_lines) > 20:
                             tail_lines.pop(0)
+            if timed_out.is_set():
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                return False, "git clone timed out after 10 minutes."
             if buf:
                 line = buf.decode("utf-8", errors="replace").strip()
                 if line:
@@ -641,13 +659,21 @@ def clone_repository(
                     else:
                         tail_lines.append(line)
             rc = proc.wait(timeout=30)
-            out_s = (proc.stdout.read().decode("utf-8", errors="replace").strip() if proc.stdout else "")
         except Exception as e:
-            proc.kill()
-            proc.wait(timeout=10)
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+            if timed_out.is_set():
+                return False, "git clone timed out after 10 minutes."
             return False, scrub_text(f"{type(e).__name__}: {e}")
+        finally:
+            timer.cancel()
+        if timed_out.is_set():
+            return False, "git clone timed out after 10 minutes."
         if rc != 0:
-            err_msg = "\n".join(tail_lines).strip() or out_s or f"git clone exited with status {rc}."
+            err_msg = "\n".join(tail_lines).strip() or f"git clone exited with status {rc}."
             return False, scrub_text(err_msg)
     else:
         try:

@@ -291,24 +291,91 @@ def archive_release(
     return entry
 
 
-def verify_staged_release(wt: Path, staged_dir: Path, principal: str) -> str:
-    """Verify the signed staging dir directly against ``wt/release/allowed_signers`` with ``principal``."""
+def check_min_release_file(wt: Path, *, next_seq: int, created_at: int, fly_update=None) -> tuple[int, int | None]:
+    """Validate ``wt/release/min_release.json`` (if present) does not exceed the release being published."""
+    fu = fly_update if fly_update is not None else load_fly_update(wt)
+    min_seq, min_created_at = fu.load_min_release(wt)
+    if min_seq > next_seq:
+        raise SystemExit(
+            f"release/min_release.json min_seq ({min_seq}) exceeds release seq being published ({next_seq})"
+        )
+    if min_created_at is not None and min_created_at > created_at:
+        raise SystemExit(
+            f"release/min_release.json min_created_at ({min_created_at}) exceeds release created_at ({created_at})"
+        )
+    return min_seq, min_created_at
+
+
+def update_min_release_file(wt: Path, min_seq: int, min_created_at: int) -> Path:
+    """Atomically write ``wt/release/min_release.json`` matching the published release floor."""
+    if not isinstance(min_seq, int) or isinstance(min_seq, bool) or min_seq <= 0:
+        raise SystemExit(f"invalid min_seq for min_release.json: {min_seq!r}")
+    if not isinstance(min_created_at, int) or isinstance(min_created_at, bool) or min_created_at < 0:
+        raise SystemExit(f"invalid min_created_at for min_release.json: {min_created_at!r}")
+    dst = wt / "release" / "min_release.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"min_seq": int(min_seq), "min_created_at": int(min_created_at)}) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".min_release.", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, dst)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return dst
+
+
+def verify_staged_release(
+    wt: Path,
+    staged_dir: Path,
+    principal: str,
+    *,
+    prev_allowed_signers: Path | bytes | None = None,
+) -> str:
+    """Verify the signed staging dir against ``wt/release/allowed_signers`` (and against ``prev_allowed_signers``
+    whenever ``release/allowed_signers`` changed, proving existing installed nodes will accept the key rotation)."""
     trusted = wt / "release" / "allowed_signers"
     if not trusted.is_file():
         raise SystemExit(
             f"missing {trusted}: self-hosted installs would refuse the release. Add release/allowed_signers (and commit) first"
         )
-    r = subprocess.run(
-        [sys.executable, str(wt / "deploy" / "fly_update.py"), "verify", str(staged_dir), str(trusted), principal],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode != 0:
-        err = (r.stderr or r.stdout or "").strip()
-        raise SystemExit(
-            f"staged release failed verification against {trusted} (principal={principal!r}): {err}"
+    cur_bytes = trusted.read_bytes()
+    active_lines = [l for l in cur_bytes.decode("utf-8", errors="replace").splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    if not active_lines:
+        raise SystemExit(f"staged release failed verification against {trusted}: no active release keys")
+
+    def _run_verify(signers_path: Path, who: str, label: str) -> str:
+        r = subprocess.run(
+            [sys.executable, str(wt / "deploy" / "fly_update.py"), "verify", str(staged_dir), str(signers_path), who],
+            capture_output=True,
+            text=True,
         )
-    return (r.stdout or "").strip()
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "").strip()
+            raise SystemExit(
+                f"staged release failed verification against {label} (principal={who!r}): {err}"
+            )
+        return (r.stdout or "").strip()
+
+    if prev_allowed_signers is not None:
+        prev_bytes = prev_allowed_signers.read_bytes() if isinstance(prev_allowed_signers, Path) else bytes(prev_allowed_signers)
+        if prev_bytes != cur_bytes:
+            if principal != KEY_ROTATION_PRINCIPAL:
+                raise SystemExit(
+                    f"release/allowed_signers changed vs previous release: must verify rotation with principal {KEY_ROTATION_PRINCIPAL!r}"
+                )
+            with tempfile.TemporaryDirectory() as td:
+                prev_file = Path(td) / "prev_allowed_signers"
+                prev_file.write_bytes(prev_bytes)
+                return _run_verify(prev_file, principal, "previous published release/allowed_signers")
+    return _run_verify(trusted, principal, str(trusted))
 
 
 def assert_fast_forward(worktree: Path, remote: str = "public", remote_branch: str = "distribution") -> None:
@@ -449,6 +516,16 @@ def main() -> None:
         assert_fast_forward(wt)
     if a.models:
         sh(sys.executable, str(wt / "tools" / "make_seed.py"), "--out", str(wt), capture=False)
+
+    fly_update = load_fly_update(wt)
+    seq, prev, prev_manifest = previous(a.repo)
+    next_seq = seq + 1
+    prev_created = int(prev_manifest.get("created_at") or 0) if isinstance(prev_manifest, dict) else 0
+    created_at = max(int(time.time()), prev_created)
+    check_min_release_file(wt, next_seq=next_seq, created_at=created_at, fly_update=fly_update)
+    if not a.dry_run:
+        update_min_release_file(wt, next_seq, created_at)
+
     if not a.skip_tests:
         sh(sys.executable, "-m", "pytest", "-q", "tests/test_release.py", "tests/test_autoupdate.py", "tests/test_model_io.py",
            cwd=wt, capture=False)
@@ -459,9 +536,7 @@ def main() -> None:
             sh("git", "add", "-A", cwd=wt)
             sh("git", "commit", "-m", f"Release {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}", cwd=wt, capture=False)
 
-    fly_update = load_fly_update(wt)
     commit = sh("git", "rev-parse", "HEAD", cwd=wt)
-    seq, prev, prev_manifest = previous(a.repo)
     with tempfile.TemporaryDirectory() as d:
         st = Path(d) / "release"
         st.mkdir()
@@ -493,13 +568,17 @@ def main() -> None:
         cur_signers_sha = next((f.get("sha256") for f in files if f.get("path") == "release/allowed_signers"), None)
         if cur_signers_sha is None:
             raise SystemExit("staged release omits release/allowed_signers (self-hosted installs refuse releases without trusted signers)")
-        if prev_signers_sha is not None and cur_signers_sha != prev_signers_sha and a.principal != KEY_ROTATION_PRINCIPAL:
-            raise SystemExit(
-                f"release/allowed_signers changed vs previous release: must sign with --principal {KEY_ROTATION_PRINCIPAL}"
-            )
-        prev_created = int(prev_manifest.get("created_at") or 0) if isinstance(prev_manifest, dict) else 0
-        created_at = max(int(time.time()), prev_created)
-        man = {"schema": 1, "seq": seq + 1, "prev_sha256": prev, "created_at": created_at, "git_commit": commit,
+        prev_signers_bytes: bytes | None = None
+        if prev_signers_sha is not None and cur_signers_sha != prev_signers_sha:
+            if a.principal != KEY_ROTATION_PRINCIPAL:
+                raise SystemExit(
+                    f"release/allowed_signers changed vs previous release: must sign with --principal {KEY_ROTATION_PRINCIPAL}"
+                )
+            prev_signers_bytes = _fetch_hf_bytes(a.repo, "release/allowed_signers", allow_404=False)
+            assert prev_signers_bytes is not None
+            if hashlib.sha256(prev_signers_bytes).hexdigest() != prev_signers_sha:
+                raise SystemExit("previous published release/allowed_signers sha256 mismatch on Hugging Face; refusing rotation")
+        man = {"schema": 1, "seq": next_seq, "prev_sha256": prev, "created_at": created_at, "git_commit": commit,
                "code_digest": code, "fly_version": fly_version, "fly_versions": fly_versions,
                "selector_versions": selector_versions, "files": files}
         raw_manifest = (json.dumps(man, indent=1, sort_keys=True) + "\n").encode("utf-8")
@@ -507,7 +586,7 @@ def main() -> None:
         print("signing release.json (approve the Touch ID / agent prompt)")
         sh("ssh-keygen", "-Y", "sign", "-f", str(a.key), "-n", "fly-trader-release", str(st / "release.json"))
         raw_sig = (st / "release.json.sig").read_bytes()
-        print(verify_staged_release(wt, st, a.principal))
+        print(verify_staged_release(wt, st, a.principal, prev_allowed_signers=prev_signers_bytes))
         existing_chain = fetch_existing_archive(a.repo, st, prev_seq=seq, strict=not a.dry_run)
         archive_release(
             st,

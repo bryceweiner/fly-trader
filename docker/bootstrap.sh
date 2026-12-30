@@ -22,19 +22,11 @@ for sub in ("policies", "selectors"):
             f.unlink(); print(f"fly-trader: removed {f} (not in this release)")
 PY
 fi
-for sub in policies selectors connectome; do
-  mkdir -p "data/brain/$sub"
-  for f in models/$sub/*; do [ -e "$f" ] || continue; [ -e "data/brain/$sub/$(basename "$f")" ] || cp "$f" "data/brain/$sub/"; done
-done
 # The wallet-skill inputs: the fitted config and the newest table. The table (~300 MB) is too big for git; it is
 # downloaded from Hugging Face and used only if its sha256 is the one pinned in models/wallet_skill/TABLE.sha256.
-# Nothing unverified reaches the engine.
+# Nothing unverified reaches the engine: when seed/release_seed.json is present, fly-trader apply-release below
+# validates every file under models/ (model_io.check_file + symlink refusal + sha256) before staging into data/.
 mkdir -p data/corpus/wallet_skill
-for f in models/wallet_skill/*; do
-  [ -e "$f" ] || continue
-  case "$(basename "$f")" in TABLE|TABLE.sha256) continue;; esac
-  [ -e "data/corpus/wallet_skill/$(basename "$f")" ] || cp "$f" data/corpus/wallet_skill/
-done
 T=""
 if [ -f models/wallet_skill/TABLE ]; then
   T=$(cat models/wallet_skill/TABLE 2>/dev/null || true)
@@ -67,10 +59,24 @@ fi
 [ -z "$T" ] || [ -e "data/corpus/wallet_skill/$T" ] || \
   echo "fly-trader: WARNING the wallet-skill table $T is missing or did not match its sha256; the paper selector will not trade and the fly's skill inputs read as zero until it is present (data/corpus/wallet_skill/$T)"
 mkdir -p fly_trader/ui/static/brain && cp models/geometry/* fly_trader/ui/static/brain/ 2>/dev/null || true
-fly-trader migrate-connectome --quiet-missing
 if [ -f seed/release_seed.json ]; then
-  fly-trader apply-release /app --bootstrap        # the shipped models, registered by file hash (fresh ids), idempotently
+  fly-trader apply-release /app --bootstrap        # validates models/ + stages into data/brain & wallet_skill + registers rows idempotently
 else
+  for sub in policies selectors connectome; do
+    mkdir -p "data/brain/$sub"
+    for f in models/$sub/*; do
+      [ -e "$f" ] || continue
+      [ ! -L "$f" ] || { echo "fly-trader: ERROR refusing symlink $f" >&2; exit 1; }
+      [ -e "data/brain/$sub/$(basename "$f")" ] || cp "$f" "data/brain/$sub/"
+    done
+  done
+  for f in models/wallet_skill/*; do
+    [ -e "$f" ] || continue
+    [ ! -L "$f" ] || { echo "fly-trader: ERROR refusing symlink $f" >&2; exit 1; }
+    case "$(basename "$f")" in TABLE|TABLE.sha256) continue;; esac
+    [ -e "data/corpus/wallet_skill/$(basename "$f")" ] || cp "$f" data/corpus/wallet_skill/
+  done
   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f seed/seed.sql
 fi
+fly-trader migrate-connectome --quiet-missing
 echo "fly-trader: device $(python -c 'from fly_trader.brain import device; print(device.describe(device.resolve()))' 2>/dev/null || echo unknown)"
