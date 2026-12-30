@@ -300,7 +300,7 @@ class FlyBook:
     def _load_bootstrap(self, boot: dict | None, *, preloaded: dict | None = None) -> None:
         b = self.brain
         if b is not None:        # another chain's book: shares the read-only FlyNet weights/lock, owns its own plastic memory & governance
-            self.boot_id = b.boot_id; self.fly = b.fly; self.connectome_name = b.connectome_name; self.capture_ok = False
+            self.boot_id = b.boot_id; self.fly = b.fly; self.connectome_name = b.connectome_name; self.capture_ok = True
             self.fly_lock = b.fly_lock                       # the chains' live phases run at once: one model, one at a time
             self.teacher_models = b.teacher_models; self.idx = b.idx; self.names = b.names; self.holds = b.holds; self.H = b.H
             self._follow_deployed(initial=True)              # the gate: this chain's own selector (each chain its own, 2026-11-28)
@@ -327,7 +327,7 @@ class FlyBook:
                     self.connectome_name = ""
                 self.teacher_models = self._teacher_models(boot)
             self.fly_lock = _MPS_LOCK if self.fly.net.dev.type == "mps" else getattr(self, "fly_lock", None) or threading.Lock()
-            self.capture_ok = (self.chain == "sol")
+            self.capture_ok = True
             self.idx = np.asarray([X_COLS.index(c) for c in self.fly.cols], dtype=int)
             self.names = list(self.fly.strategies); self.holds = {k: float(self.fly.rules[k]["hold_min"]) * 60.0 for k in self.names}
             self.H = max(self.holds.values())
@@ -1482,12 +1482,16 @@ class FlyBook:
             self.capture_ok = False
             log.exception("brain activity capture disabled for this session")
 
+    def _activity_dir(self) -> Path:
+        base = activity_dir()
+        return base if self.chain == "sol" else base.parent / f"activity_{self.chain}"
+
     def _write_capture(self) -> None:
         a, self._activity = self._activity, None
         if a is None or not self.capture_ok:
             return
         try:
-            activity.write(activity_dir(), a[0], a[1], n_rows=a[2], n_cand=a[3], connectome=self.connectome_name)
+            activity.write(self._activity_dir(), a[0], a[1], n_rows=a[2], n_cand=a[3], connectome=self.connectome_name)
         except Exception:
             self.capture_ok = False
             log.exception("brain activity capture disabled for this session")
@@ -1605,8 +1609,9 @@ class FlyBook:
                 self._rollback(conn, now, c, sid, name=name)
         if self.brain is None:
             self._prune(conn, now)
-            if self.chain == "sol":
-                activity.prune(activity_dir(), now - activity.KEEP_S)
+        act_d = self._activity_dir()
+        if self.capture_ok or act_d.exists():
+            activity.prune(act_d, now - activity.KEEP_S)
         self._handover_check(conn, now)
 
     def _snapshot(self, conn, now: float, good: bool, checks: dict) -> int:

@@ -38,6 +38,7 @@ export type FlyData = {
 
 export type BrainPayload = {
   version: 1
+  chain?: string
   unavailable?: string
   geometry?: GeometryRef
   emphasis?: string[]

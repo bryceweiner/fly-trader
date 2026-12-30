@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { brainTopic, brainTopicParams } from '../brain/BrainPanel'
+import { brainTitle, brainTopic, brainTopicParams } from '../brain/BrainPanel'
 import { cachedFrame, normalise, payloadFrame, type FlyData } from '../brain/data'
 import { summaryWidgetFor, type StatusRow } from '../components/StatusStrip'
 import { decodeTarget, encodeTarget } from '../context'
@@ -112,6 +112,11 @@ describe('MED-37e: Chain-aware 3D Brain and per-chain frame cache isolation', ()
     expect(brainTopicParams('memecoin', 'bootstrap', 'ely')).toEqual({ mode: 'bootstrap', chain: 'ely' })
     expect(brainTopicParams('hl', 'bootstrap', 'rh')).toEqual({ mode: 'bootstrap' })
     expect(brainTopicParams('hl', '24h', 'ely')).toEqual({ mode: '24h' })
+    expect(brainTitle('memecoin', 'Solana')).toBe("The fly's brain · Solana")
+    expect(brainTitle('memecoin', 'Robinhood Chain')).toBe("The fly's brain · Robinhood Chain")
+    expect(brainTitle('memecoin', 'Elysium')).toBe("The fly's brain · Elysium")
+    expect(brainTitle('memecoin')).toBe("The fly's brain")
+    expect(brainTitle('hl', 'Robinhood Chain')).toBe("The HL fly's brain")
   })
 
   it('isolates cached memecoin frames per chain even for identical minute stamps', () => {

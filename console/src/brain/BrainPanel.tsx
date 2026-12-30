@@ -47,6 +47,11 @@ export function brainTopicParams(variant: BrainVariant, mode: Mode, chain: strin
   return variant === 'memecoin' ? { mode, chain } : { mode }
 }
 
+export function brainTitle(variant: BrainVariant, marketName?: string): string {
+  const base = HEAD[variant].title
+  return variant === 'memecoin' && marketName ? `${base} · ${marketName}` : base
+}
+
 /** The greatest stamp ≤ ``at`` in a sorted list, or null. */
 function stampAt(minutes: string[], at: string): string | null {
   let lo = 0, hi = minutes.length - 1, out: string | null = null
@@ -65,7 +70,7 @@ function after(minutes: string[], at: string): number {
 }
 
 export function BrainPanel({ variant }: { variant: BrainVariant }) {
-  const { chain } = useApp()
+  const { chain, market } = useApp()
   const activeChain = variant === 'memecoin' ? chain : undefined
   const modeKey = variant === 'hl' ? 'hlbrain_pmode' : 'brain_pmode'
   const topicName = brainTopic(variant)
@@ -73,20 +78,22 @@ export function BrainPanel({ variant }: { variant: BrainVariant }) {
   const mode: Mode = MODES.includes(storedMode) ? storedMode : 'bootstrap'
   const t = useTopic<BrainPayload>(topicName, brainTopicParams(variant, mode, chain))
   const scopeKey = `${variant}:${activeChain ?? ''}`
+  const matched = t.data && (variant !== 'memecoin' || !t.data.chain || t.data.chain === activeChain) ? t.data : undefined
   const [last, setLast] = useState<{ scope: string; data: BrainPayload } | undefined>(undefined)       // keep previous mode up while new mode loads, never across chain switches
-  useEffect(() => { if (t.data) setLast({ scope: scopeKey, data: t.data }) }, [t.data, scopeKey])
-  const data = t.data ?? (last?.scope === scopeKey ? last.data : undefined)
+  useEffect(() => { if (matched) setLast({ scope: scopeKey, data: matched }) }, [matched, scopeKey])
+  const data = matched ?? (last?.scope === scopeKey ? last.data : undefined)
   const h = HEAD[variant]
-  if (data && !data.unavailable && data.geometry) return <BrainView data={data} variant={variant} chain={activeChain} mode={mode} setMode={setMode} error={t.error} />
+  const title = brainTitle(variant, market?.name)
+  if (data && !data.unavailable && data.geometry) return <BrainView data={data} variant={variant} chain={activeChain} title={title} mode={mode} setMode={setMode} error={t.error} />
   return (
-    <Card title={h.title} icon="neurology" sub={h.sub}>
+    <Card title={title} icon="neurology" sub={h.sub}>
       {!data ? (t.error ? <Callout kind="error">{t.error}</Callout> : <div className="skeleton" style={{ height: h.height }} />)
         : <Caption>{data.unavailable || 'No brain to draw: the payload has no geometry.'}</Caption>}
     </Card>
   )
 }
 
-function BrainView({ data, variant, chain, mode, setMode, error }: { data: BrainPayload; variant: BrainVariant; chain?: string; mode: Mode; setMode: (m: Mode) => void; error?: string }) {
+function BrainView({ data, variant, chain, title, mode, setMode, error }: { data: BrainPayload; variant: BrainVariant; chain?: string; title: string; mode: Mode; setMode: (m: Mode) => void; error?: string }) {
   const singleFly: FlyName = variant === 'hl' ? 'hl' : 'memecoin'
   const fly = useMemo(() => normalise(data)[0], [data])
   const [storedSpeed, setSpeed] = useStored<Speed>('brain_speed', '1')
@@ -287,7 +294,7 @@ function BrainView({ data, variant, chain, mode, setMode, error }: { data: Brain
   )
 
   return (
-    <Card title={h.title} icon="neurology" sub={h.sub} actions={actions}>
+    <Card title={title} icon="neurology" sub={h.sub} actions={actions}>
       {error && <Callout kind="error">{error} (showing the last good data)</Callout>}
       <div className="brain-controls">
         <div className="field">

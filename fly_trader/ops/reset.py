@@ -188,9 +188,11 @@ def reset_kalshi_fly(reason: str = "operator", archive: bool = True) -> dict:
     return {"archived_to": str(out_dir) if archive else None, "rows": counts}
 
 
-def activity_dir() -> Path:
-    """The fly's per-minute network activity for the console's brain view (``brain/activity.py``)."""
-    return config.BRAIN_DIR / "activity"
+def activity_dir(chain: str = "sol") -> Path:
+    """The fly's per-minute network activity for the console's brain view (``brain/activity.py``).
+    Solana uses ``data/brain/activity``; other chains use ``data/brain/activity_<chain>``."""
+    c = markets.for_chain(chain).chain if chain else "sol"
+    return config.BRAIN_DIR / ("activity" if c == "sol" else f"activity_{c}")
 
 
 def hl_fly_state_dir() -> Path:
@@ -261,7 +263,11 @@ def reset_fly(reason: str = "operator", archive: bool = True, chain: str | None 
         conn.execute("DELETE FROM book_state WHERE book = ANY(%s)", (list(target_books),))
         conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (status_keys,))
     if c is None:
-        for d, name in ((fly_state_dir(), "plastic"), (activity_dir(), "activity")):     # its learned state and its recorded activity
+        dirs = [(fly_state_dir(), "plastic")] + [
+            (activity_dir(ch), "activity" if ch == "sol" else f"activity_{ch}")
+            for ch in markets.MARKETS
+        ]
+        for d, name in dirs:     # its learned state and its recorded activity across every chain
             if d.exists():
                 if archive:
                     out_dir.mkdir(parents=True, exist_ok=True); shutil.move(str(d), str(out_dir / name))
@@ -278,11 +284,13 @@ def reset_fly(reason: str = "operator", archive: bool = True, chain: str | None 
                     (out_dir / "plastic").mkdir(parents=True, exist_ok=True); shutil.move(str(f), str(out_dir / "plastic" / f.name))
                 else:
                     f.unlink(missing_ok=True)
-        if c == "sol" and activity_dir().exists():
+        act_d = activity_dir(c)
+        if act_d.exists():
+            act_name = "activity" if c == "sol" else f"activity_{c}"
             if archive:
-                out_dir.mkdir(parents=True, exist_ok=True); shutil.move(str(activity_dir()), str(out_dir / "activity"))
+                out_dir.mkdir(parents=True, exist_ok=True); shutil.move(str(act_d), str(out_dir / act_name))
             else:
-                shutil.rmtree(activity_dir())
+                shutil.rmtree(act_d)
     label = f"plastic fly ({c}) reset to its bootstrap ({reason})" if c else f"plastic fly reset to its bootstrap ({reason})"
     record_event("warning", "reset", label, {"archived_to": str(out_dir) if archive else None, "rows": counts, "chain": c})
     log.info("plastic fly reset (%s, chain=%s): %s", reason, c, counts)

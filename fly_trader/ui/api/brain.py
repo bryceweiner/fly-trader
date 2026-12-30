@@ -293,7 +293,7 @@ def brain_memecoin(params: dict) -> dict:
     elif mins:
         msg = None
     elif mk.chain != "sol":
-        msg = (f"Per-minute neural activity recording is Solana-only; showing {mk.name} learned pathways on the resting connectome."
+        msg = (f"The {mk.name} fly has not scored a minute yet."
                if running else f"The {mk.name} fly is not running: this is the resting brain.")
     else:
         msg = "The fly has not scored a minute yet." if running else "The fly is not running: this is the resting brain."

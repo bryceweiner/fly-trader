@@ -684,6 +684,7 @@ def test_med37e_brain_memecoin_and_http_routes_isolate_non_solana_chains(console
         rh_p = console.topic("brain.memecoin", chain="rh").json()
     assert rh_p["chain"] == "rh" and rh_p["minutes"] == [] and rh_p["activity_b64"] is None
     assert "Robinhood Chain" in (rh_p["caption"] or "") and "Robinhood Chain" in (rh_p["message"] or "")
+    assert "Solana-only" not in (rh_p["message"] or "")
     assert console.get(f"/api/brain/activity/memecoin/{stamp}?chain=rh").status_code == 404
     assert console.get("/api/brain/neuron/memecoin/1?chain=rh").status_code == 404
 
@@ -698,17 +699,51 @@ def test_med37e_brain_memecoin_and_http_routes_isolate_non_solana_chains(console
     assert console.get(f"/api/brain/activity/memecoin/{stamp}?chain=unknown").status_code == 404
     assert console.get("/api/brain/neuron/memecoin/0?chain=unknown").status_code == 404
 
-    # If a chain-specific activity_rh/ dir DOES exist, RH reads its own frames (never Solana's)
-    rh_act = tmp_path / "activity_rh"
-    rh_act.mkdir()
-    activity.write(rh_act, t0, np.array([-5, 77, 1, 2], dtype=np.int8), n_rows=12, n_cand=3, connectome="c.npz")
+    # FlyBook._write_capture writes per-chain frames into activity/, activity_rh/, activity_ely/ (isolated per network)
+    from fly_trader.agent import fly_session
+    from fly_trader.ops import reset as ops_reset
+
+    monkeypatch.setattr(fly_session, "activity_dir", lambda: sol_act)
+    assert ops_reset.activity_dir("sol") == tmp_path / "activity"
+    assert ops_reset.activity_dir("rh") == tmp_path / "activity_rh"
+    assert ops_reset.activity_dir("ely") == tmp_path / "activity_ely"
+
+    for ch, vec, n_rows, n_cand in (
+        ("rh", np.array([-5, 77, 1, 2], dtype=np.int8), 12, 3),
+        ("ely", np.array([33, -44, 55, -66], dtype=np.int8), 8, 1),
+    ):
+        fb = fly_session.FlyBook.__new__(fly_session.FlyBook)
+        fb.chain = ch
+        fb.capture_ok = True
+        fb.connectome_name = "c.npz"
+        fb._activity = (t0, vec, n_rows, n_cand)
+        fb._write_capture()
+        assert fb._activity is None
+        assert fb._activity_dir() == tmp_path / f"activity_{ch}"
+
     brain.minutes.cache_clear()
     rh_p2 = console.topic("brain.memecoin", chain="rh").json()
-    assert rh_p2["minutes"] == [stamp] and rh_p2["rows"] == 12
+    assert rh_p2["minutes"] == [stamp] and rh_p2["rows"] == 12 and rh_p2["message"] is None
     r_ra = console.get(f"/api/brain/activity/memecoin/{stamp}?chain=rh")
     assert r_ra.status_code == 200 and np.frombuffer(r_ra.content, dtype=np.int8).tolist() == [-5, 77, 1, 2]
     r_rn = console.get("/api/brain/neuron/memecoin/1?chain=rh")
     assert r_rn.status_code == 200 and r_rn.json()["series"][0]["v"] == 77
+
+    ely_p2 = console.topic("brain.memecoin", chain="ely").json()
+    assert ely_p2["minutes"] == [stamp] and ely_p2["rows"] == 8 and ely_p2["message"] is None
+    r_ea = console.get(f"/api/brain/activity/memecoin/{stamp}?chain=ely")
+    assert r_ea.status_code == 200 and np.frombuffer(r_ea.content, dtype=np.int8).tolist() == [33, -44, 55, -66]
+    r_en = console.get("/api/brain/neuron/memecoin/1?chain=ely")
+    assert r_en.status_code == 200 and r_en.json()["series"][0]["v"] == -44
+
+    # Pruning RH activity removes old RH frames without touching Solana or Elysium
+    old_t = t0 - activity.KEEP_S - 120.0
+    activity.write(tmp_path / "activity_rh", old_t, np.array([1, 1, 1, 1], dtype=np.int8), n_rows=2, n_cand=0, connectome="c.npz")
+    activity.write(sol_act, old_t, np.array([2, 2, 2, 2], dtype=np.int8), n_rows=2, n_cand=0, connectome="c.npz")
+    assert activity.prune(tmp_path / "activity_rh", t0 - activity.KEEP_S) == 1
+    assert activity.listing(tmp_path / "activity_rh") == [stamp]
+    assert len(activity.listing(sol_act)) == 2
+    assert activity.listing(tmp_path / "activity_ely") == [stamp]
 
 
 # ---------------------------------------------------------------- LOW-12
