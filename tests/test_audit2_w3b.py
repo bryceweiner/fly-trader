@@ -275,7 +275,7 @@ def test_med27b_brain_neuron_endpoint_supports_hl_via_geometry(console, monkeypa
     assert r_oob.status_code == 404
 
     panel_src = (ROOT / "console" / "src" / "brain" / "BrainPanel.tsx").read_text(encoding="utf-8")
-    assert "export type BrainVariant = 'memecoin' | 'flies' | 'hl'" in panel_src
+    assert "export type BrainVariant = 'memecoin' | 'hl'" in panel_src
     assert "'brain.hl'" in panel_src
 
 
@@ -450,7 +450,7 @@ def test_med27d_and_low04c_hl_has_account_book_status_fallback_and_live_n_open(c
 
     # Hyperliquid.tsx hides Live option when !live_enabled && live_open === 0
     hl_tsx = (ROOT / "console" / "src" / "pages" / "Hyperliquid.tsx").read_text(encoding="utf-8")
-    assert "ovData?.live_enabled || (ovData?.live_open ?? 0) > 0" in hl_tsx
+    assert "data?.live_enabled || (data?.live_open ?? 0) > 0" in hl_tsx
 
 
 # ---------------------------------------------------------------- MED-27e & CLEAN-04
