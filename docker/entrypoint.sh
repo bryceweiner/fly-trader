@@ -4,10 +4,15 @@
 set -e
 cd /app
 chmod +x docker/bootstrap.sh 2>/dev/null || true
-if [ "${AUTO_UPDATE:-1}" = "1" ]; then
-  exec python -m fly_trader.ops.autoupdate
-fi
-python -m fly_trader.ops.autoupdate --record-disabled 2>/dev/null || true
-sh docker/bootstrap.sh
-echo "fly-trader: console at http://localhost:${PORT:-8501}"
-exec fly-trader ui --port "${PORT:-8501}"
+_au=$(printf '%s' "${AUTO_UPDATE:-1}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+case "$_au" in
+  0|false|no|off)
+    python -m fly_trader.ops.autoupdate --record-disabled 2>/dev/null || true
+    sh docker/bootstrap.sh
+    echo "fly-trader: console at http://localhost:${PORT:-8501}"
+    exec fly-trader ui --port "${PORT:-8501}"
+    ;;
+  *)
+    exec python -m fly_trader.ops.autoupdate
+    ;;
+esac

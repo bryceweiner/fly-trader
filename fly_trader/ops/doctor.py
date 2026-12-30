@@ -172,8 +172,11 @@ def check_env_items(env_path: Path) -> tuple[dict[str, str], list[dict]]:
         items.append(_item("env:RH_SPOT_BOT_ADDRESS", "error", "RH_SPOT_BOT_PRIVATE_KEY is set without matching RH_SPOT_BOT_ADDRESS."))
     if values.get("ELY_BOT_PRIVATE_KEY") and not values.get("ELY_BOT_ADDRESS"):
         items.append(_item("env:ELY_BOT_ADDRESS", "error", "ELY_BOT_PRIVATE_KEY is set without matching ELY_BOT_ADDRESS."))
-    if _truthy(values.get("HL_LIVE_ENABLED"), False) and (not values.get("HL_WALLET_ADDRESS") or not values.get("HL_PRIVATE_KEY")):
-        items.append(_item("env:HL_LIVE", "warn", "HL_LIVE_ENABLED=1 requires HL_WALLET_ADDRESS and a delegated API/agent HL_PRIVATE_KEY."))
+    hl_live = _truthy(values.get("HL_LIVE_ENABLED") or values.get("PERPS_LIVE_ENABLED"), False)
+    hl_addr = (values.get("HL_WALLET_ADDRESS") or values.get("HYPERLIQUID_WALLET_ADDRESS") or "").strip()
+    hl_key = (values.get("HL_PRIVATE_KEY") or values.get("HYPERLIQUID_PRIVATE_KEY") or "").strip()
+    if hl_live and (not hl_addr or not hl_key):
+        items.append(_item("env:HL_LIVE", "warn", "HL_LIVE_ENABLED=1 requires HL_WALLET_ADDRESS (or HYPERLIQUID_WALLET_ADDRESS) and a delegated API/agent HL_PRIVATE_KEY (or HYPERLIQUID_PRIVATE_KEY)."))
     return values, items
 
 
@@ -342,22 +345,42 @@ def probe_providers(env_map: dict[str, str], timeout_s: float = 10.0) -> list[di
         else:
             items.append(_item("probe:envio", "warn", f"Envio HyperSync probe inconclusive ({scrub_secrets(err or f'HTTP {code}', env_map)})"))
 
-    rh_expected = 46630 if _truthy(env_map.get("RH_TESTNET"), False) else int(env_map.get("RH_CHAIN_ID") or config.RH_CHAIN_ID)
+    rh_expected: int | None = None
+    if rh_on:
+        if _truthy(env_map.get("RH_TESTNET"), False):
+            rh_expected = 46630
+        else:
+            raw_rh_cid = (env_map.get("RH_CHAIN_ID") or "").strip()
+            if not raw_rh_cid:
+                rh_expected = int(config.RH_CHAIN_ID)
+            else:
+                try:
+                    rh_expected = int(raw_rh_cid)
+                except ValueError:
+                    items.append(_item("probe:rh_chain_id", "error", f"Invalid RH_CHAIN_ID (expected integer): {scrub_secrets(raw_rh_cid, env_map)!r}"))
     alchemy = (env_map.get("ALCHEMY_API_KEY") or "").strip()
-    if alchemy and rh_on:
+    if alchemy and rh_on and rh_expected is not None:
         url = f"https://robinhood-testnet.g.alchemy.com/v2/{alchemy}" if rh_expected == 46630 else f"https://robinhood-mainnet.g.alchemy.com/v2/{alchemy}"
         items.append(_probe_evm_chain("probe:alchemy_rh", "Alchemy RH RPC", url, rh_expected, env_map, timeout_s))
 
     qn_url = (env_map.get("QUICKNODE_RH_API_URL") or "").strip()
     qn_key = (env_map.get("QUICKNODE_RH_API_KEY") or "").strip()
-    if qn_url and rh_on:
+    if qn_url and rh_on and rh_expected is not None:
         full = qn_url if (not qn_key or qn_key in qn_url) else (qn_url.rstrip("/") + "/" + qn_key)
         items.append(_probe_evm_chain("probe:quicknode_rh", "QuickNode RH RPC", full, rh_expected, env_map, timeout_s))
 
     if ely_on:
-        ely_expected = int(env_map.get("ELY_CHAIN_ID") or config.ELY_CHAIN_ID)
+        ely_expected: int | None = None
+        raw_ely_cid = (env_map.get("ELY_CHAIN_ID") or "").strip()
+        if not raw_ely_cid:
+            ely_expected = int(config.ELY_CHAIN_ID)
+        else:
+            try:
+                ely_expected = int(raw_ely_cid)
+            except ValueError:
+                items.append(_item("probe:ely_chain_id", "error", f"Invalid ELY_CHAIN_ID (expected integer): {scrub_secrets(raw_ely_cid, env_map)!r}"))
         ely_url = (env_map.get("ELY_RPC_URL_TX") or env_map.get("ELY_RPC_URL") or config.ELY_RPC_URL or "").strip()
-        if ely_url:
+        if ely_url and ely_expected is not None:
             items.append(_probe_evm_chain("probe:ely_rpc", "Elysium RPC", ely_url, ely_expected, env_map, timeout_s))
     return items
 
@@ -498,6 +521,7 @@ _INFLIGHT_QUERIES = (
     ("ely_intents", "SELECT count(*) AS n FROM ely_intents WHERE state NOT IN ('done', 'failed', 'aborted')", "ely_open_intents"),
     ("ely_txs", "SELECT count(*) AS n FROM ely_txs WHERE status IN ('signed', 'sent', 'broadcast_unknown') AND applied_at IS NULL", "ely_pending_txs"),
     ("hl_order_intents", "SELECT count(*) AS n FROM hl_order_intents WHERE book LIKE 'live%' AND state IN ('pending', 'sent', 'acked', 'partial', 'unknown')", "hl_open_intents"),
+    ("kalshi_orders", "SELECT count(*) AS n FROM kalshi_orders WHERE book LIKE 'live%' AND status IN ('submitting', 'timeout', 'submitted', 'resting')", "kalshi_live_orders"),
 )
 
 
@@ -511,7 +535,10 @@ def _collect_inflight(conn) -> list[dict]:
         if not _table_exists(conn, tbl):
             continue
         cur = conn.execute(sql)
-        r = _row_to_dict(cur, cur.fetchone())
+        raw = cur.fetchone()
+        if raw is None:
+            continue
+        r = _row_to_dict(cur, raw)
         n = int(r.get("n") or 0)
         if n > 0:
             found.append({"kind": label, "table": tbl, "count": n})

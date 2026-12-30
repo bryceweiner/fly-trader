@@ -184,18 +184,28 @@ def _set(conn, key: str, value) -> None:
 
 def apply_pins(conn, seed: dict, ids: dict) -> None:
     """A release's selector pins (``ids``: snapshot sha256 -> this install's id): the shared pin (``pinned_selector_sha256``:
-    what an install on older code trades on both chains), and each chain's own (``pinned_selector_by_chain``; each chain
-    its own selector, 2026-11-28). A chain the release does not name loses any pin of its own and follows the shared one."""
+    what an install on older code trades), and each chain's own (``pinned_selector_by_chain``; each chain its own
+    selector, 2026-11-28). When ``pinned_selector_by_chain`` is present, chains absent from it keep any existing
+    per-chain pin (or receive an explicit unpinned marker ``{"id": None}`` so ``selector_session.chain_pin`` returns
+    None and follows that chain's own ``latest_current`` instead of falling back to the Solana-only shared pin).
+    Legacy single-selector seeds without ``pinned_selector_by_chain`` clear per-chain pins so all chains follow the shared pin."""
     from ..agent.selector_session import pin_key
     why = {"why": f"release {seed.get('seq')}", "pinned_at": time.strftime("%Y-%m-%d")}
     pin = seed.get("pinned_selector_sha256")
     if pin:
         _set(conn, pin_key(None), {"id": ids[pin], **why})
     by_chain = seed.get("pinned_selector_by_chain") or {}
-    for c in markets.MARKETS:
-        if by_chain.get(c):
-            _set(conn, pin_key(c), {"id": ids[by_chain[c]], **why})
-        else:
+    if by_chain:
+        for c in markets.MARKETS:
+            if by_chain.get(c):
+                _set(conn, pin_key(c), {"id": ids[by_chain[c]], **why})
+            else:
+                k = pin_key(c)
+                existing = conn.execute("SELECT 1 FROM ui_settings WHERE key = %s", (k,)).fetchone()
+                if existing is None:
+                    _set(conn, k, {"id": None, **why})
+    else:
+        for c in markets.MARKETS:
             conn.execute("DELETE FROM ui_settings WHERE key = %s", (pin_key(c),))
 
 

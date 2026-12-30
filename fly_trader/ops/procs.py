@@ -36,6 +36,15 @@ WORKERS: dict[str, list[str]] = {
     "hl_engine": ["hl-run"],
     "hl_spot_stream": ["hl-spot-stream"],
 }
+TRADING_WORKERS: frozenset[str] = frozenset({
+    "runner",
+    "hl_engine",
+    "pumpstream",
+    "rh_stream",
+    "ely_stream",
+    "hl_spot_stream",
+    "kalshi_stream",
+})
 PYTHON = str(config.REPO_ROOT / ".venv" / "bin" / "python")
 _START_LOCK = threading.Lock()
 _START_PG_LOCK_KEY = 0x666C795F70726F63  # "fly_proc": serializes external worker spawning + DB registration
@@ -326,20 +335,42 @@ def start(name: str, extra: list[str] | None = None, started_by: str = "console"
                 log.warning("procs.start(%s): lock_conn.close failed: %s", name, e)
 
 
-def stop(name: str, grace_s: float = 30.0) -> bool:
+def stop(name: str, grace_s: float | None = None, *, allow_sigkill: bool | None = None) -> bool:
+    """Gracefully stop external worker ``name`` via SIGTERM.
+
+    Trading workers default to ``grace_s=120.0`` and ``allow_sigkill=False`` so in-flight swaps/orders are never
+    interrupted by SIGKILL; if still alive after the grace window, logs a warning, leaves the ``processes`` row live,
+    and returns ``False``. Non-trading workers default to ``grace_s=30.0`` and ``allow_sigkill=True``.
+    """
     a = alive(name)
     if a is None:
         return False
+    is_trading = name in TRADING_WORKERS
+    eff_grace = (120.0 if is_trading else 30.0) if grace_s is None else float(grace_s)
+    eff_sigkill = (not is_trading) if allow_sigkill is None else bool(allow_sigkill)
     pid = int(a["pid"])
     pgid = a.get("pgid")
     ecmd = a.get("cmd")
     ect = a.get("create_time")
     _signal_proc(pid, pgid, signal.SIGTERM)
     t0 = time.monotonic()
-    while time.monotonic() - t0 < grace_s and _is_ours(pid, name, expected_cmd=ecmd, expected_create_time=ect):
+    while time.monotonic() - t0 < eff_grace and _is_ours(pid, name, expected_cmd=ecmd, expected_create_time=ect):
         time.sleep(0.5)
+    still_alive = _is_ours(pid, name, expected_cmd=ecmd, expected_create_time=ect)
     killed = False
-    if _is_ours(pid, name, expected_cmd=ecmd, expected_create_time=ect):
+    if still_alive:
+        if not eff_sigkill:
+            log.warning(
+                "procs.stop(%s): pid %s still alive after %.1fs grace; refusing SIGKILL to protect in-flight orders",
+                name, pid, eff_grace,
+            )
+            record_event(
+                "warning",
+                "procs",
+                f"refused SIGKILL for {name} after {eff_grace:.0f}s grace (still running)",
+                {"pid": pid, "pgid": pgid, "grace_s": eff_grace},
+            )
+            return False
         killed = _signal_proc(pid, pgid, signal.SIGKILL)
     with transaction() as conn:
         conn.execute("UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s", (-9 if killed else 0, a["id"]))
@@ -359,7 +390,7 @@ def tail_log(name: str, lines: int = 60) -> str:
     return "\n".join(data.splitlines()[-lines:])
 
 
-def worker_cli(action: str, name: str | None) -> None:
+def worker_cli(action: str, name: str | None, *, force_unsafe: bool = False) -> None:
     if action == "status":
         for n in WORKERS:
             a = alive(n)
@@ -370,4 +401,33 @@ def worker_cli(action: str, name: str | None) -> None:
     if action == "start":
         print(f"{name} pid={start(name, started_by='cli')}")
     elif action == "stop":
-        print(f"{name} stopped={stop(name)}")
+        if not force_unsafe:
+            from . import safety_check
+            chk = safety_check.positions_near_exit([name])
+            if not chk.get("safe") or chk.get("unknown_state"):
+                print(
+                    f"Refusing to stop worker {name!r}: open positions within {chk.get('window_min', 60)}m of exit, "
+                    "in-flight orders, or unknown DB state:",
+                    file=sys.stderr,
+                )
+                print(json.dumps(chk, indent=2, default=str), file=sys.stderr)
+                print("Pass --force-unsafe only with explicit operator approval.", file=sys.stderr)
+                raise SystemExit(1)
+        stopped = stop(name)
+        if not stopped and alive(name) is not None:
+            print(
+                f"Worker {name!r} did not exit within grace period; SIGKILL refused to protect in-flight orders.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        print(f"{name} stopped={stopped}")
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Manage detached fly-trader worker processes")
+    ap.add_argument("action", choices=["start", "stop", "status"])
+    ap.add_argument("name", nargs="?")
+    ap.add_argument("--force-unsafe", action="store_true", help="bypass 60-minute open-position safety check on stop")
+    ns = ap.parse_args()
+    worker_cli(ns.action, ns.name, force_unsafe=ns.force_unsafe)

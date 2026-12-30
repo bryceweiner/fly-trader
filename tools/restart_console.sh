@@ -166,13 +166,17 @@ if [[ "$ENSURE_FEEDS" -eq 1 ]]; then
   if grep -qiE '^PERPS_ENABLED=(1|true|yes|on)[[:space:]]*$' "$REPO_ROOT/.env" 2>/dev/null; then
     FEED_NAMES+=(hl_engine)
   fi
+  WAIT_S="$WAIT_S" \
   "${PY[@]}" - "$RESTART_MODE" ${FEED_NAMES[@]+"${FEED_NAMES[@]}"} <<'PY'
+import inspect
 import json
+import os
 import sys
 from fly_trader.db.connection import transaction
 from fly_trader.ops import procs
 
 mode = sys.argv[1]
+wait_s = float(os.environ.get("WAIT_S", "60"))
 feeds = list(dict.fromkeys(sys.argv[2:]))
 restart_all_ext = mode == "all"
 feed_workers = ["pumpstream", "rh_stream", "ely_stream", "hl_engine", "hl_spot_stream"]
@@ -183,6 +187,8 @@ elif mode == "feeds":
 else:
     check_names = list(feeds)
 
+trading_workers = getattr(procs, "TRADING_WORKERS", frozenset())
+stop_params = inspect.signature(procs.stop).parameters
 stopped = []
 systemd_workers = set()
 for w in check_names:
@@ -193,9 +199,22 @@ for w in check_names:
         systemd_workers.add(w)
         print(f"Skipping systemd-managed {w} (pid {a.get('pid')}); managed outside console.")
         continue
-    if procs.stop(w):
+    is_trading = w in trading_workers
+    worker_grace = max(wait_s, 120.0) if is_trading else wait_s
+    if "allow_sigkill" in stop_params and "grace_s" in stop_params:
+        ok_stop = procs.stop(w, grace_s=worker_grace, allow_sigkill=not is_trading)
+    else:
+        ok_stop = procs.stop(w)
+    if ok_stop:
         stopped.append(w)
         print(f"Stopped external {w} (pid {a.get('pid')}) so the console hosts it inside.")
+    elif procs.alive(w) is not None:
+        print(
+            f"Timed out after {worker_grace:.0f}s waiting for external {w} (pid {a.get('pid')}) to exit; "
+            "refusing SIGKILL to protect in-flight orders.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
 enable = [w for w in dict.fromkeys([*feeds, *stopped]) if w not in systemd_workers]
 with transaction() as conn:

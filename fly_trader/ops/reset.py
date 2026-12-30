@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 _MARKET_BOOKS = tuple(b for m in markets.MARKETS.values() for b in m.all_books)
 PRESERVED_BOOKS = (*_MARKET_BOOKS, "paper_rising", "paper_kalshi_taker", "paper_kalshi_maker", "live_kalshi_taker", "live_kalshi_maker")
 _MEME_RACE_KINDS = tuple(k for m in markets.MARKETS.values() for k in (("selector", "fly") if m.chain == "sol" else (f"selector_{m.chain}", f"fly_{m.chain}")))
-RACE_RUN_KINDS = (*_MEME_RACE_KINDS, "rising", "kalshi_fly")
+RACE_RUN_KINDS = (*_MEME_RACE_KINDS, "rising", "kalshi_fly", "rh_mr")
 MODEL_KINDS = ("selector", "fly_selector", "fly_plastic", "kalshi_selector", "kalshi_fly_selector", "kalshi_fly_plastic",
                "hl_fly_selector", "hl_fly_plastic", "hl_spot_mr_1h", "rh_mr_1h")
 FLY_BOOK, FLY_RUN_KIND = "paper_fly", "fly"
@@ -66,6 +66,7 @@ def _sql_list(xs) -> str:
 _LIVE_BOOKS = _sql_list(b for m in markets.MARKETS.values() for b in m.all_live_books)
 _BOOKS, _KINDS, _RACE = _sql_list(PRESERVED_BOOKS), _sql_list(MODEL_KINDS), _sql_list(RACE_RUN_KINDS)
 _RACE_RUNS = f"SELECT run_id FROM runs WHERE kind IN {_RACE}"
+_KEPT_BEATS = f"SELECT beat_id FROM wealth_marks WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND beat_id IS NOT NULL"
 _KEPT_DECISIONS = (f"SELECT decision_id FROM orders WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND decision_id IS NOT NULL "
                    f"UNION SELECT entry_decision_id FROM positions WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND entry_decision_id IS NOT NULL "
                    f"UNION SELECT exit_decision_id FROM positions WHERE (book IN {_BOOKS} OR book LIKE 'live%') AND exit_decision_id IS NOT NULL "
@@ -126,7 +127,7 @@ def reset_paper_books(chains=("sol", "rh", "ely"), reason: str = "live funds arr
 def reset_training_state(reason: str = "runner start", archive: bool = True) -> dict:
     out_dir = _archive_dir("reset")
     plan = [("decisions", f"WHERE id NOT IN ({_KEPT_DECISIONS})"),
-            ("beats", f"WHERE run_id IS NULL OR run_id NOT IN ({_RACE_RUNS})"),
+            ("beats", f"WHERE (run_id IS NULL OR run_id NOT IN ({_RACE_RUNS})) AND id NOT IN ({_KEPT_BEATS})"),
             ("wealth_marks", f"WHERE book NOT IN {_BOOKS} AND book NOT LIKE 'live%'"),
             ("brain_snapshots", f"WHERE kind NOT IN {_KINDS}"),
             *[(t, f"WHERE book NOT IN {_BOOKS} AND book NOT LIKE 'live%'") for t in BOOK_TABLES],
@@ -214,8 +215,9 @@ def reset_fly(reason: str = "operator", archive: bool = True, chain: str | None 
         target_kinds = ("fly" if c == "sol" else f"fly_{c}",)
         status_keys = [mk.fly_status_key]
         out_dir = _archive_dir(f"reset_fly_{c}")
-        snap_where = (f"WHERE kind = 'fly_plastic' AND COALESCE(note::jsonb->>'chain', 'sol') = 'sol'"
-                      if c == "sol" else f"WHERE kind = 'fly_plastic' AND note::jsonb->>'chain' = '{c}'")
+        snap_chain_expr = "CASE WHEN note IS NOT NULL AND left(btrim(note), 1) = '{' THEN NULLIF(note::jsonb->>'chain', '') END"
+        snap_where = (f"WHERE kind = 'fly_plastic' AND COALESCE({snap_chain_expr}, 'sol') = 'sol'"
+                      if c == "sol" else f"WHERE kind = 'fly_plastic' AND ({snap_chain_expr}) = '{c}'")
         others = [o for o in markets.MARKETS if o != "sol"]
         if c == "sol":
             p_not = " ".join(f"AND arm NOT LIKE 'plastic:{o}:%'" for o in others)
@@ -223,10 +225,18 @@ def reset_fly(reason: str = "operator", archive: bool = True, chain: str | None 
             cal_where = f"WHERE (arm IN ('plastic', 'frozen') OR (arm LIKE 'plastic:%' {p_not}) OR (arm LIKE 'frozen:%' {f_not}))"
         else:
             cal_where = f"WHERE (arm LIKE 'plastic:{c}:%' OR arm LIKE 'frozen:{c}:%')"
+        rb_chain_expr = (
+            "COALESCE("
+            "NULLIF(checks->>'chain', ''), "
+            f"(SELECT {snap_chain_expr} FROM brain_snapshots WHERE id = fly_rollbacks.from_snapshot), "
+            f"(SELECT {snap_chain_expr} FROM brain_snapshots WHERE id = fly_rollbacks.to_snapshot), "
+            "'sol')"
+        )
         fly_table_plan = [
             ("fly_scored", f"WHERE COALESCE(chain, 'sol') = '{c}'"),
             ("fly_calibrations", cal_where),
             ("fly_updates", f"WHERE COALESCE(detail->>'chain', 'sol') = '{c}'"),
+            ("fly_rollbacks", f"WHERE {rb_chain_expr} = '{c}'"),
         ]
     else:
         c = None
@@ -238,13 +248,14 @@ def reset_fly(reason: str = "operator", archive: bool = True, chain: str | None 
         fly_table_plan = [(t, "") for t in FLY_TABLES]
     kinds, books = _sql_list(target_kinds), _sql_list(target_books)
     fly_runs = f"SELECT run_id FROM runs WHERE kind IN {kinds}"
+    # NOTE: fly_table_plan runs BEFORE brain_snapshots so fly_rollbacks' snapshot-note chain lookup sees intact snapshots.
     plan = [("decisions", f"WHERE run_id IN ({fly_runs}) AND id NOT IN ({_LIVE_DECISIONS})"),
             ("beats", f"WHERE run_id IN ({fly_runs})"),
             ("wealth_marks", f"WHERE book IN {books}"),
             *[(t, f"WHERE book IN {books}") for t in BOOK_TABLES],
+            *fly_table_plan,
             ("brain_snapshots", snap_where),
-            ("runs", f"WHERE kind IN {kinds}"),
-            *fly_table_plan]
+            ("runs", f"WHERE kind IN {kinds}")]
     with transaction() as conn:
         counts = _wipe(conn, plan, out_dir if archive else None)
         conn.execute("DELETE FROM book_state WHERE book = ANY(%s)", (list(target_books),))

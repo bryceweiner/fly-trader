@@ -192,4 +192,4 @@ def test_apply_release_selector_in_seat_and_strict_validation(tmp_path, db_conn,
     finally:
         with transaction() as conn:
             conn.execute("DELETE FROM brain_snapshots WHERE sha256 = ANY(%s)", ([sol_sha, rh_sha, fly_sha],))
-            conn.execute("DELETE FROM ui_settings WHERE key IN ('release', 'release_applied_at', 'fly_replay', 'handover', 'pinned_selector_snapshot', 'pinned_selector_snapshot_sol', 'pinned_selector_snapshot_rh')")
+            conn.execute("DELETE FROM ui_settings WHERE key IN ('release', 'release_applied_at', 'fly_replay', 'handover', 'pinned_selector_snapshot', 'pinned_selector_snapshot_sol', 'pinned_selector_snapshot_rh', 'pinned_selector_snapshot_ely')")

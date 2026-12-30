@@ -17,36 +17,58 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+ALLOWED_COMPOSE_FILES: frozenset[str] = frozenset({
+    "docker-compose.yml",
+    "docker-compose.cuda.yml",
+    "docker-compose.rocm.yml",
+    "docker/compose.volumes.yml",
+})
+
 SECRET_KEYS: frozenset[str] = frozenset({
     "HELIUS_API_KEY",
     "JUPITER_API_KEY",
     "BOT_PRIVATE_KEY",
+    "KALSHI_API_KEY_ID",
+    "KALSHI_PRIVATE_KEY_PATH",
+    "RELAY_SECRET",
+    "TELEGRAM_BOT_TOKEN",
     "SIGNER_RPC_URL",
     "SIGNER_RPC_FALLBACK_URLS",
     "SOLANA_RPC_FALLBACK_URLS",
+    "SOLANA_RPC_URL",
+    "SOLANA_WSS_URL",
+    "SOLANA_TX_RPC_URL",
+    "HEALTHCHECK_URL",
     "ENVIO_API_TOKEN",
     "ALCHEMY_API_KEY",
     "QUICKNODE_API_KEY",
     "QUICKNODE_RH_API_KEY",
     "QUICKNODE_RH_API_URL",
     "RH_BOT_PRIVATE_KEY",
+    "RH_SPOT_BOT_PRIVATE_KEY",
+    "RH_RPC_URL",
     "RH_RPC_URL_LOGS",
     "RH_RPC_URL_TX",
+    "RH_RPC_URL_BLOCKS",
     "ELY_BOT_PRIVATE_KEY",
+    "ELY_RPC_URL",
     "ELY_RPC_URL_LOGS",
     "ELY_RPC_URL_TX",
+    "ELY_RPC_URL_BLOCKS",
     "HL_PRIVATE_KEY",
+    "HL_SPOT_PRIVATE_KEY",
     "HYPERLIQUID_PRIVATE_KEY",
     "STREAM_RELAY_TOKEN",
-    "KALSHI_API_KEY_ID",
-    "KALSHI_PRIVATE_KEY_PATH",
+    "DATABASE_URL",
 })
 
 WALLET_PRIVATE_KEY_VARS: frozenset[str] = frozenset({
     "BOT_PRIVATE_KEY",
     "RH_BOT_PRIVATE_KEY",
+    "RH_SPOT_BOT_PRIVATE_KEY",
     "ELY_BOT_PRIVATE_KEY",
     "HL_PRIVATE_KEY",
+    "HL_SPOT_PRIVATE_KEY",
     "HYPERLIQUID_PRIVATE_KEY",
 })
 
@@ -110,9 +132,13 @@ def scrub_text(text: str, env_values: dict[str, str] | None = None) -> str:
     for k, v in (env_values or {}).items():
         if is_secret_key(k) and v:
             parts = [p.strip() for p in v.split(",")] if k.endswith("_URLS") else [v.strip()]
+            min_len = 4 if k in SECRET_KEYS else 8
             for p in parts:
-                if len(p) >= 8:
+                if len(p) >= min_len:
                     secrets.add(p)
+                    stripped = p.rstrip("/")
+                    if len(stripped) >= 8:
+                        secrets.add(stripped)
     for s in sorted(secrets, key=len, reverse=True):
         out = out.replace(s, "<redacted>")
     return out
@@ -238,6 +264,23 @@ def validate_hosts_list(val: str) -> str | None:
     return None
 
 
+def validate_compose_file(val: str) -> str | None:
+    s = val.strip()
+    if not s:
+        return None
+    sep = ";" if (";" in s and os.name == "nt") else ":"
+    entries = [p.strip() for p in s.split(sep) if p.strip()]
+    if not entries:
+        return "COMPOSE_FILE must name at least one allowed compose file"
+    for entry in entries:
+        norm = entry.replace("\\", "/")
+        if norm.startswith("-") or norm.startswith("/") or ".." in norm.split("/") or ":" in norm or "," in norm:
+            return f"invalid COMPOSE_FILE entry {entry!r} (use ':' separated allowed compose files)"
+        if norm not in ALLOWED_COMPOSE_FILES:
+            return f"disallowed COMPOSE_FILE entry {entry!r}; allowed: {', '.join(sorted(ALLOWED_COMPOSE_FILES))}"
+    return None
+
+
 def validate_address_list(val: str, chain: str) -> str | None:
     s = val.strip()
     if not s:
@@ -321,6 +364,17 @@ def validate_settings(values: dict[str, str]) -> list[str]:
     err = validate_hosts_list(values.get("CONSOLE_ALLOWED_HOSTS", ""))
     if err:
         errors.append(f"CONSOLE_ALLOWED_HOSTS: {err}")
+    err = validate_compose_file(values.get("COMPOSE_FILE", ""))
+    if err:
+        errors.append(f"COMPOSE_FILE: {err}")
+    hf_repo = (values.get("HF_REPO") or "").strip()
+    if hf_repo:
+        from . import updates
+        if not updates.is_valid_hf_repo(hf_repo):
+            errors.append(f"HF_REPO: invalid Hugging Face repository {hf_repo!r} (expected owner/repo).")
+    err = validate_positive_float(values.get("UPDATE_INTERVAL_S", ""), "UPDATE_INTERVAL_S", allow_zero=False)
+    if err:
+        errors.append(err)
     for k, ch in (("FUNDING_ADDRESSES", "sol"), ("RH_FUNDING_ADDRESSES", "rh"), ("ELY_FUNDING_ADDRESSES", "ely")):
         err = validate_address_list(values.get(k, ""), ch)
         if err:

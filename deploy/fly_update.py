@@ -36,6 +36,7 @@ MAX_SIGNERS_BYTES = 64 * 1024
 MAX_API_BYTES = 1024 * 1024
 MAX_CHAIN_WALK = 1000
 KEY_ROTATION_PRINCIPAL = "bryce-recovery"
+MIN_RELEASE_REL = "release/min_release.json"
 
 
 class TransientFetchError(OSError):
@@ -44,6 +45,51 @@ class TransientFetchError(OSError):
 
 def _is_int(v: object) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _max_opt_int(a: int | None, b: int | None) -> int | None:
+    if a is None:
+        return int(b) if b is not None else None
+    if b is None:
+        return int(a)
+    return max(int(a), int(b))
+
+
+def load_min_release(root: Path | str | None = None, *, path: Path | str | None = None) -> tuple[int, int | None]:
+    """Load anti-downgrade floor ``(min_seq, min_created_at)`` from ``release/min_release.json``.
+
+    Returns ``(0, None)`` ONLY when the file is absent (e.g. synthetic unit-test temp dirs).
+    Refuses symlinks, non-files, malformed JSON, or invalid/non-int values with ``SystemExit``.
+    """
+    if path is not None:
+        p = Path(path)
+    elif root is not None:
+        p = Path(root) / MIN_RELEASE_REL
+    else:
+        return 0, None
+    if not p.exists() and not p.is_symlink():
+        return 0, None
+    if p.is_symlink() or not p.is_file():
+        raise SystemExit(f"malformed or unsafe {p}: must be a regular file")
+    try:
+        raw = p.read_bytes()
+    except OSError as e:
+        raise SystemExit(f"cannot read {p}: {e}") from e
+    if len(raw) > MAX_SIG_BYTES:
+        raise SystemExit(f"malformed {p}: oversized")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise SystemExit(f"malformed {p}: invalid JSON") from e
+    if not isinstance(data, dict):
+        raise SystemExit(f"malformed {p}: root must be a JSON object")
+    min_seq = data.get("min_seq")
+    if not _is_int(min_seq) or min_seq < 0:
+        raise SystemExit(f"malformed {p}: min_seq must be a non-negative integer")
+    min_created_at = data.get("min_created_at")
+    if min_created_at is not None and (not _is_int(min_created_at) or min_created_at < 0):
+        raise SystemExit(f"malformed {p}: min_created_at must be null or a non-negative integer")
+    return int(min_seq), (int(min_created_at) if min_created_at is not None else None)
 
 
 def http(url: str, dest: Path | None = None, timeout: int = 120, max_bytes: int | None = MAX_API_BYTES) -> bytes:
@@ -299,30 +345,45 @@ def verify_chain(
     installed_seq: int = 0,
     installed_manifest_sha256: str | None = None,
     installed_created_at: int | None = None,
+    min_seq: int = 0,
+    min_created_at: int | None = None,
     fetch_release_fn=None,
     fetch_signers_fn=None,
     base_url: str | None = None,
     head_who: str | None = None,
 ) -> tuple[str, list[dict]]:
-    """Verify release chaining, monotonicity, and key-rotation rules from ``installed_seq`` to ``head_manifest``.
+    """Verify release chaining, monotonicity, anti-downgrade floor, and key-rotation rules from ``installed_seq`` to
+    ``head_manifest``.
 
     When ``head_manifest["seq"] > installed_seq + 1`` and ``head_manifest["prev_sha256"] != installed_manifest_sha256``,
     walks intermediate signed releases ``installed_seq + 1 .. head_manifest["seq"] - 1``.
-    Refuses broken/missing chains with ``SystemExit``; propagates transient fetch errors as ``TransientFetchError`` /
-    network exceptions so callers retry without marking the head revision permanently bad.
+    Refuses broken/missing chains or floor violations with ``SystemExit``; propagates transient fetch errors as
+    ``TransientFetchError`` / network exceptions so callers retry without marking the head revision permanently bad.
     """
     head_seq = int(head_manifest["seq"])
+    if not _is_int(min_seq) or int(min_seq) < 0:
+        raise SystemExit("malformed min_seq floor")
+    if min_created_at is not None and (not _is_int(min_created_at) or int(min_created_at) < 0):
+        raise SystemExit("malformed min_created_at floor")
+    floor_seq = int(min_seq)
+    effective_min_seq = max(int(installed_seq or 0), floor_seq)
+    if floor_seq > 0 and head_seq < floor_seq:
+        raise SystemExit(f"release seq {head_seq} is below minimum floor {floor_seq} (rollback refused)")
+
     active_c = dict(c)
     active_signers_path = Path(c["allowed_signers"]) if c.get("allowed_signers") else None
     active_signers_sha = sha256_file(active_signers_path) if (active_signers_path and active_signers_path.is_file()) else None
     prev_created = int(installed_created_at) if installed_created_at is not None else None
+    head_min_created = _max_opt_int(prev_created, min_created_at)
 
     if installed_seq <= 0 or not installed_manifest_sha256:
+        if effective_min_seq > 0 and head_seq < effective_min_seq:
+            raise SystemExit(f"release seq {head_seq} is below minimum floor {effective_min_seq} (rollback refused)")
         if head_who is None:
             if head_sig is None:
                 raise SystemExit("release signature missing")
             head_who = verify_signature(active_c, head_raw, head_sig)
-        check_created_at_monotonic(head_manifest, prev_created)
+        check_created_at_monotonic(head_manifest, head_min_created)
         check_signers_rotation(head_manifest, head_who, active_signers_path)
         return head_who, [head_manifest]
 
@@ -331,7 +392,7 @@ def verify_chain(
             if head_sig is None:
                 raise SystemExit("release signature missing")
             head_who = verify_signature(active_c, head_raw, head_sig)
-        check_created_at_monotonic(head_manifest, prev_created)
+        check_created_at_monotonic(head_manifest, head_min_created)
         check_signers_rotation(head_manifest, head_who, active_signers_path)
         return head_who, [head_manifest]
 
@@ -420,7 +481,7 @@ def verify_chain(
             raise SystemExit(f"release seq mismatch: expected {prev_seq + 1}, got {head_seq}")
         if head_manifest.get("prev_sha256") != expected_prev_sha:
             raise SystemExit("release does not chain from the installed one (prev_sha256 mismatch)")
-        check_created_at_monotonic(head_manifest, prev_created)
+        check_created_at_monotonic(head_manifest, _max_opt_int(prev_created, min_created_at))
         check_signers_rotation(head_manifest, head_who, active_signers_path)
         verified_links.append(head_manifest)
         return head_who, verified_links
@@ -448,9 +509,19 @@ def fetch(
     installed_manifest_sha256: str | None = None,
     installed_created_at: int | None = None,
     allow_same_manifest: bool | None = None,
+    min_seq: int = 0,
+    min_created_at: int | None = None,
     fetch_release_fn=None,
     fetch_signers_fn=None,
 ) -> tuple[dict, Path, bytes, str]:
+    if c.get("min_release_file") and min_seq == 0 and min_created_at is None:
+        min_seq, min_created_at = load_min_release(path=c["min_release_file"])
+    if not _is_int(min_seq) or int(min_seq) < 0:
+        raise SystemExit("malformed min_seq floor")
+    if min_created_at is not None and (not _is_int(min_created_at) or int(min_created_at) < 0):
+        raise SystemExit("malformed min_created_at floor")
+    floor_seq = int(min_seq)
+
     base = f"https://huggingface.co/{c['repo']}/resolve/{sha}/"
     raw = _http_bounded(base + "release.json", max_bytes=MAX_MANIFEST_BYTES)
     sig = _http_bounded(base + "release.json.sig", max_bytes=MAX_SIG_BYTES)
@@ -479,7 +550,9 @@ def fetch(
             raise sig_err
     check_manifest(m)
     msha = hashlib.sha256(raw).hexdigest()
-    # Refuse rollbacks or same-seq replacements BEFORE touching or removing any staged directory.
+    # Refuse floor violations, rollbacks, or same-seq replacements BEFORE touching or removing any staged directory.
+    if floor_seq > 0 and m["seq"] < floor_seq:
+        raise SystemExit(f"release seq {m['seq']} is below minimum floor {floor_seq} (rollback refused)")
     same_allowed = True if allow_same_manifest is None else bool(allow_same_manifest)
     exact_match = (
         same_allowed
@@ -499,6 +572,8 @@ def fetch(
             installed_seq=installed_seq,
             installed_manifest_sha256=installed_manifest_sha256,
             installed_created_at=installed_created_at,
+            min_seq=floor_seq,
+            min_created_at=min_created_at,
             fetch_release_fn=fetch_release_fn,
             fetch_signers_fn=fetch_signers_fn,
             base_url=base,
@@ -506,6 +581,7 @@ def fetch(
         )
     else:
         assert who is not None
+        check_created_at_monotonic(m, min_created_at)
         check_signers_rotation(m, who, c.get("allowed_signers"))
     dest = Path(c["root"]) / "releases" / f"{m['seq']}-{msha[:12]}"
     if dest.exists():

@@ -104,11 +104,11 @@ class TrayController(QObject):
         self.menu.addSeparator()
 
         act_start = QAction("Start Stack", self.menu)
-        act_start.triggered.connect(lambda: self.window._run_stack_action("Start stack", docker_ctl.start_stack, guard=False))
+        act_start.triggered.connect(lambda: self.window._run_stack_action("Start stack", docker_ctl.start_stack, guard=True))
         act_restart = QAction("Restart Trader", self.menu)
         act_restart.triggered.connect(lambda: self.window._run_stack_action("Restart trader", docker_ctl.restart_fly, guard=True))
         act_rebuild = QAction("Rebuild && Restart", self.menu)
-        act_rebuild.triggered.connect(lambda: self.window._run_stack_action("Rebuild & Restart", docker_ctl.build_and_start, guard=True))
+        act_rebuild.triggered.connect(lambda: self.window._run_stack_action("Rebuild & Restart", self.window._rebuild_stack, guard=True))
         act_stop = QAction("Stop Stack", self.menu)
         act_stop.triggered.connect(lambda: self.window._run_stack_action("Stop stack", docker_ctl.stop_stack, guard=True))
         self.menu.addAction(act_start)

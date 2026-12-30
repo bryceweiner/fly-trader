@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_dead_vendor_directory_is_pruned():
     import importlib
     assert not (ROOT / "fly_trader" / "kalshi" / "vendor").exists()
+    assert not (ROOT / "tools" / "vendor_kalshi.py").exists()
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("fly_trader.kalshi." + "vendor")
 

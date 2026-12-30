@@ -17,10 +17,13 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 SLOW_S = 45.0                 # the old code's Monday baseline without any research run: 11-36 s at worst
 SWAP_GROWTH_GB, MIN_FREE_PCT, CONSOLE_CMPRS_GROWTH_GB, MAX_FOOTPRINT_GB = 3.0, 40, 6.0, 60.0
 CONSOLE_URL = "http://127.0.0.1:8501/api/topic/overview.minute?params=" + urllib.parse.quote(json.dumps({"chain": "sol"}))
+_CONSOLE_CMD_RE = re.compile(r"(?:^|[\s/])fly[_-]trader\s+ui(?:\s|$)")
+_PORT_RE = re.compile(r"--port(?:=|\s+)(\d+)")
 
 
 def _gb(v: str) -> float | None:
@@ -32,10 +35,49 @@ def _gb(v: str) -> float | None:
     return {"K": n / 2**20, "M": n / 1024, "G": n, "T": n * 1024}.get(unit, n / 2**30)
 
 
-def top_mem(pid: int | None) -> tuple[float | None, float | None]:
-    """(footprint, compressed) of ``pid`` in GB, from top."""
+def _read_proc_meminfo(meminfo_path: Path = Path("/proc/meminfo")) -> dict[str, int]:
+    """Parse ``/proc/meminfo`` key -> kB integer values on Linux."""
+    out: dict[str, int] = {}
+    if not meminfo_path.is_file():
+        return out
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                out[parts[0].rstrip(":")] = int(parts[1])
+    except OSError:
+        return {}
+    return out
+
+
+def _proc_status_mem_gb(pid: int, proc_root: Path = Path("/proc")) -> tuple[float | None, float | None]:
+    """Read ``(footprint_gb, swapped_gb)`` from Linux ``/proc/<pid>/status`` (VmRSS + VmSwap, VmSwap)."""
+    status_path = proc_root / str(int(pid)) / "status"
+    if not status_path.is_file():
+        return None, None
+    vals: dict[str, int] = {}
+    try:
+        for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("VmRSS:", "VmSwap:")):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vals[parts[0].rstrip(":")] = int(parts[1])
+    except OSError:
+        return None, None
+    if not vals:
+        return None, None
+    rss_kb = vals.get("VmRSS", 0)
+    swap_kb = vals.get("VmSwap", 0)
+    return (rss_kb + swap_kb) / (1024.0 * 1024.0), swap_kb / (1024.0 * 1024.0)
+
+
+def top_mem(pid: int | None, *, proc_root: Path = Path("/proc")) -> tuple[float | None, float | None]:
+    """(footprint, compressed/swapped) of ``pid`` in GB, from ``/proc/<pid>/status`` on Linux or ``top`` on macOS."""
     if pid is None:
         return None, None
+    linux_mem = _proc_status_mem_gb(pid, proc_root=proc_root)
+    if linux_mem != (None, None):
+        return linux_mem
     try:
         line = subprocess.run(["top", "-l", "1", "-pid", str(pid), "-stats", "mem,cmprs"], capture_output=True, text=True, timeout=30).stdout.strip().splitlines()[-1].split()
         return _gb(line[0]), _gb(line[1])
@@ -43,7 +85,11 @@ def top_mem(pid: int | None) -> tuple[float | None, float | None]:
         return None, None
 
 
-def swap_gb() -> float | None:
+def swap_gb(*, meminfo_path: Path = Path("/proc/meminfo")) -> float | None:
+    mi = _read_proc_meminfo(meminfo_path)
+    if "SwapTotal" in mi and "SwapFree" in mi:
+        used_kb = max(0, mi["SwapTotal"] - mi["SwapFree"])
+        return used_kb / (1024.0 * 1024.0)
     try:
         m = re.search(r"used = ([\d.]+)M", subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True, timeout=10).stdout)
         return float(m.group(1)) / 1024 if m else None
@@ -51,7 +97,14 @@ def swap_gb() -> float | None:
         return None
 
 
-def free_pct() -> int | None:
+def free_pct(*, meminfo_path: Path = Path("/proc/meminfo")) -> int | None:
+    mi = _read_proc_meminfo(meminfo_path)
+    total = mi.get("MemTotal", 0)
+    if total > 0:
+        avail = mi.get("MemAvailable")
+        if avail is None:
+            avail = mi.get("MemFree", 0) + mi.get("Buffers", 0) + mi.get("Cached", 0)
+        return max(0, min(100, int(round(100.0 * avail / total))))
     try:
         m = re.search(r"free percentage:\s*(\d+)%", subprocess.run(["memory_pressure"], capture_output=True, text=True, timeout=30).stdout)
         return int(m.group(1)) if m else None
@@ -59,10 +112,41 @@ def free_pct() -> int | None:
         return None
 
 
-def console_pid() -> int | None:
+def _match_console_pid(ps_output: str, *, port: int = 8501, self_pid: int | None = None) -> int | None:
+    me = os.getpid() if self_pid is None else self_pid
+    for line in ps_output.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == me:
+            continue
+        cmd = parts[1]
+        if not _CONSOLE_CMD_RE.search(cmd):
+            continue
+        pm = _PORT_RE.search(cmd)
+        if pm is not None:
+            if int(pm.group(1)) == port:
+                return pid
+        elif port == 8501:
+            return pid
+    return None
+
+
+def console_pid(port: int = 8501) -> int | None:
     try:
-        out = subprocess.run(["pgrep", "-f", "fly_trader ui --port 8501"], capture_output=True, text=True, timeout=10).stdout.split()
-        return int(out[0]) if out else None
+        out = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+        pid = _match_console_pid(out, port=port)
+        if pid is not None:
+            return pid
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(["pgrep", "-af", "fly[_-]trader ui"], capture_output=True, text=True, timeout=10).stdout
+        return _match_console_pid(out, port=port)
     except Exception:
         return None
 
