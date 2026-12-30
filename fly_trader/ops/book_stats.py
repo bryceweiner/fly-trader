@@ -38,27 +38,28 @@ def latest_mark(conn, book: str) -> dict | None:
 
 
 def open_summary(conn, book: str) -> dict:
-    """Authoritative open position count and total cost straight from ``positions`` (never lagging ``wealth_marks``)."""
+    """Authoritative open position count, total cost, and partial realized P&L straight from ``positions`` (never lagging ``wealth_marks``)."""
     r = conn.execute(
-        "SELECT count(*) AS n, COALESCE(sum(cost_sol), 0) AS cost "
+        "SELECT count(*) AS n, COALESCE(sum(cost_sol), 0) AS cost, "
+        "sum(realized_sol) FILTER (WHERE realized_sol IS NOT NULL) AS realized "
         "FROM positions WHERE book = %s AND status = 'open'",
         (book,),
     ).fetchone()
-    return {"n": int(r["n"]), "cost": float(r["cost"])}
+    return {"n": int(r["n"]), "cost": float(r["cost"]), "realized": _fin(r.get("realized") if isinstance(r, dict) else None)}
 
 
 def closed_summary(conn, book: str, *, since: datetime | None = None, require_positive_cost: bool = False) -> dict:
-    """Closed non-aborted trade stats for ``book`` (optionally from ``since`` or restricted to ``cost_sol > 0``)."""
+    """Closed non-aborted trade stats for ``book`` (optionally from ``since`` or restricted to positive initial cost)."""
     clauses = [f"book = %s AND {CLOSED_FILTER}"]
     args: list = [book]
     if since is not None:
         clauses.append("closed_at >= %s")
         args.append(since)
     if require_positive_cost:
-        clauses.append("cost_sol > 0")
+        clauses.append("COALESCE(initial_cost_sol, cost_sol) > 0")
     r = conn.execute(
-        f"SELECT count(*) AS n, sum(realized_sol) AS pnl, COALESCE(sum(cost_sol), 0) AS cost, "
-        f"avg(realized_sol / NULLIF(cost_sol, 0)) AS avg_ret, "
+        f"SELECT count(*) AS n, sum(realized_sol) AS pnl, COALESCE(sum(COALESCE(initial_cost_sol, cost_sol)), 0) AS cost, "
+        f"avg(realized_sol / NULLIF(COALESCE(initial_cost_sol, cost_sol), 0)) AS avg_ret, "
         f"count(*) FILTER (WHERE realized_sol > 0) AS wins, "
         f"COALESCE(sum(realized_sol) FILTER (WHERE realized_sol > 0), 0) AS gross_win, "
         f"COALESCE(sum(abs(realized_sol)) FILTER (WHERE realized_sol < 0), 0) AS gross_loss "
@@ -120,9 +121,22 @@ def money_summary(
         default_cap = float(mk.capital())
     cap = float(wallet["start"]) if wallet else default_cap
     wealth = _fin(mark.get("wealth")) if mark else None
-    exposure = _fin(mark.get("exposure")) if (mark and mark.get("exposure") is not None) else open_s["cost"]
+    if open_s["n"] == 0:
+        exposure = 0.0
+    else:
+        mark_exp = _fin(mark.get("exposure")) if mark else None
+        exposure = mark_exp if mark_exp is not None else open_s["cost"]
     drawdown = _fin(mark.get("drawdown")) if mark else None
-    realized = _fin(wallet["realized"]) if wallet else closed_s["pnl"]
+    if wallet:
+        realized = _fin(wallet["realized"])
+    elif not is_live:
+        open_real = open_s.get("realized")
+        if closed_s["pnl"] is not None or open_real is not None:
+            realized = float(closed_s["pnl"] or 0.0) + float(open_real or 0.0)
+        else:
+            realized = None
+    else:
+        realized = closed_s["pnl"]
     pnl_since_start = _fin(wallet["pnl_since_start"]) if wallet else ((wealth - cap) if wealth is not None else None)
     return {
         "book": book,

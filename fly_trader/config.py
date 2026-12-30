@@ -426,7 +426,6 @@ RH_ROTATOR_LIVE = env_bool("RH_ROTATOR_LIVE", False)                # live_rh ap
 # trading rsi2_no_trend / bollinger_20_2 / connors_sma50 gated by dist >= RH_MR_FEE_HURDLE_MULT * RT (real quote_class cost).
 # Off by default; toggled live from the RH section of the Safety page (ui_settings['rh_mr_enabled']).
 RH_MR_ENABLED = env_bool("RH_MR_ENABLED", False)
-RH_MR_LIVE_ENABLED = env_bool("RH_MR_LIVE_ENABLED", True)
 RH_MR_STOP_LOSS_FRAC = env_float("RH_MR_STOP_LOSS_FRAC", 0.0, min_val=0.0, max_val=0.99)   # 0: use trained snapshot's stop_loss_frac
 RH_MR_MAX_POSITIONS = env_int("RH_MR_MAX_POSITIONS", 10, min_val=0)                        # 0: uncapped
 RH_MR_FEE_HURDLE_MULT = env_float("RH_MR_FEE_HURDLE_MULT", 3.0, min_val=0.0)
