@@ -5,6 +5,12 @@ ships signed releases built from this development line.
 
 ## Unreleased
 
+## 2026-12-30, release 37: Standalone launcher CI test fix
+
+### Fixed
+
+- **Standalone launcher CI test isolation (`launcher/tests/test_launcher.py`):** Parsed `SECRET_ENV_NAMES` from `fly_trader/config.py` via stdlib `ast` instead of importing `fly_trader.config`, so the standalone macOS and Windows launcher CI builds (`pip install -e ".[dev]"` in `launcher/`) run without requiring `fly_trader` installed while still enforcing `SECRET_ENV_NAMES <= env_file.SECRET_KEYS`.
+
 ## 2026-12-30, release 36: Full-codebase audit hardening, EVM/RH consolidation & multi-chain console fixes
 
 ### Upgrading

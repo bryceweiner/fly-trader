@@ -1,6 +1,7 @@
 """Comprehensive tests for fly_launcher (pure logic + offscreen Qt smoke tests, synthetic fixtures only)."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -636,9 +637,24 @@ def test_updates_hf_repo_validation_redirect_guard_and_remote_failure(tmp_path, 
 def test_audit3_p1d_launcher_scrub_validation_rebuild_guard_and_clone_watchdog(tmp_path, monkeypatch):
     """MED-31, MED-35, LOW-10: path-auth RPC/DB scrubbing, COMPOSE_FILE/HF_REPO/UPDATE_INTERVAL_S validation,
     rebuild_and_restart git sync + tray guard=True, and clone_repository watchdog timeout on silent stall."""
-    # 1. MED-35: SECRET_KEYS synced with fly_trader.config.SECRET_ENV_NAMES & scrubs path-authenticated RPC/DB URLs
-    from fly_trader import config as ft_config
-    missing = set(ft_config.SECRET_ENV_NAMES) - set(env_file.SECRET_KEYS)
+    # 1. MED-35: SECRET_KEYS synced with fly_trader/config.py SECRET_ENV_NAMES (parsed via AST so standalone
+    #    launcher CI runs without installing fly_trader) & scrubs path-authenticated RPC/DB URLs
+    cfg_path = Path(__file__).resolve().parents[2] / "fly_trader" / "config.py"
+    tree = ast.parse(cfg_path.read_text(encoding="utf-8"), filename=str(cfg_path))
+    secret_env_names: tuple[str, ...] | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "SECRET_ENV_NAMES":
+                    secret_env_names = ast.literal_eval(node.value)
+                    break
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "SECRET_ENV_NAMES":
+            assert node.value is not None
+            secret_env_names = ast.literal_eval(node.value)
+        if secret_env_names is not None:
+            break
+    assert secret_env_names is not None and len(secret_env_names) >= 20
+    missing = set(secret_env_names) - set(env_file.SECRET_KEYS)
     assert missing == set(), f"launcher SECRET_KEYS missing: {missing}"
 
     sol_rpc = "https://my-node.solana-mainnet.quiknode.pro/supersecretpathtoken12345/"
@@ -731,6 +747,4 @@ def test_audit3_p1d_launcher_scrub_validation_rebuild_guard_and_clone_watchdog(t
     assert ok_c is False and "timed out" in msg_c
     assert elapsed < 3.0, f"watchdog failed to unblock silent stall promptly (took {elapsed:.2f}s)"
     assert seen_kwargs and seen_kwargs[0].get("stdout") == subprocess.DEVNULL
-
-
 
