@@ -1,6 +1,5 @@
-// Global search (fly_trader/ui/api/search.py): a token by symbol or address, a Kalshi market by ticker or title, a
-// transaction by signature or hash. ↑↓ to move, Enter to open (the inspector, or the page it lives on), Esc to close;
-// "/" anywhere focuses it.
+// Global search (fly_trader/ui/api/search.py): a token by symbol or address, or a transaction by signature or hash.
+// ↑↓ to move, Enter to open (the inspector, or the page it lives on), Esc to close; "/" anywhere focuses it.
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useApp, type InspectTarget } from '../context'
@@ -8,12 +7,12 @@ import { readTopic } from '../lib/api'
 import { Icon } from './ui'
 
 type Target = InspectTarget | { kind: 'route'; to: string } | null
-type Result = { kind: 'token' | 'market' | 'tx' | 'note'; label: string; sub: string; target: Target }
+type Result = { kind: 'token' | 'tx' | 'note'; label: string; sub: string; target: Target }
 type Answer = { q: string; results: Result[]; note: string | null }
 
-const KIND_ICON: Record<string, string> = { token: 'bx-coin', market: 'bx-target-lock', tx: 'bx-receipt', note: 'bx-info-circle' }
+const KIND_ICON: Record<string, string> = { token: 'bx-coin', tx: 'bx-receipt', note: 'bx-info-circle' }
 const KIND_LOOK: Record<string, [string, string]> = {
-  token: ['rgba(255, 47, 185, 0.12)', '#ff2fb9'], market: ['rgba(61, 155, 255, 0.1)', '#3d9bff'], tx: ['rgba(139, 92, 246, 0.12)', '#a78bfa'], note: ['var(--bg-elevated)', '#a99cc7'],
+  token: ['rgba(255, 47, 185, 0.12)', '#ff2fb9'], tx: ['rgba(139, 92, 246, 0.12)', '#a78bfa'], note: ['var(--bg-elevated)', '#a99cc7'],
 }
 const DEBOUNCE_MS = 300
 
@@ -63,7 +62,7 @@ export function SearchBox() {
   const choose = (r: Result | undefined) => {
     if (!r || !r.target) return
     if (r.target.kind === 'route') navigate(r.target.to)
-    else openInspector(r.target)
+    else if (r.target.kind === 'token') openInspector(r.target)
     setOpen(false); setText(''); input.current?.blur()
   }
 
@@ -103,7 +102,7 @@ export function SearchBox() {
                   <div className="d-flex align-items-center">
                     <div className="notify" style={{ background: bg, color, borderColor: color, flexShrink: 0 }}><Icon name={KIND_ICON[r.kind] ?? 'bx-circle'} /></div>
                     <div className="flex-grow-1" style={{ minWidth: 0 }}>
-                      <h6 className={`msg-name ${r.kind === 'market' || r.kind === 'tx' ? 'mono' : ''}`}>{r.label}
+                      <h6 className={`msg-name ${r.kind === 'tx' ? 'mono' : ''}`}>{r.label}
                         <span className="msg-time float-end">{kindName(r.kind)} · {r.target?.kind === 'route' ? `→ ${r.target.to}` : 'inspect'}</span></h6>
                       <p className="msg-info" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--text-secondary)' }}>{r.sub}</p>
                     </div>

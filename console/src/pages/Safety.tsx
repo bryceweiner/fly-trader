@@ -1055,7 +1055,7 @@ function DrawdownCard({ b, c, observer, restricted, loading }: { b?: LiveBook; c
   )
 }
 
-// ---------------------------------------------------------------- mode and limits, the Kalshi subaccount
+// ---------------------------------------------------------------- mode and limits
 function SettingsCard({ state, k }: { state: TopicState<Settings>; k: string }) {
   const t = state.data?.tables[k]
   if (!state.data) return <Loaded state={state}>{() => null}</Loaded>

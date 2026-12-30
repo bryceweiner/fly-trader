@@ -7,11 +7,45 @@ import { useTopic } from '../lib/hooks'
 import { Callout, Metric, STATE_COLOR, Tip } from './ui'
 
 export type StatusWidget = { key: string; label: string; value: string; sub: string | null; color: string; icon: string; help: string | null }
-type Row = { key: string; label: string; widgets: StatusWidget[]; error: string | null }
+export type StatusRow = { key: string; label: string; widgets: StatusWidget[]; error: string | null }
 
-export function useStatusRows(): { rows: Row[] | undefined; error: string | undefined } {
-  const { data, error } = useTopic<{ rows: Row[] }>('status')
+export function useStatusRows(): { rows: StatusRow[] | undefined; error: string | undefined } {
+  const { data, error } = useTopic<{ rows: StatusRow[] }>('status')
   return { rows: data?.rows, error }
+}
+
+/** Collapse a market row into a single summary tile for System pages (`want === 'all'`).
+ *  Supports memecoin/perps rows (`engine` + `money` + `feed`) as well as RH Spot (`state` + `mode`) and HL Spot (`mode` + `feed`). */
+export function summaryWidgetFor(r: StatusRow): StatusWidget | null {
+  const primary =
+    r.widgets.find((w) => w.key === 'engine')
+    ?? r.widgets.find((w) => w.key === 'state')
+    ?? r.widgets.find((w) => w.key === 'mode')
+  if (!primary) return null
+  const money = r.widgets.find((w) => w.key === 'money')
+  const mode = r.widgets.find((w) => w.key === 'mode')
+  const feed = r.widgets.find((w) => w.key === 'feed')
+  const bad = Boolean(feed && feed.color === 'red' && (primary.color === 'green' || primary.color === 'blue' || primary.color === 'violet'))
+  const subParts: string[] = []
+  if (money) {
+    subParts.push(`${money.value.toLowerCase()} money`)
+  } else if (mode && primary.key !== 'mode') {
+    const modeDesc = [mode.value.toLowerCase(), mode.sub].filter(Boolean).join(' · ')
+    if (modeDesc) subParts.push(modeDesc)
+  } else if (primary.key === 'mode' && primary.sub) {
+    subParts.push(primary.sub)
+  }
+  if (feed) subParts.push(`feed ${feed.value.toLowerCase()}`)
+  const helpParts = [primary.help, money?.help, primary.key !== 'mode' ? mode?.help : null, feed?.help].filter(Boolean)
+  return {
+    ...primary,
+    key: r.key,
+    label: r.label,
+    icon: primary.key === 'engine' ? 'candlestick' : primary.icon,
+    color: bad ? 'orange' : primary.color,
+    sub: subParts.join(' · ') || primary.sub,
+    help: helpParts.join(' ') || null,
+  }
 }
 
 function Tile({ w }: { w: StatusWidget }) {
@@ -41,12 +75,9 @@ export function StatusWidgets() {
       <div className="status-widgets">
         {rows.map((r) => {
           if (r.error) return <div key={r.key} className="status-error"><Callout kind="error">{r.error}</Callout></div>
-          const eng = r.widgets.find((w) => w.key === 'engine'), money = r.widgets.find((w) => w.key === 'money'), feed = r.widgets.find((w) => w.key === 'feed')
-          if (!eng) return null
-          const bad = feed && feed.color === 'red' && eng.color === 'green'
-          return <Tile key={r.key} w={{ ...eng, key: r.key, label: r.label, icon: 'candlestick', color: bad ? 'orange' : eng.color,
-            sub: [money ? `${money.value.toLowerCase()} money` : null, feed ? `feed ${feed.value.toLowerCase()}` : null].filter(Boolean).join(' · '),
-            help: [eng.help, money?.help, feed?.help].filter(Boolean).join(' ') }} />
+          const tile = summaryWidgetFor(r)
+          if (!tile) return null
+          return <Tile key={r.key} w={tile} />
         })}
       </div>
     )

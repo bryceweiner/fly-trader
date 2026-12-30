@@ -8,7 +8,7 @@ import { useNow, useStored, useTopic } from '../lib/hooks'
 import { ago, dt } from '../lib/format'
 import { Icon, Segmented } from './ui'
 
-type Note = { id: string; ts: string; level: 'info' | 'warning' | 'error' | 'live'; source: string; text: string; chain?: string; mint?: string; ticker?: string }
+type Note = { id: string; ts: string; level: 'info' | 'warning' | 'error' | 'live'; source: string; text: string; chain?: string; mint?: string }
 
 // level → (icon, Dashtreme's light background, icon colour)
 const LEVEL_LOOK: Record<string, [string, string, string]> = {
@@ -40,8 +40,7 @@ export function Notifications() {
   }, [open])
   const markRead = () => setReadTs(Math.max(readTs, ...items.map((x) => Date.parse(x.ts))))
   const go = (x: Note) => {
-    if (x.ticker) openInspector({ kind: 'market', ticker: x.ticker })
-    else if (x.mint && x.chain) openInspector({ kind: 'token', chain: x.chain, mint: x.mint })
+    if (x.mint && x.chain) openInspector({ kind: 'token', chain: x.chain, mint: x.mint })
     else return
     setOpen(false)
   }
@@ -69,7 +68,7 @@ export function Notifications() {
             {shown.length === 0 && <div className="dropdown-item" style={{ color: 'var(--fly-muted)' }}>{data ? 'Nothing to report.' : 'Loading…'}</div>}
             {shown.map((x) => {
               const [icon, bg, color] = LEVEL_LOOK[x.level] ?? LEVEL_LOOK.info
-              const clickable = !!(x.ticker || (x.mint && x.chain))
+              const clickable = !!(x.mint && x.chain)
               const isNew = Date.parse(x.ts) > readTs
               return (
                 <div key={x.id} className="dropdown-item" role={clickable ? 'button' : undefined} onClick={clickable ? () => go(x) : undefined}

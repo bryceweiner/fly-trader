@@ -1,5 +1,5 @@
 // App-wide state: what this install has turned on (the `meta` topic), the memecoin chain the pages show (shared, like
-// Streamlit's chain picker), and the fly inspector drawer (opened from any token, market or search result).
+// Streamlit's chain picker), and the fly inspector drawer (opened from any token or search result).
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router'
 import { useStored, useTopic } from './lib/hooks'
@@ -10,7 +10,7 @@ export type Meta = {
   pid: number
   hosts_workers: boolean
   remote_restricted?: boolean
-  kalshi: boolean
+  kalshi?: boolean
   rh: boolean
   ely?: boolean
   hyperliquid?: boolean
@@ -18,7 +18,6 @@ export type Meta = {
   spot_enabled?: boolean
   spot_chains?: SpotChain[]
   markets: Market[]
-  kalshi_books: Record<string, string>
   version: string
   versions?: Versions
 }
@@ -30,8 +29,8 @@ export type Versions = {
   models: { chain: 'sol' | 'rh' | 'ely'; selector: ModelVersion | null; fly: ModelVersion | null }[]
 }
 
-/** What the inspector opens: a memecoin token on a chain, or a Kalshi market ticker. */
-export type InspectTarget = { kind: 'token'; chain: string; mint: string } | { kind: 'market'; ticker: string }
+/** What the inspector opens: a memecoin token on a chain. */
+export type InspectTarget = { kind: 'token'; chain: string; mint: string }
 
 type App = {
   meta: Meta | undefined
@@ -53,17 +52,19 @@ export function useApp(): App {
   return v
 }
 
+const INSPECT_CHAINS = new Set<string>(['sol', 'rh', 'ely'])
+
 export function encodeTarget(t: InspectTarget): string {
-  return t.kind === 'token' ? `${t.chain}:${t.mint}` : `kalshi:${t.ticker}`
+  return `${t.chain}:${t.mint}`
 }
 
 export function decodeTarget(s: string | null): InspectTarget | null {
   if (!s) return null
   const i = s.indexOf(':')
-  if (i < 0) return null
+  if (i <= 0) return null
   const head = s.slice(0, i), rest = s.slice(i + 1)
-  if (!rest) return null
-  return head === 'kalshi' ? { kind: 'market', ticker: rest } : { kind: 'token', chain: head, mint: rest }
+  if (!rest || !INSPECT_CHAINS.has(head)) return null
+  return { kind: 'token', chain: head, mint: rest }
 }
 
 export function AppProvider({ children }: { children: ReactNode }) {

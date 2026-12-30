@@ -1,6 +1,6 @@
-// The fly decision inspector: a drawer any token, Kalshi market or search result opens (?inspect= in the URL). For a token:
-// every minute the fly scored it against its teacher and its line, how those rows turned out, and what the books did with
-// it; for a market: the visual fly's edges and the Kalshi books' orders, positions and fills (fly_trader/ui/api/inspector.py).
+// The fly decision inspector: a drawer any token or search result opens (?inspect= in the URL). Shows every minute the
+// fly scored a token against its teacher and its line, how those rows turned out, and what the books did with it
+// (fly_trader/ui/api/inspector.py).
 import { useEffect, useMemo, type ReactNode } from 'react'
 import { useApp, type InspectTarget } from '../context'
 import { DataTable, Pill, type Col } from '../components/DataTable'
@@ -9,16 +9,16 @@ import { useFeedback } from '../components/feedback'
 import { Callout, Caption, Card, Empty, Expander, Icon, KVList, Loaded, Md, Metric, Metrics, ProgressList, RowGroup, Segmented, Toggle, Widget, WidgetGrid,
   type WidgetColor } from '../components/ui'
 import { useStored, useTopic } from '../lib/hooks'
-import { ago, amount, dt, hm, int, num, pct, plain, safeHref, shortAddr, tone, usd } from '../lib/format'
+import { ago, amount, dt, hm, int, num, pct, plain, safeHref, shortAddr, tone } from '../lib/format'
 
-type Scored = { ts: string; strategy: string; side?: string; score: number | null; frozen_score: number | null; line: number | null; label: number | null; state: string; teacher_allow?: boolean | null }
+type Scored = { ts: string; strategy: string; score: number | null; frozen_score: number | null; line: number | null; label: number | null; state: string; teacher_allow?: boolean | null }
 type Latest = Scored & { hold_min?: number | null; frozen_line?: number | null; bootstrap_id?: number | null }
 type Stat = {
   strategy: string | null; n: number; pending: number; resolved: number; cleared: number; frozen_cleared?: number; teacher_allowed?: number; teacher_known?: number
   label_cleared: number | null; n_label_cleared: number; label_not: number | null; n_label_not: number; label_allowed?: number | null; n_label_allowed?: number
   label_all?: number | null; mean_correction: number | null; first: string | null; last: string | null
 }
-type Decision = { id: number; ts: string; kind: string; side?: string | null; m_hat: number | null; size_sol: number | null; rail: string | null; reason: string | null
+type Decision = { id: number; ts: string; kind: string; m_hat: number | null; size_sol: number | null; rail: string | null; reason: string | null
   why?: string; book: string | null; strategy?: string | null; threshold?: number | null; correctness?: number | null; action: string; actor: string }
 type Position = { id: number; book: string; status: string; opened_at: string; closed_at: string | null; strategy: string | null; hold_s: number | null; cost_sol: number
   entry_price: number | null; last_mark_price: number | null; exit_price: number | null; realized_sol: number | null; fees_sol: number; forced_exit_kind: string | null
@@ -33,19 +33,6 @@ type TokenData = {
   explorer: string; books: { selector: string; fly: string; live: string }; minute?: Minute | null; fly_score: string; teacher_gate: boolean; learned_veto: number
   series: Scored[]; stats: Stat[]; total: Stat | null; latest: Latest[]; explain: string; decisions: Decision[]; positions: Position[]; fills: Fill[]
   pnl: { closed: number; realized: number; open: number; wins: number }; pathways: Pathways
-}
-type KOrder = { id: number; ts: string; book: string; status: string; side: string; action: string; price_cents: number; count: number; fill_count: number; tif: string
-  post_only: boolean; expiration_ts: string | null; strategy: string | null; order_id: string | null; error: string | null }
-type KPosition = { id: number; book: string; status: string; side: string; strategy: string | null; arm: string | null; contracts: number; cost_cents: number; fee_cents: number
-  avg_price_cents: number | null; opened_at: string; closed_at: string | null; result: string | null; payout_cents: number | null; realized_cents: number | null
-  score: number | null; line: number | null; last_mark_cents: number | null; return: number | null }
-type KFill = { trade_id: string; ts: string; book: string | null; side: string; action: string | null; price_cents: number; count: number; fee_cents: number | null; is_taker: boolean | null; order_id: string | null }
-type MarketData = {
-  ticker: string; enabled: boolean; label: string; books: Record<string, string>
-  market: { ticker: string; title: string | null; yes_sub_title: string | null; status: string | null; open_time: string | null; close_time: string | null; result: string | null
-    settlement_ts: string | null; event_ticker: string | null; event_title: string | null; category: string | null; series_title: string | null } | null
-  series: Scored[]; stats: Stat[]; total: Stat | null; latest: Latest[]; explain: string; decisions: Decision[]; orders: KOrder[]; positions: KPosition[]; fills: KFill[]
-  pnl: { closed: number; realized_usd: number; open: number; wins: number }
 }
 
 type PMode = 'bootstrap' | '24h'
@@ -72,7 +59,7 @@ function Copy({ value, show }: { value: string; show?: ReactNode }) {
   )
 }
 
-/** The score-over-time chart of one strategy (and side, for a Kalshi market): the fly's score, its teacher's or frozen score, the line. */
+/** The score-over-time chart of one strategy: the fly's score, its teacher's or frozen score, and the buy line. */
 function ScoreChart({ rows, teacherName, scoreName, labels, yLabel }: { rows: Scored[]; teacherName: string; scoreName: string; labels: boolean; yLabel: string }) {
   const series = useMemo<Series[]>(() => {
     const s: Series[] = [
@@ -87,10 +74,10 @@ function ScoreChart({ rows, teacherName, scoreName, labels, yLabel }: { rows: Sc
     yFormat={(v) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) : '')} />
 }
 
-function strategyKeys(rows: Scored[], withSide: boolean): string[] {
+function strategyKeys(rows: Scored[]): string[] {
   const seen: string[] = []
   for (let i = rows.length - 1; i >= 0; i--) {
-    const k = withSide ? `${rows[i].strategy} · ${String(rows[i].side).toUpperCase()}` : rows[i].strategy
+    const k = rows[i].strategy
     if (!seen.includes(k)) seen.push(k)
   }
   return seen
@@ -131,51 +118,50 @@ function ClearedCard({ t, title = 'Cleared its line' }: { t: Stat | null; title?
   )
 }
 
-function StatsTable({ stats, kalshi }: { stats: Stat[]; kalshi?: boolean }) {
+function StatsTable({ stats }: { stats: Stat[] }) {
   const rows = stats.filter((s) => s.strategy !== null) as (Stat & Record<string, unknown>)[]
   const cols: Col<Stat & Record<string, unknown>>[] = [
     { key: 'strategy', label: 'strategy' },
     { key: 'n', label: 'rows', num: true, render: (r) => int(r.n) },
     { key: 'cleared', label: 'cleared line', num: true, render: (r) => share(r.cleared, r.n), help: 'Minutes its score was at or above its own line.' },
-    ...(kalshi ? [] : [{ key: 'teacher_allowed', label: 'teacher buys', num: true, render: (r: Stat) => share(r.teacher_allowed, r.teacher_known),
-      help: 'Minutes its teacher (the selector) would have bought, of those where its decision was recorded.' } as Col<Stat & Record<string, unknown>>]),
+    { key: 'teacher_allowed', label: 'teacher buys', num: true, render: (r: Stat) => share(r.teacher_allowed, r.teacher_known),
+      help: 'Minutes its teacher (the selector) would have bought, of those where its decision was recorded.' },
     { key: 'label_cleared', label: 'mean label · cleared', num: true, render: (r) => <span className={tone(r.label_cleared)}>{pct(r.label_cleared)} <span className="text-muted2">({int(r.n_label_cleared)})</span></span> },
     { key: 'label_not', label: 'mean label · not', num: true, render: (r) => <span className={tone(r.label_not)}>{pct(r.label_not)} <span className="text-muted2">({int(r.n_label_not)})</span></span> },
-    { key: 'mean_correction', label: kalshi ? 'mean learned change' : 'mean learned correction', num: true, render: (r) => (r.mean_correction === null ? '—' : r.mean_correction.toFixed(5)) },
+    { key: 'mean_correction', label: 'mean learned correction', num: true, render: (r) => (r.mean_correction === null ? '—' : r.mean_correction.toFixed(5)) },
     { key: 'last', label: 'last scored', render: (r) => ago(r.last), value: (r) => r.last },
   ]
   return <DataTable rows={rows} cols={cols} filename="fly-scored-by-strategy" search={false} />
 }
 
-function StrategyCard({ stats, kalshi }: { stats: Stat[]; kalshi?: boolean }) {
+function StrategyCard({ stats }: { stats: Stat[] }) {
   const rows = stats.filter((s) => s.strategy !== null)
   if (!rows.length) return null
   return (
     <Card title="By strategy" icon="category" sub="rows scored per strategy; the bar is its share of this token's minutes">
       <ProgressList items={rows.map((r) => ({
-        label: <span><strong>{r.strategy}</strong> <span className="text-muted2" style={{ fontSize: 12.5 }}>· cleared {share(r.cleared, r.n)}{kalshi ? '' : ` · teacher buys ${share(r.teacher_allowed, r.teacher_known)}`}</span></span>,
+        label: <span><strong>{r.strategy}</strong> <span className="text-muted2" style={{ fontSize: 12.5 }}>· cleared {share(r.cleared, r.n)} · teacher buys {share(r.teacher_allowed, r.teacher_known)}</span></span>,
         value: `${int(r.n)} rows`, frac: r.n,
       }))} />
-      <Expander title="Strategy details" icon="bx-table"><StatsTable stats={stats} kalshi={kalshi} /></Expander>
+      <Expander title="Strategy details" icon="bx-table"><StatsTable stats={stats} /></Expander>
     </Card>
   )
 }
 
-function DecisionTable({ rows, unit, kalshi }: { rows: Decision[]; unit: string; kalshi?: boolean }) {
+function DecisionTable({ rows, unit }: { rows: Decision[]; unit: string }) {
   const cols: Col<Decision>[] = [
     { key: 'ts', label: 'time', render: (r) => dt(r.ts, true), value: (r) => r.ts },
     { key: 'book', label: 'book' },
     { key: 'action', label: 'action', render: (r) => <Pill color={ACTION_COLOR[r.action] ?? 'gray'}>{r.actor} {r.action}</Pill>, value: (r) => `${r.actor} ${r.action}` },
-    ...(kalshi ? [{ key: 'side', label: 'side', render: (r: Decision) => String(r.side ?? '').toUpperCase() } as Col<Decision>]
-      : [{ key: 'strategy', label: 'strategy' } as Col<Decision>]),
-    { key: 'm_hat', label: kalshi ? 'edge' : 'score', num: true, render: (r) => f4(r.m_hat) },
-    ...(kalshi ? [] : [{ key: 'threshold', label: 'line', num: true, render: (r: Decision) => f4(r.threshold ?? null) } as Col<Decision>,
-      { key: 'correctness', label: 'correctness', num: true, render: (r: Decision) => (r.correctness == null ? '—' : pct(r.correctness, 0, false)) } as Col<Decision>]),
-    { key: 'size_sol', label: kalshi ? 'dollars' : `size (${unit})`, num: true, render: (r) => (kalshi ? usd(r.size_sol) : num(r.size_sol, unit === 'SOL' ? 4 : 6)) },
+    { key: 'strategy', label: 'strategy' },
+    { key: 'm_hat', label: 'score', num: true, render: (r) => f4(r.m_hat) },
+    { key: 'threshold', label: 'line', num: true, render: (r) => f4(r.threshold ?? null) },
+    { key: 'correctness', label: 'correctness', num: true, render: (r) => (r.correctness == null ? '—' : pct(r.correctness, 0, false)) },
+    { key: 'size_sol', label: `size (${unit})`, num: true, render: (r) => num(r.size_sol, unit === 'SOL' ? 4 : 6) },
     { key: 'why', label: 'why', value: (r) => r.why ?? ((r.rail ? `${r.rail}: ` : '') + (r.reason ?? '')),
       render: (r) => { const w = r.why ?? ((r.rail ? `${r.rail}: ` : '') + (r.reason ?? '')); return <span title={w}>{w}</span> } },
   ]
-  return <DataTable rows={rows} cols={cols} filename="inspector-decisions" empty={kalshi ? 'No decisions on the Kalshi books.' : "No decisions on this chain's books."} />
+  return <DataTable rows={rows} cols={cols} filename="inspector-decisions" empty="No decisions on this chain's books." />
 }
 
 /** The token's price and volume in the newest scored minute, each with an up/down arrow against the five minutes before. */
@@ -232,7 +218,7 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
   return (
     <Loaded state={s} height={400}>
       {(d) => {
-        const keys = strategyKeys(d.series, false)
+        const keys = strategyKeys(d.series)
         const strat = keys.includes(pick) ? pick : keys[0]
         const rows = d.series.filter((r) => r.strategy === strat)
         const t = d.total
@@ -408,113 +394,6 @@ function PathwaysCard({ p, chainName, mode, setMode }: { p: Pathways; chainName:
   )
 }
 
-// ---------------------------------------------------------------- a Kalshi market
-function MarketBody({ ticker }: { ticker: string }) {
-  const [pick, setPick] = useStored<string>('insp_kstrategy', '')
-  const [showLabels, setShowLabels] = useStored('insp_labels', false)
-  const s = useTopic<MarketData>('inspector.market', { ticker })
-  return (
-    <Loaded state={s} height={400}>
-      {(d) => {
-        const keys = strategyKeys(d.series, true)
-        const k = keys.includes(pick) ? pick : keys[0]
-        const rows = d.series.filter((r) => `${r.strategy} · ${String(r.side).toUpperCase()}` === k)
-        const m = d.market, t = d.total
-        const closeH = m?.close_time ? (Date.parse(m.close_time) - Date.now()) / 3.6e6 : null
-        const closed = [...d.positions].filter((p) => p.status !== 'open' && p.closed_at).sort((a, b) => Date.parse(a.closed_at!) - Date.parse(b.closed_at!))
-        let cum = 0
-        const pnlSpark = closed.map((p) => (cum += (p.realized_cents ?? 0) / 100))
-        const last = d.latest[0]
-        const gap = last && last.score !== null && last.line !== null ? last.score - last.line : null
-        return (
-          <>
-            {!d.enabled && <Callout kind="info">Kalshi is not set up on this install (no KALSHI_API_KEY_ID): showing what the database holds.</Callout>}
-            {m ? (
-              <div className="d-flex flex-wrap gap-2 align-items-center mb-3">
-                {m.category && <Pill color="violet">{m.category}</Pill>}
-                <span style={{ color: 'var(--text-primary)' }}>{m.event_title}{m.yes_sub_title ? ` — ${m.yes_sub_title}` : ''}</span>
-                {m.series_title && <span className="caption m-0">· series {m.series_title}</span>}
-                <span className="ms-auto"><Copy value={d.ticker} /></span>
-              </div>
-            ) : <Callout kind="warning">This ticker is not in kalshi_markets (never streamed or seeded on this install).</Callout>}
-            <Metrics min={320}>
-              <Metric label="Market" value={m?.status ?? 'unknown'} delta={m?.result ? `result: ${m.result.toUpperCase()}` : m?.settlement_ts ? `settled ${ago(m.settlement_ts)}` : 'not settled'} tone="off"
-                icon="bx-store" color={m?.status === 'active' ? 'success' : m?.result ? 'info' : 'dark'} />
-              <Metric label="Closes" value={closeH !== null && closeH > 0 ? `in ${closeH.toFixed(0)} h` : m?.close_time ? 'closed' : '—'} delta={m?.close_time ? `${dt(m.close_time)} UTC` : null} tone="off"
-                icon="time" color={closeH !== null && closeH > 0 ? (closeH < 6 ? 'warning' : 'info') : 'dark'} />
-              <Metric label={last ? `Edge now · ${last.strategy} ${String(last.side).toUpperCase()}` : 'Edge now'} value={last ? f4(last.score) : '—'}
-                delta={gap !== null ? `${gap >= 0 ? '+' : ''}${gap.toFixed(4)} vs line` : 'not scored'} tone="off" icon="target" color={!last ? 'dark' : gap !== null && gap >= 0 ? 'success' : 'violet'}
-                help="The visual fly's probability that the side wins minus the arm's fee-inclusive price, at the newest scored minute; it takes the row at or above its edge line." />
-              <Metric label="Settled P&L" value={usd(d.pnl.realized_usd, 2, true)} delta={d.pnl.closed ? `${d.pnl.wins} of ${d.pnl.closed} won${d.pnl.open ? ` · ${d.pnl.open} open` : ''}` : d.pnl.open ? `${d.pnl.open} open` : 'no position'}
-                tone="off" icon="wealth" color={d.pnl.closed ? (d.pnl.realized_usd >= 0 ? 'success' : 'danger') : 'dark'} spark={pnlSpark.length > 1 ? pnlSpark : null} />
-            </Metrics>
-            <div className="mt-3" />
-            <Card title="Edge over time" icon="score" sub="edge = the fly's probability minus the fee-inclusive price; frozen edge = its bootstrap's (D = 0); line = its edge line, recalibrated daily"
-              actions={keys.length > 0 ? <>
-                {keys.length > 1 && <Segmented options={keys} value={k} onChange={setPick} />}
-                <Toggle label="Labels" checked={showLabels} onChange={setShowLabels} />
-              </> : undefined}>
-              {keys.length > 0 ? (
-                <>
-                  <ScoreChart rows={rows} scoreName="Fly edge" teacherName="Frozen edge" labels={showLabels} yLabel="edge" />
-                  <LatestFigures r={rows[rows.length - 1]} teacher="frozen edge" />
-                </>
-              ) : <Empty>The visual fly has not scored this market in the last 35 days.</Empty>}
-            </Card>
-            <div className="row g-3 mb-4">
-              <div className="col-12 col-md-6"><ClearedCard t={t} title="Cleared its edge line" /></div>
-              <div className="col-12 col-md-6"><Card title="Score now vs line" icon="bx-message-square-detail" className="h-100"><Md text={d.explain} /></Card></div>
-            </div>
-            <StrategyCard stats={d.stats} kalshi />
-            <Card title="Decisions" icon="trades"><DecisionTable rows={d.decisions} unit="USD" kalshi /></Card>
-            <Card title="Orders" icon="receipt">
-              <DataTable rows={d.orders} filename="inspector-kalshi-orders" empty="No orders in this market." cols={[
-                { key: 'ts', label: 'time', render: (r) => dt(r.ts, true), value: (r) => r.ts },
-                { key: 'book', label: 'book', render: (r) => d.books[r.book] ?? r.book },
-                { key: 'status', label: 'status', render: (r) => <Pill color={r.status === 'resting' ? 'blue' : r.status === 'executed' ? 'green' : 'gray'}>{r.status}</Pill> },
-                { key: 'side', label: 'side', render: (r) => r.side.toUpperCase() },
-                { key: 'price_cents', label: 'price (c)', num: true },
-                { key: 'count', label: 'count', num: true, render: (r) => num(r.count, 0) },
-                { key: 'fill_count', label: 'filled', num: true, render: (r) => num(r.fill_count, 0) },
-                { key: 'tif', label: 'type', value: (r) => `${r.post_only ? 'post-only ' : ''}${r.tif}` },
-                { key: 'expiration_ts', label: 'expires', render: (r) => dt(r.expiration_ts), value: (r) => r.expiration_ts },
-                { key: 'strategy', label: 'strategy' },
-                { key: 'error', label: 'error', wrap: true },
-              ]} />
-            </Card>
-            <Card title="Positions" icon="wallet">
-              <DataTable rows={d.positions} filename="inspector-kalshi-positions" empty="No positions in this market." cols={[
-                { key: 'book', label: 'book', render: (r) => d.books[r.book] ?? r.book },
-                { key: 'status', label: 'status', render: (r) => <Pill color={r.status === 'open' ? 'blue' : 'gray'}>{r.status}</Pill> },
-                { key: 'side', label: 'side', render: (r) => r.side.toUpperCase() },
-                { key: 'strategy', label: 'strategy' },
-                { key: 'contracts', label: 'contracts', num: true, render: (r) => num(r.contracts, 0) },
-                { key: 'avg_price_cents', label: 'paid (c)', num: true, render: (r) => num(r.avg_price_cents, 1) },
-                { key: 'last_mark_cents', label: 'now (c)', num: true, render: (r) => num(r.last_mark_cents, 1) },
-                { key: 'realized_cents', label: 'P&L ($)', num: true, render: (r) => <span className={tone(r.realized_cents)}>{r.realized_cents === null ? '—' : usd(r.realized_cents / 100, 2, true)}</span> },
-                { key: 'return', label: 'return', num: true, render: (r) => <span className={tone(r.return)}>{pct(r.return)}</span> },
-                { key: 'result', label: 'result' },
-              ]} />
-            </Card>
-            <Card title="Fills" icon="receipt">
-              <DataTable rows={d.fills} filename="inspector-kalshi-fills" empty="No exchange fills (paper books have none: their fills are the positions themselves)." cols={[
-                { key: 'ts', label: 'time', render: (r) => dt(r.ts, true), value: (r) => r.ts },
-                { key: 'book', label: 'book', render: (r) => (r.book ? d.books[r.book] ?? r.book : 'live') },
-                { key: 'side', label: 'side', render: (r) => r.side.toUpperCase() },
-                { key: 'action', label: 'action' },
-                { key: 'price_cents', label: 'price (c)', num: true },
-                { key: 'count', label: 'count', num: true, render: (r) => num(r.count, 0) },
-                { key: 'fee_cents', label: 'fee ($)', num: true, render: (r) => usd((r.fee_cents ?? 0) / 100) },
-                { key: 'is_taker', label: 'taker', render: (r) => (r.is_taker ? 'yes' : 'no') },
-              ]} />
-            </Card>
-          </>
-        )
-      }}
-    </Loaded>
-  )
-}
-
 export function InspectorDrawer({ target, onClose }: { target: InspectTarget; onClose: () => void }) {
   const { meta } = useApp()
   const [mode, setMode] = useStored<PMode>('insp_pmode', 'bootstrap')
@@ -523,28 +402,26 @@ export function InspectorDrawer({ target, onClose }: { target: InspectTarget; on
     window.addEventListener('keydown', k)
     return () => window.removeEventListener('keydown', k)
   }, [onClose])
-  const title = target.kind === 'token' ? <TokenTitle chain={target.chain} mint={target.mint} mode={mode} /> : <MarketTitle ticker={target.ticker} />
-  const chainName = target.kind === 'token' ? meta?.markets.find((m) => m.chain === target.chain)?.name ?? target.chain : 'Kalshi'
+  const chainName = meta?.markets.find((m) => m.chain === target.chain)?.name ?? target.chain
   return (
     <>
       <div className="drawer-backdrop" onClick={onClose} />
       <aside className="drawer" role="dialog" aria-modal="true" aria-label="Fly decision inspector">
         <div className="head">
           <div style={{ width: 44, height: 44, borderRadius: 0, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22,
-            color: target.kind === 'token' ? 'var(--magenta)' : 'var(--fly-blue)',
-            background: target.kind === 'token' ? 'var(--magenta-glow)' : 'rgba(61, 155, 255, 0.1)',
-            border: `2px solid ${target.kind === 'token' ? 'var(--magenta)' : 'var(--fly-blue)'}` }}>
-            <Icon name={target.kind === 'token' ? 'fly' : 'visibility'} />
+            color: 'var(--magenta)', background: 'var(--magenta-glow)', border: '2px solid var(--magenta)' }}>
+            <Icon name="fly" />
           </div>
           <div className="d-flex flex-column" style={{ minWidth: 0 }}>
-            <span className="fly-head" style={{ fontWeight: 700, fontSize: 17, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</span>
-            <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontFamily: 'var(--fly-mono)' }}>Fly decision inspector · {chainName}{target.kind === 'market' ? ` · ${target.ticker}` : ''}</span>
+            <span className="fly-head" style={{ fontWeight: 700, fontSize: 17, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <TokenTitle chain={target.chain} mint={target.mint} mode={mode} />
+            </span>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontFamily: 'var(--fly-mono)' }}>Fly decision inspector · {chainName}</span>
           </div>
           <button type="button" className="close" aria-label="Close" onClick={onClose}>×</button>
         </div>
         <div className="body">
-          {target.kind === 'token' ? <TokenBody key={`${target.chain}:${target.mint}`} chain={target.chain} mint={target.mint} mode={mode} setMode={setMode} />
-            : <MarketBody key={target.ticker} ticker={target.ticker} />}
+          <TokenBody key={`${target.chain}:${target.mint}`} chain={target.chain} mint={target.mint} mode={mode} setMode={setMode} />
         </div>
       </aside>
     </>
@@ -555,9 +432,4 @@ export function InspectorDrawer({ target, onClose }: { target: InspectTarget; on
 function TokenTitle({ chain, mint, mode }: { chain: string; mint: string; mode: PMode }) {
   const { data } = useTopic<TokenData>('inspector.token', { chain, mint, mode })
   return <>{data?.label ?? shortAddr(mint, 6, 4)}</>
-}
-
-function MarketTitle({ ticker }: { ticker: string }) {
-  const { data } = useTopic<MarketData>('inspector.market', { ticker })
-  return <>{data?.market?.title ?? ticker}</>
 }

@@ -1,16 +1,14 @@
 // The fly's brain in 3D: the neurons it runs on, coloured by population and lit by each minute's scoring, with the
 // KC→MBON synapses it has changed most drawn as lines. Ported from the Streamlit component (ui/brain3d/brain.js) onto
-// the bundled three.js. Each fly's activity and pathway indices are over its own sub-graph; a fly with an ``index``
-// (sub → full) is placed into the whole brain through it (version 2), and neurons both flies share (the central brain)
-// show the central owner's activity. The scene renders on demand only: a frame is drawn when something changed.
+// the bundled three.js. The scene renders on demand only: a frame is drawn when something changed.
 import * as THREE from 'three'
 import type { FlyName, Geometry } from './data'
 
 const EMPHASIS_SIZE = 2.4, BASE_SIZE = 1.1, DIM = 0.35, REST = 0.7
 type RGB = [number, number, number]
 const WARM: RGB = [1.0, 0.55, 0.15], COOL: RGB = [0.25, 0.6, 1.0], GREEN: RGB = [0.2, 0.9, 0.35], RED: RGB = [1.0, 0.25, 0.2]
-const FLY_WARM: Record<FlyName, RGB> = { memecoin: WARM, kalshi: [1.0, 0.35, 0.75], hl: WARM }     // the Kalshi fly lights magenta/teal
-const FLY_COOL: Record<FlyName, RGB> = { memecoin: COOL, kalshi: [0.3, 0.9, 0.85], hl: COOL }
+const FLY_WARM: Record<FlyName, RGB> = { memecoin: WARM, hl: WARM }
+const FLY_COOL: Record<FlyName, RGB> = { memecoin: COOL, hl: COOL }
 export const POP_COLORS: Record<string, RGB> = {
   KC: [1.0, 0.8, 0.2], MBON_APP: [0.3, 0.95, 0.4], MBON_AV: [1.0, 0.3, 0.3], MBON_OTHER: [1.0, 0.65, 0.2],
   DAN_PAM: [0.95, 0.3, 0.9], DAN_PPL1: [0.8, 0.25, 0.8], DAN_OTHER: [0.7, 0.3, 0.7],
@@ -54,9 +52,9 @@ const RING_VS = `uniform float uSize; void main() { gl_PointSize = uSize; gl_Pos
 const RING_FS = `uniform vec3 uColor; void main() { float d = length(gl_PointCoord - 0.5); if (d > 0.5 || d < 0.34) discard;
   gl_FragColor = vec4(uColor, smoothstep(0.5, 0.44, d) * smoothstep(0.34, 0.4, d)); }`
 
-/** One fly's activity for the scene: ``index`` null places it 1:1 (the memecoin sub-graph geometry). */
-export type Layer = { name: FlyName; activity: Int8Array | null; index: Int32Array | null }
-/** A pathway in scene indices, grouped by ``group`` (the strategy, prefixed with the fly in the whole brain). */
+/** One fly's activity for the scene (1:1 against the sub-graph geometry). */
+export type Layer = { name: FlyName; activity: Int8Array | null }
+/** A pathway in scene indices, grouped by ``group`` (the strategy). */
 export type SceneLine = { kc: number; mbon: number; delta: number; ratio: number; group: string }
 
 function cssVar(el: Element, name: string, fallback: string): string {
@@ -107,7 +105,6 @@ export class BrainScene {
   private ro: ResizeObserver
   private hiddenGroups = new Set<string>()
   private activity: Int8Array | null = null          // per scene neuron
-  private owner: Uint8Array | null = null            // 0 none, 1 memecoin, 2 kalshi: which fly lit the neuron (whole brain only)
   /** Called with the scene index of a clicked neuron (a click, not a drag). */
   onPick: ((index: number) => void) | null = null
 
@@ -151,7 +148,7 @@ export class BrainScene {
     this.ring = new THREE.Points(rg, rmat); this.ring.renderOrder = 3; this.ring.frustumCulled = false; this.ring.visible = false; this.scene.add(this.ring)
     const r = g.boundingSphere ? g.boundingSphere.radius : 300
     this.orbit = { theta: 0.6, phi: 1.15, dist: (r / Math.sin(Math.PI / 8)) * 1.15, target: new THREE.Vector3(), minDist: r * 0.15, maxDist: r * 8, radius: r, zoomed: false }
-    this.recolor([], 'kalshi')
+    this.recolor([])
     this.placeCamera(); this.controls(); this.hover()
     this.ro = new ResizeObserver(() => this.fit()); this.ro.observe(root); this.fit()
   }
@@ -254,7 +251,7 @@ export class BrainScene {
 
   /** The neuron's activity this minute in −1..1, or null when no fly lit it. */
   valueAt(i: number): number | null {
-    if (!this.activity || (this.owner && !this.owner[i])) return null
+    if (!this.activity) return null
     return this.activity[i] / 127
   }
 
@@ -280,36 +277,22 @@ export class BrainScene {
     this.on(cv, 'pointerleave', () => { this.tip.style.display = 'none' })
   }
 
-  /** Colour every neuron: population colour at rest, the lighting fly's warm/cool hue by the activity's sign and size. */
-  recolor(layers: Layer[], centralOwner: FlyName) {
+  /** Colour every neuron: population colour at rest, the fly's warm/cool hue by the activity's sign and size. */
+  recolor(layers: Layer[]) {
     const meta = this.geom.meta, n = meta.n, col = this.colAttr.array as Float32Array, pop = this.geom.pop
     const base = meta.pop_order.map(popColor)
-    const whole = layers.some((l) => l.index)
-    if (whole) {
-      const act = new Int8Array(n), owner = new Uint8Array(n)
-      const order = layers.slice().sort((a, b) => (a.name === centralOwner ? 1 : 0) - (b.name === centralOwner ? 1 : 0))   // the owner writes last
-      for (const l of order) {
-        const ix = l.index, a = l.activity
-        if (!ix || !a || a.length !== ix.length) continue
-        const tag = l.name === 'kalshi' ? 2 : 1
-        for (let k = 0; k < ix.length; k++) { const i = ix[k]; act[i] = a[k]; owner[i] = tag }
-      }
-      this.activity = owner.some((v) => v) ? act : null; this.owner = owner
-    } else {
-      const a = layers[0]?.activity ?? null
-      this.activity = a && a.length === n ? a : null; this.owner = null
-    }
+    const a = layers[0]?.activity ?? null
+    this.activity = a && a.length === n ? a : null
     const singleFly: FlyName = layers[0]?.name ?? 'memecoin'
     const hcol = this.hcolAttr.array as Float32Array, hstr = this.hstrAttr.array as Float32Array
     let glowing = 0
     for (let i = 0; i < n; i++) {
       const b = base[pop[i]]
       let r: number, g: number, bl: number, s = 0
-      if (!this.activity || (this.owner && !this.owner[i])) { r = b[0] * REST; g = b[1] * REST; bl = b[2] * REST }
+      if (!this.activity) { r = b[0] * REST; g = b[1] * REST; bl = b[2] * REST }
       else {
         const v = this.activity[i] / 127, mag = Math.abs(v), m = Math.pow(mag, 0.7)
-        const fly: FlyName = this.owner ? (this.owner[i] === 2 ? 'kalshi' : 'memecoin') : singleFly
-        const h = v >= 0 ? FLY_WARM[fly] : FLY_COOL[fly]
+        const h = v >= 0 ? FLY_WARM[singleFly] : FLY_COOL[singleFly]
         r = b[0] * DIM * (1 - m) + h[0] * m; g = b[1] * DIM * (1 - m) + h[1] * m; bl = b[2] * DIM * (1 - m) + h[2] * m
         if (mag > GLOW_MIN) {                                     // the glow: strength 0..1 above the threshold, in that fly's hue, a hot core toward white
           s = Math.pow((mag - GLOW_MIN) / (1 - GLOW_MIN), 0.8); const w = 0.35 * s * s
