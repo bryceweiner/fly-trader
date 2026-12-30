@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timedelta
 
 from ..db.apilog import record_event
@@ -66,7 +67,7 @@ def aborted_beside(conn, spec: EvmChainSpec, *, intent_id: int, token: str, pool
 
 def book_buy(conn, spec: EvmChainSpec, *, intent_id: int, token: str, pool: str | None, quote_asset: str, native_spent_wei: int, tokens_raw: int,
              decision_id: int | None, ts: datetime, hold_s: float | None, strategy: str | None, lot_basis: float = 0.0, decimals: int = 18,
-             add: bool = False, gas_fn=None) -> tuple[int, float]:
+             add: bool = False, gas_fn=None, fallback_entry_price: float | None = None) -> tuple[int, float]:
     book = spec.market.live_book
     gas = (gas_fn(conn, spec, intent_id) if gas_fn is not None else intent_gas_wei(conn, spec, intent_id))
     spent = native_spent_wei / WEI + lot_basis
@@ -80,7 +81,15 @@ def book_buy(conn, spec: EvmChainSpec, *, intent_id: int, token: str, pool: str 
         conn.execute("UPDATE positions SET chain = %s, quote_asset = %s, gas_q = %s WHERE id = %s", (spec.chain, quote_asset, gas / WEI, pid))
         realized = ledger.close_position(conn, position_id=pid, exit_price=0.0, proceeds_sol=0.0, fees_sol=0.0, decision_id=None, forced_kind="aborted", ts=ts)
         return pid, float(realized or -cost)
-    price = spent / (tokens_raw / 10 ** decimals)
+    tok_whole = tokens_raw / 10 ** decimals
+    price = spent / tok_whole
+    if not (math.isfinite(price) and price > 0.0):
+        if fallback_entry_price is not None and math.isfinite(float(fallback_entry_price)) and float(fallback_entry_price) > 0.0:
+            price = float(fallback_entry_price)
+        else:
+            price = 1e-18
+    if not (math.isfinite(cost) and cost > 0.0):
+        cost = max(price * tok_whole + gas / WEI, 1e-18)
     pid = ledger.open_position(conn, book=book, mint=token, pool=pool, qty_raw=tokens_raw, cost_sol=cost, entry_price=price, decision_id=decision_id,
                                fees_sol=gas / WEI, ts=ts, hold_s=None if add else hold_s, strategy=strategy, add_hold_s=hold_s if add else None)
     if add:
@@ -108,8 +117,55 @@ def book_sell(conn, spec: EvmChainSpec, *, intent_id: int, position: dict, nativ
         frac = tokens_sold_raw / qty
         return ledger.realize_partial(conn, position_id=int(position["id"]), qty_raw=tokens_sold_raw, cost_part=float(position["cost_sol"]) * frac,
                                       proceeds_sol=proceeds, fees_sol=gas / WEI, price=px, ts=ts)
+    prior_realized = float(position.get("realized_sol") or 0.0)
+    if not math.isfinite(prior_realized):
+        prior_realized = 0.0
+    conn.execute(
+        f"UPDATE {spec.t('intents')} SET plan = COALESCE(plan, '{{}}'::jsonb) || %s::jsonb WHERE id = %s",
+        (json.dumps({"prior_realized_sol": prior_realized}), intent_id),
+    )
     return ledger.close_position(conn, position_id=int(position["id"]), exit_price=px, proceeds_sol=proceeds, fees_sol=gas / WEI,
                                  decision_id=decision_id, forced_kind=forced_kind, ts=ts)
+
+
+def reopen_reorged_sell_position(
+    conn,
+    spec: EvmChainSpec | None,
+    *,
+    intent_table: str,
+    intent_id: int,
+    position_id: int,
+) -> int | None:
+    """Reopen a closed position whose closing sell tx was reorg-reverted or reorged-out.
+
+    Clears ``exit_decision_id`` and restores ``realized_sol`` to its pre-close value (preserving prior partial
+    sells and liquidated lots) instead of zeroing ``realized_sol``.
+    """
+    it = conn.execute(f"SELECT plan FROM {intent_table} WHERE id = %s", (intent_id,)).fetchone()
+    plan_obj = (it["plan"] if it else None) or {}
+    if isinstance(plan_obj, str):
+        plan_obj = json.loads(plan_obj)
+    prior = plan_obj.get("prior_realized_sol")
+    if prior is not None and math.isfinite(float(prior)):
+        restored = float(prior)
+    else:
+        restored = 0.0
+        if spec is not None:
+            u = spec.u
+            r_lot = conn.execute(
+                f"SELECT COALESCE(sum(proceeds_{u} - fee_{u} - basis_{u}), 0) AS d "
+                f"FROM {spec.t('base_lots')} WHERE position_id = %s AND status = 'liquidated'",
+                (position_id,),
+            ).fetchone()
+            if r_lot and r_lot["d"] is not None and math.isfinite(float(r_lot["d"])):
+                restored = float(r_lot["d"])
+    reopened = conn.execute(
+        "UPDATE positions SET status = 'open', closed_at = NULL, exit_price = NULL, "
+        "exit_decision_id = NULL, realized_sol = %s, forced_exit_kind = NULL "
+        "WHERE id = %s AND status = 'closed' RETURNING id",
+        (restored, position_id),
+    ).fetchone()
+    return int(reopened["id"]) if reopened is not None else None
 
 
 def book_sweep(conn, spec: EvmChainSpec, *, intent_id: int, position_id: int, native_in_wei: int, lot_value: float = 0.0, gas_fn=None) -> float:
@@ -243,28 +299,36 @@ def wealth(conn, spec: EvmChainSpec, native_wei: int, reserved_wei: int = 0,
                 if fee_r is None and r["fee_rate"] is not None:
                     fee_r = float(r["fee_rate"])
                 qc = r["quote_class"]
-        if px is None:
+        if px is None or not math.isfinite(float(px)) or float(px) < 0.0:
             px = float(p.get("last_mark_price") or p["entry_price"] or 0.0)
+        if not math.isfinite(float(px)) or float(px) < 0.0:
+            px = 0.0
         gross = (int(p["qty"]) / 10 ** dec) * float(px)
+        if not math.isfinite(gross) or gross < 0.0:
+            gross = 0.0
         if qc is None:
             qc = (conn.execute(f"SELECT quote_class FROM {m_tbl} WHERE mint = %s", (p["mint"],)).fetchone() or {}).get("quote_class")
         if qc is None:
             qa = (p.get("quote_asset") or NATIVE_ZERO).lower()
             qc = spec.native_class if qa in (NATIVE_ZERO, u, spec.wrapped_native()) else "other"
         lbl = cost_label(spec.market.program_label, qc)
-        ec = exit_cost_fraction(gross, float(rq) if rq is not None else None, None, lbl,
-                                pool_fee=float(fee_r) if fee_r is not None else None, market=spec.market, quote_class=qc)
+        rq_f = float(rq) if (rq is not None and math.isfinite(float(rq))) else None
+        fee_f = float(fee_r) if (fee_r is not None and math.isfinite(float(fee_r))) else None
+        ec = exit_cost_fraction(gross, rq_f, None, lbl,
+                                pool_fee=fee_f, market=spec.market, quote_class=qc)
+        if not math.isfinite(ec):
+            ec = 0.0
         pos_val += gross * max(0.0, 1.0 - ec); ec_tot += gross * ec
     lots_val = 0.0
     stale_lots: list[str] = []
     for lot in lots_lookup(conn):
         dec = dec_lookup(conn, lot["asset"])
         mark, is_stale = bm_lookup(conn, lot["asset"])
-        if is_stale or mark is None:
+        if is_stale or mark is None or not math.isfinite(float(mark)) or float(mark) < 0.0:
             stale_lots.append(lot["asset"])
             log.warning("%s wealth: stale/missing base mark for open lot %s (%s); marking conservatively at 0", spec.scope, lot["id"], lot["asset"])
             continue
-        lots_val += (int(lot["qty_raw"]) / 10 ** dec) * mark
+        lots_val += (int(lot["qty_raw"]) / 10 ** dec) * float(mark)
     native = native_wei / WEI; reserved = reserved_wei / WEI
     tot = max(0.0, native - reserved) + pos_val + lots_val
     return {"native": native, "reserved": reserved, "positions": pos_val, "lots": lots_val,

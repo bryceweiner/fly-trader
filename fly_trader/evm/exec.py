@@ -242,6 +242,32 @@ def compute_independent_ref_out(
     with transaction() as conn:
         req_tok = (getattr(req, "token", "") or "").lower()
         req_qa = (getattr(req, "quote_asset", None) or ZERO).lower()
+        # Non-native quote pool on-chain reference: quote token <-> quote_asset via V4Quoter/LaunchRouter
+        # and convert using base_mark(quote_asset) so the floor tracks live on-chain price rather than stale DB bars.
+        if pool and (tout == ZERO or tin == ZERO):
+            c0 = (pool.get("currency0") or "").lower()
+            c1 = (pool.get("currency1") or "").lower()
+            if c0 and c1 and c0 != ZERO and c1 != ZERO:
+                if tout == ZERO and tin in (c0, c1):
+                    other = c1 if tin == c0 else c0
+                    q_quote, q_src2 = _quote_onchain_pool(wallet.rpc, pool, tin, other, amount_in, spec)
+                    if q_quote is not None and q_quote > 0:
+                        mark, _ = base_mark_fn(conn, other)
+                        if mark is not None and math.isfinite(mark) and mark > 0.0:
+                            dec_q = dec_fn(conn, other)
+                            ref = int((q_quote / (10 ** dec_q)) * mark * A.WEI)
+                            if ref > 0:
+                                return ref, f"{q_src2}_x_base_mark"
+                elif tin == ZERO and tout in (c0, c1):
+                    other = c1 if tout == c0 else c0
+                    mark, _ = base_mark_fn(conn, other)
+                    if mark is not None and math.isfinite(mark) and mark > 0.0:
+                        dec_q = dec_fn(conn, other)
+                        q_in = int(((amount_in / A.WEI) / mark) * (10 ** dec_q))
+                        if q_in > 0:
+                            q_tok, q_src2 = _quote_onchain_pool(wallet.rpc, pool, other, tout, q_in, spec)
+                            if q_tok is not None and q_tok > 0:
+                                return q_tok, f"base_mark_x_{q_src2}"
         if tout == ZERO:
             is_base = (getattr(req, "kind", None) == "liquidate") or (not _native(req_qa) and tin == req_qa)
             if is_base:
@@ -411,8 +437,13 @@ def settle_tx_core(
 
     # 3. Never insert a duplicate cancel row while fresh; when an active cancel is older than REBROADCAST_S and still
     #    unmined, perform a bounded fee-bump replacement (capped by EVM_CANCEL_CAP_MULT in compute_cancel_fees).
+    #    Operate strictly on the newest active cancel and skip superseded older cancel rows in the same pass.
     if tx_kind == "cancel" or active_cancel is not None:
-        c_row = tx if tx_kind == "cancel" else active_cancel
+        if active_cancel is None:
+            return
+        if tx_kind == "cancel" and int(active_cancel["id"]) != tx_id:
+            return
+        c_row = active_cancel
         c_id = int(c_row["id"])
         c_hash = c_row["hash"]
         try:
@@ -450,10 +481,7 @@ def settle_tx_core(
                     rc_orig2 = w.wait(tx_hash, timeout_s=60.0, confirmations=confirmations)
                     orig_conf2 = rc_orig2 is not None
             except EvmRpcError as e:
-                log.warning("%s settle_tx: transient RPC error awaiting bumped cancel %s: %s; superseding old cancel", source, c_new["hash"], e)
-                with transaction() as conn:
-                    if int(c_new["id"]) != c_id:
-                        _mark_tx_replaced(conn, tx_table, flow_table, c_id, c_hash, "cancel")
+                log.warning("%s settle_tx: transient RPC error awaiting bumped cancel %s: %s; leaving both cancels unsettled", source, c_new["hash"], e)
                 return
             with transaction() as conn:
                 if rc_new is not None and rc_new.get("blockNumber"):
@@ -478,8 +506,19 @@ def settle_tx_core(
                     if int(c_new["id"]) != c_id:
                         _mark_tx_replaced(conn, tx_table, flow_table, int(c_new["id"]), c_new["hash"], "cancel")
                 else:
-                    if int(c_new["id"]) != c_id:
+                    try:
+                        old_repl, rc_old_chk = is_confirmed_replaced(conn, rpc, tx_table, w.address, c_hash, nonce, confirmations)
+                    except EvmRpcError as e:
+                        log.warning("%s settle_tx: post-bump replaced check failed for %s: %s; leaving unsettled", source, c_hash, e)
+                        return
+                    if rc_old_chk is not None:
+                        w.record_receipt(conn, c_id, rc_old_chk)
+                        if int(c_new["id"]) != c_id:
+                            _mark_tx_replaced(conn, tx_table, flow_table, int(c_new["id"]), c_new["hash"], "cancel")
+                    elif old_repl:
                         _mark_tx_replaced(conn, tx_table, flow_table, c_id, c_hash, "cancel")
+                    else:
+                        log.warning("%s settle_tx: bumped cancel %s unconfirmed and %s not proven replaced; leaving both unsettled", source, c_new["hash"], c_hash)
             return
         try:
             if not c_conf and rc_c is None:
@@ -835,6 +874,13 @@ class EvmExecutor:
                             return self._make_result(req, False, error=refuse_msg, retryable=False)
                     held = conn.execute("SELECT 1 FROM positions WHERE book = %s AND mint = %s AND status = 'open'",
                                         (book, req.token.lower())).fetchone()
+                    unsettled_buy = conn.execute(
+                        f"SELECT 1 FROM {i_tbl} WHERE book = %s AND lower(token) = %s "
+                        "AND kind = 'buy' AND state NOT IN ('done', 'failed', 'aborted') LIMIT 1",
+                        (book, req.token.lower()),
+                    ).fetchone()
+                if unsettled_buy is not None:
+                    return self._make_result(req, False, error="held: unsettled buy intent exists", retryable=True)
                 if held and not req.add:
                     return self._make_result(req, False, error="held: the live book still holds this token", retryable=True)
                 if req.add and not held:
@@ -967,7 +1013,7 @@ class EvmExecutor:
                     raise
                 return self._buy_two_leg(req, iid)
             self._price_guard(req, req.amount_in, plan.expected_out)
-            self._check_floor(plan, K.NATIVE, req.token, req.amount_in, slip, req, req.pool if nat_q else None, require_floor=False)
+            self._check_floor(plan, K.NATIVE, req.token, req.amount_in, slip, req, req.pool, require_floor=True)
             self._route(iid, plan.route, "leg1")
             try:
                 self._run_plan(plan, iid, None, liquidation=False)
@@ -1022,6 +1068,7 @@ class EvmExecutor:
             raise SwapReverted(f"cannot sell {req.token}: on-chain balanceOf is 0 (requested {req.amount_in})")
         nat_q = _native(req.quote_asset) or req.kind == "liquidate"; last = None
         pool_use = req.pool if nat_q and req.kind != "liquidate" else None
+        pool_for_floor = req.pool if req.kind != "liquidate" else None
         for slip in self._ladder(req):
             try:
                 plan = self._plan(req.token, K.NATIVE, sell_amt, slip, pool_use)
@@ -1029,7 +1076,14 @@ class EvmExecutor:
                 if nat_q:
                     raise
                 return self._sell_two_leg(req, iid, sell_amt)
-            self._check_floor(plan, req.token, K.NATIVE, sell_amt, slip, req, pool_use, require_floor=True)
+            try:
+                self._check_floor(plan, req.token, K.NATIVE, sell_amt, slip, req, pool_for_floor, require_floor=True)
+            except K.KyberError as e:
+                if not nat_q and req.pool:
+                    log.warning("%s sell %s atomic floor check failed (%s); falling back to two-leg pool exit",
+                                self.spec.chain, req.token, e)
+                    return self._sell_two_leg(req, iid, sell_amt)
+                raise
             self._route(iid, plan.route, "leg1")
             try:
                 self._run_plan(plan, iid, req.position_id, liquidation=True)
@@ -1100,15 +1154,52 @@ class EvmExecutor:
                 if raw_spent < 0:
                     log.warning("%s intent %d: negative native spent (%d wei); clamping to 0", spec.chain, iid, raw_spent)
                 spent = max(0, raw_spent)
+                if tok_delta > 0 and spent > 0 and base_left > 0 and left_nat * A.WEI >= spent:
+                    orig_left_nat = left_nat
+                    left_nat = max(0.0, min((spent - 1) / A.WEI, math.nextafter(spent / A.WEI, 0.0)))
+                    while left_nat > 0.0 and int(left_nat * A.WEI) >= spent:
+                        left_nat = math.nextafter(left_nat, 0.0)
+                    log.warning(
+                        "%s intent %d: stray base lot mark %.8f >= spent %.8f; clamping lot basis to %.17g to keep net_spent >= 1 wei",
+                        spec.chain, iid, orig_left_nat, spent / A.WEI, left_nat,
+                    )
                 A.add_leg(conn, spec, intent_id=iid, tx_id=tx_id, position_id=None, leg_no=1, asset_in=spec.u, asset_out=tok,
                           amount_in=spent, amount_out=max(tok_delta, 0), native_in=spent / A.WEI, native_out=None)
                 if base_left > 0:
                     A.open_lot(conn, spec, asset=base, qty_raw=base_left, basis=left_nat, source="stray", intent_id=iid)
-                net_spent = max(0, int(spent - left_nat * A.WEI))
+                if tok_delta > 0 and spent > 0:
+                    net_spent = max(1, spent - int(left_nat * A.WEI))
+                else:
+                    net_spent = max(0, spent - int(left_nat * A.WEI))
+                fallback_price: float | None = None
+                if tok_delta > 0 and net_spent <= 0:
+                    dec = int(req.decimals or 18)
+                    tok_whole = tok_delta / (10 ** dec)
+                    req_in = int(getattr(req, "amount_in", 0) or 0)
+                    if req_in > 0:
+                        fallback_price = (req_in / A.WEI) / tok_whole
+                    else:
+                        rp = getattr(req, "ref_price", None)
+                        if rp is None:
+                            rp = getattr(req, "expected_price", None)
+                        if rp is not None and math.isfinite(float(rp)) and float(rp) > 0.0:
+                            fallback_price = float(rp)
+                        else:
+                            fallback_price = (1.0 / A.WEI) / tok_whole
+                    log.warning(
+                        "%s intent %d: zero net native spent with tok_delta=%d (concurrent deposit?); using fallback entry_price=%.12g",
+                        spec.chain, iid, tok_delta, fallback_price,
+                    )
+                    record_event(
+                        "warning", f"{spec.scope}_live",
+                        f"{tok}: zero net native delta on buy intent #{iid}; using fallback entry_price",
+                        {"intent": iid, "raw_spent": raw_spent, "tok_delta": tok_delta, "fallback_entry_price": fallback_price},
+                    )
                 pid, realized = A.book_buy(conn, spec, intent_id=iid, token=tok, pool=(req.pool or {}).get("pool_id"),
                                            quote_asset=(req.quote_asset or ZERO).lower(), native_spent_wei=net_spent,
                                            tokens_raw=max(tok_delta, 0), decision_id=req.decision_id, ts=now,
-                                           hold_s=req.hold_s, strategy=req.strategy, decimals=int(req.decimals or 18), add=req.add)
+                                           hold_s=req.hold_s, strategy=req.strategy, decimals=int(req.decimals or 18),
+                                           add=req.add, fallback_entry_price=fallback_price)
             else:
                 sold = max(0, -tok_delta)
                 nat_in = max(0, nat_delta)
@@ -1212,12 +1303,9 @@ class EvmExecutor:
                                 bal_tok = 1
                             with transaction() as conn:
                                 if bal_tok > 0:
-                                    r_op = conn.execute(
-                                        "UPDATE positions SET status = 'open', closed_at = NULL, exit_price = NULL, "
-                                        "realized_sol = 0, forced_exit_kind = NULL WHERE id = %s AND status = 'closed' RETURNING id",
-                                        (pid_existing,),
-                                    ).fetchone()
-                                    reopened = r_op is not None
+                                    reopened = A.reopen_reorged_sell_position(
+                                        conn, spec, intent_table=i_tbl, intent_id=iid, position_id=pid_existing,
+                                    ) is not None
                                 conn.execute(
                                     f"UPDATE {i_tbl} SET state = 'failed', error = %s, updated_at = now() WHERE id = %s",
                                     ("reorged_out: sell did not re-mine; position reopened" if reopened else "reorged_out: sell did not re-mine", iid),

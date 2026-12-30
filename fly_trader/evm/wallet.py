@@ -63,6 +63,10 @@ class SendFailed(RuntimeError):
     pass
 
 
+class NonceBlocked(SendFailed):
+    """Refused because an earlier non-cancel transaction for this wallet is still unsettled."""
+
+
 class NoReceipt(RuntimeError):
     """Sent or broadcast outcome unknown: left to ``recover`` (the intent stays open, nonce stays locked)."""
 
@@ -177,6 +181,33 @@ def _calldata(d) -> bytes:
     if isinstance(d, (bytes, bytearray)):
         return bytes(d)
     return bytes.fromhex(d[2:] if d.startswith("0x") else d)
+
+
+def _erc20_bool_ok(raw_hex: str | None) -> bool:
+    """True when an ERC-20 call's return payload is empty (USDT-style) or decodes to non-zero bool."""
+    if raw_hex is None:
+        return True
+    s = str(raw_hex).strip()
+    if not s or s in ("0x", "0X"):
+        return True
+    body = s[2:] if s.lower().startswith("0x") else s
+    try:
+        return int(body, 16) != 0
+    except ValueError:
+        return False
+
+
+def _infer_spec_from_tx_table(tx_table: str) -> EvmChainSpec | None:
+    from .spec import rh_spot_spec, spec_for
+    if tx_table == "rh_spot_txs":
+        return rh_spot_spec()
+    if tx_table.endswith("_txs"):
+        ch = tx_table[:-4]
+        try:
+            return spec_for(ch)
+        except KeyError:
+            return None
+    return None
 
 
 # ---------------------------------------------------------------- shared broadcast / finality / cancel helpers
@@ -314,12 +345,14 @@ def verify_recent_mined(
     circuit_id: int | None = None,
     flow_table: str | None = None,
     intent_table: str | None = None,
+    spec: EvmChainSpec | None = None,
 ) -> list[dict]:
     """Verify ``block_hash`` of recently ``mined_ok`` txs against canonical block headers until finality."""
     if not hasattr(rpc, "block"):
         return []
     if intent_table is None and tx_table.endswith("_txs"):
         intent_table = tx_table[:-4] + "_intents"
+    eff_spec = spec if spec is not None else _infer_spec_from_tx_table(tx_table)
     try:
         cur_head, _ = head_block(rpc)
     except EvmRpcError as e:
@@ -395,13 +428,17 @@ def verify_recent_mined(
                         ).fetchone()["n"])
                         eff_pid = pid_row if pid_row is not None else (int(it["position_id"]) if it["position_id"] is not None else None)
                         if it["kind"] == "sell" and eff_pid is not None and other_ok == 0:
-                            reopened = conn.execute(
-                                "UPDATE positions SET status = 'open', closed_at = NULL, exit_price = NULL, "
-                                "realized_sol = 0, forced_exit_kind = NULL WHERE id = %s AND status = 'closed' RETURNING id",
-                                (eff_pid,),
-                            ).fetchone()
-                            if reopened is not None:
-                                reopened_pid = int(reopened["id"])
+                            from . import accounting as A
+                            reopened_pid = A.reopen_reorged_sell_position(
+                                conn, eff_spec, intent_table=intent_table, intent_id=iid, position_id=eff_pid,
+                            )
+                            if eff_spec is not None:
+                                A.charge_gas(conn, eff_spec, iid, eff_pid)
+                            conn.execute(
+                                f"UPDATE {tx_table} SET applied_at = now(), updated_at = now() "
+                                "WHERE id = %s AND applied_at IS NULL",
+                                (tx_id,),
+                            )
                             conn.execute(
                                 f"UPDATE {intent_table} SET state = 'failed', "
                                 "error = 'reorg_reverted: sell reverted on canonical chain; position reopened', "
@@ -421,7 +458,7 @@ def verify_recent_mined(
             reconcile_required = True
             conn.execute(
                 f"UPDATE {tx_table} SET status = 'broadcast_unknown', block = NULL, block_hash = NULL, "
-                "gas_used = NULL, eff_gas_price_wei = NULL, fee_wei = NULL, applied_at = NULL, "
+                "gas_used = NULL, eff_gas_price_wei = NULL, fee_wei = NULL, fee_at = NULL, applied_at = NULL, "
                 "error = 'reorged out of canonical chain', updated_at = now() WHERE id = %s",
                 (tx_id,),
             )
@@ -562,7 +599,7 @@ class EvmWallet:
             conn, self.rpc, self.spec.t("txs"), self.address,
             finality_blocks=finality_blocks, source=f"{self.spec.scope}_live",
             circuit_id=self.spec.market.circuit_id, flow_table=self.spec.t("wallet_flows"),
-            intent_table=self.spec.t("intents"),
+            intent_table=self.spec.t("intents"), spec=self.spec,
         )
 
     def _settle_unconfirmed(self, conn) -> None:
@@ -590,8 +627,9 @@ class EvmWallet:
             except EvmRpcError as e:
                 log.warning("%s next_nonce: could not check unconfirmed tx %s: %s", self.spec.scope, row["hash"], e)
 
-    def next_nonce(self, conn) -> int:
-        self._settle_unconfirmed(conn)
+    def next_nonce(self, conn, *, settle: bool = True) -> int:
+        if settle:
+            self._settle_unconfirmed(conn)
         chain = self.rpc.tx_count(self.address, "pending")
         r = conn.execute(f"SELECT max(nonce) AS n FROM {self.spec.t('txs')} WHERE from_addr = %s AND status NOT IN ('dropped', 'replaced')",
                          (self.address,)).fetchone()
@@ -619,6 +657,10 @@ class EvmWallet:
         with self.lock:
             if kind not in ("transfer", "cancel") and not liquidation and not self.spec.live_enabled():
                 raise self._signing_refused_cls(f"{self.spec._live_enabled} is off")
+            # Settle unconfirmed txs & check reorgs in an independent committed tx BEFORE gating so a detected
+            # reorg commits entries_paused=true and immediately blocks this send without rolling back the pause.
+            with transaction() as conn:
+                self._settle_unconfirmed(conn)
             gas = gas or self.estimate(to, data, value)
             mx, tip = fees or self.fees()
             with transaction() as conn:
@@ -631,7 +673,19 @@ class EvmWallet:
                     liquidation=liquidation,
                     signing_refused_cls=self._signing_refused_cls,
                 )
-                n = self.next_nonce(conn) if nonce is None else nonce
+                if kind != "cancel":
+                    stuck = conn.execute(
+                        f"SELECT id, hash, nonce, kind, status FROM {tbl} "
+                        "WHERE from_addr = %s AND status IN ('signed', 'sent', 'broadcast_unknown') "
+                        "ORDER BY nonce, id LIMIT 1",
+                        (self.address,),
+                    ).fetchone()
+                    if stuck is not None:
+                        raise NonceBlocked(
+                            f"refusing new {kind} tx while nonce {stuck['nonce']} ({stuck['kind']} {stuck['hash']}, "
+                            f"status={stuck['status']}) is unsettled"
+                        )
+                n = self.next_nonce(conn, settle=False) if nonce is None else nonce
                 stx = sign(Eip1559Tx(chain_id=self.rpc.chain_id, nonce=n, max_priority_fee_per_gas=tip, max_fee_per_gas=mx, gas=gas,
                                      to=to.lower(), value=value, data=data), self._key)
                 row = conn.execute(
@@ -743,9 +797,14 @@ class EvmWallet:
                 return None
             data = abi.encode_call("approve(address,uint256)", spender, amount)
             if cur > 0:
+                needs_reset = False
                 try:
-                    self.simulate(token, data)
+                    sim_res = self.simulate(token, data)
+                    if not _erc20_bool_ok(sim_res):
+                        needs_reset = True
                 except EvmRpcError:
+                    needs_reset = True
+                if needs_reset:
                     z = self.send_and_wait(
                         to=token, data=abi.encode_call("approve(address,uint256)", spender, 0), kind="approve",
                         intent_id=intent_id, position_id=position_id, liquidation=liquidation,
@@ -762,4 +821,7 @@ class EvmWallet:
                 raise NoReceipt(r["hash"], tx_hash=r["hash"], tx_id=r.get("id"))
             if not r.get("ok"):
                 raise SendFailed(f"approve {token} -> {spender} reverted")
+            post_allow = self.allowance(token, spender)
+            if post_allow < amount:
+                raise SendFailed(f"approve {token} -> {spender} mined but allowance is {post_allow} < {amount}")
             return r

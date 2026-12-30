@@ -24,12 +24,15 @@ MAJORS = _core.MAJORS
 STOCK_NAME = _core.STOCK_NAME
 TRANSFER_FROM = _core.TRANSFER_FROM
 DEAD_ADDR = _core.DEAD_ADDR
+PROBE_BUYER = _core.PROBE_BUYER
+_FOT_PROBE_CODE = _core._FOT_PROBE_CODE
 
 selectors = _core.selectors
 has_delegatecall = _core.has_delegatecall
 clone_target = _core.clone_target
 judge = _core.judge
 creator_can_move = _core.creator_can_move
+find_recent_buyer = _core.find_recent_buyer
 probe_amount_for_decimals = _core.probe_amount_for_decimals
 simulate_round_trip = _core.simulate_round_trip
 _word_address = _core._word_address

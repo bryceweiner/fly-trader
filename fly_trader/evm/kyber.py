@@ -317,12 +317,15 @@ def check_build(
 
 
 class Kyber:
-    def __init__(self, spec: EvmChainSpec, base: str | None = None, client: httpx.Client | None = None):
+    def __init__(self, spec: EvmChainSpec, base: str | None = None, client: httpx.Client | None = None, *, service: str | None = None):
         self.spec = spec
         self.base = (base or spec.kyber_api()).rstrip("/")
-        self.router = spec.kyber_router()
-        self.service = f"{spec.chain}_kyber"
+        self.service = service or f"{spec.chain}_kyber"
         self.http = client or httpx.Client(timeout=15.0, headers={"x-client-id": config.KYBER_CLIENT_ID})
+
+    @property
+    def router(self) -> str:
+        return self.spec.kyber_router()
 
     def _req(self, method: str, path: str, **kw) -> dict:
         t0 = time.monotonic(); status, ok, err = None, False, None
@@ -372,5 +375,9 @@ class Kyber:
             "source": config.KYBER_CLIENT_ID,
         })
         built = {**d, "routerAddress": _allowed_router(d.get("routerAddress"), self.router)}
-        check_build(built, route, account, slippage_bps, min_out_floor=min_out_floor, expected_router=self.router)
+        check_build(
+            built, route, account, slippage_bps,
+            min_out_floor=min_out_floor, expected_router=self.router,
+            native_label=self.spec.market.unit,
+        )
         return built

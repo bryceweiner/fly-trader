@@ -54,7 +54,7 @@ def run(sample: int = 12, amount_wei: int = 10 ** 14) -> dict:
             row["kyber"] = str(e)[:80]
         if row["quote"] == "ETH":
             try:
-                key = U.pool_key(U.ZERO, g["meme"]); q, gq = U.quote(rpc, key, U.ZERO, amount_wei)
+                key = U.pool_key(U.ZERO, g["meme"], hooks=config.PONS_HOOK); q, gq = U.quote(rpc, key, U.ZERO, amount_wei)
                 data, value = U.swap_calldata(key, U.ZERO, amount_wei, q * 95 // 100)
                 rpc.call("eth_call", [{"from": config.RH_WETH, "to": config.UNIVERSAL_ROUTER, "data": "0x" + data.hex(), "value": hex(value)}, "latest"])
                 row["ur_buy"] = "simulates"; row["ur_quote_gas"] = gq

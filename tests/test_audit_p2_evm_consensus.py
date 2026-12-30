@@ -941,11 +941,11 @@ def test_cons05_run_once_stops_on_prefetch_reorg_and_ely_rollback_and_stitch_err
     with pytest.raises(evm_rpc.StitchHashMismatchError, match="missing block 101"):
         hrpc_lag.get_logs_multi([PM], 95, 105)
 
-    # Direct evict_from(block_num) with rpc=None purges across all cached URLs
+    # Direct evict_from(block_num) with rpc=None purges across all cached URLs (rh_bt shares evm_bt._CACHE)
     evm_bt._CACHE["u_evict"] = {"hdr": {10: 100, 11: 110, 12: 120}, "starts": {60: 10, 120: 11}}
-    rh_bt._CACHE["u_evict"] = {"hdr": {10: 100, 11: 110, 12: 120}, "starts": {60: 10, 120: 11}}
     try:
         assert evm_bt.evict_from(11) == 3 and set(evm_bt._CACHE["u_evict"]["hdr"]) == {10} and set(evm_bt._CACHE["u_evict"]["starts"]) == {60}
+        rh_bt._CACHE["u_evict"] = {"hdr": {10: 100, 11: 110, 12: 120}, "starts": {60: 10, 120: 11}}
         assert rh_bt.evict_from(11) == 3 and set(rh_bt._CACHE["u_evict"]["hdr"]) == {10} and set(rh_bt._CACHE["u_evict"]["starts"]) == {60}
     finally:
         evm_bt._CACHE.pop("u_evict", None)

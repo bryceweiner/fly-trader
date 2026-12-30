@@ -413,6 +413,12 @@ def test_broadcast_unknown_vs_dropped_holds_nonce_locked_across_all_wallets(clea
             nxt = w.next_nonce(conn)
         assert row0["status"] == "broadcast_unknown" and row0["nonce"] == 0
         assert nxt == 1  # nonce 0 HELD LOCKED, never reused!
+        # HIGH-20: new non-cancel send is refused while nonce 0 is unsettled (prevents nonce gaps)
+        with pytest.raises(EW.NonceBlocked):
+            w.send(to=DEST, kind="swap")
+        with transaction() as conn:
+            conn.execute(f"UPDATE {tbl} SET status = 'mined_ok', block = %s, block_hash = %s WHERE hash = %s",
+                         (rpc.head - 5, rpc.blocks[rpc.head - 5]["hash"], exc_to.value.tx_hash))
 
         # 2. HTTP 502 -> also broadcast_unknown, nonce 1 stays locked
         rpc.send_exc = EvmRpcError("eth_sendRawTransaction", {"message": "HTTPStatusError 502"})
@@ -420,14 +426,18 @@ def test_broadcast_unknown_vs_dropped_holds_nonce_locked_across_all_wallets(clea
             w.send(to=DEST, kind="swap")
         with transaction() as conn:
             row1 = conn.execute(f"SELECT status, nonce FROM {tbl} WHERE hash = %s", (exc_502.value.tx_hash,)).fetchone()
+            conn.execute(f"UPDATE {tbl} SET status = 'mined_ok', block = %s, block_hash = %s WHERE hash = %s",
+                         (rpc.head - 5, rpc.blocks[rpc.head - 5]["hash"], exc_502.value.tx_hash))
         assert row1["status"] == "broadcast_unknown" and row1["nonce"] == 1
 
         # 3. Unrecognized EvmRpcError -> broadcast_unknown (safe default)
         rpc.send_exc = EvmRpcError("eth_sendRawTransaction", {"code": -32099, "message": "transient sequencer busy"})
-        with pytest.raises(EW.NoReceipt):
+        with pytest.raises(EW.NoReceipt) as exc_unrec:
             w.send(to=DEST, kind="swap")
         with transaction() as conn:
             row2 = conn.execute(f"SELECT status FROM {tbl} WHERE from_addr = %s AND nonce = 2", (w.address,)).fetchone()
+            conn.execute(f"UPDATE {tbl} SET status = 'mined_ok', block = %s, block_hash = %s WHERE hash = %s",
+                         (rpc.head - 5, rpc.blocks[rpc.head - 5]["hash"], exc_unrec.value.tx_hash))
         assert row2["status"] == "broadcast_unknown"
 
         # 4. Deterministic pre-mempool rejection -> dropped, raises SendFailed, nonce 3 IS reused
@@ -441,12 +451,14 @@ def test_broadcast_unknown_vs_dropped_holds_nonce_locked_across_all_wallets(clea
         # 5. 'nonce too low' when on-chain nonce is NOT > 3 -> NOT dropped (broadcast_unknown)
         rpc.send_exc = EvmRpcError("eth_sendRawTransaction", {"code": -32000, "message": "nonce too low"})
         rpc.nonce_by_block[rpc.head] = 0
-        with pytest.raises(EW.NoReceipt):
+        with pytest.raises(EW.NoReceipt) as exc_ntl:
             w.send(to=DEST, kind="swap")
         with transaction() as conn:
             row3b = conn.execute(
                 f"SELECT status FROM {tbl} WHERE from_addr = %s AND nonce = 3 ORDER BY id DESC LIMIT 1", (w.address,)
             ).fetchone()
+            conn.execute(f"UPDATE {tbl} SET status = 'mined_ok', block = %s, block_hash = %s WHERE hash = %s",
+                         (rpc.head - 5, rpc.blocks[rpc.head - 5]["hash"], exc_ntl.value.tx_hash))
         assert row3b["status"] == "broadcast_unknown"
 
         # 6. 'nonce too low' verified against on-chain nonce (chain > 4 and tx absent) -> dropped!
@@ -579,13 +591,24 @@ def test_send_dynamically_checks_live_flag_and_circuit_state(clean_db, monkeypat
             w.send(to=DEST, kind="swap")
         assert rpc.sent == []
 
+        def _confirm(tx_hash: str) -> None:
+            rpc.receipts[tx_hash] = {
+                "blockNumber": hex(rpc.head - 5), "blockHash": rpc.blocks[rpc.head - 5]["hash"],
+                "gasUsed": hex(21_000), "effectiveGasPrice": hex(rpc.base), "status": "0x1", "logs": [],
+            }
+
         # Liquidation, withdrawal ('transfer'), and 'cancel' still allowed when live flag is off
         s_liq = w.send(to=DEST, kind="swap", liquidation=True)
         assert s_liq["nonce"] == 0
+        _confirm(s_liq["hash"])
         s_wd = w.send(to=DEST, kind="transfer", value=1)
         assert s_wd["nonce"] == 1
+        # Cancel explicitly allowed while s_wd at nonce 1 is still unsettled!
         s_can = w.send(to=w.address, kind="cancel", gas=21_000, nonce=1, fees=(s_wd["max_fee"] * 2, s_wd["max_prio"] * 2 + 1))
         assert s_can["nonce"] == 1
+        _confirm(s_can["hash"])
+        with transaction() as conn:
+            conn.execute(f"UPDATE {tbl} SET status = 'replaced' WHERE hash = %s", (s_wd["hash"],))
 
         # Live flag ON, DB circuit kill_switch=True -> non-liquidation send refused!
         monkeypatch.setattr(config, flag_name, True)
@@ -603,6 +626,7 @@ def test_send_dynamically_checks_live_flag_and_circuit_state(clean_db, monkeypat
         # Liquidation still allowed under entries_paused / kill_switch
         s_liq2 = w.send(to=DEST, kind="swap", liquidation=True)
         assert s_liq2["nonce"] == 2
+        _confirm(s_liq2["hash"])
 
         # Re-enable circuit -> normal swap succeeds
         with transaction() as conn:

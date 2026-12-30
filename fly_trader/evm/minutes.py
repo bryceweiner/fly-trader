@@ -33,13 +33,19 @@ def aggregate(conn, spec: EvmChainSpec, t0: int, t1: int, skill: dict | None = N
     k = spec.k(); lo_band, hi_band = RESQ_BAND_SOL[0] * k, RESQ_BAND_SOL[1] * k
     day0 = (t0 // 86400) * 86400
     s_tbl, p_tbl, a_tbl, i_tbl = spec.t("swaps"), spec.t("pools"), spec.t("assets"), spec.t("insiders")
-    # Only swaps of graduated/indexed pools (for Montra, pool.indexed becomes true on Graduated)
+    is_rh = (spec.chain == "rh")
+    fee_sel = (
+        "CASE WHEN s.fee_v = 2 OR s.fee_frac IS NULL OR s.fee_frac >= 1 THEN s.fee_frac ELSE s.fee_frac / (1 - s.fee_frac) END AS fee_frac, false AS is_anti_snipe"
+        if is_rh
+        else "s.fee_frac, s.is_anti_snipe"
+    )
+    pool_sel = f"p.{spec.lp_col} OR p.indexed" if is_rh else "p.indexed"
     swaps = conn.execute(
-        f"SELECT s.ts, s.token, s.pool_id, s.trader, s.side, s.quote_raw, s.price_q, s.resq_q, s.fee_frac, s.is_anti_snipe, "
+        f"SELECT s.ts, s.token, s.pool_id, s.trader, s.side, s.quote_raw, s.price_q, s.resq_q, {fee_sel}, "
         f"p.quote_asset, a.decimals AS qdec, a.class AS cls "
         f"FROM {s_tbl} s JOIN {p_tbl} p ON p.pool_id = s.pool_id JOIN {a_tbl} a ON a.asset = p.quote_asset "
         f"WHERE s.ts >= to_timestamp(%(t0)s) AND s.ts < to_timestamp(%(t1)s) AND (%(qa)s::text IS NULL OR p.quote_asset = %(qa)s) "
-        f"AND (CASE WHEN %(toks)s::text[] IS NULL THEN p.indexed ELSE s.token = ANY(%(toks)s::text[]) END) "
+        f"AND (CASE WHEN %(toks)s::text[] IS NULL THEN ({pool_sel}) ELSE s.token = ANY(%(toks)s::text[]) END) "
         f"ORDER BY s.ts, s.block, s.log_index",
         {"t0": t0, "t1": t1, "qa": quote_asset, "toks": tokens}).fetchall()
     insiders: dict[str, frozenset] = {}

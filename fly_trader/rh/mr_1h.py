@@ -643,7 +643,7 @@ def simulate_trades_1m(
         n = len(ts_a)
         en_lo = int(s["sig_end"]) + 60
         i_en = int(np.searchsorted(ts_a, en_lo, side="left"))
-        en_hi = min(int(s["ex_end"]) + 60, int(s["sig_end"]) + win_s + 60)
+        en_hi = min(int(s["ex_end"]), int(s["sig_end"]) + win_s)
         if i_en >= n or ts_a[i_en] >= en_hi:
             continue
         en_px = float(c_a[i_en])
@@ -888,7 +888,7 @@ def latest_current(conn, *, require_deployable: bool = True) -> dict | None:
     """Newest ``brain_snapshots`` row of kind ``rh_mr_1h`` matching current ``data_version()``."""
     cur = data_version()
     rows = conn.execute(
-        "SELECT id, ts, path, sha256, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC LIMIT 50",
+        "SELECT id, ts, path, sha256, note FROM brain_snapshots WHERE kind = %s ORDER BY id DESC",
         (SNAPSHOT_KIND,),
     ).fetchall()
     for r in rows:

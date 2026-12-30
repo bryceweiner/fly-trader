@@ -91,6 +91,7 @@ def has_unsettled_db(spec: EvmChainSpec, wallet_addr: str | None) -> bool:
 
 class EvmLiveMirror(LiveMirrorBase):
     log = log
+    _request_cls = EvmRequest
 
     def __init__(self, spec: EvmChainSpec, horizon_s: float | None = None, executor: EvmExecutor | None = None):
         self.spec = spec
@@ -109,6 +110,30 @@ class EvmLiveMirror(LiveMirrorBase):
         self.last_recover = -math.inf
         self.last_reconciled: dict | None = None
         super().__init__(horizon_s)
+
+    def _base_mark(self, conn, asset: str | None) -> tuple[float | None, bool]:
+        return A.base_mark(conn, self.spec, asset)
+
+    def _open_lots(self, conn) -> list[dict]:
+        return A.open_lots(conn, self.spec)
+
+    def _asset_decimals(self, conn, asset: str) -> int:
+        return A._decimals(conn, self.spec, asset)
+
+    def _reconcile_wallet(self, conn) -> dict:
+        return A.reconcile(conn, self.spec, self.wallet)
+
+    def _wealth_calc(self, conn, native: int, reserved: int, prices: dict, resqs, fees) -> dict:
+        return A.wealth(conn, self.spec, native, reserved, prices, resqs, fees)
+
+    def _mark_wait_s(self) -> float:
+        return MARK_WAIT_S
+
+    def _sweep_give_up(self) -> int:
+        return SWEEP_GIVE_UP
+
+    def _reconcile_s(self) -> float:
+        return RECONCILE_S
 
     @property
     def orders(self):
@@ -144,7 +169,7 @@ class EvmLiveMirror(LiveMirrorBase):
         return pool, ((pool or {}).get("quote_asset") or ZERO).lower()
 
     def _base_stale(self, conn, route) -> bool:
-        return A.base_mark(conn, self.spec, route[1])[1]
+        return self._base_mark(conn, route[1])[1]
 
     def _stale_why(self, route) -> str:
         return f"no fresh {self.market.unit} mark of its quote {route[1]}"
@@ -184,7 +209,7 @@ class EvmLiveMirror(LiveMirrorBase):
 
     def _buy(self, e: dict, size: float, route, retry: int = 0) -> bool:
         pool, quote = route
-        return self._submit_order(EvmRequest(
+        return self._submit_order(self._request_cls(
             kind="buy", token=e["mint"].lower(), quote_asset=quote, amount_in=int(size * A.WEI),
             slippage_bps=config.SLIPPAGE_ENTRY_BPS, max_slippage_bps=config.MAX_SLIPPAGE_ENTRY_BPS,
             pool=pool, decision_id=e["decision_id"], hold_s=e.get("hold_s"),
@@ -194,9 +219,9 @@ class EvmLiveMirror(LiveMirrorBase):
 
     def _sell(self, conn, p: dict, did: int | None, slip: float, forced_kind: str | None = None) -> bool:
         pool = pool_of(conn, self.spec, p.get("pool"))
-        return self._submit_order(EvmRequest(
+        return self._submit_order(self._request_cls(
             kind="sell", token=p["mint"].lower(), quote_asset=(p.get("quote_asset") or (pool or {}).get("quote_asset") or ZERO),
-            amount_in=int(p["qty"]), slippage_bps=slip, max_slippage_bps=max(slip, config.SLIPPAGE_FORCED_BPS),
+            amount_in=int(p["qty"]), slippage_bps=slip, max_slippage_bps=max(float(slip), float(config.SLIPPAGE_FORCED_BPS)),
             pool=pool, decision_id=did, position_id=int(p["id"]), strategy=p.get("strategy"),
             forced_kind=forced_kind, decimals=int(p.get("decimals") or 18),
         ))
@@ -239,12 +264,12 @@ class EvmLiveMirror(LiveMirrorBase):
             self.last_sweep = now
             with transaction() as conn:
                 self.sweep(conn, datetime.now(timezone.utc))
-        elif now - self.last_reconcile >= RECONCILE_S and self.wallet.lock.acquire(blocking=False):
+        elif now - self.last_reconcile >= self._reconcile_s() and self.wallet.lock.acquire(blocking=False):
             try:
                 with chain_lock(self.spec.scope):
                     self.last_reconcile = now
                     with transaction() as conn:
-                        self.last_reconciled = A.reconcile(conn, self.spec, self.wallet)
+                        self.last_reconciled = self._reconcile_wallet(conn)
             except Exception as e:
                 log.warning("%s reconcile failed: %s", self.spec.scope, str(e)[:160])
             finally:
@@ -255,7 +280,7 @@ class EvmLiveMirror(LiveMirrorBase):
         return None if w is None else {**w, "value": w["positions"] + w["lots"]}
 
     def _mark(self, conn, ctx, reserved: int = 0) -> dict | None:
-        if not self.wallet.lock.acquire(timeout=MARK_WAIT_S):
+        if not self.wallet.lock.acquire(timeout=self._mark_wait_s()):
             return None
         try:
             try:
@@ -263,7 +288,7 @@ class EvmLiveMirror(LiveMirrorBase):
             except Exception as e:
                 log.warning("%s mark skipped: wallet balance read failed: %s", self.LOG_NAME, type(e).__name__)
                 return None
-            return A.wealth(conn, self.spec, native, reserved, ctx.prices, lambda m: ctx.resqs.get(m) or ctx.last_resq(m), ctx.fee)
+            return self._wealth_calc(conn, native, reserved, ctx.prices, lambda m: ctx.resqs.get(m) or ctx.last_resq(m), ctx.fee)
         finally:
             self.wallet.lock.release()
 
@@ -274,6 +299,7 @@ class EvmLiveMirror(LiveMirrorBase):
         held = {p["mint"].lower() for p in ledger.open_positions(conn, self.book)}
         i_tbl = self.spec.t("intents")
         lots_tbl = self.spec.t("base_lots")
+        give_up = self._sweep_give_up()
         for r in conn.execute(
             f"""SELECT p.mint, any_value(p.pool) AS pool, any_value(p.quote_asset) AS quote_asset,
                        (SELECT count(*) FROM {i_tbl} i WHERE i.kind = 'sweep' AND i.state IN ('failed', 'aborted')
@@ -281,25 +307,25 @@ class EvmLiveMirror(LiveMirrorBase):
                 FROM positions p WHERE p.book = %s AND p.forced_exit_kind = 'dead_bag' AND p.closed_at > %s GROUP BY p.mint""",
             (self.book, m1 - timedelta(days=7)),
         ).fetchall():
-            if r["mint"].lower() in held or r["mint"].lower() in inflight or r["failed"] >= SWEEP_GIVE_UP:
+            if r["mint"].lower() in held or r["mint"].lower() in inflight or r["failed"] >= give_up:
                 continue
             amt = self.wallet.balance_of(r["mint"])
             if amt > 0:
-                n += self.ex.submit(EvmRequest(
+                n += self.ex.submit(self._request_cls(
                     kind="sweep", token=r["mint"], quote_asset=r["quote_asset"] or ZERO, amount_in=amt,
                     slippage_bps=config.SLIPPAGE_FORCED_BPS, max_slippage_bps=config.SLIPPAGE_FORCED_BPS,
                     pool=pool_of(conn, self.spec, r["pool"]), forced_kind="dead_bag_sweep",
                 ))
         min_sweep = self.spec.min_sweep()
-        for lot in A.open_lots(conn, self.spec):
+        for lot in self._open_lots(conn):
             if lot["asset"] == self.spec.u or lot["asset"].lower() in inflight:
                 continue
-            mark, _ = A.base_mark(conn, self.spec, lot["asset"])
+            mark, _ = self._base_mark(conn, lot["asset"])
             if mark is None or not math.isfinite(mark) or mark <= 0.0:
                 log.warning("%s sweep: skipping lot %s (%s): missing or non-finite base mark (%r)",
                             self.LOG_NAME, lot["id"], lot["asset"], mark)
                 continue
-            value = int(lot["qty_raw"]) / 10 ** A._decimals(conn, self.spec, lot["asset"]) * mark
+            value = int(lot["qty_raw"]) / 10 ** self._asset_decimals(conn, lot["asset"]) * mark
             if not math.isfinite(value):
                 log.warning("%s sweep: skipping lot %s (%s): non-finite lot value (%r)",
                             self.LOG_NAME, lot["id"], lot["asset"], value)
@@ -307,7 +333,7 @@ class EvmLiveMirror(LiveMirrorBase):
             if value < min_sweep:
                 conn.execute(f"UPDATE {lots_tbl} SET status = 'dust', closed_at = now() WHERE id = %s", (lot["id"],))
                 continue
-            n += self.ex.submit(EvmRequest(
+            n += self.ex.submit(self._request_cls(
                 kind="liquidate", token=lot["asset"], quote_asset=ZERO, amount_in=int(lot["qty_raw"]),
                 slippage_bps=config.SLIPPAGE_EXIT_BPS, max_slippage_bps=config.SLIPPAGE_FORCED_BPS,
                 lot_id=int(lot["id"]),

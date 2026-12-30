@@ -16,7 +16,8 @@ ME = "0x" + "a1" * 20
 
 
 def test_pool_id_matches_the_registered_pons_pool():
-    assert U.pool_id(U.pool_key(U.ZERO, MEME)) == MEME_ID
+    assert U.pool_id(U.pool_key(U.ZERO, MEME, hooks=config.PONS_HOOK)) == MEME_ID
+    assert U.pool_key(U.ZERO, MEME)[4] == U.ZERO                     # default hooks is ZERO (plain v4)
     with pytest.raises(ValueError):
         U.pool_key(MEME, U.ZERO)                                    # currencies must be sorted
 
@@ -76,7 +77,7 @@ def test_kyber_first_with_its_exact_approval(monkeypatch):
 @pytest.mark.skipif(not os.environ.get("RH_LIVE_TESTS"), reason="RH_LIVE_TESTS=1 simulates against Robinhood Chain mainnet")
 def test_live_ur_buy_simulates_on_mainnet():
     from fly_trader.rh.rpc import RhRpc
-    rpc = RhRpc(); key = U.pool_key(U.ZERO, MEME)
+    rpc = RhRpc(); key = U.pool_key(U.ZERO, MEME, hooks=config.PONS_HOOK)
     out, _ = U.quote(rpc, key, U.ZERO, 10 ** 14)
     data, value = U.swap_calldata(key, U.ZERO, 10 ** 14, out * 95 // 100)
     rpc.call("eth_call", [{"from": config.RH_WETH, "to": config.UNIVERSAL_ROUTER, "data": "0x" + data.hex(), "value": hex(value)}, "latest"])

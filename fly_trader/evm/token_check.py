@@ -5,7 +5,7 @@ import logging
 import re
 
 from .. import config
-from ..chain.evm import EvmRpcError
+from ..chain.evm import EvmRpcError, keccak256
 from . import abi, templates
 
 log = logging.getLogger(__name__)
@@ -52,8 +52,144 @@ APPROVE_SEL = abi.selector("approve(address,uint256)").hex()
 BALANCE_OF_SEL = abi.selector("balanceOf(address)").hex()
 DEAD_ADDR = "000000000000000000000000000000000000dead"
 PROBE_BUYER = "0x11111111111111111111111111111111111111fe"
+TRANSFER_TOPIC = abi.event_topic("Transfer(address,address,uint256)").lower()
 MAX_CLONE_DEPTH = 2
 MAX_TOKEN_TAX_BPS = config.env_int("MAX_TOKEN_TAX_BPS", 500, min_val=0, max_val=10_000)
+
+
+def _build_fot_probe_code() -> str:
+    """Assemble pre-Shanghai EVM bytecode measuring recipient ``balanceOf`` delta across ``transfer(dest, amt)``.
+
+    Calldata (96 bytes): ``abi.encode(address token, address dest, uint256 amount)``.
+    Returns (64 bytes): ``abi.encode(uint256 bal_before, uint256 bal_after)``.
+    Reverts if any subcall fails or ``transfer`` returns ABI ``false``.
+    """
+    code = bytearray()
+    jumps: list[int] = []
+
+    def emit(*bs: int) -> None:
+        code.extend(bs)
+
+    def push1(v: int) -> None:
+        emit(0x60, v & 0xFF)
+
+    def push4(v: int) -> None:
+        emit(0x63, (v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+
+    def jz_revert() -> None:
+        emit(0x15)           # ISZERO
+        emit(0x60)           # PUSH1 <revert_off>
+        jumps.append(len(code))
+        emit(0x00)
+        emit(0x57)           # JUMPI
+
+    # mem[0x20] = dest; mem[0x40] = amount
+    push1(0x20); emit(0x35); push1(0x20); emit(0x52)
+    push1(0x40); emit(0x35); push1(0x40); emit(0x52)
+
+    # 1) token.balanceOf(dest) -> mem[0x80..0xa0]
+    push4(0x70A08231); push1(0x00); emit(0x52)
+    push1(0x20); push1(0x80); push1(0x24); push1(0x1C)
+    push1(0x00); emit(0x35); emit(0x5A)
+    emit(0xFA)               # STATICCALL
+    jz_revert()
+
+    # 2) token.transfer(dest, amount) with mem[0xc0] pre-filled to 1 (handles USDT empty return)
+    push4(0xA9059CBB); push1(0x00); emit(0x52)
+    push1(0x01); push1(0xC0); emit(0x52)
+    push1(0x20); push1(0xC0); push1(0x44); push1(0x1C)
+    push1(0x00)              # value = 0
+    push1(0x00); emit(0x35); emit(0x5A)
+    emit(0xF1)               # CALL
+    jz_revert()
+    push1(0xC0); emit(0x51)  # MLOAD(0xc0)
+    jz_revert()
+
+    # 3) token.balanceOf(dest) -> mem[0xa0..0xc0]
+    push4(0x70A08231); push1(0x00); emit(0x52)
+    push1(0x20); push1(0xA0); push1(0x24); push1(0x1C)
+    push1(0x00); emit(0x35); emit(0x5A)
+    emit(0xFA)               # STATICCALL
+    jz_revert()
+
+    # 4) RETURN mem[0x80..0xc0] (64 bytes)
+    push1(0x40); push1(0x80); emit(0xF3)
+
+    revert_off = len(code)
+    assert revert_off < 256
+    emit(0x5B)               # JUMPDEST
+    push1(0x00); push1(0x00); emit(0xFD)  # REVERT
+    for pos in jumps:
+        code[pos] = revert_off
+    return "0x" + code.hex()
+
+
+_FOT_PROBE_CODE = _build_fot_probe_code()
+_OZ5_ERC20_BASE_SLOT = bytes.fromhex("52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00")
+_SOLADY_BAL_SEED_TAIL = bytes.fromhex("000000000000000087a211a2")
+_STATE_OVERRIDE_ERR_HINTS = ("invalid argument", "too many arguments", "unsupported", "state override", "invalid params", "-32602")
+
+
+def _balance_state_diff(addr: str, amount: int) -> dict[str, str]:
+    """Candidate ERC-20 balance mapping slots for ``addr`` (Solidity slots 0..8, OZ v5 ERC-7201, Solady)."""
+    a_raw = bytes.fromhex(addr.lower()[2:])
+    a_word = bytes(12) + a_raw
+    val = "0x" + format(int(amount), "064x")
+    diff: dict[str, str] = {}
+    for slot_idx in range(9):
+        diff["0x" + keccak256(a_word + slot_idx.to_bytes(32, "big")).hex()] = val
+    diff["0x" + keccak256(a_word + _OZ5_ERC20_BASE_SLOT).hex()] = val
+    diff["0x" + keccak256(a_raw + _SOLADY_BAL_SEED_TAIL).hex()] = val
+    return diff
+
+
+def _is_state_override_unsupported(err: Exception) -> bool:
+    if isinstance(err, EvmRpcError) and err.code == -32602:
+        return True
+    msg = (getattr(err, "message", None) or str(err)).lower()
+    return any(h in msg for h in _STATE_OVERRIDE_ERR_HINTS)
+
+
+def find_recent_buyer(rpc, token: str, *, exclude: set[str] | None = None, lookback_blocks: int = 2_000) -> str | None:
+    """Return an observed recent non-exempt buyer of ``token`` with positive ``balanceOf``, or None if unavailable."""
+    if rpc is None or not (hasattr(rpc, "get_logs_multi") and hasattr(rpc, "block_number") and hasattr(rpc, "call")):
+        return None
+    t = token.lower()
+    skip = {"0x" + "00" * 20, "0x" + DEAD_ADDR, t}
+    if exclude:
+        skip.update(a.lower() for a in exclude if isinstance(a, str) and a)
+    try:
+        head = int(rpc.block_number())
+        lo = max(0, head - max(1, int(lookback_blocks)))
+        logs = rpc.get_logs_multi([t], lo, head, [[TRANSFER_TOPIC]])
+    except Exception as e:
+        if _is_slot_over(e):
+            raise
+        return None
+    seen: set[str] = set()
+    checked = 0
+    for g in reversed(logs or []):
+        topics = g.get("topics") or ()
+        if len(topics) < 3 or not isinstance(topics[2], str) or len(topics[2]) < 40:
+            continue
+        buyer = "0x" + topics[2][-40:].lower()
+        if buyer in skip or buyer in seen or not _is_valid_live_addr(buyer):
+            continue
+        seen.add(buyer)
+        checked += 1
+        bal_cd = "0x" + BALANCE_OF_SEL + "0" * 24 + buyer[2:]
+        try:
+            raw = rpc.call("eth_call", [{"to": t, "data": bal_cd}, "latest"])
+            bal = int(raw, 16) if isinstance(raw, str) and raw.startswith("0x") and len(raw) > 2 else 0
+        except Exception as e:
+            if _is_slot_over(e):
+                raise
+            bal = 0
+        if bal > 0:
+            return buyer
+        if checked >= 5:
+            break
+    return None
 
 
 def _code_bytes(code_hex: str) -> bytes:
@@ -453,18 +589,125 @@ def simulate_round_trip(rpc, token: str, *, pool_key: tuple | None = None, quote
                 return {"ok": False, "skipped": False, "reason": "honeypot: buy transfer returned false",
                         "revert_on_buy": True, "revert_on_sell": False, "tax_bps": tax_bps}
 
-            sell_from = seller.lower() if seller else h_addr
-            sell_dest = h_addr if seller else (sell_target.lower() if sell_target and sell_target.lower() != h_addr else ("0x" + DEAD_ADDR))
-            sell_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + sell_dest[2:] + format(xfer_amt, "064x")
+            sell_dest = sell_target.lower() if (sell_target and sell_target.lower() != PROBE_BUYER) else h_addr
+            if sell_dest == PROBE_BUYER:
+                sell_dest = "0x" + DEAD_ADDR
+
+            sell_verified = False
+            # Path A: test from a real observed non-exempt recent buyer when supplied (never exempt PoolManager!)
+            obs_seller = seller.lower() if (seller and _is_valid_live_addr(seller) and seller.lower() != h_addr) else None
+            if obs_seller is not None:
+                s_bal_cd = "0x" + BALANCE_OF_SEL + "0" * 24 + obs_seller[2:]
+                try:
+                    s_bal_raw = rpc.call("eth_call", [{"to": t, "data": s_bal_cd}, "latest"])
+                    s_bal = int(s_bal_raw, 16) if isinstance(s_bal_raw, str) and s_bal_raw.startswith("0x") and len(s_bal_raw) > 2 else 0
+                except Exception as e:
+                    if _is_slot_over(e):
+                        raise
+                    s_bal = 0
+                if s_bal > 0:
+                    sell_amt = min(xfer_amt, s_bal)
+                    obs_dest = h_addr if h_addr != obs_seller else ("0x" + DEAD_ADDR)
+                    sell_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + obs_dest[2:] + format(sell_amt, "064x")
+                    try:
+                        sx_out = rpc.call("eth_call", [{"from": obs_seller, "to": t, "data": sell_x_cd}, "latest"])
+                    except Exception as e:
+                        if _is_slot_over(e):
+                            raise
+                        return {"ok": False, "skipped": False, "reason": f"honeypot: sell transfer {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                                "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+                    if not _erc20_bool_ok(sx_out):
+                        return {"ok": False, "skipped": False, "reason": "honeypot: sell transfer returned false",
+                                "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+                    sell_verified = True
+
+            # Path B: non-exempt PROBE_BUYER with eth_call state overrides (+ recipient balanceOf FoT delta check)
+            override_bal = max(xfer_amt * 10, 10 ** 18) + 7331
+            bal_overrides = {t: {"stateDiff": _balance_state_diff(PROBE_BUYER, override_bal)}}
+            probe_bal_cd = "0x" + BALANCE_OF_SEL + "0" * 24 + PROBE_BUYER[2:]
+            bal_probe: int | None = None
             try:
-                sx_out = rpc.call("eth_call", [{"from": sell_from, "to": t, "data": sell_x_cd}, "latest"])
+                bp_raw = rpc.call("eth_call", [{"to": t, "data": probe_bal_cd}, "latest", bal_overrides])
+                if isinstance(bp_raw, str) and bp_raw.startswith("0x") and len(bp_raw) > 2:
+                    bal_probe = int(bp_raw, 16)
             except Exception as e:
                 if _is_slot_over(e):
                     raise
-                return {"ok": False, "skipped": False, "reason": f"honeypot: sell transfer {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
-                        "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
-            if not _erc20_bool_ok(sx_out):
-                return {"ok": False, "skipped": False, "reason": "honeypot: sell transfer returned false",
+                if not _is_state_override_unsupported(e) and not sell_verified:
+                    return {"ok": False, "skipped": False, "reason": f"honeypot: probe balanceOf failed ({str(e)[:120]})",
+                            "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+
+            if not sell_verified and bal_probe is not None and bal_probe >= xfer_amt:
+                sell_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + sell_dest[2:] + format(xfer_amt, "064x")
+                try:
+                    sx_out = rpc.call("eth_call", [{"from": PROBE_BUYER, "to": t, "data": sell_x_cd}, "latest", bal_overrides])
+                except Exception as e:
+                    if _is_slot_over(e):
+                        raise
+                    return {"ok": False, "skipped": False, "reason": f"honeypot: non-exempt sell transfer {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                            "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+                if not _erc20_bool_ok(sx_out):
+                    return {"ok": False, "skipped": False, "reason": "honeypot: non-exempt sell transfer returned false",
+                            "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+                sell_verified = True
+
+            # Measure exact recipient balanceOf delta when real EVM applied stateDiff (catches fee-on-transfer taxes)
+            if bal_probe == override_bal:
+                fot_dest = "0x" + DEAD_ADDR if sell_dest == PROBE_BUYER else sell_dest
+                fot_cd = "0x" + abi.encode(["address", "address", "uint256"], [t, fot_dest, xfer_amt]).hex()
+                fot_overrides = {
+                    t: {"stateDiff": _balance_state_diff(PROBE_BUYER, override_bal)},
+                    PROBE_BUYER: {"code": _FOT_PROBE_CODE},
+                }
+                try:
+                    fot_raw = rpc.call("eth_call", [{"from": PROBE_BUYER, "to": PROBE_BUYER, "data": fot_cd}, "latest", fot_overrides])
+                    if isinstance(fot_raw, str) and fot_raw.startswith("0x") and len(fot_raw) >= 2 + 128:
+                        b_before, b_after = abi.decode(["uint256", "uint256"], bytes.fromhex(fot_raw[2:]))
+                        received = max(0, int(b_after) - int(b_before))
+                        fot_tax_bps = round(max(0.0, (1.0 - (received / float(xfer_amt))) * 10_000.0), 2)
+                        tax_bps = max(tax_bps, fot_tax_bps) if tax_bps is not None else fot_tax_bps
+                        if fot_tax_bps > limit_bps:
+                            return {"ok": False, "skipped": False,
+                                    "reason": f"excessive fee-on-transfer tax ({fot_tax_bps:.0f} bps > {limit_bps} bps)",
+                                    "revert_on_buy": False, "revert_on_sell": False, "tax_bps": tax_bps,
+                                    "buy_out": buy_out, "sell_out": sell_out}
+                except Exception as e:
+                    if _is_slot_over(e):
+                        raise
+                    if not _is_state_override_unsupported(e):
+                        return {"ok": False, "skipped": False,
+                                "reason": f"honeypot: non-exempt transfer probe {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                                "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+
+            # Path C: state overrides unavailable and no seller supplied -> discover observed recent buyer, else fail closed
+            if not sell_verified:
+                disc = find_recent_buyer(rpc, t, exclude={h_addr, t})
+                if disc is not None:
+                    s_bal_cd = "0x" + BALANCE_OF_SEL + "0" * 24 + disc[2:]
+                    try:
+                        s_bal_raw = rpc.call("eth_call", [{"to": t, "data": s_bal_cd}, "latest"])
+                        s_bal = int(s_bal_raw, 16) if isinstance(s_bal_raw, str) and s_bal_raw.startswith("0x") and len(s_bal_raw) > 2 else 0
+                    except Exception as e:
+                        if _is_slot_over(e):
+                            raise
+                        s_bal = 0
+                    if s_bal > 0:
+                        sell_amt = min(xfer_amt, s_bal)
+                        sell_x_cd = "0x" + TRANSFER_SEL + "0" * 24 + h_addr[2:] + format(sell_amt, "064x")
+                        try:
+                            sx_out = rpc.call("eth_call", [{"from": disc, "to": t, "data": sell_x_cd}, "latest"])
+                        except Exception as e:
+                            if _is_slot_over(e):
+                                raise
+                            return {"ok": False, "skipped": False, "reason": f"honeypot: sell transfer {'reverted' if _is_revert(e) else 'failed'} ({str(e)[:120]})",
+                                    "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+                        if not _erc20_bool_ok(sx_out):
+                            return {"ok": False, "skipped": False, "reason": "honeypot: sell transfer returned false",
+                                    "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
+                        sell_verified = True
+            if not sell_verified:
+                return {"ok": False, "skipped": False,
+                        "reason": "honeypot: cannot verify non-exempt sell (no recent buyer and state overrides unavailable)",
                         "revert_on_buy": False, "revert_on_sell": True, "tax_bps": tax_bps}
 
     return {"ok": True, "skipped": False, "reason": "round-trip simulation passed",

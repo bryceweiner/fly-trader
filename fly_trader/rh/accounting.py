@@ -42,11 +42,12 @@ def aborted_beside(conn, *, intent_id: int, token: str, pool: str | None, quote_
 
 def book_buy(conn, *, intent_id: int, token: str, pool: str | None, quote_asset: str, eth_spent_wei: int, tokens_raw: int, decision_id: int | None,
              ts: datetime, hold_s: float | None, strategy: str | None, lot_basis_eth: float = 0.0, decimals: int = 18,
-             add: bool = False) -> tuple[int, float]:
+             add: bool = False, fallback_entry_price: float | None = None) -> tuple[int, float]:
     return _core.book_buy(
         conn, spec_for("rh"), intent_id=intent_id, token=token, pool=pool, quote_asset=quote_asset,
         native_spent_wei=eth_spent_wei, tokens_raw=tokens_raw, decision_id=decision_id, ts=ts,
-        hold_s=hold_s, strategy=strategy, lot_basis=lot_basis_eth, decimals=decimals, add=add, gas_fn=_gas_lookup,
+        hold_s=hold_s, strategy=strategy, lot_basis=lot_basis_eth, decimals=decimals, add=add,
+        gas_fn=_gas_lookup, fallback_entry_price=fallback_entry_price,
     )
 
 

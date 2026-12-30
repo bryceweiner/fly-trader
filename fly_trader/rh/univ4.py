@@ -30,7 +30,7 @@ __all__ = [
 
 
 def pool_key(currency0: str, currency1: str, fee: int = 0, tick_spacing: int = 200, hooks: str | None = None) -> tuple:
-    return _core.pool_key(currency0, currency1, fee, tick_spacing, hooks or config.PONS_HOOK)
+    return _core.pool_key(currency0, currency1, fee, tick_spacing, hooks or ZERO)
 
 
 def swap_calldata(key: tuple, token_in: str, amount_in: int, min_out: int, deadline: int | None = None, hook_data: bytes = b"") -> tuple[bytes, int]:

@@ -17,12 +17,15 @@ def fast(spec: EvmChainSpec | None = None) -> bool:
     return bool((spec.rpc_url_logs() if spec else None) or config.env_str("ENVIO_API_TOKEN"))
 
 
-def max_range() -> int:
-    return MAX_RANGE_FAST if config.env_str("ENVIO_API_TOKEN") else MAX_RANGE
+def max_range(*, max_range_val: int | None = None, max_range_fast_val: int | None = None) -> int:
+    hi_fast = MAX_RANGE_FAST if max_range_fast_val is None else int(max_range_fast_val)
+    hi_slow = MAX_RANGE if max_range_val is None else int(max_range_val)
+    return hi_fast if config.env_str("ENVIO_API_TOKEN") else hi_slow
 
 
-def pause(spec: EvmChainSpec | None = None) -> None:
-    time.sleep(PAUSE_S if not fast(spec) else 0.05)
+def pause(spec: EvmChainSpec | None = None, *, pause_s: float | None = None) -> None:
+    p = PAUSE_S if pause_s is None else float(pause_s)
+    time.sleep(p if not fast(spec) else 0.05)
 
 
 def cursor(conn, spec: EvmChainSpec, name: str, default: int) -> tuple[int, int]:

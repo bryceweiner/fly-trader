@@ -105,16 +105,29 @@ def book(conn, spec: EvmChainSpec, tx_id: int, ok: bool) -> None:
         )
         return
     updated = conn.execute(
-        f"UPDATE {flow_tbl} SET status = 'confirmed', block = %s WHERE tx_hash = %s RETURNING id",
+        f"UPDATE {flow_tbl} SET status = 'confirmed', block = %s WHERE tx_hash = %s AND status = 'pending' RETURNING id",
         (tx["block"], tx["hash"]),
     ).fetchone()
-    if updated is None:
-        conn.execute(
-            f"INSERT INTO {flow_tbl} (block, direction, kind, wei, note, tx_hash, status) "
-            "VALUES (%s, 'out', 'withdrawal', %s, %s, %s, 'confirmed')",
-            (tx["block"], int(tx["value_wei"]), f"to {tx['to_addr']} ({tx['hash']})", tx["hash"]),
-        )
-    rails.record_withdrawal(conn, {spec.u: int(tx["value_wei"]) / WEI, "to": tx["to_addr"], "hash": tx["hash"]}, spec.market.circuit_id)
+    transitioned = updated is not None
+    if not transitioned:
+        exists = conn.execute(
+            f"SELECT id, status FROM {flow_tbl} WHERE tx_hash = %s",
+            (tx["hash"],),
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                f"INSERT INTO {flow_tbl} (block, direction, kind, wei, note, tx_hash, status) "
+                "VALUES (%s, 'out', 'withdrawal', %s, %s, %s, 'confirmed')",
+                (tx["block"], int(tx["value_wei"]), f"to {tx['to_addr']} ({tx['hash']})", tx["hash"]),
+            )
+            transitioned = True
+    if transitioned:
+        already = conn.execute(
+            "SELECT 1 FROM circuit_events WHERE kind = 'withdrawal' AND detail->>'hash' = %s LIMIT 1",
+            (tx["hash"],),
+        ).fetchone()
+        if already is None:
+            rails.record_withdrawal(conn, {spec.u: int(tx["value_wei"]) / WEI, "to": tx["to_addr"], "hash": tx["hash"]}, spec.market.circuit_id)
 
 
 def settle_pending(spec: EvmChainSpec, w: EvmWallet, *, settle_tx_fn=None) -> list[str]:
