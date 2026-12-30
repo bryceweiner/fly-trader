@@ -20,7 +20,7 @@ import torch
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
-from solders.message import MessageV0
+from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.system_program import TransferParams, transfer
@@ -29,7 +29,7 @@ from solders.transaction import VersionedTransaction
 from fly_trader import config, markets
 from fly_trader.agent import crash_exit, fly_live, fly_session, handover, live_first, live_mirror, minute_engine, paper_trading, rails, selector_session, sizing
 from fly_trader.chain.balances import Snapshot
-from fly_trader.chain.signing import sign_transaction_b64, transaction_id
+from fly_trader.chain.signing import signer_index, transaction_id
 from fly_trader.db import apilog, connection, schema
 from fly_trader.db.connection import transaction
 from fly_trader.execution import broker_live, broker_paper, ledger, worker
@@ -47,7 +47,11 @@ class _RawSigner:
         if method == "pubkeys":
             return {"trading": str(self.kp.pubkey())}
         if method == "sign_swap":
-            b64, _ = sign_transaction_b64(kw["tx"], self.kp)
+            tx = VersionedTransaction.from_bytes(base64.b64decode(kw["tx"]))
+            idx = signer_index(tx, self.kp.pubkey())
+            sigs = list(tx.signatures)
+            sigs[idx] = self.kp.sign_message(to_bytes_versioned(tx.message))
+            b64 = base64.b64encode(bytes(VersionedTransaction.populate(tx.message, sigs))).decode()
             return {"tx": b64, "signature": transaction_id(b64)}
         if method == "close_atas":
             return [{"tx": "signed-close", "last_valid_block_height": 150}]
@@ -318,9 +322,17 @@ def test_worker_atomic_booking_pause_on_failure_notional_cap_and_reconcile_start
     # Test reconcile_startup pauses on unresolved order (isolate pre-existing test DB orders cleanly)
     with transaction() as conn:
         prior_orders = conn.execute(
-            "SELECT id, status, error FROM orders WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error')"
+            "SELECT id, status, error FROM orders WHERE book = 'live' AND ("
+            "status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "OR (status = 'confirmed' AND NOT EXISTS ("
+            "SELECT 1 FROM fills f WHERE f.order_id = orders.id AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed'))))"
         ).fetchall()
-        conn.execute("UPDATE orders SET status = 'expired' WHERE book = 'live' AND status IN ('ordered', 'executed', 'execute_error')")
+        conn.execute(
+            "UPDATE orders SET status = 'expired' WHERE book = 'live' AND ("
+            "status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "OR (status = 'confirmed' AND NOT EXISTS ("
+            "SELECT 1 FROM fills f WHERE f.order_id = orders.id AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed'))))"
+        )
         oid = conn.execute(
             "INSERT INTO orders (book, side, input_mint, output_mint, amount_in, status, signature, last_valid_block_height) "
             "VALUES ('live', 'buy', %s, %s, 1000000, 'execute_error', %s, 999999) RETURNING id",

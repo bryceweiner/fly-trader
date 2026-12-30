@@ -3,7 +3,8 @@ checks it against policy (policy.py) and keeps its own ledger of what it signed 
 
 What each method will sign:
   sign_swap     a Jupiter (Metis) swap between SOL and one token that the static rules and a simulation accept; buys
-                capped per trade, per minute and per day
+                capped per trade, per minute and per day (sells carry a high runaway ceiling so urgent exits are never
+                blocked behind buys)
   close_atas    empty token accounts of the trading wallet, rent back to it
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ from .rpc import Rpc
 log = logging.getLogger("fly.signer.core")
 LAMPORTS = 1_000_000_000
 SIM_MAX_ACCOUNTS = 20                # the RPC caps accounts per simulation (30, or fewer: it has said 27)
-_IO = ThreadPoolExecutor(max_workers=6, thread_name_prefix="signer-io")    # a swap's reads, side by side
+_IO = ThreadPoolExecutor(max_workers=12, thread_name_prefix="signer-io")   # concurrent swaps' reads, side by side
 
 
 def _require_int(val, name: str) -> int:

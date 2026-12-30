@@ -17,8 +17,9 @@ slippage + step_bps up to max_slippage_bps; each attempt is its own orders row. 
 fill price (``ref_price``) is refused before signing when the /order quote's price (amount in / outAmount) is more
 than ``MAX_ENTRY_CHASE`` above it: slippage is measured against the fresh quote only, which may already have run.
 
-orders.status words: ordered | order_error | price_ran | sign_error | executed | execute_error | confirmed |
-failed_on_chain | expired | unsent.   fills.verified_by: balance_delta |
+orders.status words: ordered | order_error | price_ran | quote_degraded | sign_refused | sign_error |
+submitted | executed | execute_error | confirming | confirmed | failed_on_chain | expired | unsent.
+fills.verified_by: balance_delta |
 balance_delta_despite_failed | unverified.   price_sol = |sol delta| / 1e9 / (|token delta| /
 10^decimals) — an all-in effective price (transaction fee, priority fee and any ATA rent are inside
 the SOL delta; fee_lamports carries the estimate so the ledger must not add it again).
@@ -57,7 +58,6 @@ log = logging.getLogger(__name__)
 
 SOL_WALLET_TX_LOCK = 0x534F4C5F5458        # cross-process Postgres advisory lock coordinating Solana wallet swaps, closes & withdrawals
 SOL_WALLET_LOCK_WAIT_S = 30.0
-_INFLIGHT = threading.Lock()               # retained only for legacy references; cross-process exclusion uses SOL_WALLET_TX_LOCK
 _UNSETTLED: dict[str, dict] = {}   # token-account closes sent whose wait ended before they landed or expired (``settle_closes``)
 _UNSETTLED_LOCK = threading.Lock()
 _IO = ThreadPoolExecutor(max_workers=8, thread_name_prefix="runner-exec-io")   # a swap's reads beside its order, signing and confirmation
@@ -215,6 +215,7 @@ class FillResult:
     hops: dict = field(default_factory=dict)   # {mint: lamports} it put into the token accounts a multi-hop route opened for its intermediate tokens
     fee_lamports: int | None = None   # estimated tx/priority fee inside ``lamports_delta`` (informational; ledger must not subtract again)
     pending_fill: dict | None = None  # deferred fill row payload when caller passed conn=None for atomic booking
+    policy_code: str | None = None    # PolicyError.code ('policy' | 'cap' | 'in_flight') when status == 'sign_refused'
 
 
 def _pause_entries_separate(kind: str, detail: dict, reason: str) -> None:
@@ -519,6 +520,7 @@ class LiveBroker:
                                           min_out=min_out)
             except PolicyError as e:
                 r = fail("sign_refused", f"{e.code}: {scrub(str(e))}", None, order_id=order_id)
+                r[0].policy_code = e.code
                 if e.code == "policy":
                     record_event("error", "signer", f"swap refused: {e}", {"order_id": order_id, "side": side, "mint": mint})
                 return r[0], e.code == "in_flight"          # a simulation that failed (slippage, stale route): retry with a new order
@@ -572,7 +574,9 @@ class LiveBroker:
                 if chain_status is None:
                     try:
                         chain_status, st = await_confirmation(self.rpc, signature, lvbh)
-                        self._update_order(conn, order_id, status=chain_status)
+                        # Keep status='confirming' until fills & positions are atomically booked in book_fill() /
+                        # ExecutionWorker Step 3 so a crash between confirmation and booking never blinds startup reconcile.
+                        self._update_order(conn, order_id, status=("confirming" if chain_status == "confirmed" else chain_status))
                     except Exception as e:                       # RPC transport / RPC errors
                         last_exc = e; log.warning("confirm attempt %d for %s failed: %s", k + 1, signature, scrub(str(e)))
                         if k < 3:
@@ -700,6 +704,8 @@ class LiveBroker:
                 _pause_entries_separate("unverified_buy_pause",
                                         {"order_id": order_id, "signature": signature, "mint": mint, "side": side, "fill_id": fill_id},
                                         f"confirmed buy ended unverified for {mint} (order {order_id})")
+            if chain_status == "confirmed":
+                self._update_order(conn, order_id, status="confirmed")
             return FillResult(False, order_id, fill_id, signature, chain_status, code, error, tok, lam, None, attempt), False
         retryable = (code in RETRY_CODES) or bool(error and _SLIPPAGE_RE.search(str(error)))
         log.error("%s %s attempt %d not filled: chain=%s jupiter=%s code=%s error=%s lamports_delta=%d token_delta=%d",
@@ -852,14 +858,18 @@ class LiveBroker:
             oc.execute(f"UPDATE orders SET {', '.join(cols)} WHERE id = %s", (*vals, order_id))
 
     def book_fill(self, conn, payload: dict) -> int:
-        """Insert a verified fill row into the caller's transaction WITHOUT committing (atomic with positions/ledger)."""
-        return self._insert_fill(
+        """Insert a verified fill row into the caller's transaction WITHOUT committing (atomic with positions/ledger),
+        and promote the order from ``'confirming'`` to ``'confirmed'`` inside that same transaction."""
+        fill_id = self._insert_fill(
             conn,
             payload["order_id"], payload["book"], payload["signature"], payload["slot"],
             payload["mint"], payload["side"], payload["token_delta"], payload["sol_delta_lamports"],
             payload["price_sol"], payload["fee_lamports"], payload["platform_fee"], payload["verified_by"],
             payload["pre"], payload["post"],
         )
+        if payload.get("order_id") is not None:
+            conn.execute("UPDATE orders SET status = 'confirmed' WHERE id = %s AND status = 'confirming'", (payload["order_id"],))
+        return fill_id
 
     def _insert_fill_autocommit(self, order_id, book, signature, slot, mint, side, token_delta, sol_delta_lamports,
                                 price_sol, fee_lamports, platform_fee, verified_by, pre: Snapshot, post: Snapshot) -> int:

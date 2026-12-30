@@ -9,7 +9,7 @@ import pytest
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
-from solders.message import MessageV0
+from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.system_program import TransferParams, transfer
@@ -145,9 +145,15 @@ class FakeJup:
 
 
 @pytest.fixture
-def gate_open(monkeypatch):
+def gate_open(db_conn, monkeypatch):
     monkeypatch.setattr(broker_live, "assert_signing_allowed", lambda: None)
     monkeypatch.setattr(broker_live.time, "sleep", lambda s: None)
+    yield
+    db_conn.rollback()  # release any uncommitted orders/fills row locks before deleting autocommitted test orders
+    with transaction() as conn:
+        conn.execute("DELETE FROM fills WHERE mint = %s", (MINT,))
+        conn.execute("DELETE FROM orders WHERE input_mint = %s OR output_mint = %s", (MINT, MINT))
+        conn.execute("DELETE FROM events WHERE detail->>'mint' = %s", (MINT,))
 
 
 class RawSigner:
@@ -158,11 +164,15 @@ class RawSigner:
         self.kp = kp
 
     def call(self, method, **p):
-        from fly_trader.chain.signing import sign_transaction_b64, transaction_id
+        from fly_trader.chain.signing import signer_index, transaction_id
         if method == "pubkeys":
             return {"trading": str(self.kp.pubkey())}
         assert method == "sign_swap" and p["in_amount"] > 0 and p["min_out"] > 0
-        signed, _ = sign_transaction_b64(p["tx"], self.kp)
+        tx = VersionedTransaction.from_bytes(base64.b64decode(p["tx"]))
+        idx = signer_index(tx, self.kp.pubkey())
+        sigs = list(tx.signatures)
+        sigs[idx] = self.kp.sign_message(to_bytes_versioned(tx.message))
+        signed = base64.b64encode(bytes(VersionedTransaction.populate(tx.message, sigs))).decode()
         return {"tx": signed, "signature": transaction_id(signed)}
 
 

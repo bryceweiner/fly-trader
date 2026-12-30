@@ -236,12 +236,6 @@ def _verify_role_groups(groups: dict[str, list[str]], cluster: str, *, rpc=None)
             raise SigningRefused(f"refusing: no reachable genesis-verified RPC URL for role {role!r}")
 
 
-def _verify_urls(urls: list[str], cluster: str, *, rpc=None) -> None:
-    if not urls:
-        raise SigningRefused("refusing: no Solana RPC URLs configured for genesis hash verification")
-    _verify_role_groups({"default": urls}, cluster, rpc=rpc)
-
-
 def assert_signing_allowed(*, rpc=None) -> None:
     cluster = config.SOLANA_CLUSTER
     if cluster != "mainnet-beta":

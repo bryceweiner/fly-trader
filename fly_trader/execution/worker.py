@@ -239,8 +239,12 @@ class ExecutionWorker:
         query = (
             "SELECT id, decision_id, ts, side, input_mint, output_mint, amount_in, signature, "
             "last_valid_block_height, status, execute_request FROM orders "
-            "WHERE book = 'live' AND status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
-            "ORDER BY id"
+            "WHERE book = 'live' AND ("
+            "status IN ('created', 'ordered', 'submitted', 'confirming', 'executed', 'execute_error', 'unknown') "
+            "OR (status = 'confirmed' AND NOT EXISTS ("
+            "SELECT 1 FROM fills f WHERE f.order_id = orders.id "
+            "AND f.verified_by IN ('balance_delta', 'balance_delta_despite_failed')))"
+            ") ORDER BY id"
         )
         try:
             if conn is None:
@@ -311,8 +315,12 @@ class ExecutionWorker:
                     summary["failed"] += 1
                 elif resolved_status == "confirmed":
                     with transaction() as c:
-                        has_fill = c.execute("SELECT verified_by FROM fills WHERE order_id = %s ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
-                        if has_fill and has_fill["verified_by"] in ("balance_delta", "balance_delta_despite_failed"):
+                        has_fill = c.execute(
+                            "SELECT verified_by FROM fills WHERE order_id = %s "
+                            "AND verified_by IN ('balance_delta', 'balance_delta_despite_failed') LIMIT 1",
+                            (oid,),
+                        ).fetchone()
+                        if has_fill:
                             c.execute("UPDATE orders SET status = 'confirmed' WHERE id = %s", (oid,))
                             summary["confirmed"] += 1
                         else:
@@ -321,7 +329,7 @@ class ExecutionWorker:
                                       (Jsonb({"order_id": oid, "signature": sig, "mint": mint, "side": r["side"], "why": "missing verified fill"}),))
                             summary["unresolved"] += 1
                             summary["paused"] = True
-                elif resolved_status == "expired":
+                elif resolved_status == "expired" and r["status"] != "confirmed":
                     with transaction() as c:
                         c.execute("UPDATE orders SET status = 'expired' WHERE id = %s", (oid,))
                     summary["expired"] += 1
@@ -453,7 +461,13 @@ class ExecutionWorker:
                                   ref_price=req.ref_price if req.side == "buy" else sell_ref_price,
                                   decimals=req.decimals, forced_kind=req.forced_kind)
             if not fr.ok:
-                if self._counts(req) and fr.status not in ("price_ran", "quote_degraded"):     # market ran away or quote guard refused: no execution failed
+                policy_code = getattr(fr, "policy_code", None)
+                is_cap_refusal = fr.status == "sign_refused" and (
+                    policy_code == "cap"
+                    or (policy_code is None and isinstance(fr.error, str) and fr.error.startswith("cap:"))
+                )
+                if self._counts(req) and fr.status not in ("price_ran", "quote_degraded") and not is_cap_refusal:
+                    # market ran away, quote guard refused, or signer rate/daily cap refused: no execution failed
                     with transaction() as conn:
                         rails.record_failure(conn, fr.error or fr.status or "swap failed")
                 return ExecResult(req, False, error=fr.error or fr.status, retryable=req.side == "buy" and fr.fill_id is None)
@@ -476,6 +490,8 @@ class ExecutionWorker:
                     pending_fill = getattr(fr, "pending_fill", None)
                     if pending_fill is not None:
                         fill_id = self.broker.book_fill(conn, pending_fill)
+                    if fr.order_id is not None:
+                        conn.execute("UPDATE orders SET status = 'confirmed' WHERE id = %s AND status = 'confirming'", (fr.order_id,))
                     rails.record_success(conn, started_at=req_started_at)
                     if req.side == "buy":
                         cost = -fr.lamports_delta / config.LAMPORTS_PER_SOL

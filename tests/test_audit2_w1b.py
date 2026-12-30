@@ -830,16 +830,8 @@ def test_clean05a_dead_symbols_removed_and_signing_bounds():
     with pytest.raises(signing.NotASigner, match="invalid num_required_signatures"):
         signing.signer_index(t2, kp.pubkey())
 
-    # Excess signatures (> n_req) refused in sign_transaction_b64
-    msg = MessageV0.try_compile(
-        kp.pubkey(),
-        [transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Pubkey.new_unique(), lamports=1))],
-        [],
-        Hash.new_unique(),
-    )
-    tx_excess = VersionedTransaction.populate(msg, [Signature.default(), Signature.default()])
-    with pytest.raises(signing.NotASigner, match="expected at most 1"):
-        signing.sign_transaction_b64(base64.b64encode(bytes(tx_excess)).decode(), kp)
+    # Dead sign_transaction_b64 removed (CLEAN-04); production signing lives strictly in signer/core.py
+    assert not hasattr(signing, "sign_transaction_b64")
 
 
 def test_clean05e_logging_setup_caches_literals_and_scrubs_record_once(monkeypatch):

@@ -28,7 +28,8 @@ SOLANA_CIRCUIT, KALSHI_CIRCUIT, RH_CIRCUIT, ELY_CIRCUIT = 1, 2, 3, 4
 RH_SPOT_CIRCUIT, HL_SPOT_CIRCUIT = 6, 7
 
 # Canonical single source of truth for non-terminal / in-flight Solana live order statuses
-# (pre-broadcast WAL through confirmation/unknown) shared by withdraw, safety_check, and doctor.
+# (pre-broadcast WAL through on-chain confirmation / pre-booking 'confirming' and 'unknown') shared by
+# withdraw, safety_check, doctor, live_mirror, and ExecutionWorker.reconcile_startup.
 SOL_INFLIGHT_ORDER_STATUSES: tuple[str, ...] = (
     "created", "submitted", "confirming", "ordered", "executed", "execute_error", "unknown",
 )

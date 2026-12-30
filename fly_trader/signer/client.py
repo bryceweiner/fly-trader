@@ -11,24 +11,23 @@ class SignerUnavailable(RuntimeError):
 
 
 class LocalSigner:
-    """The Signer in this process; one call at a time."""
+    """The Signer in this process; calls execute concurrently (thread safety lives in Ledger._lock and Rpc._health_lock)."""
 
     def __init__(self, signer):
-        self.signer, self.lock = signer, threading.Lock()
+        self.signer = signer
 
     def call(self, method: str, **params):
         from .core import SERVED
         if method not in SERVED:
             raise PolicyError(f"unknown method {method!r}")
-        with self.lock:
-            try:
-                return getattr(self.signer, method)(**params)
-            except PolicyError:
-                raise
-            except TypeError as e:
-                raise PolicyError(f"bad parameters: {e}") from e
-            except Exception as e:
-                raise SignerUnavailable(f"{type(e).__name__}: {e}") from e
+        try:
+            return getattr(self.signer, method)(**params)
+        except PolicyError:
+            raise
+        except TypeError as e:
+            raise PolicyError(f"bad parameters: {e}") from e
+        except Exception as e:
+            raise SignerUnavailable(f"{type(e).__name__}: {e}") from e
 
 
 _client = None

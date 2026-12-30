@@ -70,11 +70,6 @@ class _PinnedRpc:
     def account(self, key: Pubkey, commitment: str = "confirmed") -> dict | None:
         return self.accounts([key], commitment)[0]
 
-    def token_accounts(self, owner: Pubkey, program: Pubkey) -> list[Pubkey]:
-        v = self.call("getTokenAccountsByOwner", [str(owner), {"programId": str(program)}, {"encoding": "base64", "commitment": "confirmed",
-                                                                                           "dataSlice": {"offset": 0, "length": 0}}])["value"]
-        return [Pubkey.from_string(a["pubkey"]) for a in v]
-
     def simulate_with_slot(self, tx_b64: str, addresses: list[Pubkey]) -> tuple[dict, int | None]:
         return self._parent._simulate_with_slot(self.call, tx_b64, addresses)
 
@@ -229,11 +224,6 @@ class Rpc:
 
     def account(self, key: Pubkey, commitment: str = "confirmed") -> dict | None:
         return self.accounts([key], commitment)[0]
-
-    def token_accounts(self, owner: Pubkey, program: Pubkey) -> list[Pubkey]:
-        v = self.call("getTokenAccountsByOwner", [str(owner), {"programId": str(program)}, {"encoding": "base64", "commitment": "confirmed",
-                                                                                           "dataSlice": {"offset": 0, "length": 0}}])["value"]
-        return [Pubkey.from_string(a["pubkey"]) for a in v]
 
     def blockhash(self) -> tuple[str, int]:
         v = self.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]

@@ -34,7 +34,7 @@ import torch
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
-from solders.message import MessageV0
+from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.system_program import TransferParams, transfer
@@ -53,7 +53,7 @@ from fly_trader.agent import (
     runner,
 )
 from fly_trader.chain import rpc as sol_rpc, withdraw as sol_withdraw
-from fly_trader.chain.signing import sign_transaction_b64, transaction_id
+from fly_trader.chain.signing import signer_index, transaction_id
 from fly_trader.db.connection import connect, transaction
 from fly_trader.execution import broker_live, broker_paper, ledger, worker
 from fly_trader.market import exit_cost
@@ -72,8 +72,16 @@ def _unsigned_tx_b64(kp: Keypair) -> str:
     return base64.b64encode(bytes(VersionedTransaction.populate(msg, [Signature.default()]))).decode()
 
 
+def _sign_tx_b64(tx_b64: str, kp: Keypair) -> str:
+    tx = VersionedTransaction.from_bytes(base64.b64decode(tx_b64))
+    idx = signer_index(tx, kp.pubkey())
+    sigs = list(tx.signatures)
+    sigs[idx] = kp.sign_message(to_bytes_versioned(tx.message))
+    return base64.b64encode(bytes(VersionedTransaction.populate(tx.message, sigs))).decode()
+
+
 def _signed_tx_b64(kp: Keypair) -> tuple[str, str]:
-    b64, _ = sign_transaction_b64(_unsigned_tx_b64(kp), kp)
+    b64 = _sign_tx_b64(_unsigned_tx_b64(kp), kp)
     return b64, transaction_id(b64)
 
 
@@ -85,7 +93,7 @@ class _Signer:
         if method == "pubkeys":
             return {"trading": str(self.kp.pubkey())}
         if method == "sign_swap":
-            b64, _ = sign_transaction_b64(kw["tx"], self.kp)
+            b64 = _sign_tx_b64(kw["tx"], self.kp)
             return {"tx": b64, "signature": transaction_id(b64)}
         if method == "close_atas":
             b64, sig = _signed_tx_b64(self.kp)

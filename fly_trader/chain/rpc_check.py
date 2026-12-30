@@ -6,7 +6,7 @@ Compares a candidate Solana RPC (default configured Solana RPC) against a refere
 - trading wallet SOL balance (``getBalance``, confirmed)
 - Token and Token-2022 account sets (``getTokenAccountsByOwner``, confirmed) — catches ghost closed ATAs
 - self-coherency of ``getMultipleAccounts`` (confirmed) vs an unsigned 0-lamport self-transfer
-  ``simulateTransaction`` (processed, ``sigVerify=False``, ``replaceRecentBlockhash=True``) — catches
+  ``simulateTransaction`` (confirmed, ``sigVerify=False``, ``replaceRecentBlockhash=True``) — catches
   cache/state drift between pre-read and simulation that trips signer policy checks.
 """
 from __future__ import annotations
@@ -110,7 +110,7 @@ def check_coherency(
             if tgt_accts[k]["amount"] != ref_accts[k]["amount"] or tgt_accts[k]["lamports"] != ref_accts[k]["lamports"]
         }
 
-        # Self-coherency: compare getMultipleAccounts (confirmed) vs simulateTransaction (processed) on target RPC
+        # Self-coherency: compare getMultipleAccounts (confirmed) vs simulateTransaction (confirmed) on target RPC
         extra_addrs = sorted(tgt_accts)[:16]
         probe_addrs = [wallet, *extra_addrs]
         gma_vals = (_rpc_call(c, target_url, "getMultipleAccounts", [probe_addrs, {"encoding": "base64", "commitment": "confirmed"}]))["value"]
@@ -121,7 +121,7 @@ def check_coherency(
                 "encoding": "base64",
                 "sigVerify": False,
                 "replaceRecentBlockhash": True,
-                "commitment": "processed",
+                "commitment": "confirmed",
                 "accounts": {"encoding": "base64", "addresses": probe_addrs},
             }],
         ))["value"]

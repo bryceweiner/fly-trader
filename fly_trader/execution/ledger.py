@@ -135,15 +135,16 @@ def open_position(conn, *, book: str, mint: str, pool: str | None, qty_raw: int,
         p1 = (p0 * q0 + entry_price * qty_raw) / max(q1, 1)
         _require_finite("averaged cost_sol", c1, non_negative=True)
         _require_finite("averaged entry_price", p1, non_negative=True)
-        conn.execute("UPDATE positions SET qty=%s, cost_sol=%s, entry_price=%s, fees_sol=fees_sol+%s, last_mark_price=%s, last_mark_ts=%s, "
+        conn.execute("UPDATE positions SET qty=%s, cost_sol=%s, initial_cost_sol = COALESCE(initial_cost_sol, cost_sol::numeric) + (%s)::numeric, "
+                     "entry_price=%s, fees_sol=fees_sol+%s, last_mark_price=%s, last_mark_ts=%s, "
                      "deposit_sol = NULLIF(COALESCE(deposit_sol, 0) + %s, 0), hold_s = COALESCE(%s, hold_s) WHERE id=%s",
-                     (q1, c1, p1, fees_sol, entry_price, ts, deposit_sol, add_hold_s, existing["id"]))
+                     (q1, c1, cost_sol, p1, fees_sol, entry_price, ts, deposit_sol, add_hold_s, existing["id"]))
         return int(existing["id"])
     row = conn.execute(
-        """INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, entry_price, peak_price,
+        """INSERT INTO positions (book, mint, pool, opened_at, entry_decision_id, qty, cost_sol, initial_cost_sol, entry_price, peak_price,
              last_mark_price, last_mark_ts, fees_sol, status, last_swap_ts, hold_s, strategy, chain, deposit_sol)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s,%s,%s,%s) RETURNING id""",
-        (book, mint, pool, ts, decision_id, qty_raw, cost_sol, entry_price, entry_price, entry_price, ts, fees_sol, ts, hold_s, strategy, _chain_of(book),
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s,%s,%s,%s) RETURNING id""",
+        (book, mint, pool, ts, decision_id, qty_raw, cost_sol, cost_sol, entry_price, entry_price, entry_price, ts, fees_sol, ts, hold_s, strategy, _chain_of(book),
          deposit_sol or None),
     ).fetchone()
     return int(row["id"])
@@ -211,7 +212,8 @@ def realize_partial(conn, *, position_id: int, qty_raw: int, cost_part: float, p
     ts = ts or datetime.now(timezone.utc)
     realized = _require_finite("realized", proceeds_sol - cost_part)
     r = conn.execute(
-        """UPDATE positions SET qty = qty - %s, cost_sol = cost_sol - %s, realized_sol = COALESCE(realized_sol, 0) + %s,
+        """UPDATE positions SET qty = qty - %s, initial_cost_sol = COALESCE(initial_cost_sol, cost_sol),
+             cost_sol = cost_sol - %s, realized_sol = COALESCE(realized_sol, 0) + %s,
              fees_sol = fees_sol + %s, last_mark_price=%s, last_mark_ts=%s WHERE id=%s AND status='open' RETURNING id""",
         (qty_raw, cost_part, realized, fees_sol, price, ts, position_id)).fetchone()
     return realized if r else None

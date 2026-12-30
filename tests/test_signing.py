@@ -1,4 +1,4 @@
-"""Signing touches only our signature slot: message, header and fee payer stay byte-identical."""
+"""Transaction inspection helpers: signer slot bounds, transaction_id, and program-id extraction."""
 import base64
 
 import pytest
@@ -11,7 +11,8 @@ from solders.signature import Signature
 from solders.system_program import TransferParams, transfer
 from solders.transaction import VersionedTransaction
 
-from fly_trader.chain.signing import (NotASigner, n_lookup_programs, sign_transaction_b64, signer_index,
+from fly_trader.chain import signing
+from fly_trader.chain.signing import (NotASigner, n_lookup_programs, signer_index,
                                       static_program_ids, transaction_id)
 
 SYSTEM = "11111111111111111111111111111111"
@@ -31,24 +32,28 @@ def _unsigned_b64(msg: MessageV0, sigs: list[Signature] | None = None) -> str:
     return base64.b64encode(bytes(tx)).decode()
 
 
-def test_sign_with_fee_payer_verifies_and_leaves_message_untouched():
-    payer = Keypair()
-    msg = _message(payer)
-    signed_b64, idx = sign_transaction_b64(_unsigned_b64(msg), payer)
-    assert idx == 0
+def test_dead_sign_transaction_b64_removed():
+    assert not hasattr(signing, "sign_transaction_b64")
+
+
+def test_signer_index_and_transaction_id_for_fee_payer_and_extra_signer():
+    payer, other = Keypair(), Keypair()
+    msg = _message(payer, other)
+    b64 = _unsigned_b64(msg)
+    assert signer_index(b64, payer.pubkey()) == 0
+    assert signer_index(b64, other.pubkey()) == 1
+    payer_sig = payer.sign_message(to_bytes_versioned(msg))
+    other_sig = other.sign_message(to_bytes_versioned(msg))
+    signed_b64 = _unsigned_b64(msg, [payer_sig, other_sig])
+    assert transaction_id(signed_b64) == str(payer_sig)
     tx = VersionedTransaction.from_bytes(base64.b64decode(signed_b64))
-    assert tx.signatures[0].verify(payer.pubkey(), to_bytes_versioned(tx.message))
-    assert tx.verify_with_results() == [True]
-    assert to_bytes_versioned(tx.message) == to_bytes_versioned(msg)
-    assert tx.message.header == msg.header
-    assert tx.message.account_keys[0] == payer.pubkey()
-    assert transaction_id(signed_b64) == str(tx.signatures[0])
+    assert tx.verify_with_results() == [True, True]
 
 
 def test_keypair_that_is_not_a_signer_raises():
     payer, stranger = Keypair(), Keypair()
     with pytest.raises(NotASigner):
-        sign_transaction_b64(_unsigned_b64(_message(payer)), stranger)
+        signer_index(_unsigned_b64(_message(payer)), stranger.pubkey())
 
 
 def test_present_but_non_signer_account_raises():
@@ -58,31 +63,6 @@ def test_present_but_non_signer_account_raises():
     assert dest.pubkey() in list(msg.account_keys)
     with pytest.raises(NotASigner, match="only the first 1"):
         signer_index(_unsigned_b64(msg), dest.pubkey())
-
-
-def test_existing_other_signature_is_preserved():
-    payer, other = Keypair(), Keypair()
-    msg = _message(payer, other)
-    assert msg.header.num_required_signatures == 2
-    other_idx = list(msg.account_keys).index(other.pubkey())
-    other_sig = other.sign_message(to_bytes_versioned(msg))
-    sigs = [Signature.default()] * 2
-    sigs[other_idx] = other_sig
-    signed_b64, idx = sign_transaction_b64(_unsigned_b64(msg, sigs), payer)
-    tx = VersionedTransaction.from_bytes(base64.b64decode(signed_b64))
-    assert idx == 0 and other_idx == 1
-    assert tx.signatures[other_idx] == other_sig
-    assert tx.verify_with_results() == [True, True]
-
-
-def test_second_signer_slot_can_be_signed_alone():
-    payer, other = Keypair(), Keypair()
-    msg = _message(payer, other)
-    signed_b64, idx = sign_transaction_b64(_unsigned_b64(msg), other)
-    tx = VersionedTransaction.from_bytes(base64.b64decode(signed_b64))
-    assert idx == 1
-    assert tx.signatures[0] == Signature.default()  # fee payer slot untouched
-    assert tx.signatures[1].verify(other.pubkey(), to_bytes_versioned(msg))
 
 
 def test_static_program_ids():

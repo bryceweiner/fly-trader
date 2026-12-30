@@ -26,7 +26,7 @@ from psycopg.types.json import Jsonb
 from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
-from solders.message import MessageV0
+from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.system_program import TransferParams, transfer
@@ -36,7 +36,7 @@ from fly_trader import config, markets
 from fly_trader.agent import rails
 from fly_trader.chain import withdraw as sol_withdraw
 from fly_trader.chain.rpc import TOKEN_PROGRAM_ID, RpcTransportError
-from fly_trader.chain.signing import sign_transaction_b64, transaction_id
+from fly_trader.chain.signing import signer_index, transaction_id
 from fly_trader.db import queries
 from fly_trader.db.connection import transaction
 from fly_trader.execution import broker_live, broker_paper, ledger, worker
@@ -58,6 +58,14 @@ def _unsigned_tx_b64(kp: Keypair) -> str:
     return base64.b64encode(bytes(VersionedTransaction.populate(msg, [Signature.default()]))).decode()
 
 
+def _sign_tx_b64(tx_b64: str, kp: Keypair) -> str:
+    tx = VersionedTransaction.from_bytes(base64.b64decode(tx_b64))
+    idx = signer_index(tx, kp.pubkey())
+    sigs = list(tx.signatures)
+    sigs[idx] = kp.sign_message(to_bytes_versioned(tx.message))
+    return base64.b64encode(bytes(VersionedTransaction.populate(tx.message, sigs))).decode()
+
+
 class _RawSigner:
     def __init__(self, kp: Keypair):
         self.kp = kp
@@ -66,11 +74,10 @@ class _RawSigner:
         if method == "pubkeys":
             return {"trading": str(self.kp.pubkey())}
         if method == "sign_swap":
-            b64, _ = sign_transaction_b64(kw["tx"], self.kp)
+            b64 = _sign_tx_b64(kw["tx"], self.kp)
             return {"tx": b64, "signature": transaction_id(b64)}
         if method == "close_atas":
-            b64 = _unsigned_tx_b64(self.kp)
-            signed, _ = sign_transaction_b64(b64, self.kp)
+            signed = _sign_tx_b64(_unsigned_tx_b64(self.kp), self.kp)
             return [{"tx": signed, "signature": transaction_id(signed), "last_valid_block_height": 250}]
         raise AssertionError(method)
 

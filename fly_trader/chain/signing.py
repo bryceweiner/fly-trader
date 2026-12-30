@@ -1,23 +1,12 @@
-"""Sign only our own signer slot of a Jupiter-built VersionedTransaction (plan §9).
+"""Inspect Solana VersionedTransactions: signer slot lookup, transaction id, and program-id summaries.
 
-The multi-signer trap (flywheel utils/transaction_signing.py:99-205): ``VersionedTransaction(msg,
-[keypair])`` demands keypairs for EVERY required signer and replaces all signatures, which pushed
-that code into rewriting account keys and the header — Jupiter then rejects the transaction (and a
-rewritten fee payer would make us pay for someone else's message). Here the message, header and fee
-payer are never touched: we locate our pubkey among the static account keys, require its index to
-be below ``num_required_signatures``, sign the versioned message bytes, and drop the signature into
-that slot while keeping any signatures already present (RFQ makers pre-sign their slot).
-
-Verified 2026-09-12: a Swap v2 ``/order`` transaction with a taker is v0 with
-``num_required_signatures=1``, the taker as static key 0 (fee payer), 4 address-table lookups and no
-pre-filled signatures.
+All production swap signing runs inside ``fly_trader/signer/core.py`` after two-layer policy and simulation
+verification; this module provides read-only inspection helpers shared by ``execution/broker_live.py`` and tests.
 """
 from __future__ import annotations
 
 import base64
 
-from solders.message import to_bytes_versioned
-from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
 
@@ -47,22 +36,6 @@ def signer_index(tx, pubkey) -> int:
     if idx >= n_req:
         raise NotASigner(f"{pubkey} is account {idx} but only the first {n_req} account(s) sign")
     return idx
-
-
-def sign_transaction_b64(tx_b64: str, keypair) -> tuple[str, int]:
-    """Return ``(base64 signed transaction, our signer index)``. Message/header/fee payer untouched."""
-    tx = _as_tx(tx_b64)
-    msg = tx.message
-    idx = signer_index(tx, keypair.pubkey())
-    n_req = msg.header.num_required_signatures
-    sigs = list(tx.signatures)
-    if len(sigs) > n_req:
-        raise NotASigner(f"transaction has {len(sigs)} signature(s), expected at most {n_req}")
-    if len(sigs) < n_req:
-        sigs.extend([Signature.default()] * (n_req - len(sigs)))
-    sigs[idx] = keypair.sign_message(to_bytes_versioned(msg))
-    signed = VersionedTransaction.populate(msg, sigs)
-    return base64.b64encode(bytes(signed)).decode(), idx
 
 
 def transaction_id(tx) -> str:

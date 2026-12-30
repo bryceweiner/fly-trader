@@ -800,7 +800,8 @@ def check_swap_effects(pre: Snapshot, post: Snapshot, *, in_mint: Pubkey, out_mi
         if onchain_min < min_sim_floor:
             raise PolicyError(
                 f"Jupiter on-chain minimum {onchain_min} (quoted_out={quoted_out}, slippage_bps={eff_slip}) "
-                f"is below simulated output floor {min_sim_floor} (sim_out={sim_out}, max_slippage_bps={cap_slip})"
+                f"is below simulated output floor {min_sim_floor} (sim_out={sim_out}, max_slippage_bps={cap_slip})",
+                code="in_flight",
             )
     return result
 

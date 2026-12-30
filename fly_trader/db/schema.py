@@ -19,7 +19,7 @@ from .connection import connect, database_name, database_url
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 18          # 18: processes.pgid, kalshi cloid uniq & ws cursors, finite CHECK constraints, api_calls endpoint scrub; 17: persistent ata_closes, circuit_state.kill_kind & id=5 seed, processes.create_time; 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
+SCHEMA_VERSION = 19          # 19: positions.initial_cost_sol & finite CHECK update, kalshi_orders.booked_fill_count; 18: processes.pgid, kalshi cloid uniq & ws cursors, finite CHECK constraints, api_calls endpoint scrub; 17: persistent ata_closes, circuit_state.kill_kind & id=5 seed, processes.create_time; 14: bidirectional smart-money selling, HHI numerators and whale flow on pump_minutes; 13: a graduation's quote asset (corpus_meta.grad_quote); 5: the plastic fly's tables and per-book halts (BASE_DDL); 6: the selector's strategy stack (MIGRATIONS[6]); 7: Kalshi (MIGRATIONS[7]); 8: Kalshi minute extremes
 _LOCK_KEY = 0x666C795F6D6967  # "fly_mig"
 # Applying the DDL takes ACCESS EXCLUSIVE on the tables it touches (Postgres takes it for ALTER TABLE ... ADD COLUMN IF NOT
 # EXISTS even when the column exists) and holds it to the end of the transaction, while live workers write those tables.
@@ -126,7 +126,7 @@ BASE_DDL: list[str] = [
         id bigserial PRIMARY KEY, book text NOT NULL, mint text NOT NULL, pool text,
         opened_at timestamptz NOT NULL DEFAULT now(), closed_at timestamptz,
         entry_decision_id bigint, exit_decision_id bigint, qty numeric(30,0) NOT NULL DEFAULT 0,
-        cost_sol double precision NOT NULL DEFAULT 0, entry_price double precision, peak_price double precision,
+        cost_sol double precision NOT NULL DEFAULT 0, initial_cost_sol numeric, entry_price double precision, peak_price double precision,
         last_mark_price double precision, last_mark_ts timestamptz, exit_price double precision,
         realized_sol double precision, fees_sol double precision NOT NULL DEFAULT 0,
         status text NOT NULL DEFAULT 'open', forced_exit_kind text, last_swap_ts timestamptz, satiety double precision NOT NULL DEFAULT 0)""",
@@ -337,6 +337,7 @@ MIGRATIONS: dict[int, list[str]] = {
             id bigserial PRIMARY KEY, book text NOT NULL, order_id text, client_order_id text, decision_id bigint, ticker text NOT NULL,
             side text NOT NULL, action text NOT NULL DEFAULT 'buy', price_cents int NOT NULL, count double precision NOT NULL, tif text NOT NULL,
             post_only boolean NOT NULL DEFAULT false, expiration_ts timestamptz, status text NOT NULL, fill_count double precision NOT NULL DEFAULT 0,
+            booked_fill_count numeric NOT NULL DEFAULT 0,
             remaining double precision, avg_fill_cents double precision, fee_cents double precision, exchange_index int, subaccount int,
             fair_cents real, margin_cents real, strategy text, request jsonb, response jsonb, error text,
             ts timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())""",
@@ -437,6 +438,30 @@ MIGRATIONS: dict[int, list[str]] = {
          """UPDATE api_calls
             SET endpoint = regexp_replace(endpoint, '([?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key|sig)=)[^&]+', '\\1<redacted>', 'gi')
             WHERE endpoint ~* '[?&](?:api[-_]?key|token|auth|secret|password|passwd|pwd|key|sig)='"""],
+    # 19: immutable positions.initial_cost_sol (accurate return denominator across partial exits) and
+    # kalshi_orders.booked_fill_count (dedicated booking watermark separate from WS/REST fill_count updates)
+    19: ["ALTER TABLE positions ADD COLUMN IF NOT EXISTS initial_cost_sol numeric",
+         "ALTER TABLE positions DROP CONSTRAINT IF EXISTS positions_finite_vals_check",
+         """UPDATE positions SET initial_cost_sol = cost_sol
+            WHERE initial_cost_sol IS NULL
+              AND cost_sol >= 0
+              AND cost_sol <> 'NaN'::double precision
+              AND cost_sol <> 'Infinity'::double precision
+              AND cost_sol <> '-Infinity'::double precision""",
+         """ALTER TABLE positions ADD CONSTRAINT positions_finite_vals_check CHECK (
+             (cost_sol <> 'NaN'::double precision AND cost_sol <> 'Infinity'::double precision AND cost_sol <> '-Infinity'::double precision)
+             AND (initial_cost_sol IS NULL OR (initial_cost_sol >= 0 AND initial_cost_sol <> 'NaN'::numeric AND initial_cost_sol <> 'Infinity'::numeric AND initial_cost_sol <> '-Infinity'::numeric))
+             AND (realized_sol IS NULL OR (realized_sol <> 'NaN'::double precision AND realized_sol <> 'Infinity'::double precision AND realized_sol <> '-Infinity'::double precision))
+             AND (entry_price IS NULL OR (entry_price <> 'NaN'::double precision AND entry_price <> 'Infinity'::double precision AND entry_price <> '-Infinity'::double precision))
+             AND (exit_price IS NULL OR (exit_price <> 'NaN'::double precision AND exit_price <> 'Infinity'::double precision AND exit_price <> '-Infinity'::double precision))
+         ) NOT VALID""",
+         "ALTER TABLE kalshi_orders ADD COLUMN IF NOT EXISTS booked_fill_count numeric NOT NULL DEFAULT 0",
+         """UPDATE kalshi_orders o SET booked_fill_count = COALESCE(o.fill_count, 0)
+            WHERE booked_fill_count = 0
+              AND o.fill_count >= 0
+              AND o.fill_count <> 'NaN'::double precision
+              AND o.fill_count <> 'Infinity'::double precision
+              AND EXISTS (SELECT 1 FROM kalshi_positions p WHERE p.order_id = o.order_id)"""],
 }
 
 

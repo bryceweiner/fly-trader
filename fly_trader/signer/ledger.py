@@ -81,13 +81,13 @@ class Ledger:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 self._expire_stale(now, ttl_s)
-                n_min = int(self.db.execute(
-                    "SELECT COUNT(*) FROM swaps WHERE ts >= ? AND status IN ('finalized', 'reserved')",
-                    (now - 60.0,),
-                ).fetchone()[0])
-                if n_min >= max_per_min:
-                    raise PolicyError("swap rate limit", code="cap")
                 if kind == "buy":
+                    n_buy_min = int(self.db.execute(
+                        "SELECT COUNT(*) FROM swaps WHERE ts >= ? AND direction = 'buy' AND status IN ('finalized', 'reserved')",
+                        (now - 60.0,),
+                    ).fetchone()[0])
+                    if n_buy_min >= max_per_min:
+                        raise PolicyError("swap rate limit", code="cap")
                     spent_24h = int(self.db.execute(
                         "SELECT COALESCE(SUM(MAX(COALESCE(in_amount, 0), COALESCE(sol_spent, 0))), 0) "
                         "FROM swaps WHERE ts >= ? AND direction = 'buy' AND status IN ('finalized', 'reserved')",
@@ -95,6 +95,15 @@ class Ledger:
                     ).fetchone()[0])
                     if spent_24h + lamports > max_daily_lamports:
                         raise PolicyError("daily buy volume cap reached", code="cap")
+                else:
+                    # Risk-reducing sells are never blocked by recent buys; enforce only a high runaway ceiling.
+                    sell_cap = max(30, 5 * int(max_per_min))
+                    n_sell_min = int(self.db.execute(
+                        "SELECT COUNT(*) FROM swaps WHERE ts >= ? AND direction = 'sell' AND status IN ('finalized', 'reserved')",
+                        (now - 60.0,),
+                    ).fetchone()[0])
+                    if n_sell_min >= sell_cap:
+                        raise PolicyError("sell swap rate limit", code="cap")
                 amt = lamports if in_amount is None else in_amount
                 sol_res = lamports if kind == "buy" else 0
                 cur = self.db.execute(
