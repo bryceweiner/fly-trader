@@ -340,12 +340,12 @@ def test_high11_stuck_cancel_fee_bump_and_rpc_error_resilience(db_conn, monkeypa
             ).fetchone()["id"]
             tx_row = dict(conn.execute("SELECT * FROM rh_txs WHERE id = %s", (orig_id,)).fetchone())
 
-        # 1. settle_tx_core bumps the stuck cancel, marks old cancel 'replaced', keeps at-most-one active cancel
+        # 1. settle_tx_core bumps the stuck cancel without prematurely marking c1 'replaced' before nonce consumption
         rh_exec.settle_tx(w, tx_row)
         with transaction() as conn:
             cancels = conn.execute("SELECT id, status, max_fee_wei FROM rh_txs WHERE from_addr = %s AND kind = 'cancel' ORDER BY id", (ADDR1,)).fetchall()
         assert len(cancels) == 2
-        assert cancels[0]["id"] == c1_id and cancels[0]["status"] == "replaced"
+        assert cancels[0]["id"] == c1_id and cancels[0]["status"] == "sent"
         assert cancels[1]["status"] == "sent" and int(cancels[1]["max_fee_wei"]) > 13 * 10 ** 8
 
         # 2. Bump past EVM_CANCEL_CAP_MULT (2.5 * 2 gwei = 5 gwei) is refused cleanly without crashing
@@ -520,7 +520,7 @@ def test_med15_verify_recent_mined_reorg_reopens_sell_and_tracks_reorged_out(db_
         r_out = next(r for r in reorgs if r["hash"] == h_out)
         assert r_rev["action"] == "reorg_reverted" and r_rev["intent_id"] == iid1 and r_rev["position_reopened"] == pid1
         assert p1["status"] == "open" and p1["closed_at"] is None
-        assert it1["state"] == "failed" and tx1["status"] == "reverted" and tx1["applied_at"] is None
+        assert it1["state"] == "failed" and tx1["status"] == "reverted" and tx1["applied_at"] is not None
         assert r_out["action"] == "reorged_out" and r_out["intent_id"] == iid2
         assert it2["state"] == "leg1" and (it2["plan"] or {}).get("reorged_out") is True
     finally:
