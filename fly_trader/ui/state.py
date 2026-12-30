@@ -30,9 +30,7 @@ WORKER_INFO = {   # name → (title, icon, what it does, role)
 WORKER_TYPE = {"runner": "memecoins", "pumpstream": "memecoins", "train": "memecoins", "replay": "memecoins", "discover": "memecoins", "rh_stream": "memecoins", "ely_stream": "memecoins",
                "hl_engine": "perps", "hl_spot_stream": "spot"}
 ROLE_LABEL = {"trade": "needed to trade", "train": "needed to train", "optional": "optional"}
-KALSHI_WORKERS = ("kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
 SPOT_WORKERS = ("hl_spot_stream",)
-KALSHI_BOOKS = {"paper_kalshi_taker": "Taker · paper", "paper_kalshi_maker": "Maker · paper", "live_kalshi_taker": "Taker · live", "live_kalshi_maker": "Maker · live"}
 
 
 def hl_enabled() -> bool:
@@ -336,45 +334,6 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
             "circuit": circuit}
 
 
-def kalshi_state() -> dict:
-    """What the Kalshi side is doing: feed, engine, the visual fly, training, history, rails (circuit 2) and books."""
-    from ..db.queries import read_connection
-    from ..kalshi import fly as KF, selector as kselector
-    ws = runtime.sup().status(); now = datetime.now(timezone.utc)
-    fly, fly_at = setting("kalshi_fly_status"); st_, _ = setting("kalshi_stream_status"); tr, tr_at = setting("kalshi_training_pipeline")
-    rp, _ = setting("kalshi_fly_replay"); hs, hs_at = setting("kalshi_history_status"); ts_, _ = setting("training_status")
-    circuit = q1("SELECT kill_switch, kill_reason, tripped, fail_count, entries_paused FROM circuit_state WHERE id = 2") or {}
-    ft = st_.get("flushed_through")
-    feed_age = (now - datetime.fromisoformat(ft)).total_seconds() - 60 if ft else None
-    feed_ok = running(ws, "kalshi_stream") and feed_age is not None and feed_age < STALE_FEED_S
-    runner = ws["kalshi_runner"]["alive"]
-    stage = str(fly.get("stage") or "")
-    if not runner:
-        err = (ws["kalshi_runner"].get("error") or "").splitlines()
-        trading, why = "stopped", ("The Kalshi engine is stopped: " + err[0].split(": ", 1)[-1]) if err else "The Kalshi engine is stopped."
-    elif stage in ("", "not trading"):
-        trading, why = "waiting", fly.get("detail") or "The visual fly has not qualified yet: it trades once its replay passed and a deployable bootstrap exists."
-    elif circuit.get("kill_switch"):
-        trading, why = "blocked", "Kalshi kill switch tripped" + (f" ({circuit['kill_reason']})" if circuit.get("kill_reason") else "") + ": no new entries."
-    elif circuit.get("entries_paused"):
-        trading, why = "paused", "New Kalshi entries are paused by the operator; open positions still run to settlement."
-    elif not feed_ok:
-        trading, why = "holding", "The Kalshi feed is stale: no entries until it recovers (the fly keeps learning)."
-    elif stage.startswith("catching"):
-        trading, why = "starting", "Catching up on the minutes the feed wrote while the engine was away."
-    else:
-        trading, why = "trading", "Trading both arms every minute: IOC entries and resting bids."
-    live = bool(config.KALSHI_LIVE_ENABLED) and not config.kalshi_live_prerequisites_missing() and runner and stage == "trading"
-    books = {b: q1("SELECT wealth, exposure, n_open, drawdown, ts FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 1", (b,)) for b in KALSHI_BOOKS}
-    with read_connection() as conn:
-        sel = kselector.latest_current(conn); boot = KF.latest_current(conn); dep = KF.latest_deployable(conn)
-    training = ws["kalshi_train"]["alive"] and str(tr.get("stage") or "").startswith(("training", "bootstrapping"))
-    return {"workers": ws, "runner": runner, "trading": trading, "trading_why": why, "live_money": live, "fly": fly, "fly_at": fly_at, "replay": rp or None,
-            "feed": st_, "feed_ok": feed_ok, "feed_age": feed_age, "train": tr, "train_at": tr_at, "training": training, "train_progress": ts_ if training else {},
-            "history": hs, "history_at": hs_at, "circuit": circuit, "books": books, "selector": sel, "bootstrap": boot, "deployable": dep,
-            "prerequisites_missing": config.kalshi_live_prerequisites_missing()}
-
-
 # ---------------------------------------------------------------- the status widgets (one row of colour widgets per market)
 def widget(key: str, label: str, value: str, color: str, icon: str, sub: str | None = None, help: str | None = None) -> dict:
     """One colour static widget: what (label), its state (value), a detail line (sub); colour green/orange/red/blue/violet/gray."""
@@ -543,36 +502,6 @@ def rh_widgets() -> list[dict]:
 def ely_widgets() -> list[dict]:
     """The Elysium row: money, trading, the Elysium fly, its seat and the indexer."""
     return _evm_widgets(markets.ELY)
-
-
-def kalshi_widgets() -> list[dict]:
-    k = kalshi_state(); fly = k["fly"]; out = []
-    if k["live_money"]:
-        out.append(widget("money", "Money", "Live", "red", "payments", f"subaccount {config.KALSHI_SUBACCOUNT}",
-                          f"Both arms mirror onto Kalshi subaccount {config.KALSHI_SUBACCOUNT} (cap ${config.KALSHI_CAPITAL_USD:g})."))
-    else:
-        out.append(widget("money", "Money", "Paper", "blue", "receipt", "simulated at the quoted book", "Prediction-market trades are simulated at the quoted book with real fees; "
-                          + ("live mirroring is off (KALSHI_LIVE_ENABLED=0)." if not config.KALSHI_LIVE_ENABLED else "live gated: " + ", ".join(k["prerequisites_missing"]))))
-    text, color = TRADING_STATE[k["trading"]]
-    sub = {"waiting": "for the visual fly", "holding": "the Kalshi feed is stale", "starting": "catching up"}.get(k["trading"], TRADING_SUB.get(k["trading"]))
-    out.append(widget("engine", "Kalshi engine", text, color, "candlestick", sub or ("both arms, every minute" if k["trading"] == "trading" else None), k["trading_why"]))
-    if fly.get("stage") and fly.get("stage") != "not trading":
-        frozen = bool(fly.get("learning_frozen"))
-        out.append(widget("fly", "Visual fly", f"#{fly['bootstrap']}" if fly.get("bootstrap") else "Running", "orange" if frozen else "violet", "visibility",
-                          "learning frozen" if frozen else f"learning · drift {float(fly.get('drift') or 0):.1%}",
-                          f"The Kalshi fly on {fly.get('device') or '?'}: {fly.get('pending', 0)} settlements pending; edge lines "
-                          + ", ".join(f"{a} {float(v):.3f}" for a, v in (fly.get("lines") or {}).items())))
-    else:
-        out.append(widget("fly", "Visual fly", "Not trading", "gray", "visibility", None, fly.get("detail") or k["trading_why"]))
-    tr = k["train"]
-    out.append(widget("training", "Kalshi training", "Running" if k["training"] else "Idle", "blue" if k["training"] else "gray", "model_training",
-                      str(tr.get("stage") or "") if k["training"] else "not training"))
-    hs = k["history"]
-    if running(k["workers"], "kalshi_history"):
-        out.append(widget("history", "Kalshi history", str(hs.get("stage") or "running").capitalize(), "blue", "history",
-                          f"{hs.get('done', '?')} of {hs.get('total', '?')} markets filled"))
-    out.append(widget("feed", "Kalshi feed", "Live" if k["feed_ok"] else "Stale", "green" if k["feed_ok"] else "red", "sensors", _feed_sub(k["feed_age"]), _feed_help(k["feed_age"])))
-    return out
 
 
 def rh_spot_widgets() -> list[dict]:

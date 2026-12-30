@@ -181,7 +181,7 @@ def test_security_headers_and_body_params_limits(audit_console):
         audit_console.get("/"),
     ):
         assert resp.headers["x-frame-options"] == "DENY"
-        assert resp.headers["content-security-policy"] == "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        assert resp.headers["content-security-policy"] == "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
         assert resp.headers["x-content-type-options"] == "nosniff"
         assert resp.headers["referrer-policy"] == "no-referrer"
 

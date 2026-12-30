@@ -248,9 +248,19 @@ def stop(body: dict) -> dict:
     return {"message": f"Stop requested: {title} finishes its current step, then stops."}
 
 
+def _stop_external_worker(name: str) -> bool:
+    """Stop an external worker via ``ops/procs.stop``. Trading workers explicitly receive ``grace_s=120.0, allow_sigkill=False``
+    so in-flight swaps/orders are never interrupted by SIGKILL; non-trading workers use the default 30 s grace."""
+    from ...ops import procs
+    if name in procs.TRADING_WORKERS:
+        return bool(procs.stop(name, grace_s=120.0, allow_sigkill=False))
+    return bool(procs.stop(name))
+
+
 @action("processes.stop_external")
 def stop_external(body: dict) -> dict:
-    """A worker started from the command line (`fly-trader worker start`): SIGTERM, 30 s, then SIGKILL (ops/procs.stop)."""
+    """A worker started from the command line (`fly-trader worker start`): trading workers get SIGTERM with 120 s grace and
+    no SIGKILL; non-trading workers get SIGTERM, 30 s, then SIGKILL (ops/procs.stop)."""
     name = _worker(body, shown=False); sup = runtime.sup(); _hosting(sup)
     a = sup.external().get(name)
     if not a:
@@ -260,7 +270,13 @@ def stop_external(body: dict) -> dict:
     if blocked := _check_restart_safety([name], body):
         return blocked
     from ...ops import procs
-    if not procs.stop(name):
+    if not _stop_external_worker(name):
+        if procs.alive(name) is not None:
+            raise ActionError(
+                f"External {name} process (pid {a.get('pid')}) did not exit within the grace period; "
+                "SIGKILL was refused to protect in-flight orders.",
+                409,
+            )
         return {"message": f"The external {name} process had already exited"}
     return {"message": f"Stopped the external {name} process (pid {a.get('pid')})"}
 
@@ -347,9 +363,18 @@ def restart_console(body: dict) -> dict:
         stopped_ext: list[str] = []
         if absorb:
             from ...ops import procs
+            still_running: list[str] = []
             for name in sorted(absorb):
-                if procs.stop(name):
+                if _stop_external_worker(name):
                     stopped_ext.append(name)
+                elif procs.alive(name) is not None:
+                    still_running.append(name)
+            if still_running:
+                raise ActionError(
+                    f"External worker(s) ({', '.join(still_running)}) did not exit within the grace period; "
+                    "SIGKILL was refused to protect in-flight orders. Console restart aborted.",
+                    409,
+                )
             # Mark every previously external worker for autostart so the fresh console hosts them as threads
             _enable_autostart(sorted(absorb))
         port = int(getattr(runtime, "PORT", 8501))

@@ -520,13 +520,12 @@ META_FULL = {"connectome_sha256": "abc", "connectome_file": "c.npz", "n": 8, "po
 
 @pytest.fixture
 def brain_dirs(tmp_path, monkeypatch):
-    """Each fly's activity and state directories under tmp_path, the brain caches cleared."""
-    d = {"memecoin": (tmp_path / "act", tmp_path / "plastic"), "kalshi": (tmp_path / "act_k", tmp_path / "plastic_k")}
+    """Each active fly's activity and state directories under tmp_path, the brain caches cleared."""
+    d = {"memecoin": (tmp_path / "act", tmp_path / "plastic"), "hl": (tmp_path / "act_hl", tmp_path / "plastic_hl")}
     monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
     monkeypatch.setattr(brain, "_dirs", lambda fly: d[fly])
     monkeypatch.setattr(brain, "activity_dir", lambda: d["memecoin"][0])
     monkeypatch.setattr(brain, "geometry", lambda: META)
-    monkeypatch.setattr(brain, "geometry_full", lambda: META_FULL)
     for fn in (brain.minutes, brain.activity_at, brain.neuron_history):
         fn.cache_clear()
     return d
@@ -550,15 +549,18 @@ def test_activity_endpoint_serves_a_minute_as_raw_int8(console, brain_dirs):
 
 
 def test_neuron_endpoint_returns_a_neurons_day(console, brain_dirs):
-    d = brain_dirs["kalshi"][0]
+    d = brain_dirs["memecoin"][0]
+    assert _ok(console.get("/api/brain/neuron/memecoin/0"))["series"] == []                    # no minutes on disk
     for k in range(3):
         _write(d, k, [k, 10 * k, -k, 0, 0, 0], n_cand=k)
-    r = _ok(console.get("/api/brain/neuron/kalshi/1"))
-    assert r["fly"] == "kalshi" and r["index"] == 1
+    brain.minutes.cache_clear()
+    r = _ok(console.get("/api/brain/neuron/memecoin/1"))
+    assert r["fly"] == "memecoin" and r["index"] == 1
     assert r["series"] == [{"t": f"2026-10-16T14:0{k}:00+00:00", "v": 10 * k, "candidates": k} for k in range(3)]
-    assert console.get("/api/brain/neuron/kalshi/99").status_code == 404                          # beyond the sub-graph: 404
-    assert _ok(console.get("/api/brain/neuron/memecoin/0"))["series"] == []                    # no minutes on disk
-    assert console.get("/api/brain/neuron/kalshi/-1").status_code == 404 and console.get("/api/brain/neuron/dog/1").status_code == 404
+    assert console.get("/api/brain/neuron/memecoin/99").status_code == 404                     # beyond the sub-graph: 404
+    assert console.get("/api/brain/neuron/memecoin/-1").status_code == 404
+    assert console.get("/api/brain/neuron/kalshi/1").status_code == 404                        # retired Kalshi fly: 404
+    assert console.get("/api/brain/neuron/dog/1").status_code == 404
 
 
 def test_brain_memecoin_topic_keeps_the_version_1_contract(console, brain_dirs):
@@ -597,30 +599,9 @@ def test_brain_memecoin_topic_flags_a_foreign_connectome_and_a_missing_geometry(
         assert _ok(console.topic("brain.memecoin")) == {"version": 1, "unavailable": "No brain to draw: connectome missing"}
 
 
-def test_brain_flies_topic_places_each_fly_and_flags_a_foreign_connectome(console, brain_dirs):
-    """Port of test_kalshi_ui's payload_flies contract: each fly's index map URL (now /static/brain/...), its own minute,
-    and a fly whose minute was recorded on another connectome reported in the message instead of drawn."""
-    _write(brain_dirs["memecoin"][0], 5, [0, 1, 2, 3, 4, 5])
-    _write(brain_dirs["kalshi"][0], 3, [9] * 6, connectome="other.npz")
-    with quiet():
-        p = _ok(console.topic("brain.flies", mode="bootstrap"))
-    assert p["version"] == 2 and p["geometry"] == {"url": "/static/brain/geometry_full.bin?v=abc", "meta_url": "/static/brain/geometry_full.json?v=abc", "sha": "abc:full", "n": 8}
-    m, k = p["flies"]
-    assert [m["name"], k["name"]] == ["memecoin", "kalshi"] and "central_owner" not in p                    # the browser picks the central owner
-    assert m["index"] == {"url": "/static/brain/index_memecoin.bin?v=abc", "n": 6} and k["index"] == {"url": "/static/brain/index_kalshi.bin?v=abc", "n": 6}
-    assert np.frombuffer(base64.b64decode(m["activity_b64"]), dtype=np.int8).tolist() == list(range(6)) and m["candidates"] == 7 and m["minute"].startswith("2026-10-16T14:05")
-    assert m["minutes"] == ["20261016T1405"] and m["stamp"] == "20261016T1405" and m["n"] == 6 and m["note"] is None
-    assert k["activity_b64"] is None and k["minutes"] == ["20261016T1403"] and k["note"] == "kalshi: this minute's activity was recorded on another connectome"
-    assert p["message"] == "kalshi: this minute's activity was recorded on another connectome"
-    assert p["caption"] == "memecoin: 14:05 UTC, 7 candidates of 40 rows · kalshi: no minute"
-    assert all(f["pathways"]["key"] == "bootstrap:none" and f["running"] is False for f in p["flies"])
-    json.dumps(p)
-
-
-def test_brain_flies_topic_rests_when_neither_fly_has_scored(console, brain_dirs):
-    with quiet():
-        p = _ok(console.topic("brain.flies"))
-    assert p["message"] == "Neither fly has scored a minute yet: this is the resting brain." and all(f["activity_b64"] is None for f in p["flies"])
+def test_brain_flies_topic_is_retired(console, brain_dirs):
+    r = console.topic("brain.flies", mode="bootstrap")
+    assert r.status_code == 400 and "no topic" in r.json()["error"].lower()
 
 
 def test_full_geometry_maps_each_fly_into_the_whole_brain(tmp_path, monkeypatch):

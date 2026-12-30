@@ -1,21 +1,18 @@
 """The live fly ticker: the newest things the flies did, across chains — buys, sells, already-held skips and picks not
-taken on the fly books, the bot wallets' live trades and fills, and the visual fly's Kalshi entries, posts, fills and
-settlements. The Overview card lists them; every page toasts the new live-money ones (console/src/fly/Ticker.tsx)."""
+taken on the fly books, and the bot wallets' live trades and fills. The Overview card lists them; every page toasts the
+new live-money ones (console/src/fly/Ticker.tsx)."""
 from __future__ import annotations
 
 from datetime import datetime
 
 from ... import markets
-from ...db.queries import q
+from ...db.queries import q, q1
 from ...logging_setup import scrub
 from ..hub import topic
-from ..state import KALSHI_BOOKS, kalshi_enabled, labels
+from ..state import labels
 
 N = 60
 FLY_KINDS = ["fly_enter", "fly_add", "fly_exit", "fly_rh_enter", "fly_rh_add", "fly_rh_exit", "fly_ely_enter", "fly_ely_add", "fly_ely_exit", "blocked"]
-KALSHI_KINDS = ["kalshi_taker_enter", "kalshi_maker_post", "kalshi_maker_fill", "kalshi_settle", "kalshi_exit"]
-KALSHI_ACTION = {"kalshi_taker_enter": "bought", "kalshi_maker_post": "posted", "kalshi_maker_fill": "filled", "kalshi_maker_cancel": "cancelled",
-                 "kalshi_settle": "settled", "kalshi_exit": "sold"}
 
 
 RAIL_TEXT = {"held": "already holding it", "filtered": "a filter said no", "paper_fill": "the simulated fill failed",
@@ -36,22 +33,20 @@ def held_why(reason: str | None) -> str:
 
 
 def action_of(kind: str, rail: str | None = None) -> str:
-    """A decision kind as a verb: bought / sold / already held / not taken, or the Kalshi arm's own (posted, filled, settled…)."""
-    if kind in KALSHI_ACTION:
-        return KALSHI_ACTION[kind]
+    """A decision kind as a verb: bought / added / sold / already held / not taken."""
     if is_held(kind, rail):
         return "already held"
-    return ("bought" if kind.endswith("_enter") or kind == "enter" else "added" if kind.endswith("_add") else "sold" if kind.endswith("_exit") or kind == "exit"
+    return ("bought" if kind.endswith("_enter") or kind == "enter"
+            else "added" if kind.endswith("_add") or kind == "add"
+            else "sold" if kind.endswith("_exit") or kind == "exit"
             else "not taken" if kind == "blocked" else kind)
 
 
 def actor_of(kind: str, book: str | None) -> str:
-    """Who decided: the live mirror (a live book), the fly, the selector, or the visual fly."""
+    """Who decided: the live mirror (a live book), the fly, or the selector."""
     b = book or ""
     if b.startswith("live"):
         return "live"
-    if kind.startswith("kalshi") or "kalshi" in b:
-        return "visual fly"
     if kind.startswith("selector") or b.endswith("selector"):
         return "selector"
     return "fly"
@@ -107,21 +102,109 @@ def memecoin_items(fly_books: list[str], live_books: list[str]) -> list[dict]:
     return out
 
 
+def _evm_table_exists(name: str) -> bool:
+    r = q1("SELECT to_regclass(%s) AS t", (name,))
+    return bool(r and r.get("t"))
+
+
+def evm_live_fills(
+    spec,
+    *,
+    book: str | None = None,
+    token: str | None = None,
+    limit: int = N,
+    statuses: tuple[str, ...] | None = None,
+) -> list[dict]:
+    """Query live EVM swap fills from ``{prefix}_txs JOIN {prefix}_intents`` (with optional ``{prefix}_legs`` native
+    amounts and ``fee_wei`` gas). Shared single source of truth across ticker, notifications, trades.fills, and
+    inspector.token. Returns ``[]`` gracefully when the EVM ledger tables do not exist."""
+    txs_tbl = spec.t("txs")
+    intents_tbl = spec.t("intents")
+    legs_tbl = spec.t("legs")
+    if not (_evm_table_exists(txs_tbl) and _evm_table_exists(intents_tbl)):
+        return []
+    has_legs = _evm_table_exists(legs_tbl)
+    u_col = spec.u
+    target_book = book or spec.market.live_book
+    clauses = ["t.kind = 'swap'", "i.book = %s"]
+    args: list = [target_book]
+    if token is not None:
+        clauses.append("lower(i.token) = lower(%s)")
+        args.append(token)
+    if statuses:
+        clauses.append("t.status = ANY(%s)")
+        args.append(list(statuses))
+    args.append(int(limit))
+    if has_legs:
+        leg_join = (
+            f"LEFT JOIN LATERAL ("
+            f"SELECT sum({u_col}_in) AS native_in, sum({u_col}_out) AS native_out, "
+            f"(array_agg(verified_by ORDER BY leg_no DESC))[1] AS verified_by "
+            f"FROM {legs_tbl} l WHERE l.tx_id = t.id) lg ON true"
+        )
+        leg_cols = "lg.native_in, lg.native_out, lg.verified_by"
+    else:
+        leg_join = ""
+        leg_cols = "NULL::double precision AS native_in, NULL::double precision AS native_out, NULL::text AS verified_by"
+    rows = q(
+        f"""SELECT t.id, COALESCE(t.applied_at, t.created_at) AS ts, t.status, t.hash, t.fee_wei, t.value_wei, t.router,
+                   i.kind, i.token, i.book, {leg_cols}
+            FROM {txs_tbl} t
+            JOIN {intents_tbl} i ON i.id = t.intent_id
+            {leg_join}
+            WHERE {' AND '.join(clauses)}
+            ORDER BY t.id DESC LIMIT %s""",
+        tuple(args),
+    )
+    out = []
+    for r in rows:
+        side = "buy" if r["kind"] == "buy" else "sell"
+        nat_in = float(r["native_in"]) if r.get("native_in") is not None else None
+        nat_out = float(r["native_out"]) if r.get("native_out") is not None else None
+        if side == "buy":
+            if nat_in is not None:
+                amt = -abs(nat_in)
+            elif r.get("value_wei") is not None and int(r["value_wei"]) > 0:
+                amt = -(int(r["value_wei"]) / 1e18)
+            else:
+                amt = 0.0
+        else:
+            amt = abs(nat_out) if nat_out is not None else 0.0
+        fee = (int(r["fee_wei"]) / 1e18) if r.get("fee_wei") is not None else 0.0
+        src = r.get("verified_by") or r.get("router") or (r.get("status") or "").replace("_", " ")
+        out.append({
+            "id": int(r["id"]),
+            "ts": r["ts"],
+            "book": r["book"],
+            "chain": spec.chain,
+            "scope": spec.scope,
+            "unit": spec.market.unit,
+            "side": side,
+            "kind": r["kind"],
+            "status": r["status"],
+            "mint": r["token"],
+            "amount": amt,
+            "fee": fee,
+            "source": src,
+            "signature": r["hash"],
+            "url": spec.explorer_url("tx", r["hash"]) if r.get("hash") else None,
+        })
+    return out
+
+
 def evm_live_items(market: markets.MarketSpec) -> list[dict]:
     """One EVM chain's live swaps ({prefix}_txs through {prefix}_intents): their trades leave no ``fills`` rows."""
     from ... import evm
-    es = evm.spec_for(market.chain)
-    rows = q(f"""SELECT t.id, COALESCE(t.applied_at, t.created_at) AS ts, t.status, t.hash, i.kind, i.token, i.book
-                 FROM {es.t('txs')} t JOIN {es.t('intents')} i ON i.id = t.intent_id
-                 WHERE t.kind = 'swap' AND i.book = %s ORDER BY t.id DESC LIMIT %s""", (market.live_book, N))
-    names = labels([r["token"] for r in rows]); out = []
+    rows = evm_live_fills(evm.spec_for(market.chain), book=market.live_book, limit=N)
+    names = labels([r["mint"] for r in rows if r.get("mint")]); out = []
     id_pfx = "r" if market.chain == "rh" else market.chain[0]
     for r in rows:
-        side = "buy" if r["kind"] == "buy" else "sell"
-        detail = f"{r['kind']} swap {r['status'].replace('_', ' ')}"
-        out.append({"id": f"{id_pfx}:{r['id']}", "ts": r["ts"], "chain": market.chain, "book": r["book"], "kind": f"{market.chain}_swap", "action": "fill", "side": side, "mint": r["token"],
-                    "ticker": None, "token": names.get(r["token"], (r["token"] or "")[:6]), "size": None, "unit": market.unit, "price": None, "live": True,
-                    "strategy": None, "detail": detail, "signature": r["hash"], "text": f"LIVE on {market.name}: {names.get(r['token'], r['token'])} {detail}"})
+        tok = r["mint"] or ""
+        detail = f"{r['kind']} swap {(r['status'] or '').replace('_', ' ')}"
+        size = abs(r["amount"]) if r["amount"] else None
+        out.append({"id": f"{id_pfx}:{r['id']}", "ts": r["ts"], "chain": market.chain, "book": r["book"], "kind": f"{market.chain}_swap", "action": "fill", "side": r["side"], "mint": r["mint"],
+                    "ticker": None, "token": names.get(tok, tok[:6]), "size": size, "unit": market.unit, "price": None, "live": True,
+                    "strategy": None, "detail": detail, "signature": r["signature"], "text": f"LIVE on {market.name}: {names.get(tok, tok)} {detail}"})
     return out
 
 
@@ -130,37 +213,13 @@ def rh_live_items(live_book: str) -> list[dict]:
     return evm_live_items(markets.RH)
 
 
-def kalshi_items() -> list[dict]:
-    dec = q("""SELECT id, ts, kind, mint AS ticker, pool AS side, m_hat, size_sol, rail, reason, detail->>'book' AS book FROM decisions
-               WHERE kind = ANY(%s) AND detail->>'book' = ANY(%s) ORDER BY id DESC LIMIT %s""", (KALSHI_KINDS, list(KALSHI_BOOKS), N))
-    fills = q("SELECT trade_id, ts, book, ticker, side, action, price_cents, count, fee_cents FROM kalshi_fills ORDER BY ts DESC LIMIT %s", (N,))
-    tickers = list({r["ticker"] for r in dec} | {r["ticker"] for r in fills})
-    titles = {r["ticker"]: r["title"] for r in q("SELECT ticker, title FROM kalshi_markets WHERE ticker = ANY(%s)", (tickers,))} if tickers else {}
-    out = []
-    for r in dec:
-        live = (r["book"] or "").startswith("live"); act = action_of(r["kind"], r["rail"]); usd = float(r["size_sol"]) if r["size_sol"] is not None else None
-        detail = f"{str(r['side'] or '').upper()} ${_num(usd, 2)}" + (f" · edge {float(r['m_hat']):+.3f}" if r["m_hat"] is not None else "") + (f" — {r['reason']}" if r["reason"] else "")
-        out.append({"id": f"d:{r['id']}", "ts": r["ts"], "chain": "kalshi", "book": r["book"], "kind": r["kind"], "action": act, "side": r["side"], "mint": None,
-                    "ticker": r["ticker"], "token": titles.get(r["ticker"]) or r["ticker"], "size": usd, "unit": "USD", "price": None, "live": live,
-                    "strategy": None, "detail": detail, "text": f"{'Live' if live else 'Visual fly'} {act} {r['ticker']}: {detail}"})
-    for r in fills:                              # exchange fills: only the live subaccount trades on the exchange
-        detail = f"{r['action'] or 'buy'} {_num(r['count'], 0)} {str(r['side']).upper()} at {_num(r['price_cents'], 0)}¢"
-        out.append({"id": f"k:{r['trade_id']}", "ts": r["ts"], "chain": "kalshi", "book": r["book"] or "live_kalshi", "kind": "kalshi_fill", "action": "fill",
-                    "side": r["side"], "mint": None, "ticker": r["ticker"], "token": titles.get(r["ticker"]) or r["ticker"],
-                    "size": float(r["price_cents"]) * float(r["count"]) / 100 if r["price_cents"] is not None and r["count"] is not None else None, "unit": "USD",
-                    "price": r["price_cents"], "live": True, "strategy": None, "detail": detail, "text": f"LIVE Kalshi fill {r['ticker']}: {detail}"})
-    return out
-
-
 @topic("ticker.recent", every=2)
 def recent(params: dict) -> dict:
-    """The newest ``N`` fly events, newest first; ids are stable ("d:<decision>", "f:<fill>", "r:<rh tx>", "k:<kalshi trade>")."""
+    """The newest ``N`` fly events, newest first; ids are stable ("d:<decision>", "f:<fill>", "r:<rh tx>", "e:<ely tx>")."""
     ms = markets.enabled()
     items = memecoin_items([m.fly_book for m in ms], [m.live_book for m in ms])
     for m in ms:
         if m.chain != "sol":
             items += evm_live_items(m)
-    if kalshi_enabled():
-        items += kalshi_items()
     items.sort(key=lambda r: (_ms(r["ts"]), r["id"]), reverse=True)
-    return {"items": items[:N], "kalshi": kalshi_enabled(), "chains": [m.chain for m in ms] + (["kalshi"] if kalshi_enabled() else [])}
+    return {"items": items[:N], "kalshi": False, "chains": [m.chain for m in ms]}

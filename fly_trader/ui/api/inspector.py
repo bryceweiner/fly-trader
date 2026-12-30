@@ -1,9 +1,9 @@
-"""The fly decision inspector: the drawer every token, Kalshi market and search result opens (``?inspect=`` in the URL).
+"""The fly decision inspector: the drawer every token and search result opens (``?inspect=`` in the URL).
 
 For a memecoin token: every minute the fly scored it (``fly_scored``: its score, its teacher's score, its buy line, the
 teacher's own decision and the realized label once the row's hold ran out), what the books did with it (decisions,
-positions, fills on every book of its chain), and the fly-wide KC→MBON pathways its mushroom body has learned. For a
-Kalshi market: the market, the visual fly's scores (``kalshi_fly_scored``) and its decisions, orders, positions and fills.
+positions, fills on every book of its chain including live EVM swaps), and the fly-wide KC→MBON pathways its mushroom
+body has learned.
 """
 from __future__ import annotations
 
@@ -13,12 +13,11 @@ from ... import config, markets
 from ...db.queries import q, q1
 from ...logging_setup import scrub
 from ..hub import TopicError, topic
-from ..state import KALSHI_BOOKS, ago, kalshi_enabled, labels, setting
+from ..state import ago, labels, setting
 from . import brain
-from .ticker import action_of, actor_of, held_why, is_held
+from .ticker import action_of, actor_of, evm_live_fills, held_why, is_held
 
 MINT_RE = re.compile(r"^[A-Za-z0-9]{20,64}$")         # base58 mints (32–44 chars) and 0x addresses (42)
-TICKER_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 SERIES_ROWS = 720                                      # newest scored rows drawn (a strategy's trigger fires at most once a minute)
 TOP_PATHWAYS = 15
 STATE_HELP = {"pending": "its hold has not run out yet", "resolved": "its realized return is known", "unknown": "a bar was missing or the exit price jumped 50×, so it taught nothing",
@@ -33,13 +32,6 @@ def _token_params(params: dict) -> tuple[str, str]:
     if not MINT_RE.match(mint):
         raise TopicError("mint must be a token address")
     return chain, (mint.lower() if chain != "sol" else mint)
-
-
-def _ticker_param(params: dict) -> str:
-    t = str(params.get("ticker") or "").strip()
-    if not TICKER_RE.match(t):
-        raise TopicError("ticker must be a Kalshi market ticker")
-    return t
 
 
 def _f(v) -> float | None:
@@ -190,10 +182,43 @@ def token(params: dict) -> dict:
         p["held_min"] = ((p["closed_at"] or p["last_mark_ts"] or p["opened_at"]) - p["opened_at"]).total_seconds() / 60
     fills = q("""SELECT id, ts, book, side, sol_delta_lamports, price_sol, fee_lamports, verified_by, signature FROM fills
                  WHERE mint = %s AND book = ANY(%s) ORDER BY id DESC LIMIT 200""", (mint, books))
+    seen_sigs: set[str] = set()
     for f in fills:
+        if f.get("signature"):
+            seen_sigs.add(str(f["signature"]).lower())
         f["amount"] = (f["sol_delta_lamports"] or 0) / 1e9; f["fee"] = (f["fee_lamports"] or 0) / 1e9
         f["source"] = "simulated" if f["verified_by"] == "model" else f["verified_by"]
         f["tx_url"] = explorer(chain, "tx", f["signature"]) if f["signature"] and f["book"].startswith("live") else None
+    if chain in ("rh", "ely"):
+        from ... import evm
+        evm_specs = [evm.spec_for(chain)]
+        if chain == "rh":
+            from ...evm.spec import rh_spot_spec
+            evm_specs.append(rh_spot_spec())
+        added_evm = False
+        for sp in evm_specs:
+            for er in evm_live_fills(sp, token=mint, limit=200, statuses=("mined_ok",)):
+                sig = er.get("signature")
+                if sig and str(sig).lower() in seen_sigs:
+                    continue
+                if sig:
+                    seen_sigs.add(str(sig).lower())
+                fills.append({
+                    "id": er["id"],
+                    "ts": er["ts"],
+                    "book": er["book"],
+                    "side": er["side"],
+                    "amount": er["amount"],
+                    "price_sol": None,
+                    "fee": er["fee"],
+                    "source": er["source"],
+                    "signature": sig,
+                    "tx_url": er["url"],
+                })
+                added_evm = True
+        if added_evm:
+            fills.sort(key=lambda x: x["ts"].timestamp() if x["ts"] is not None else 0.0, reverse=True)
+            fills = fills[:200]
     closed = [p for p in positions if p["status"] == "closed" and (p.get("forced_exit_kind") or "") != "aborted"]
     return {"chain": chain, "chain_name": m.name, "unit": m.unit, "mint": mint, "label": labels([mint]).get(mint, mint[:6] + "…"),
             "symbol": meta.get("symbol"), "name": meta.get("name"), "graduated_at": meta.get("graduated_at"), "creator": meta.get("creator"),
@@ -204,67 +229,3 @@ def token(params: dict) -> dict:
             "pnl": {"closed": len(closed), "realized": sum(_f(p["realized_sol"]) or 0.0 for p in closed), "open": sum(1 for p in positions if p["status"] == "open"),
                     "wins": sum(1 for p in closed if (_f(p["realized_sol"]) or 0) > 0)},
             "pathways": _pathways(mode, chain)}
-
-
-# ---------------------------------------------------------------- the visual (Kalshi) fly
-def _explain_market(latest: list[dict]) -> str:
-    if not latest:
-        return ("The visual fly has not scored this market in the last 35 days. It scores a (market, side) only in minutes where the market is "
-                "quoted, eligible (closes within the evidence window) and some strategy's trigger fires.")
-    t0 = latest[0]["ts"]
-    out = [f"**Score now vs line** — last scored {ago(t0)} ({t0.strftime('%d %b %H:%M')} UTC)."]
-    for r in latest:
-        s, f, line = _f(r["score"]), _f(r["frozen_score"]), _f(r["line"])
-        if s is None or line is None:
-            continue
-        txt = (f"**{r['strategy']}**, {str(r['side']).upper()}: edge **{s:+.4f}** (its probability that this side wins minus the arm's fee-inclusive price)"
-               + (f"; the frozen bootstrap's edge {f:+.4f}, so learning moved it {s - f:+.4f}" if f is not None else "")
-               + f"; its edge line is **{line:+.4f}**, so it is {'above' if s >= line else 'below'} the line by {s - line:+.4f} and the fly would "
-               + ("take it (if the book has room)." if s >= line else "pass."))
-        txt += (f" Realized: **{float(r['label']) * 100:+.2f}%** per dollar." if r.get("label") is not None else f" Outcome {r.get('state') or 'pending'}: "
-                + {"pending": "the market has not settled yet", "unknown": "never resolved (a maker bid that did not fill, or no settlement a week after close)"}.get(r.get("state") or "pending", r.get("state") or ""))
-        out.append(txt)
-    out.append("The taker label is the settlement return at the effective ask; the maker label the return of a bid one tick inside the ask, "
-               "only when a later minute's ask reached it. Lines are recalibrated every day from the last week's settled scores.")
-    return "\n\n".join(out)
-
-
-@topic("inspector.market", every=10)
-def market(params: dict) -> dict:
-    """One Kalshi market through the visual fly's eyes and the Kalshi books' ledgers."""
-    ticker = _ticker_param(params); books = list(KALSHI_BOOKS)
-    mk = q1("""SELECT m.ticker, m.title, m.yes_sub_title, m.no_sub_title, m.status, m.open_time, m.close_time, m.result, m.settlement_ts, m.event_ticker,
-                      e.title AS event_title, COALESCE(s.category, e.category) AS category, s.title AS series_title, e.series_ticker
-               FROM kalshi_markets m LEFT JOIN kalshi_events e ON e.event_ticker = m.event_ticker LEFT JOIN kalshi_series s ON s.ticker = e.series_ticker
-               WHERE m.ticker = %s""", (ticker,))
-    series = q("""SELECT ts, side, strategy, score, frozen_score, line, frozen_line, label, state, due_ts, resolved_at
-                  FROM kalshi_fly_scored WHERE ticker = %s ORDER BY ts DESC LIMIT %s""", (ticker, SERIES_ROWS))
-    series.reverse()
-    stats = q("""SELECT strategy, count(*) AS n, count(*) FILTER (WHERE state = 'pending') AS pending, count(label) AS resolved,
-                        count(*) FILTER (WHERE score >= line) AS cleared, avg(label) FILTER (WHERE score >= line) AS label_cleared,
-                        count(label) FILTER (WHERE score >= line) AS n_label_cleared, avg(label) FILTER (WHERE score < line) AS label_not,
-                        count(label) FILTER (WHERE score < line) AS n_label_not, avg(score - frozen_score) AS mean_correction, min(ts) AS first, max(ts) AS last
-                 FROM kalshi_fly_scored WHERE ticker = %s GROUP BY ROLLUP (strategy) ORDER BY strategy NULLS FIRST""", (ticker,))
-    last_ts = series[-1]["ts"] if series else None
-    latest = [r for r in reversed(series) if r["ts"] == last_ts]
-    series = _compact(series, ("ts", "side", "strategy", "score", "frozen_score", "line", "label", "state"))
-    decisions = q("""SELECT id, ts, kind, pool AS side, m_hat, size_sol, rail, reason, detail->>'book' AS book FROM decisions
-                     WHERE mint = %s AND detail->>'book' = ANY(%s) ORDER BY id DESC LIMIT 200""", (ticker, books))
-    for d in decisions:
-        d["action"], d["actor"] = action_of(d["kind"], d["rail"]), actor_of(d["kind"], d["book"])
-        d["why"] = held_why(d["reason"]) if is_held(d["kind"], d["rail"]) else (f"{d['rail']}: " if d["rail"] else "") + (d["reason"] or "")
-    orders = q("""SELECT id, ts, book, status, side, action, price_cents, count, fill_count, tif, post_only, expiration_ts, strategy, order_id, error
-                  FROM kalshi_orders WHERE ticker = %s ORDER BY id DESC LIMIT 100""", (ticker,))
-    positions = q("""SELECT id, book, status, side, strategy, arm, contracts, cost_cents, fee_cents, avg_price_cents, opened_at, closed_at, result, payout_cents,
-                            realized_cents, score, line, last_mark_cents FROM kalshi_positions WHERE ticker = %s ORDER BY opened_at DESC LIMIT 100""", (ticker,))
-    for p in positions:
-        base = (_f(p["cost_cents"]) or 0) + (_f(p["fee_cents"]) or 0)
-        p["return"] = _f(p["realized_cents"]) / base if p["realized_cents"] is not None and base else None
-    fills = q("""SELECT trade_id, ts, book, side, action, price_cents, count, fee_cents, is_taker, order_id FROM kalshi_fills
-                 WHERE ticker = %s ORDER BY ts DESC LIMIT 100""", (ticker,))
-    closed = [p for p in positions if p["status"] != "open"]
-    return {"ticker": ticker, "enabled": kalshi_enabled(), "market": mk, "label": (mk or {}).get("title") or ticker, "books": KALSHI_BOOKS,
-            "series": series, "stats": stats, "total": next((s for s in stats if s["strategy"] is None), None), "latest": latest, "explain": _explain_market(latest),
-            "decisions": decisions, "orders": orders, "positions": positions, "fills": fills,
-            "pnl": {"closed": len(closed), "realized_usd": sum(_f(p["realized_cents"]) or 0.0 for p in closed) / 100, "open": len(positions) - len(closed),
-                    "wins": sum(1 for p in closed if (_f(p["realized_cents"]) or 0) > 0)}}

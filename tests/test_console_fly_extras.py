@@ -110,25 +110,9 @@ def test_inspector_token_unscored_explains_why(console):
     assert d["series"] == [] and d["total"]["n"] == 0 and d["decisions"] == [] and "has not scored this token" in d["explain"] and d["minute"] is None
 
 
-def test_inspector_market_shape(console, seeded):
-    d = console.topic("inspector.market", ticker="KXNOPE-26OCT01-T1").json()
-    assert d["market"] is None and d["series"] == [] and d["decisions"] == d["orders"] == d["positions"] == d["fills"] == []
-    assert d["total"]["n"] == 0 and "has not scored this market" in d["explain"] and set(d["books"]) >= {"paper_kalshi_taker", "paper_kalshi_maker"}
-    assert console.topic("inspector.market", ticker="a b; drop").status_code == 400
-    tk = f"KXINSP-{uuid.uuid4().hex[:8].upper()}"; t0 = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
-    with transaction() as conn:
-        _ins(conn, seeded, "kalshi_markets", {"ticker": tk, "title": "Will the fly test pass?", "status": "active", "close_time": t0 + timedelta(days=2)}, key="ticker")
-        conn.execute("INSERT INTO kalshi_fly_scored (ts, ticker, side, strategy, score, frozen_score, line, frozen_line, state) VALUES (%s,%s,'yes','fav',0.05,0.04,0.03,0.03,'pending')",
-                     (t0, tk))
-        seeded.append(("kalshi_fly_scored", "ticker", tk))
-        _ins(conn, seeded, "decisions", {"ts": t0, "mint": tk, "pool": "yes", "kind": "kalshi_taker_enter", "m_hat": 0.05, "size_sol": 3.0,
-                                          "book_targets": ["paper_kalshi_taker"], "detail": {"book": "paper_kalshi_taker"}})
-        _ins(conn, seeded, "kalshi_positions", {"book": "paper_kalshi_taker", "ticker": tk, "side": "yes", "contracts": 10, "cost_cents": 300, "fee_cents": 7, "opened_at": t0})
-    d = console.topic("inspector.market", ticker=tk).json()
-    assert d["market"]["title"] == "Will the fly test pass?" and d["label"] == "Will the fly test pass?"
-    assert d["total"]["n"] == 1 and d["total"]["cleared"] == 1 and d["latest"][0]["side"] == "yes"
-    assert d["decisions"][0]["action"] == "bought" and d["decisions"][0]["actor"] == "visual fly" and len(d["positions"]) == 1
-    assert "edge" in d["explain"] and "above the line" in d["explain"]
+def test_inspector_market_is_retired(console):
+    r = console.topic("inspector.market", ticker="KXNOPE-26OCT01-T1")
+    assert r.status_code == 400 and "no topic" in r.json()["error"].lower()
 
 
 # ---------------------------------------------------------------- the ticker

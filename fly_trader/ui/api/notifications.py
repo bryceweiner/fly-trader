@@ -7,7 +7,8 @@ from ...agent import rails
 from ...db.queries import q
 from ...logging_setup import scrub
 from ..hub import topic
-from ..state import kalshi_enabled, labels
+from ..state import kalshi_enabled, labels  # noqa: F401  (kalshi_enabled kept imported for backwards-compat test patches)
+from .ticker import evm_live_fills
 
 N_EVENTS, N_CIRCUIT, N_FILLS = 50, 30, 30
 CIRCUIT = {
@@ -79,15 +80,38 @@ def recent(params: dict) -> dict:
         level, text = _circuit_text(r["kind"], r["detail"] if isinstance(r["detail"], dict) else {})
         items.append({"id": f"c:{r['id']}", "ts": r["ts"], "level": level, "source": "rails", "text": scrub(text)})
     fills = q("SELECT id, ts, book, side, mint, sol_delta_lamports, signature FROM fills WHERE book LIKE 'live%%' ORDER BY id DESC LIMIT %s", (N_FILLS,))
-    names = labels([r["mint"] for r in fills])
+    from ... import evm
+    from ...evm.spec import rh_spot_spec
+    evm_specs = (
+        (evm.spec_for("rh"), "Robinhood Chain"),
+        (evm.spec_for("ely"), "Elysium"),
+        (rh_spot_spec(), "Robinhood Chain — Spot"),
+    )
+    evm_rows: list[tuple[dict, str]] = []
+    for sp, venue in evm_specs:
+        for er in evm_live_fills(sp, limit=N_FILLS, statuses=("mined_ok",)):
+            evm_rows.append((er, venue))
+    names = labels([r["mint"] for r in fills if r.get("mint")] + [er["mint"] for er, _ in evm_rows if er.get("mint")])
+    seen_sigs: set[str] = set()
     for r in fills:
+        if r.get("signature"):
+            seen_sigs.add(str(r["signature"]).lower())
         m = markets.for_book(r["book"]); amt = abs((r["sol_delta_lamports"] or 0) / 1e9)
         venue = "Robinhood Chain — Spot" if r["book"] == "live_rh_spot" else m.name
         items.append({"id": f"f:{r['id']}", "ts": r["ts"], "level": "live", "source": r["book"], "chain": m.chain, "mint": r["mint"],
                       "text": f"Live {'buy' if r['side'] == 'buy' else 'sell'} on {venue}: {names.get(r['mint'], r['mint'])} for {amt:,.4f} {m.unit}"})
-    if kalshi_enabled():
-        for r in q("SELECT trade_id, ts, book, ticker, side, action, price_cents, count FROM kalshi_fills ORDER BY ts DESC LIMIT %s", (N_FILLS,)):
-            items.append({"id": f"k:{r['trade_id']}", "ts": r["ts"], "level": "live", "source": r["book"] or "live_kalshi", "ticker": r["ticker"],
-                          "text": f"Live Kalshi fill: {r['action'] or 'buy'} {float(r['count'] or 0):,.0f} {str(r['side']).upper()} at {float(r['price_cents'] or 0):.0f}¢ on {r['ticker']}"})
+    for er, venue in evm_rows:
+        sig = er.get("signature")
+        if sig and str(sig).lower() in seen_sigs:
+            continue
+        if sig:
+            seen_sigs.add(str(sig).lower())
+        tok = er["mint"] or ""
+        tok_label = names.get(tok, tok[:6] + "…" if tok else "—")
+        amt = abs(float(er["amount"] or 0.0))
+        amt_txt = f" for {amt:,.4f} {er['unit']}" if amt > 0 else ""
+        items.append({"id": f"evm:{er['scope']}:{er['id']}", "ts": er["ts"], "level": "live", "source": er["book"], "chain": er["chain"], "mint": er["mint"],
+                      "signature": sig,
+                      "text": f"Live {er['side']} on {venue}: {tok_label}{amt_txt}"})
     items.sort(key=lambda r: (r["ts"].timestamp() if r["ts"] is not None else 0.0, r["id"]), reverse=True)
     return {"items": items}

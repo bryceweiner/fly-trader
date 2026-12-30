@@ -9,6 +9,7 @@ import functools
 import json
 import logging
 import math
+import os
 import threading
 from datetime import datetime, timezone
 
@@ -68,11 +69,16 @@ def _fin(x) -> float | None:
         return None
 
 
-def _active_book(params: dict | None = None) -> str:
+def _active_book(params: dict | None = None, *, live_open: int | None = None) -> str:
     b = (params or {}).get("book")
     if isinstance(b, str) and b in HL_BOOKS:
         return b
-    return LIVE_BOOK if (config.HL_LIVE_ENABLED and hl_has_account() and config.HL_PRIVATE_KEY) else SHADOW_BOOK
+    if config.HL_LIVE_ENABLED and hl_has_account() and config.HL_PRIVATE_KEY:
+        return LIVE_BOOK
+    n_live = _open_pos_count(LIVE_BOOK) if live_open is None else int(live_open)
+    if n_live > 0:
+        return LIVE_BOOK
+    return SHADOW_BOOK
 
 
 def _book_status(book: str) -> tuple[dict, str | None]:
@@ -127,10 +133,10 @@ def _book_equity_summary(book: str) -> dict:
 
 @_hl_topic("hl.overview", every=5)
 def overview(params: dict) -> dict:
-    book = _active_book(params)
+    live_open = _open_pos_count(LIVE_BOOK)
+    book = _active_book(params, live_open=live_open)
     st, updated = _book_status(book)
     eq_sum = _book_equity_summary(book)
-    live_open = _open_pos_count(LIVE_BOOK)
     book_summaries = []
     for bk, label in HL_BOOKS.items():
         if bk == LIVE_BOOK and not config.HL_LIVE_ENABLED and live_open == 0:
@@ -235,7 +241,8 @@ def validation(params: dict) -> dict:
 
 @_hl_topic("hl.trades", every=10)
 def trades(params: dict) -> dict:
-    book = _active_book(params)
+    live_open = _open_pos_count(LIVE_BOOK)
+    book = _active_book(params, live_open=live_open)
     open_pos = q("SELECT * FROM hl_positions WHERE book = %s AND status = 'open' ORDER BY opened_at DESC LIMIT 100", (book,))
     closed_pos = q("SELECT * FROM hl_positions WHERE book = %s AND status <> 'open' ORDER BY closed_at DESC NULLS LAST, id DESC LIMIT 200", (book,))
     intents = q("SELECT cloid, asset, side, qty, limit_px, reduce_only, tif, state, filled_qty, avg_fill_px, fee_usd, expected_cost_bps, expected_edge_bps, strategy, created_at, error FROM hl_order_intents WHERE book = %s ORDER BY created_at DESC LIMIT 200", (book,))
@@ -245,7 +252,7 @@ def trades(params: dict) -> dict:
         "book": book,
         "books": HL_BOOKS,
         "live_enabled": bool(config.HL_LIVE_ENABLED),
-        "live_open": _open_pos_count(LIVE_BOOK),
+        "live_open": live_open,
         "open_positions": open_pos,
         "closed_positions": closed_pos,
         "intents": intents,
@@ -337,16 +344,29 @@ def act_reconcile(params: dict) -> dict:
 def act_flatten(params: dict) -> dict:
     _require_hl()
     raw_book = (params or {}).get("book")
-    explicit_book = raw_book if (isinstance(raw_book, str) and raw_book in HL_BOOKS) else None
+    if raw_book is None or raw_book == "":
+        explicit_book = None
+    elif isinstance(raw_book, str) and raw_book in HL_BOOKS:
+        explicit_book = raw_book
+    else:
+        raise ActionError(f"unknown Hyperliquid book {raw_book!r}", 400)
     live_enabled = bool(config.HL_LIVE_ENABLED)
-    # When HL_LIVE_ENABLED is True, NEVER silently fall back to SHADOW_BOOK or a live_mode=False paper engine
-    # that closes DB rows without closing real exchange positions!
-    if live_enabled and explicit_book not in (INTRADAY_SHADOW_BOOK, FLY_SHADOW_BOOK):
+    # Honor explicit paper books strictly (NEVER silently escalate SHADOW_BOOK to LIVE_BOOK).
+    # Default to LIVE_BOOK only when book is omitted AND (HL_LIVE_ENABLED or open live positions exist).
+    if explicit_book in (SHADOW_BOOK, INTRADAY_SHADOW_BOOK, FLY_SHADOW_BOOK):
+        book = explicit_book
+        require_live_exchange = False
+    elif explicit_book == LIVE_BOOK:
         book = LIVE_BOOK
         require_live_exchange = True
     else:
-        book = explicit_book or _active_book(params)
-        require_live_exchange = (book == LIVE_BOOK)
+        live_open = _open_pos_count(LIVE_BOOK)
+        if live_enabled or live_open > 0:
+            book = LIVE_BOOK
+            require_live_exchange = True
+        else:
+            book = SHADOW_BOOK
+            require_live_exchange = False
 
     with transaction() as conn:
         rails.pause_entries(conn, "operator Tier-3 flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
@@ -390,16 +410,18 @@ def act_flatten(params: dict) -> dict:
             return _queue_flatten("operator_flatten")
 
         if require_live_exchange:
-            if not (hl_has_account() and str(config.HL_PRIVATE_KEY or "").strip()):
+            has_acct = hl_has_account() or bool(os.getenv("HL_VAULT_ADDRESS", "").strip())
+            if not (has_acct and str(config.HL_PRIVATE_KEY or "").strip()):
                 raise ActionError(
-                    "HL_LIVE_ENABLED=1 requires HL_WALLET_ADDRESS and HL_PRIVATE_KEY "
-                    "to cancel and flatten live Hyperliquid exchange positions; refusing paper-only DB flatten.",
+                    "Flattening live_hl_v2 requires Hyperliquid live exchange credentials "
+                    "(HL_WALLET_ADDRESS and HL_PRIVATE_KEY) to cancel and flatten live exchange positions; "
+                    "refusing paper-only DB flatten.",
                     503,
                 )
-            eng = HyperliquidV2Engine(book=LIVE_BOOK, track="swing")
+            eng = HyperliquidV2Engine(book=LIVE_BOOK, track="swing", allow_live_exit_only=True)
             if not eng.live_mode:
                 raise ActionError(
-                    "Refusing paper-only flatten while HL_LIVE_ENABLED=1: live execution signer is inactive.",
+                    "Refusing paper-only flatten on live_hl_v2: Hyperliquid live execution mode / signer is inactive.",
                     503,
                 )
             try:

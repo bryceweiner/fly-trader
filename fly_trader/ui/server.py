@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 65_536
 SECURITY_HEADERS = (
     (b"x-frame-options", b"DENY"),
-    (b"content-security-policy", b"default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"),
+    (b"content-security-policy", b"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"),
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"no-referrer"),
 )
@@ -196,12 +196,16 @@ def create_app(*, hosts_workers: bool = True) -> FastAPI:
 
 
 async def stop_workers() -> None:
-    """Stop every worker thread and wait for them to flush. Runs in the app's shutdown, because uvicorn re-raises the
-    SIGTERM it caught once the server has stopped: code after uvicorn.run() never runs on a signal."""
+    """Stop every worker thread and drain any lazily constructed live mirrors. Runs in the app's shutdown, because
+    uvicorn re-raises the SIGTERM it caught once the server has stopped: code after uvicorn.run() never runs on a signal."""
     import asyncio
     from ..ops import supervisor
     if supervisor._SUP is not None:
         await asyncio.to_thread(supervisor._SUP.stop_all)
+    try:
+        await asyncio.to_thread(live_first.stop_mirrors)
+    except Exception:
+        log.exception("failed to stop live mirrors during shutdown")
 
 
 async def _in_thread(request: Request, fn, *args, executor=None):
@@ -256,3 +260,7 @@ def run(port: int = 8501, host: str | None = None, observe: bool = False) -> Non
     finally:                     # reached when uvicorn fails to start; on SIGTERM/SIGINT the app's shutdown has stopped them
         if sup is not None:
             sup.stop_all()
+            try:
+                live_first.stop_mirrors()
+            except Exception:
+                log.exception("failed to stop live mirrors during shutdown")

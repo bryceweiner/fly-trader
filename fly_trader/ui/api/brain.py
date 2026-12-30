@@ -1,13 +1,10 @@
-"""The fly's brain in 3D (Overview: the memecoin fly; Kalshi overview: the whole brain with both flies).
+"""The fly's brain in 3D (Overview: the memecoin fly; Hyperliquid: the HL fly).
 
 Payload contract (the React view, console/src/brain): version 1 ``{"version": 1, "geometry": {"url", "meta_url", "sha",
 "n"}, "minute", "stamp", "activity_b64": base64 int8[N] | None, "rows", "candidates", "pathways": {"mode", "key",
 "reference", "items": [{"kc", "mbon", "delta", "ratio", "strategy", "valence"}], "note", "changed"}, "strategies",
 "emphasis", "message", "minutes": [stamps], "running", "caption", "caption_rest"}`` — ``kc``/``mbon`` are sub-graph neuron
-indices; ``caption_rest`` is the caption without its minute part (the browser prefixes the minute it shows). Version 2:
-the full geometry and ``flies: [{"name", "minute", "stamp", "activity_b64", "n", "rows", "candidates", "pathways",
-"strategies", "index": {"url", "n"}, "note", "minutes", "running"}]`` — each fly's vectors are over its own sub-graph
-and ``index`` (int32 sub → full) places them in the scene; which fly the shared central brain shows is the browser's choice.
+indices; ``caption_rest`` is the caption without its minute part (the browser prefixes the minute it shows).
 
 The topics carry the newest minute; playback and the minute slider fetch older minutes as raw int8 from
 ``/api/brain/activity/<fly>/<stamp>``, and a pinned neuron's day from ``/api/brain/neuron/<fly>/<index>``.
@@ -26,21 +23,21 @@ import numpy as np
 from fastapi import FastAPI, Response
 from fastapi.responses import JSONResponse
 
-from ... import config
+from ... import config, markets
 from ...brain import activity, pathways as pw
 from ...brain.connectome import CONNECTOME_DIR
 from ...brain.geometry import build_full_geometry, build_geometry
 from ...db.queries import q, q1
-from ...ops.reset import activity_dir, fly_state_dir, hl_activity_dir, hl_fly_state_dir, kalshi_activity_dir, kalshi_fly_state_dir
+from ...ops.reset import activity_dir, fly_state_dir, hl_activity_dir, hl_fly_state_dir
 from ..cache import ttl_cache
 from ..hub import TopicError, topic
-from ..state import kalshi_enabled, kalshi_state, market_param, parse_note, system_state
+from ..state import parse_note, system_state
 
 GEOMETRY_DIR = Path(__file__).resolve().parents[1] / "static" / "brain"
 EMPHASIS = ["KC", "MBON_APP", "MBON_AV", "MBON_OTHER"]
 MODES = {"bootstrap": "since bootstrap", "24h": "last 24 h"}
 N_PAIRS = 21438
-FLY_SNAP_KIND = {"memecoin": "fly_plastic", "kalshi": "kalshi_fly_plastic", "hl": "hl_fly_plastic"}
+FLY_SNAP_KIND = {"memecoin": "fly_plastic", "hl": "hl_fly_plastic"}
 STAMP_RE = re.compile(r"^\d{8}T\d{4}$")
 CONNECTOME_HDR_RE = re.compile(r"[^A-Za-z0-9._-]")
 MAX_DAYS_CACHE = 4
@@ -56,11 +53,21 @@ def _under_brain_dir(p: Path) -> bool:
 def _dirs(fly: str) -> tuple[Path, Path]:
     if fly == "memecoin":
         return activity_dir(), fly_state_dir()
-    if fly == "kalshi":
-        return kalshi_activity_dir(), kalshi_fly_state_dir()
     if fly == "hl":
         return hl_activity_dir(), hl_fly_state_dir()
     raise TopicError(f"no fly {fly!r}")
+
+
+def _chain_activity_dir(chain: str) -> Path | None:
+    """Activity frames directory for ``chain``: Solana uses ``_dirs('memecoin')[0]``; non-Solana chains only use a
+    chain-specific sibling ``activity_<chain>`` when present and never fall back to Solana's frames."""
+    base = _dirs("memecoin")[0]
+    if chain == "sol":
+        return base
+    cand = base.parent / f"activity_{chain}"
+    if cand.is_dir() and _under_brain_dir(cand):
+        return cand
+    return None
 
 
 # ---------------------------------------------------------------- geometry and files
@@ -262,47 +269,42 @@ def brain_hl(params: dict) -> dict:
 
 @topic("brain.memecoin", every=5)
 def brain_memecoin(params: dict) -> dict:
-    """The memecoin fly's 41,756 neurons lit by its newest scored minute, with the learned KC→MBON pathways."""
-    mode = _mode(params); mk = market_param(params); fly = system_state(mk)["fly"]; running = _running(fly)
+    """The memecoin fly's 41,756 neurons lit by its newest scored minute, with the chain's learned KC→MBON pathways."""
+    mode = _mode(params)
+    raw_chain = params.get("chain") or "sol"
+    if not isinstance(raw_chain, str) or raw_chain not in markets.MARKETS:
+        raise TopicError(f"chain must be one of {list(markets.MARKETS)}")
+    mk = markets.for_chain(raw_chain)
+    fly = system_state(mk)["fly"]; running = _running(fly)
     try:
         meta = geometry()
     except FileNotFoundError as e:
         return {"version": 1, "unavailable": f"No brain to draw: {e}"}
-    d = str(activity_dir()); mins = minutes(d)
-    act = activity_at(mins[-1], d) if mins else None
+    act_dir = _chain_activity_dir(mk.chain)
+    if act_dir is not None:
+        d = str(act_dir); mins = minutes(d)
+        act = activity_at(mins[-1], d) if mins else None
+    else:
+        mins = []; act = None
     fields, note = _act_fields(act, meta["n"], meta["connectome_file"])
     pth = pathways(mode, fly, meta, chain=mk.chain) if running else empty_pathways(mode)
-    msg = note or (None if mins else ("The fly has not scored a minute yet." if running else "The fly is not running: this is the resting brain."))
+    if note:
+        msg = note
+    elif mins:
+        msg = None
+    elif mk.chain != "sol":
+        msg = (f"Per-minute neural activity recording is Solana-only; showing {mk.name} learned pathways on the resting connectome."
+               if running else f"The {mk.name} fly is not running: this is the resting brain.")
+    else:
+        msg = "The fly has not scored a minute yet." if running else "The fly is not running: this is the resting brain."
+    rest = caption_rest(pth, fly, meta)
+    cap = caption(act, pth, fly, meta) if (act is not None or mk.chain == "sol") else " · ".join(p for p in (f"{mk.name} fly", rest) if p)
     sha = meta["connectome_sha256"]
-    return {"version": 1, "geometry": {"url": static_url("geometry.bin", sha), "meta_url": static_url("geometry.json", sha), "sha": sha, "n": meta["n"]},
+    return {"version": 1, "chain": mk.chain,
+            "geometry": {"url": static_url("geometry.bin", sha), "meta_url": static_url("geometry.json", sha), "sha": sha, "n": meta["n"]},
             **fields, "pathways": pth, "strategies": list((fly.get("channels") or {}).keys()), "emphasis": EMPHASIS, "message": msg,
-            "minutes": mins, "running": running, "caption": caption(act, pth, fly, meta), "caption_rest": caption_rest(pth, fly, meta), "fly": "memecoin",
+            "minutes": mins, "running": running, "caption": cap, "caption_rest": rest, "fly": "memecoin",
             "fly_detail": {k: fly.get(k) for k in ("drift_by_strategy", "channels", "bootstrap", "learning_frozen")}}
-
-
-@topic("brain.flies", every=5)
-def brain_flies(params: dict) -> dict:
-    """The whole brain: the memecoin fly's central brain and other senses, the Kalshi fly's optic lobes, each lit by its own newest minute."""
-    mode = _mode(params)
-    try:
-        meta = geometry_full()
-    except FileNotFoundError as e:
-        return {"version": 2, "unavailable": f"No brain to draw: {e}"}
-    sha = meta["connectome_sha256"]; flies = []
-    for name, fly in (("memecoin", system_state()["fly"]), ("kalshi", {} if not kalshi_enabled() else kalshi_state()["fly"])):
-        f = (meta.get("flies") or {}).get(name) or {}
-        d = str(_dirs(name)[0]); mins = minutes(d)
-        act = activity_at(mins[-1], d) if mins else None
-        fields, note = _act_fields(act, int(f.get("n") or 0), meta["connectome_file"])
-        pth = pathways(mode, fly, meta, fly_name=name) if _running(fly) else empty_pathways(mode)
-        flies.append({"name": name, **fields, "n": int(f.get("n") or 0), "pathways": pth, "strategies": list((fly.get("channels") or {}).keys()),
-                      "index": {"url": static_url(f["index"], sha), "n": int(f["n"])} if f else None, "note": f"{name}: {note}" if note else None,
-                      "minutes": mins, "running": _running(fly)})
-    notes = [f["note"] for f in flies if f.get("note")]
-    msg = "; ".join(notes) if notes else (None if any(f["activity_b64"] for f in flies) else "Neither fly has scored a minute yet: this is the resting brain.")
-    return {"version": 2, "geometry": {"url": static_url("geometry_full.bin", sha), "meta_url": static_url("geometry_full.json", sha), "sha": sha + ":full", "n": meta["n"]},
-            "flies": flies, "emphasis": EMPHASIS, "message": msg,
-            "caption": " · ".join(f"{f['name']}: " + (f"{f['minute'][11:16]} UTC, {f['candidates']} candidates of {f['rows']} rows" if f["minute"] else "no minute") for f in flies)}
 
 
 # ---------------------------------------------------------------- playback and neuron history
@@ -344,17 +346,27 @@ def day(d: Path) -> list[tuple[float, int, np.ndarray]]:
 
 
 @ttl_cache(60, maxsize=64)
-def neuron_history(fly: str, index: int, newest: str) -> list[dict]:
+def neuron_history(fly: str, index: int, newest: str, act_dir: str | None = None) -> list[dict]:
     """One neuron's activity (−127..127) at every minute on disk (``newest`` keys the cache: it changes once a minute)."""
-    return [{"t": datetime.fromtimestamp(t, timezone.utc).isoformat(), "v": int(h[index]), "candidates": n} for t, n, h in day(_dirs(fly)[0]) if 0 <= index < len(h)]
+    target = Path(act_dir) if act_dir is not None else _dirs(fly)[0]
+    return [{"t": datetime.fromtimestamp(t, timezone.utc).isoformat(), "v": int(h[index]), "candidates": n} for t, n, h in day(target) if 0 <= index < len(h)]
 
 
 def routes(app: FastAPI) -> None:
     @app.get("/api/brain/activity/{fly}/{stamp}")
-    def get_activity(fly: str, stamp: str):
+    def get_activity(fly: str, stamp: str, chain: str | None = None):
         if fly not in FLY_SNAP_KIND or not STAMP_RE.match(stamp):
             return JSONResponse({"ok": False, "error": "unknown fly or minute"}, status_code=404)
-        a = activity_at(stamp, str(_dirs(fly)[0]))
+        if fly == "memecoin":
+            ch = chain or "sol"
+            if ch not in markets.MARKETS:
+                return JSONResponse({"ok": False, "error": "unknown chain"}, status_code=404)
+            act_dir = _chain_activity_dir(ch)
+            if act_dir is None:
+                return JSONResponse({"ok": False, "error": "no such minute"}, status_code=404)
+        else:
+            act_dir = _dirs(fly)[0]
+        a = activity_at(stamp, str(act_dir))
         if a is None:
             return JSONResponse({"ok": False, "error": "no such minute"}, status_code=404)
         conn_hdr = CONNECTOME_HDR_RE.sub("", str(a["connectome"] or ""))[:128]
@@ -363,15 +375,27 @@ def routes(app: FastAPI) -> None:
                                  "X-Rows": str(a["n_rows"]), "X-Candidates": str(a["n_cand"]), "X-Connectome": conn_hdr})
 
     @app.get("/api/brain/neuron/{fly}/{index}")
-    def get_neuron(fly: str, index: int):
+    def get_neuron(fly: str, index: int, chain: str | None = None):
         if fly not in FLY_SNAP_KIND or index < 0:
             return JSONResponse({"ok": False, "error": "unknown fly or neuron"}, status_code=404)
         try:
-            meta = geometry() if fly in ("memecoin", "hl") else geometry_full()
+            meta = geometry()
         except FileNotFoundError:
             return JSONResponse({"ok": False, "error": "brain geometry unavailable"}, status_code=404)
-        n_neurons = int(meta["n"]) if fly in ("memecoin", "hl") else int(((meta.get("flies") or {}).get(fly) or {}).get("n") or 0)
+        n_neurons = int(meta["n"])
         if index >= n_neurons:
             return JSONResponse({"ok": False, "error": "unknown fly or neuron"}, status_code=404)
-        mins = minutes(str(_dirs(fly)[0]))
+        if fly == "memecoin":
+            ch = chain or "sol"
+            if ch not in markets.MARKETS:
+                return JSONResponse({"ok": False, "error": "unknown chain"}, status_code=404)
+            act_dir = _chain_activity_dir(ch)
+            if act_dir is None:
+                return JSONResponse({"ok": False, "error": f"no recorded activity for chain {ch!r}"}, status_code=404)
+            mins = minutes(str(act_dir))
+            if ch != "sol" and not mins:
+                return JSONResponse({"ok": False, "error": f"no recorded activity for chain {ch!r}"}, status_code=404)
+            return {"fly": fly, "chain": ch, "index": index, "series": neuron_history(fly, index, mins[-1] if mins else "", str(act_dir))}
+        act_dir = _dirs(fly)[0]
+        mins = minutes(str(act_dir))
         return {"fly": fly, "index": index, "series": neuron_history(fly, index, mins[-1] if mins else "")}

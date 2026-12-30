@@ -9,13 +9,13 @@ from ...ops.book_stats import CLOSED_FILTER, money_summary
 from ...ops.wallets import explorer, money
 from ..hub import TopicError, topic
 from ..state import system_state, labels, market_param
-from .ticker import held_why, is_held
+from .ticker import action_of, evm_live_fills, held_why, is_held
 
-# The decision log's "Show" pills → the decision kinds each covers (the selector's, the fly's and the older generic kinds).
+# The decision log's "Show" pills: matched dynamically by suffix across all chains (*_enter / *_add / enter / add for
+# Bought, *_exit / exit for Sold) so Solana, Robinhood Chain, Elysium, and re-pick adds are never dropped.
 # ``blocked`` rows split by ``rail == 'held'`` (Already held) vs everything else (Not taken).
-KINDS = {"Bought": ("selector_enter", "fly_enter", "rising_enter", "enter"), "Sold": ("selector_exit", "fly_exit", "rising_exit", "exit"),
-         "Not taken": ("blocked",), "Already held": ("blocked",)}
-ACTION = {k: p for p, ks in KINDS.items() for k in ks if k != "blocked"}
+KINDS = ("Bought", "Sold", "Not taken", "Already held")
+ACTION_LABEL = {"bought": "Bought", "added": "Added", "sold": "Sold", "already held": "Already held", "not taken": "Not taken"}
 LIMIT = 300
 
 
@@ -99,10 +99,11 @@ def decisions(params: dict) -> dict:
     show = params.get("show", list(KINDS))
     if not isinstance(show, list) or not all(isinstance(s, str) for s in show):
         raise TopicError("show must be a list of " + ", ".join(KINDS))
-    clauses, args = [], []
-    plain = [k for p in show if p in ("Bought", "Sold") for k in KINDS[p]]
-    if plain:
-        clauses.append("kind = ANY(%s)"); args.append(plain)
+    clauses = []
+    if "Bought" in show:
+        clauses.append("(right(kind, 6) = '_enter' OR right(kind, 4) = '_add' OR kind IN ('enter', 'add'))")
+    if "Sold" in show:
+        clauses.append("(right(kind, 5) = '_exit' OR kind = 'exit')")
     want_nt, want_held = "Not taken" in show, "Already held" in show
     if want_nt and want_held:
         clauses.append("kind = 'blocked'")
@@ -112,12 +113,13 @@ def decisions(params: dict) -> dict:
         clauses.append("(kind = 'blocked' AND rail = 'held')")
     rows = q(f"SELECT ts, kind, mint, m_hat, size_sol, rail, reason FROM decisions WHERE ({' OR '.join(clauses)}) "
              "AND (detail->>'book' = %s OR %s = ANY(book_targets)) ORDER BY id DESC LIMIT %s",
-             (*args, book, book, LIMIT)) if clauses else []
+             (book, book, LIMIT)) if clauses else []
     names = labels([r["mint"] for r in rows])
     out = []
     for r in rows:
         held = is_held(r["kind"], r["rail"])
-        action = "Already held" if held else "Not taken" if r["kind"] == "blocked" else ACTION.get(r["kind"], r["kind"])
+        act_key = action_of(r["kind"], r["rail"])
+        action = ACTION_LABEL.get(act_key, r["kind"])
         why = held_why(r["reason"]) if held else (f"{r['rail']}: " if r["rail"] else "") + (r["reason"] or "")
         out.append({"ts": r["ts"], "action": action, "kind": r["kind"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]),
                     "score": float(r["m_hat"]) if r["m_hat"] is not None else None, "size": float(r["size_sol"] or 0), "why": why})
@@ -129,9 +131,31 @@ def fills(params: dict) -> dict:
     mk = market_param(params); book = _book(params, mk)
     rows = q("SELECT ts, side, mint, sol_delta_lamports, price_sol, fee_lamports, verified_by, signature FROM fills WHERE book = %s ORDER BY id DESC LIMIT %s",
              (book, LIMIT))
-    names = labels([r["mint"] for r in rows])
-    out = [{"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]), "amount": (r["sol_delta_lamports"] or 0) / 1e9,
-            "price": float(r["price_sol"]) if r["price_sol"] is not None else None, "fee": (r["fee_lamports"] or 0) / 1e9,
-            "source": "simulated" if r["verified_by"] == "model" else r["verified_by"], "signature": r["signature"],
-            "url": explorer(mk.chain, "tx", r["signature"]) if r["signature"] else None} for r in rows]
+    evm_rows: list[dict] = []
+    if mk.chain in ("rh", "ely") and book == mk.live_book:
+        from ... import evm
+        evm_rows = evm_live_fills(evm.spec_for(mk.chain), book=book, limit=LIMIT, statuses=("mined_ok",))
+    all_mints = [r["mint"] for r in rows if r.get("mint")] + [r["mint"] for r in evm_rows if r.get("mint")]
+    names = labels(all_mints)
+    seen_sigs: set[str] = set()
+    out = []
+    for r in rows:
+        if r.get("signature"):
+            seen_sigs.add(str(r["signature"]).lower())
+        out.append({"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]), "amount": (r["sol_delta_lamports"] or 0) / 1e9,
+                    "price": float(r["price_sol"]) if r["price_sol"] is not None else None, "fee": (r["fee_lamports"] or 0) / 1e9,
+                    "source": "simulated" if r["verified_by"] == "model" else r["verified_by"], "signature": r["signature"],
+                    "url": explorer(mk.chain, "tx", r["signature"]) if r["signature"] else None})
+    for r in evm_rows:
+        sig = r.get("signature")
+        if sig and str(sig).lower() in seen_sigs:
+            continue
+        if sig:
+            seen_sigs.add(str(sig).lower())
+        tok = r["mint"] or ""
+        out.append({"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(tok, tok[:6]), "amount": r["amount"],
+                    "price": None, "fee": r["fee"], "source": r["source"], "signature": sig, "url": r["url"]})
+    if evm_rows:
+        out.sort(key=lambda x: x["ts"].timestamp() if x["ts"] is not None else 0.0, reverse=True)
+        out = out[:LIMIT]
     return {"chain": mk.chain, "book": book, "unit": mk.unit, "rows": out}

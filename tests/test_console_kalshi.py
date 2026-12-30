@@ -28,6 +28,9 @@ TOPICS = [
     ("kalshi_model.visual_fly", {}),
     ("kalshi_model.history", {}),
     ("kalshi_data.pipelines", {}),
+    ("brain.flies", {}),
+    ("inspector.market", {"ticker": "KXTEST-1"}),
+    ("safety.kalshi_account", {}),
 ]
 ACTIONS = [
     ("kalshi_model.retrain", {}),
@@ -35,6 +38,7 @@ ACTIONS = [
     ("kalshi_model.fly_command", {"cmd": "pause"}),
     ("kalshi_model.fly_rebootstrap", {}),
     ("kalshi_model.fly_reset", {}),
+    ("safety.reset_kalshi_fly", {}),
 ]
 KALSHI_WORKERS = ("kalshi_runner", "kalshi_stream", "kalshi_train", "kalshi_history")
 REMOVED_FILES = (
@@ -65,6 +69,9 @@ def test_retired_kalshi_topics_and_actions_are_removed_even_with_credentials(con
         assert name not in hub.ACTIONS
         r = console.act(name, body)
         assert r.status_code == 404 and "no action" in r.json()["error"].lower(), (name, r.text)
+    assert not hasattr(ui_state, "kalshi_state") and not hasattr(ui_state, "kalshi_widgets")
+    assert console.get("/api/brain/activity/kalshi/20261016T1400").status_code == 404
+    assert console.get("/api/brain/neuron/kalshi/0").status_code == 404
     assert console.sup.calls == []
 
 

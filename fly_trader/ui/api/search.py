@@ -1,25 +1,17 @@
-"""Global search (the top bar): a token by symbol or address, a Kalshi market by ticker or title, a transaction by its
-signature or hash. Every result names where it leads: the inspector for a token or market, a page for the rest.
+"""Global search (the top bar): a token by symbol or address, or a transaction by its signature or hash. Every result
+names where it leads: the inspector for a token, a page for the rest.
 
-The big tables have no text indexes (corpus_meta 127k rows, rh_tokens 700k, kalshi_markets millions), so each part is
-bounded: symbols and addresses scan the small token tables; Kalshi matches an exact ticker, the markets the books touched,
-and the markets the visual fly can trade (closing within the evidence window), whose titles are read once every five
-minutes (a second's scan) and searched in memory."""
+The big tables have no text indexes (corpus_meta 127k rows, rh_tokens 700k), so each part is bounded: symbols and
+addresses scan the small token tables."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
-import psycopg
-
 from ... import config, markets
-from ...db.queries import q, read_connection
-from ..cache import ttl_cache
+from ...db.queries import q
 from ..hub import topic
-from ..state import kalshi_enabled, labels
+from ..state import labels
 
 MIN_Q, MAX_Q, LIMIT = 2, 120, 20
-CAP = {"token": 10, "market": 8, "tx": 8}      # per kind, so one kind never crowds the others out
-KALSHI_TIMEOUT_MS = 8000
+CAP = {"token": 10, "tx": 8}      # per kind, so one kind never crowds the others out
 
 
 def _like(s: str) -> str:
@@ -65,41 +57,6 @@ def _tokens(s: str, rh: bool) -> list[dict]:
     return out[:CAP["token"]]
 
 
-@ttl_cache(300, maxsize=1)
-def _open_markets() -> list[tuple]:
-    """(ticker, title, close) of every active market the visual fly may trade: closing within KALSHI_MAX_DAYS_TO_CLOSE."""
-    with read_connection() as conn, conn.transaction():
-        conn.execute(f"SET LOCAL statement_timeout = {KALSHI_TIMEOUT_MS}")
-        rows = conn.execute("""SELECT ticker, title, close_time FROM kalshi_markets WHERE status = 'active'
-                               AND close_time BETWEEN now() AND now() + make_interval(secs => %s) ORDER BY close_time""",
-                            (config.KALSHI_MAX_DAYS_TO_CLOSE * 86400.0,)).fetchall()
-    return [(r["ticker"], r["title"] or "", r["close_time"]) for r in rows]
-
-
-def _kalshi(s: str) -> list[dict]:
-    up, lo = s.upper(), s.lower(); out = []; seen = set()
-    rows = q("""SELECT ticker, title, status FROM kalshi_markets WHERE ticker = %s
-                UNION SELECT m.ticker, m.title, m.status FROM kalshi_markets m
-                  WHERE m.ticker IN (SELECT ticker FROM kalshi_positions UNION SELECT ticker FROM kalshi_orders) AND (m.ticker LIKE %s OR m.title ILIKE %s)
-                LIMIT %s""", (up, f"%{_like(up)}%", f"%{_like(s)}%", CAP["market"]))
-    for r in rows:
-        seen.add(r["ticker"])
-        out.append({"kind": "market", "label": r["ticker"], "sub": f"{r['title'] or ''} · {r['status'] or ''}".strip(" ·"), "target": {"kind": "market", "ticker": r["ticker"]}})
-    try:
-        opened = _open_markets()
-    except psycopg.errors.QueryCanceled:
-        return out + [{"kind": "note", "label": "Kalshi titles unavailable", "sub": "Reading the open markets took too long; an exact ticker still works.", "target": None}]
-    now = datetime.now(timezone.utc)
-    for tk, title, close in opened:
-        if len(out) >= CAP["market"]:
-            break
-        if tk in seen or (up not in tk and lo not in title.lower()):
-            continue
-        h = (close - now).total_seconds() / 3600 if close else None
-        out.append({"kind": "market", "label": tk, "sub": f"{title} · closes in {h:.0f} h" if h is not None else title, "target": {"kind": "market", "ticker": tk}})
-    return out
-
-
 def _txs(s: str) -> list[dict]:
     pre = f"{_like(s)}%"; out = []
     fills = q("SELECT id, ts, book, side, mint, signature FROM fills WHERE signature LIKE %s ORDER BY id DESC LIMIT %s", (pre, CAP["tx"]))
@@ -125,15 +82,13 @@ def _txs(s: str) -> list[dict]:
 
 @topic("search.query", every=60)
 def query(params: dict) -> dict:
-    """Up to ``LIMIT`` results for ``q``: tokens, then Kalshi markets (when Kalshi is set up), then transactions."""
+    """Up to ``LIMIT`` results for ``q``: tokens, then transactions."""
     s = str(params.get("q") or "").strip()
     if len(s) < MIN_Q:
         return {"q": s, "results": [], "note": f"Type at least {MIN_Q} characters."}
     if len(s) > MAX_Q:
-        return {"q": s[:MAX_Q], "results": [], "note": "That is longer than any token, ticker or signature."}
+        return {"q": s[:MAX_Q], "results": [], "note": "That is longer than any token or signature."}
     results = _tokens(s, bool(config.RH_ENABLED))
-    if kalshi_enabled():
-        results += _kalshi(s)
     if len(s) >= 6:                                    # signatures are 64–88 characters: a prefix of six narrows them enough
         results += _txs(s)
     return {"q": s, "results": results[:LIMIT], "note": None if results else "Nothing matches."}

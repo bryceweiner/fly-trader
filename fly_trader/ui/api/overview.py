@@ -20,12 +20,16 @@ from ...ops import book_stats, wallets
 
 _SELL_LOCK = threading.Lock()
 _SELL_INFLIGHT: set[tuple[str, int]] = set()
-from .. import runtime
+from .. import runtime, state as _ui_state
 from ..cache import ttl_cache
 from ..hub import ActionError, action, topic
 from ..state import ago, backtest_line, labels, market_info, market_param, pct, runs_elsewhere, setting, system_state
 
 MAX_POINTS = 1500             # a 240 px line chart cannot show more; a month of minute marks is ~45,000 per book
+_ORIG_RUNS_ELSEWHERE = _ui_state.runs_elsewhere
+_EXCLUDED_MEMECOIN_BOOKS = frozenset(
+    b for m in markets.MARKETS.values() for b in (*m.extra_books, *m.extra_live_books)
+)
 
 
 def narrative(s: dict) -> str:
@@ -371,6 +375,48 @@ def book(params: dict) -> dict:
             "sell": {"from_pct": config.SLIPPAGE_EXIT_BPS / 100, "to_pct": config.SLIPPAGE_FORCED_BPS / 100}}
 
 
+def ensure_local_sell_allowed(*, runner_elsewhere=None) -> None:
+    """Refuse console live sells (HTTP 409) in observer mode or when ``runner`` runs outside this console so the
+    console never constructs a competing ``LiveMirror`` alongside an external trading engine."""
+    sup = runtime.sup()
+    if isinstance(sup, runtime.Observer):
+        raise runtime.ObserverMode(
+            "this console only observes (fly-trader ui --observe): sell from the console that hosts the trading engine"
+        )
+    runner_local = bool(sup.alive("runner") if hasattr(sup, "alive") else (sup.status().get("runner") or {}).get("alive", False))
+    if not runner_local:
+        check_fn = runner_elsewhere if runner_elsewhere is not None else (
+            runs_elsewhere if runs_elsewhere is not _ORIG_RUNS_ELSEWHERE else _ui_state.runs_elsewhere
+        )
+        if elsewhere := check_fn("runner"):
+            raise ActionError(
+                f"The trading engine runs outside this console ({elsewhere}): stop it and start it inside this console to sell.",
+                409,
+            )
+
+
+def guarded_sell_now(chain: str, position_id: int, *, runner_elsewhere=None) -> dict:
+    """Single shared live-sell entry point for ``overview.sell_now`` and ``safety.network_trading(..., liquidate=True)``.
+
+    Enforces BOTH:
+    1. ``runs_elsewhere('runner')`` + observer guard (409) so we never spawn a competing ``LiveMirror``.
+    2. Process-wide per-``(chain, position_id)`` ``_SELL_LOCK`` / ``_SELL_INFLIGHT`` dedup lock so concurrent
+       Sell Now and Emergency Liquidate calls can never double-broadcast the same sell.
+    """
+    ensure_local_sell_allowed(runner_elsewhere=runner_elsewhere)
+    from ...agent import live_first
+    key = (chain, int(position_id))
+    with _SELL_LOCK:
+        if key in _SELL_INFLIGHT:
+            return {"booked": False, "error": None, "in_flight": True}
+        _SELL_INFLIGHT.add(key)
+    try:
+        return live_first.sell_now(chain, int(position_id))
+    finally:
+        with _SELL_LOCK:
+            _SELL_INFLIGHT.discard(key)
+
+
 @action("overview.sell_now")
 def sell_now(body: dict) -> dict:
     """The operator's Sell Now on the open positions: one open position of the chain's live book sold at once and booked
@@ -387,24 +433,13 @@ def sell_now(body: dict) -> dict:
         raise ActionError(f"Position {pid} is not in the live book {mk.live_book}.", 404)
     if pos["status"] != "open":
         raise ActionError("This position is no longer open.")
-    from ...agent import live_first
-    if live_first.mirror_of(mk.chain) is None and not runtime.sup().alive("runner"):
-        if elsewhere := runs_elsewhere("runner"):
-            raise ActionError(f"The trading engine runs outside this console ({elsewhere}): stop it and start it inside this console to sell.")
     name = labels([pos["mint"]]).get(pos["mint"], pos["mint"][:6])
-    key = (mk.chain, pid)
-    with _SELL_LOCK:
-        if key in _SELL_INFLIGHT:
-            return {"booked": False, "error": None, "in_flight": True,
-                    "message": f"Selling {name}: sale already in flight"}
-        _SELL_INFLIGHT.add(key)
     try:
-        out = live_first.sell_now(mk.chain, pid)
+        out = guarded_sell_now(mk.chain, pid)
     except ValueError as e:
         raise ActionError(f"{name} was not sold: {scrub(str(e))[:300]}.")
-    finally:
-        with _SELL_LOCK:
-            _SELL_INFLIGHT.discard(key)
+    if out.get("in_flight"):
+        return {**out, "message": f"Selling {name}: sale already in flight"}
     if out["booked"]:
         r, c = out["realized"], out["cost"]
         return {**out, "message": f"Sold {name}" + (f": {r:+.6g} {mk.unit}" + (f" ({r / c * 100:+.1f}%)" if c else "") if r is not None else "")}
@@ -521,19 +556,27 @@ def _archive_signature(name: str = "positions.csv") -> tuple:
 
 
 @ttl_cache(None, maxsize=2)
-def _archived(signature: tuple) -> list[tuple[int, str, datetime, float | None]]:
-    """(id, book, opened (UTC), realized) of every archived position: archives never change, a new reset adds a file."""
+def _archived(signature: tuple) -> list[tuple[int, str, datetime, float | None, str | None]]:
+    """(id, book, opened (UTC), realized, status) of every archived position: archives never change, a new reset adds a file.
+    Legacy CSVs lacking a ``status`` column fall back to ``'closed'`` when ``realized_sol`` is non-null."""
     rows = []
     for path, _mtime, _size in signature:
         try:
             with open(path, newline="") as f:
-                for r in csv.DictReader(f):
+                reader = csv.DictReader(f)
+                has_status = "status" in (reader.fieldnames or ())
+                for r in reader:
                     if (r.get("forced_exit_kind") or "") == "aborted":
                         continue
                     t = _utc_of(r.get("opened_at"))
                     if t is None or not r.get("id") or not r.get("book"):
                         continue
-                    rows.append((int(r["id"]), r["book"], t, _num(r.get("realized_sol"))))
+                    realized = _num(r.get("realized_sol"))
+                    if has_status:
+                        st = (r.get("status") or "").strip().lower() or None
+                    else:
+                        st = "closed" if realized is not None else "open"
+                    rows.append((int(r["id"]), r["book"], t, realized, st))
         except (OSError, ValueError, csv.Error):
             continue
     return rows
@@ -544,19 +587,30 @@ def _empty_hours() -> list[dict]:
 
 
 def hour_buckets(rows, live_books: set[str]) -> dict[str, dict[str, list[dict]]]:
-    """``rows``: (book, UTC hour opened, realized or None). Per chain, 24 hourly buckets for every book ("all") and for the
-    live books alone ("live"): trades entered, how many closed, winners, realized P&L in the chain's unit."""
+    """``rows``: (book, UTC hour opened, realized or None, status) — or legacy 3-tuple (book, hour, realized).
+    Per chain, 24 hourly buckets for every memecoin book ("all") and for the live books alone ("live"):
+    trades entered, how many closed (strictly ``status == 'closed'`` matching ``ops/book_stats.CLOSED_FILTER``),
+    winners, and realized P&L in the chain's unit."""
     out: dict[str, dict[str, list[dict]]] = {}
-    for book, hour, realized in rows:
-        if hour is None or "kalshi" in book:
+    for row in rows:
+        if len(row) == 4:
+            book, hour, realized, status = row
+            is_closed = (status == "closed")
+        else:
+            book, hour, realized = row
+            is_closed = (realized is not None)
+        if hour is None or "kalshi" in book or book in _EXCLUDED_MEMECOIN_BOOKS:
             continue
         chain = markets.for_book(book).chain
         per = out.setdefault(chain, {"all": _empty_hours(), "live": _empty_hours()})
         for scope in ("all", "live") if book in live_books else ("all",):
             b = per[scope][hour]
             b["trades"] += 1
-            if realized is not None:
-                b["closed"] += 1; b["pnl"] += realized; b["wins"] += int(realized > 0)
+            if is_closed:
+                b["closed"] += 1
+                if realized is not None:
+                    b["pnl"] += realized
+                    b["wins"] += int(realized > 0)
     return out
 
 
@@ -566,23 +620,40 @@ def hours(params: dict) -> dict:
     by the UTC hour it was entered, per chain (Solana, then Robinhood Chain when enabled), all books and live alone."""
     rows, n_archives = _every_position()
     enabled = markets.enabled()
-    per = hour_buckets([(book, t.hour, realized) for book, t, realized in rows], {b for m in enabled for b in m.all_live_books})
+    per = hour_buckets([(book, t.hour, realized, status) for book, t, realized, status in rows], {m.live_book for m in enabled})
     return {"tz": "UTC", "archives": n_archives,
             "chains": [{"chain": m.chain, "name": m.name, "unit": m.unit, **per.get(m.chain, {"all": _empty_hours(), "live": _empty_hours()})} for m in enabled]}
 
 
-def _every_position(books: list[str] | None = None, since: datetime | None = None) -> tuple[list[tuple[str, datetime, float | None]], int]:
-    """(book, opened (UTC), realized) of every memecoin position ever opened -- the positions table and every reset's
-    archive, a row in both counted once -- of ``books`` (all: None) opened since ``since``; and how many archives."""
+def _every_position(books: list[str] | None = None, since: datetime | None = None) -> tuple[list[tuple[str, datetime, float | None, str | None]], int]:
+    """(book, opened (UTC), realized, status) of every memecoin position ever opened -- the positions table and every reset's
+    archive, a row in both counted once -- of ``books`` (all memecoin books when None, excluding Spot extra books) opened
+    since ``since``; and how many archives."""
     seen: set[int] = set(); rows = []
-    for r in q("SELECT id, book, opened_at, realized_sol FROM positions WHERE opened_at IS NOT NULL AND COALESCE(forced_exit_kind, '') <> 'aborted'"
-               + (" AND book = ANY(%s)" if books else "")
-               + (" AND opened_at >= %s" if since else ""), tuple(x for x in (books, since) if x)):
-        seen.add(int(r["id"])); rows.append((r["book"], _utc_of(r["opened_at"]), _num(r["realized_sol"])))
+    clauses = ["opened_at IS NOT NULL", "COALESCE(forced_exit_kind, '') <> 'aborted'"]
+    args: list = []
+    if books:
+        clauses.append("book = ANY(%s)"); args.append(books)
+    elif _EXCLUDED_MEMECOIN_BOOKS:
+        clauses.append("NOT (book = ANY(%s))"); args.append(list(_EXCLUDED_MEMECOIN_BOOKS))
+    if since:
+        clauses.append("opened_at >= %s"); args.append(since)
+    for r in q(f"SELECT id, book, opened_at, realized_sol, status FROM positions WHERE {' AND '.join(clauses)}", tuple(args)):
+        seen.add(int(r["id"]))
+        st = (r.get("status") or "").strip().lower() or None
+        rows.append((r["book"], _utc_of(r["opened_at"]), _num(r["realized_sol"]), st))
     sig = _archive_signature()
-    for pid, book, t, realized in _archived(sig):
-        if pid not in seen and (not books or book in books) and (since is None or t >= since):   # a row both archived and still in the table (a failed delete) counts once
-            seen.add(pid); rows.append((book, t, realized))
+    for pid, book, t, realized, st in _archived(sig):
+        if pid in seen:
+            continue   # a row both archived and still in the table (a failed delete) counts once
+        if books:
+            if book not in books:
+                continue
+        elif book in _EXCLUDED_MEMECOIN_BOOKS:
+            continue
+        if since is not None and t < since:
+            continue
+        seen.add(pid); rows.append((book, t, realized, st))
     return rows, len(sig)
 
 
@@ -683,7 +754,7 @@ def setups(params: dict) -> dict:
                    tuple(x for sp in spans for x in sp) + (since,)):
             ran[(r["chain"], r["d"])] = ran.get((r["chain"], r["d"]), 0) + int(r["minutes"])
     live: dict[tuple[str, object], int] = {}
-    for book, t, _ in _every_position([m.live_book for m in enabled], since)[0]:
+    for book, t, _, _ in _every_position([m.live_book for m in enabled], since)[0]:
         live[(book, t.date())] = live.get((book, t.date()), 0) + 1
     out = []
     for m in enabled:

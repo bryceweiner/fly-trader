@@ -369,9 +369,7 @@ def _hl_paper_book_summary(book: str = "paper_hl_spot") -> dict:
         if has_pos
         else None
     ) or {}
-    if w.get("n_open") is not None:
-        n_open = int(w.get("n_open") or 0)
-    elif has_pos:
+    if has_pos:
         op = q1("SELECT count(*) AS n FROM hl_spot_positions WHERE book = %s AND status = 'open'", (book,)) or {}
         n_open = int(op.get("n") or 0)
     else:

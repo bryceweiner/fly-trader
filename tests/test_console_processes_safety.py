@@ -88,7 +88,7 @@ def test_stop_external_refuses_without_one_and_calls_procs_stop(console, monkeyp
     from fly_trader.ui.api import processes as proc_api
     monkeypatch.setattr(proc_api, "positions_near_exit", lambda workers=None: {"safe": True, "all_safe": True, "unsafe_live": [], "paper_within_window": [], "in_flight": [], "unknown_state": False})
     stopped = []
-    monkeypatch.setattr(procs, "stop", lambda name, grace_s=30.0: stopped.append(name) or True)
+    monkeypatch.setattr(procs, "stop", lambda name, grace_s=None, **kw: stopped.append((name, grace_s, kw)) or True)
     r = console.act("processes.stop_external", {"name": "runner"})
     assert r.status_code == 409 and stopped == []
     monkeypatch.setattr(console.sup, "external", lambda: {"runner": {"pid": 777, "started_at": None}})
@@ -98,7 +98,7 @@ def test_stop_external_refuses_without_one_and_calls_procs_stop(console, monkeyp
     assert runner["external"] is True and runner["state"] == "external" and runner["ext_pid"] == 777
     assert d["counts"]["external"] == 1 and d["counts"]["running"] == 0 and d["counts"]["total"] == len([w for g in d["groups"] for w in g["workers"]])
     r = console.act("processes.stop_external", {"name": "runner"})
-    assert r.status_code == 200 and stopped == ["runner"] and "777" in r.json()["message"]
+    assert r.status_code == 200 and stopped == [("runner", 120.0, {"allow_sigkill": False})] and "777" in r.json()["message"]
 
 
 def test_autostart_toggle_upserts_the_whole_map_and_records_it(console):
@@ -224,17 +224,25 @@ def test_live_drawdown_is_read_against_each_circuits_kill_limit(console, monkeyp
     try:
         d = {b["id"]: b for b in console.topic("safety.live_books").json()["books"]}
         assert list(d) == [1] and d[1]["book"] == "live" and d[1]["limit"] == 0.3
+        live_pids: list[int] = []
         with transaction() as conn:
             conn.execute("INSERT INTO wealth_marks (beat_id, book, ts, wealth, peak, drawdown, n_open) VALUES "
-                         "(-515151, 'live', '2100-01-02 00:00+00', 5.0, 5.0, 0.0, 1), (-515152, 'live', '2100-01-02 00:01+00', 4.4, 5.0, 0.12, 2)")
+                         "(-515151, 'live', '2100-01-02 00:00+00', 5.0, 5.0, 0.0, 1), (-515152, 'live', '2100-01-02 00:01+00', 4.4, 5.0, 0.12, 99)")
+            for tag in ("LiveDdPos1", "LiveDdPos2"):
+                live_pids.append(conn.execute(
+                    "INSERT INTO positions (book, mint, qty, cost_sol, status, opened_at) VALUES ('live', %s, 1, 0.1, 'open', now()) RETURNING id",
+                    (tag,),
+                ).fetchone()["id"])
         b = console.topic("safety.live_books").json()["books"][0]
-        assert b["wealth"] == 4.4 and b["peak"] == 5.0 and abs(b["drawdown"] - 0.12) < 1e-6 and b["n_open"] == 2
+        assert b["wealth"] == 4.4 and b["peak"] == 5.0 and abs(b["drawdown"] - 0.12) < 1e-6 and b["n_open"] >= 2 and b["n_open"] != 99
         assert [p[1] for p in b["series"]][-2:] == [5.0, 4.4]
         monkeypatch.setattr(config, "RH_ENABLED", True); monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
         books = {x["id"]: x for x in console.topic("safety.live_books").json()["books"]}
         assert list(books) == [1, 3] and books[3]["book"] == "live_rh"
     finally:
         with transaction() as conn:
+            if live_pids:
+                conn.execute("DELETE FROM positions WHERE id = ANY(%s)", (live_pids,))
             conn.execute("DELETE FROM wealth_marks WHERE beat_id IN (-515151, -515152)")
             conn.execute("DELETE FROM ui_settings WHERE key = ANY(%s)", (dd_keys,))
             for k, v in saved_dd.items():
@@ -442,10 +450,10 @@ def test_resets_are_refused_while_an_engine_runs(console, monkeypatch):
     monkeypatch.setattr(safety, "runs_elsewhere", lambda name: None)
     r = console.act("safety.reset_training")
     assert r.status_code == 200 and r.json()["message"] == "Archived to /tmp/a" and calls == [("paper", "console button")]
-    assert console.act("safety.reset_kalshi_fly").status_code == 409 and len(calls) == 1        # retired Kalshi
+    assert console.act("safety.reset_kalshi_fly").status_code == 404 and len(calls) == 1        # retired Kalshi action removed
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY)
     r = console.act("safety.reset_kalshi_fly")
-    assert r.status_code == 409 and "deprecated" in r.json()["error"] and len(calls) == 1
+    assert r.status_code == 404 and "no action" in r.json()["error"].lower() and len(calls) == 1
     with safety.no_reset():                                                            # an engine never starts under a reset
         r = console.act("processes.start", {"name": "runner"})
         assert r.status_code == 409 and "reset" in r.json()["error"]
@@ -464,18 +472,17 @@ def test_the_kalshi_key_id_never_appears_in_any_topic(console, monkeypatch):
     monkeypatch.setattr(config, "KALSHI_API_KEY_ID", KEY); monkeypatch.setenv("KALSHI_API_KEY_ID", KEY)
     monkeypatch.setattr(wallets, "summary", lambda chain: _summary(chain, None, 0.0, 100.0))
     monkeypatch.setattr(wallets, "address", lambda chain: None)
-    acct = console.topic("safety.kalshi_account").json()
-    assert acct == {"enabled": False}
+    assert console.topic("safety.kalshi_account").status_code == 400
     assert "kalshi" not in console.topic("safety.settings").json()["tables"]
     assert console.topic("safety.maintenance").json()["kalshi"] is False
-    for name in ("safety.wallets", "safety.rails", "safety.settings", "safety.kalshi_account", "safety.maintenance", "safety.api_errors",
+    for name in ("safety.wallets", "safety.rails", "safety.settings", "safety.maintenance", "safety.api_errors",
                  "processes.workers", "processes.events"):
         text = console.topic(name).text
         assert KEY not in text and KEY[:8] not in text and KEY[:6] not in text, name
 
 
 def test_dormant_kalshi_leaves_no_trace_on_the_safety_page(console):
-    assert console.topic("safety.kalshi_account").json() == {"enabled": False}
+    assert console.topic("safety.kalshi_account").status_code == 400
     assert list(console.topic("safety.settings").json()["tables"]) == ["sol"]
     assert [c["id"] for c in console.topic("safety.rails").json()["circuits"]] == [1]
     m = console.topic("safety.maintenance").json()

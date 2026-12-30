@@ -24,12 +24,13 @@ from ...db.connection import transaction
 from ...db.queries import q, q1
 from ...logging_setup import scrub
 from ...ops import wallets
-from .. import runtime
+from .. import runtime, state as _ui_state
 from ..cache import ttl_cache
 from ..hub import ActionError, TopicError, action, topic
-from ..state import amount, hl_enabled, hl_has_account, kalshi_enabled, runs_elsewhere, usd
+from ..state import amount, hl_enabled, hl_has_account, runs_elsewhere, usd
 
 log = logging.getLogger(__name__)
+_ORIG_RUNS_ELSEWHERE = _ui_state.runs_elsewhere
 
 BASE_UNITS = {"sol": config.LAMPORTS_PER_SOL, "rh": 10 ** 18, "rh_spot": 10 ** 18, "ely": 10 ** 18}
 PRICE_SOURCE = {
@@ -534,7 +535,6 @@ def _circuits() -> list[int]:
     return ([rails.SOLANA_CIRCUIT]
             + ([rails.RH_CIRCUIT] if config.RH_ENABLED else [])
             + ([rails.ELY_CIRCUIT] if config.ELY_ENABLED else [])
-            + ([rails.KALSHI_CIRCUIT] if kalshi_enabled() else [])
             + ([rails.HYPERLIQUID_CIRCUIT] if hl_enabled() else [])
             + ([rails.RH_SPOT_CIRCUIT] if _show_rh_spot() else [])
             + ([rails.HL_SPOT_CIRCUIT] if config.HL_SPOT_ENABLED else []))
@@ -552,9 +552,7 @@ def _drawdown_policies(cids: list[int]) -> dict[int, dict]:
 
 def _open_live_count(cid: int) -> int | None:
     try:
-        if cid == rails.KALSHI_CIRCUIT:
-            r = q1("SELECT count(*) AS n FROM kalshi_positions WHERE book LIKE 'live_kalshi%%' AND status = 'open'")
-        elif cid == rails.HYPERLIQUID_CIRCUIT:
+        if cid == rails.HYPERLIQUID_CIRCUIT:
             r = q1("SELECT count(*) AS n FROM hl_positions WHERE book = 'live_hl_v2' AND status = 'open'")
         elif cid == rails.HL_SPOT_CIRCUIT:
             exists = q1("SELECT to_regclass('hl_spot_positions') AS t")
@@ -675,23 +673,79 @@ LIVE_BOOK = {
 @topic("safety.live_books", every=30)
 def live_books(params: dict) -> dict:
     """Each circuit's live book against its kill switch: the last mark's drawdown from the peak the engine measures (marks
-    since the last clear or withdrawal), the limit that trips it, and the last 180 wealth marks."""
+    since the last clear or withdrawal), the limit that trips it, authoritative open position count, and the last 180 marks."""
     cids = _circuits(); pols = _drawdown_policies(cids); out = []
     for cid in cids:
         book, unit = LIVE_BOOK[cid]; pol = pols[cid]
         if cid == rails.HYPERLIQUID_CIRCUIT:
-            hl_book = "live_hl_v2" if (config.HL_LIVE_ENABLED and hl_has_account() and config.HL_PRIVATE_KEY) else "shadow_hl_v2"
-            pm = q("SELECT ts, equity_usd AS wealth, n_open FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 180", (hl_book,))[::-1]
-            peak = 0.0
+            hl_live_open = _open_live_count(rails.HYPERLIQUID_CIRCUIT)
+            show_hl_live = bool(config.HL_LIVE_ENABLED or (hl_live_open is not None and hl_live_open > 0))
+            hl_book = "live_hl_v2" if show_hl_live else "shadow_hl_v2"
+            with transaction() as conn:
+                b_reb = rails.book_rebase_at(conn, hl_book)
+                k_reb = rails.kill_rebase_at(conn, rails.HYPERLIQUID_CIRCUIT) if hl_book == "live_hl_v2" else None
+                rebase_at = max((t for t in (b_reb, k_reb) if t is not None), default=None)
+                pm = conn.execute(
+                    "SELECT ts, equity_usd AS wealth, n_open FROM hl_equity WHERE book = %s ORDER BY ts DESC LIMIT 180",
+                    (hl_book,),
+                ).fetchall()[::-1]
+                prior_peak = 0.0
+                if pm and pm[0].get("ts") is not None:
+                    if rebase_at is not None:
+                        pr = conn.execute(
+                            "SELECT COALESCE(MAX(equity_usd), 0.0) AS pk FROM hl_equity "
+                            "WHERE book = %s AND ts > %s AND ts < %s",
+                            (hl_book, rebase_at, pm[0]["ts"]),
+                        ).fetchone()
+                    else:
+                        pr = conn.execute(
+                            "SELECT COALESCE(MAX(equity_usd), 0.0) AS pk FROM hl_equity "
+                            "WHERE book = %s AND ts < %s",
+                            (hl_book, pm[0]["ts"]),
+                        ).fetchone()
+                    pk_v = float((pr or {}).get("pk") or 0.0)
+                    if math.isfinite(pk_v) and pk_v > 0:
+                        prior_peak = pk_v
+                n_row = conn.execute(
+                    "SELECT count(*) AS n FROM hl_positions WHERE book = %s AND status = 'open'",
+                    (hl_book,),
+                ).fetchone()
+                auth_n_open = int((n_row or {}).get("n") or 0)
             marks = []
+            run_peak = prior_peak
+            pre_peak = 0.0
             for m in pm:
-                eq = float(m["wealth"]) if m["wealth"] is not None else None
-                if eq is not None:
-                    peak = max(peak, eq)
-                dd = (peak - eq) / peak if (eq is not None and peak > 0) else None
-                marks.append({"ts": m["ts"], "wealth": eq, "peak": peak or None, "drawdown": dd, "n_open": m["n_open"]})
+                raw_w = m["wealth"]
+                eq = float(raw_w) if (raw_w is not None and math.isfinite(float(raw_w))) else None
+                m_ts = m.get("ts")
+                if rebase_at is not None:
+                    if m_ts is not None and m_ts > rebase_at:
+                        if eq is not None:
+                            run_peak = max(run_peak, eq)
+                        pk = run_peak if run_peak > 0 else eq
+                        dd = ((pk - eq) / pk) if (eq is not None and pk is not None and pk > 0) else None
+                    else:
+                        if eq is not None:
+                            pre_peak = max(pre_peak, eq)
+                        if m is pm[-1] and eq is not None:
+                            pk = eq
+                            dd = 0.0
+                        else:
+                            pk = pre_peak if pre_peak > 0 else eq
+                            dd = ((pk - eq) / pk) if (eq is not None and pk is not None and pk > 0) else None
+                else:
+                    if eq is not None:
+                        run_peak = max(run_peak, eq)
+                    pk = run_peak if run_peak > 0 else eq
+                    dd = ((pk - eq) / pk) if (eq is not None and pk is not None and pk > 0) else None
+                marks.append({"ts": m_ts, "wealth": eq, "peak": pk, "drawdown": dd, "n_open": auth_n_open})
             last = marks[-1] if marks else {}
-            note = f"Unified paper equity ({hl_book}) while HL_LIVE_ENABLED=0." if not config.HL_LIVE_ENABLED else None
+            if hl_book == "live_hl_v2" and not config.HL_LIVE_ENABLED:
+                note = f"Live exits-only equity ({hl_book}): HL_LIVE_ENABLED=0 with {auth_n_open} open live position(s)."
+            elif hl_book == "live_hl_v2":
+                note = None
+            else:
+                note = f"Unified paper equity ({hl_book}) while HL_LIVE_ENABLED=0."
             book = hl_book
         elif cid == rails.HL_SPOT_CIRCUIT:
             from ...hl_spot import mr_1h
@@ -700,6 +754,8 @@ def live_books(params: dict) -> dict:
                 mr_dep = mr_1h.latest_current(conn, require_deployable=True)
                 has_eq_row = conn.execute("SELECT to_regclass('hl_spot_equity') AS t").fetchone()
                 has_eq = bool(has_eq_row and has_eq_row.get("t"))
+                has_pos_row = conn.execute("SELECT to_regclass('hl_spot_positions') AS t").fetchone()
+                has_pos = bool(has_pos_row and has_pos_row.get("t"))
                 live_has_rows = False
                 if has_eq:
                     lr = conn.execute("SELECT 1 FROM hl_spot_equity WHERE book = 'live_hl_spot' LIMIT 1").fetchone()
@@ -730,6 +786,14 @@ def live_books(params: dict) -> dict:
                         (hl_spot_book, rebase_at, pm[0]["ts"], pm[0]["ts"], pm[0]["id"]),
                     ).fetchone()
                     prior_rebase_peak = float(pr["pk"] or 0.0) if (pr and math.isfinite(float(pr["pk"] or 0.0))) else 0.0
+                if has_pos:
+                    nr = conn.execute(
+                        "SELECT count(*) AS n FROM hl_spot_positions WHERE book = %s AND status = 'open'",
+                        (hl_spot_book,),
+                    ).fetchone()
+                    auth_n_open = int((nr or {}).get("n") or 0)
+                else:
+                    auth_n_open = 0
             marks = []
             run_peak = prior_rebase_peak if rebase_at is not None else 0.0
             for m in pm:
@@ -755,7 +819,7 @@ def live_books(params: dict) -> dict:
                     pk = pk_raw if (pk_raw is not None and pk_raw > 0) else (run_peak or None)
                     dd_raw = float(m["drawdown"]) if (m["drawdown"] is not None and math.isfinite(float(m["drawdown"]))) else None
                     dd = dd_raw if dd_raw is not None else (((pk - eq) / pk) if (eq is not None and pk is not None and pk > 0) else None)
-                marks.append({"ts": m_ts, "wealth": eq, "peak": pk, "drawdown": dd, "n_open": m["n_open"]})
+                marks.append({"ts": m_ts, "wealth": eq, "peak": pk, "drawdown": dd, "n_open": auth_n_open})
             last = marks[-1] if marks else {}
             if is_live_hl:
                 note = None
@@ -766,11 +830,13 @@ def live_books(params: dict) -> dict:
             book = hl_spot_book
         else:
             marks = q("SELECT ts, wealth, peak, drawdown, n_open FROM wealth_marks WHERE book = %s ORDER BY ts DESC LIMIT 180", (book,))[::-1]
+            nr = q1("SELECT count(*) AS n FROM positions WHERE book = %s AND status = 'open'", (book,)) or {}
+            auth_n_open = int(nr.get("n") or 0)
             last = marks[-1] if marks else {}
             note = None
         out.append({"id": cid, "book": book, "unit": unit, "limit": float(pol["limit"]), "ignored": bool(pol["ignore"]),
                     "wealth": last.get("wealth"), "peak": last.get("peak"),
-                    "drawdown": last.get("drawdown"), "ts": last.get("ts"), "n_open": last.get("n_open"), "note": note,
+                    "drawdown": last.get("drawdown"), "ts": last.get("ts"), "n_open": auth_n_open, "note": note,
                     "series": [[m["ts"], m["wealth"]] for m in marks if m["wealth"] is not None]})
     return {"books": out}
 
@@ -923,25 +989,36 @@ def network_trading(body: dict) -> dict:
         return {"message": f"{name} trading enabled{note}", "active": True, "circuit": cid, "still_blocked": still}
 
     record_event("warning", "safety", f"emergency stop on {name}", {"circuit": cid, "chain": chain, "liquidate": liquidate})
-    sold = 0; errors: list[str] = []
+    sold = 0; in_flight = 0; errors: list[str] = []
     if liquidate and cid not in (rails.KALSHI_CIRCUIT, rails.HYPERLIQUID_CIRCUIT, rails.RH_SPOT_CIRCUIT, rails.HL_SPOT_CIRCUIT):
+        from . import overview
+        ext_check = runs_elsewhere if runs_elsewhere is not _ORIG_RUNS_ELSEWHERE else None
+        try:
+            overview.ensure_local_sell_allowed(runner_elsewhere=ext_check)
+        except ActionError as e:
+            raise ActionError(f"New entries paused on {name}, but liquidation refused: {e}", e.status) from None
         book = LIVE_BOOK[cid][0]
         pids = [int(r["id"]) for r in q("SELECT id FROM positions WHERE book = %s AND status = 'open' ORDER BY id", (book,))]
         for pid in pids:
             try:
-                res = live_first.sell_now(chain, pid)
+                res = overview.guarded_sell_now(chain, pid, runner_elsewhere=ext_check)
                 if res.get("booked"):
                     sold += 1
+                elif res.get("in_flight"):
+                    in_flight += 1
                 else:
                     errors.append(f"#{pid}: {scrub(str(res.get('error') or 'not filled yet'))[:200]}")
+            except ActionError:
+                raise
             except Exception as e:
                 errors.append(f"#{pid}: {scrub(str(e))[:200]}")
         extra = f"; liquidated {sold}/{len(pids)} open live position(s)" if pids else "; no open live positions"
+        if in_flight:
+            extra += f" ({in_flight} already in flight)"
         if errors:
             extra += f" ({len(errors)} failed: {'; '.join(errors[:3])})"
-        return {"message": f"Emergency stop on {name}: new entries paused{extra}.", "active": False, "circuit": cid, "liquidated": sold, "errors": errors}
-    settle = "open positions still run to settlement" if cid == rails.KALSHI_CIRCUIT else "open positions still exit on schedule"
-    return {"message": f"Emergency stop on {name}: new entries paused ({settle}).", "active": False, "circuit": cid, "liquidated": 0, "errors": []}
+        return {"message": f"Emergency stop on {name}: new entries paused{extra}.", "active": False, "circuit": cid, "liquidated": sold, "in_flight": in_flight, "errors": errors}
+    return {"message": f"Emergency stop on {name}: new entries paused (open positions still exit on schedule).", "active": False, "circuit": cid, "liquidated": 0, "errors": []}
 
 
 @action("safety.clear_halt")
@@ -1095,21 +1172,6 @@ def _ely_settings(pol: dict) -> list[dict]:
                   ("Routes", "KyberSwap atomic, LaunchRouter / Uniswap v4 fallback, two legs through the base last", "Every round trip returns to HYPE; no base inventory is kept.")])
 
 
-def _kalshi_settings(pol: dict) -> list[dict]:
-    missing = config.kalshi_live_prerequisites_missing()
-    return _rows([("Money", "paper; live mirror " + ("on" if not missing else "gated: " + ", ".join(missing)), "Both arms always trade paper books; with KALSHI_LIVE_ENABLED=1 and the prerequisites they mirror onto the subaccount."),
-                  ("KALSHI_LIVE_ENABLED", "1" if config.KALSHI_LIVE_ENABLED else "0", "Allows real orders on the subaccount."),
-                  ("Taker / maker live", f"{'on' if config.KALSHI_TAKER_LIVE else 'off'} / {'on' if config.KALSHI_MAKER_LIVE else 'off'}", "Per-arm live switches."),
-                  ("Subaccount", str(config.KALSHI_SUBACCOUNT) if config.KALSHI_SUBACCOUNT else "none (fly-trader kalshi-subaccount create)", "The dedicated subaccount; the primary never trades."),
-                  ("Capital cap", f"${config.KALSHI_CAPITAL_USD:g}", "Paper books start here; live never sizes above it. Position ≤ 10 %, slate ≤ 50 % of it."),
-                  ("Cash floor", f"${config.KALSHI_CASH_FLOOR_USD:g}", "Never spent."),
-                  ("Drawdown halt", _dd_value(pol), "On combined live wealth (circuit 2) and Kalshi paper books; editable above without restarting."),
-                  ("Entry window", f"{config.KALSHI_MIN_MINUTES_TO_CLOSE:g} min … {config.KALSHI_MAX_DAYS_TO_CLOSE:g} days to close", "Rows outside it are never scored."),
-                  ("Gates", f"spread ≤ {config.KALSHI_MAX_SPREAD_CENTS}c, OI ≥ {config.KALSHI_MIN_OPEN_INTEREST}, 24 h volume ≥ {config.KALSHI_MIN_VOLUME_24H}", "Eligibility of a (market, side, minute)."),
-                  ("Maker", f"quiet {config.KALSHI_MAKER_QUIET_MIN:g} min before close · TTL {config.KALSHI_MAKER_TTL_H:g} h · ≤ {config.KALSHI_MAKER_MAX_RESTING} resting", "Resting bids one tick inside the ask, post-only."),
-                  ("Fees", f"taker {config.KALSHI_FEE_FACTOR:g} · maker {config.KALSHI_MAKER_FEE_FACTOR:g} (× series multiplier × p(1−p))", "The vendored fee model.")])
-
-
 def _hyperliquid_settings(pol: dict) -> list[dict]:
     hl_addr = (config.HL_WALLET_ADDRESS or "").strip()
     has_key = bool((config.HL_PRIVATE_KEY or "").strip())
@@ -1174,27 +1236,11 @@ def settings(params: dict) -> dict:
         tables["rh_spot"] = {"title": "Robinhood Chain — Spot mode and limits", "rows": _rh_spot_settings(pols[rails.RH_SPOT_CIRCUIT])}
     if config.ELY_ENABLED:
         tables["ely"] = {"title": "Elysium mode and limits", "rows": _ely_settings(pols[rails.ELY_CIRCUIT])}
-    if kalshi_enabled():
-        tables["kalshi"] = {"title": "Kalshi mode and limits", "rows": _kalshi_settings(pols[rails.KALSHI_CIRCUIT])}
     if hl_enabled():
         tables["hyperliquid"] = {"title": "Hyperliquid — Perps v2 mode and limits", "rows": _hyperliquid_settings(pols[rails.HYPERLIQUID_CIRCUIT])}
     if config.HL_SPOT_ENABLED:
         tables["hl_spot"] = {"title": "Hyperliquid — Spot mode and limits", "rows": _hl_spot_settings(pols[rails.HL_SPOT_CIRCUIT])}
     return {"tables": tables, "caption": "Set in the project .env (restart required), except Drawdown halt which applies immediately from Safety."}
-
-
-@topic("safety.kalshi_account", every=30)
-def kalshi_account(params: dict) -> dict:
-    """The Kalshi subaccount's live side. KALSHI_API_KEY_ID is a secret (config.SECRET_ENV_NAMES): never any part of it."""
-    if not kalshi_enabled():
-        return {"enabled": False}
-    resting = q1("SELECT count(*) AS n, COALESCE(sum(price_cents * count), 0) AS c FROM kalshi_orders WHERE book LIKE %s AND status IN ('resting','submitted')", ("live%",)) or {}
-    opens = q1("SELECT count(*) AS n, COALESCE(sum(cost_cents + fee_cents), 0) AS c FROM kalshi_positions WHERE book LIKE %s AND status = 'open'", ("live%",)) or {}
-    w = q1("SELECT wealth, sol_free AS cash, ts FROM wealth_marks WHERE book = 'live_kalshi' ORDER BY ts DESC LIMIT 1") or {}
-    return {"enabled": True, "key": "configured", "subaccount": config.KALSHI_SUBACCOUNT or None,
-            "wealth": float(w["wealth"]) if w.get("wealth") is not None else None, "cash": float(w["cash"]) if w.get("cash") is not None else None,
-            "ts": w.get("ts"), "open_n": int(opens.get("n") or 0), "open_usd": float(opens.get("c") or 0) / 100,
-            "resting_n": int(resting.get("n") or 0), "resting_usd": float(resting.get("c") or 0) / 100}
 
 
 # ---------------------------------------------------------------- maintenance
@@ -1238,8 +1284,8 @@ def engine_stopped(name: str, what: str) -> None:
 
 @topic("safety.maintenance", every=3)
 def maintenance(params: dict) -> dict:
-    sup = runtime.sup(); k = kalshi_enabled()
-    return {"runner_alive": sup.alive("runner"), "kalshi": k, "kalshi_runner_alive": bool(k and sup.alive("kalshi_runner")),
+    sup = runtime.sup()
+    return {"runner_alive": sup.alive("runner"), "kalshi": False, "kalshi_runner_alive": False,
             "archive_dir": config.PG_ARCHIVE_DIR.name, "resetting": _RESET.locked(), "observer": isinstance(sup, runtime.Observer)}
 
 
@@ -1266,17 +1312,4 @@ def reset_training(body: dict) -> dict:
         engine_stopped("runner", "trading engine")
         from ...ops.reset import reset_training_state
         out = reset_training_state(reason="console button")
-    return {"message": f"Archived to {out['archived_to']}", "archived_to": out["archived_to"], "rows": out.get("rows")}
-
-
-@action("safety.reset_kalshi_fly")
-def reset_kalshi(body: dict) -> dict:
-    """Archive, then clear the visual fly's paper books and learning (ops/reset.reset_kalshi_fly). Refused while the Kalshi engine runs."""
-    if not kalshi_enabled():
-        raise ActionError("Kalshi prediction markets have been deprecated and retired (2026-12-21).")
-    engine_stopped("kalshi_runner", "Kalshi engine")
-    with no_reset():
-        engine_stopped("kalshi_runner", "Kalshi engine")
-        from ...ops.reset import reset_kalshi_fly
-        out = reset_kalshi_fly(reason="console button")
     return {"message": f"Archived to {out['archived_to']}", "archived_to": out["archived_to"], "rows": out.get("rows")}

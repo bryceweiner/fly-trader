@@ -403,7 +403,19 @@ def fly_reset(body: dict) -> dict:
 def history(params: dict) -> dict:
     from ...train import fly_selector
     snaps = q("SELECT id, ts, kind, note FROM brain_snapshots WHERE kind IN ('selector', 'fly_selector') ORDER BY id DESC LIMIT 30")
-    in_use = {(_model_at_work(mk) or {}).get("id") for mk in markets.enabled()}
+    runner_up = bool(runtime.sup().alive("runner") or runs_elsewhere("runner"))
+    in_use: set[int] = set()
+    for mk in markets.enabled():
+        sel_m = _model_at_work(mk)
+        if sel_m and sel_m.get("id") is not None:
+            in_use.add(int(sel_m["id"]))
+        if runner_up:
+            fs = _fly_status() if mk.chain == "sol" else _fly_status(mk)
+            if _fly_running(fs) and fs.get("bootstrap") is not None:
+                try:
+                    in_use.add(int(fs["bootstrap"]))
+                except (TypeError, ValueError):
+                    pass
     rows = []
     for r in snaps:
         m = parse_note(r["note"]); wf = m.get("walk_forward") or m.get("fly") or {}; rb = m.get("random_baseline") or m.get("random") or {}
