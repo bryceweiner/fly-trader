@@ -658,3 +658,74 @@ def test_funded_live_wallet_stays_visible_when_fly_not_trading(console, monkeypa
             widgets = {w["key"]: w for w in ui_state.memecoin_widgets()}
             assert widgets["money"]["value"] == "Live"
             assert widgets["seat"]["value"] == "Selector holds it"
+
+
+def test_fallback_live_fly_shows_live_when_selector_waiting_for_model(console, monkeypatch):
+    """When LIVE_WITHOUT_HANDOVER is on and no selector qualified (selector_status* = 'waiting for a model'),
+    a trading FlyBook holds live execution as fallback (minute_engine.sync_live_owners), so Money must show
+    'Live' with the fly bootstrap rather than falsely showing 'Live · paused'."""
+    from fly_trader import evm
+    from fly_trader.chain import cluster_guard
+    from fly_trader.ui import state as ui_state
+
+    monkeypatch.setattr(config, "LIVE_WITHOUT_HANDOVER", True)
+    monkeypatch.setattr(evm.EvmChainSpec, "live_prerequisites_missing", lambda self: [])
+    monkeypatch.setattr(cluster_guard, "signing_allowed", lambda: True)
+    with quiet():
+        console.sup.alive_set.add("runner")
+        marks = [(-83010, "live_rh", "2100-01-01 00:00+00", 0.368, 0.0, 0, 0.0)]
+        wait_sel = {"chain": "rh", "stage": "waiting for a model", "detail": "no model has qualified to trade yet"}
+        live_fly = {"chain": "rh", "stage": "trading", "bootstrap": 2478, "line": 0.126, "live": {"stage": "trading live"}}
+        with seeded(marks, []), setting("selector_status_rh", wait_sel), setting("fly_status_rh", live_fly):
+            st = ui_state.system_state(markets.RH)
+            assert st["live_money"] is True
+            assert st["fly_live"] is True
+            assert st["selector_live"] is False
+            assert st["money_book"] == "live_rh"
+            widgets = {w["key"]: w for w in ui_state.rh_widgets()}
+            assert widgets["money"]["value"] == "Live"
+            assert widgets["money"]["sub"] == "real ETH · fly #2478"
+            assert widgets["seat"]["value"] == "Fly holds it"
+            assert "fallback" in widgets["seat"]["sub"]
+            narr = overview.narrative(st)
+            assert "trades the bot wallet live as fallback" in narr
+            assert "buys what the selector buys" not in narr
+
+        # Same fallback live-fly path on Solana when selector_status is 'waiting for a model'.
+        sol_marks = [(-83011, "live", "2100-01-01 00:00+00", 4.5, 0.0, 0, 0.0)]
+        sol_wait_sel = {"chain": "sol", "stage": "waiting for a model", "detail": "no model has qualified to trade yet"}
+        sol_live_fly = {"chain": "sol", "stage": "trading", "bootstrap": 2518, "line": 0.147, "live": {"stage": "trading live"}}
+        with seeded(sol_marks, []), setting("selector_status", sol_wait_sel), setting("fly_status", sol_live_fly):
+            st = ui_state.system_state(markets.SOL)
+            assert st["live_money"] is True and st["fly_live"] is True and st["money_book"] == "live"
+            widgets = {w["key"]: w for w in ui_state.memecoin_widgets()}
+            assert widgets["money"]["value"] == "Live"
+            assert widgets["money"]["sub"] == "real SOL · fly #2518"
+            assert widgets["seat"]["value"] == "Fly holds it"
+            assert "fallback" in widgets["seat"]["sub"]
+
+        # If fly's own live hook reports live gated, do NOT claim live_money=True.
+        gated_fly = {**live_fly, "live": {"stage": "live gated: RH_LIVE_ENABLED=0"}}
+        with seeded(marks, []), setting("selector_status_rh", wait_sel), setting("fly_status_rh", gated_fly):
+            st = ui_state.system_state(markets.RH)
+            assert st["live_money"] is False and st["fly_live"] is False
+            widgets = {w["key"]: w for w in ui_state.rh_widgets()}
+            assert widgets["money"]["value"] == "Live · paused"
+
+        # If a selector newly qualifies and is warming up, stale fly_status_rh must NOT mask 'Live · warming up'.
+        warming_sel = {"chain": "rh", "stage": "warming up", "live_trading": True, "snapshot": 9001}
+        with seeded(marks, []), setting("selector_status_rh", warming_sel), setting("fly_status_rh", live_fly):
+            st = ui_state.system_state(markets.RH)
+            assert st["fly_live"] is False and st["selector_warming"] is True and st["live_money"] is False
+            widgets = {w["key"]: w for w in ui_state.rh_widgets()}
+            assert widgets["money"]["value"] == "Live · warming up"
+            assert widgets["seat"]["value"] == "Selector holds it"
+
+        # With LIVE_WITHOUT_HANDOVER=0 and no handover, neither trades live even if fly_status_rh is trading.
+        monkeypatch.setattr(config, "LIVE_WITHOUT_HANDOVER", False)
+        with seeded(marks, []), setting("selector_status_rh", wait_sel), setting("fly_status_rh", live_fly):
+            st = ui_state.system_state(markets.RH)
+            assert st["live_money"] is False and st["fly_live"] is False and st["live_wallet"] is False
+            widgets = {w["key"]: w for w in ui_state.rh_widgets()}
+            assert widgets["money"]["value"] == "Paper"
+            assert "seat" not in widgets

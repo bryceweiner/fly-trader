@@ -61,6 +61,9 @@ def narrative(s: dict) -> str:
             elif s.get("selector_live"):
                 lines.append("**The plastic fly** races the selector on its own paper book to earn the live seat: "
                              f"it buys at a predicted {pct(fly.get('line'), 1)} and learns every minute from each scored token's realized return, two hours later.")
+            elif not m:
+                lines.append("**The plastic fly** trades the bot wallet live as fallback (no selector model has qualified yet): "
+                             f"it buys at a predicted {pct(fly.get('line'), 1)} and learns every minute from each scored token's realized return, two hours later; its paper book is the mirror.")
             else:
                 lines.append("**The plastic fly** trades the bot wallet live: it buys what the selector buys and sizes it the same, unless its learning vetoes the row; "
                              "its paper book is the mirror. It learns every minute from each scored token's realized return, two hours later, and still races the selector for the seat.")

@@ -309,11 +309,19 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
         from ..chain.cluster_guard import signing_allowed
         signing = signing_allowed()
     seat = bool(ho) or config.LIVE_WITHOUT_HANDOVER           # the fly holds the seat, or live money trades whoever holds it
-    selector_live = bool(config.LIVE_WITHOUT_HANDOVER and not ho and sel.get("stage") == "trading" and sel.get("live_trading"))
-    selector_warming = bool(config.LIVE_WITHOUT_HANDOVER and not ho and sel.get("stage") == "warming up" and sel.get("live_trading"))
-    live_money = bool(seat and runner and signing and (
-        (bool(ho) and fly.get("stage") == "trading") or selector_live or (not sel and fly.get("stage") == "trading")
-    ))     # actively placing live entries
+    sel_stage = str(sel.get("stage") or "")
+    selector_absent = not sel or sel_stage.startswith("waiting for a model")
+    selector_live = bool(config.LIVE_WITHOUT_HANDOVER and not ho and sel_stage == "trading" and sel.get("live_trading"))
+    selector_warming = bool(config.LIVE_WITHOUT_HANDOVER and not ho and sel_stage == "warming up" and sel.get("live_trading"))
+    fly_live_info = fly.get("live") if isinstance(fly.get("live"), dict) else None
+    fly_live_gated = bool(fly_live_info and str(fly_live_info.get("stage") or "").startswith("live gated"))
+    fly_live = bool(
+        seat and runner and signing
+        and fly.get("stage") == "trading"
+        and not fly_live_gated
+        and (bool(ho) or (config.LIVE_WITHOUT_HANDOVER and selector_absent))
+    )
+    live_money = bool((seat and runner and signing and selector_live) or fly_live)     # actively placing live entries
     # A funded live wallet stays visible on Overview & Trades even while neither book is placing new live entries,
     # signing is temporarily disabled, or the trading engine is stopped/crashed, so real wallet balances and open live
     # positions (and their status / Sell Now state) are never hidden behind a paper book.
@@ -326,7 +334,7 @@ def system_state(market: markets.MarketSpec | None = None) -> dict:
     # book that holds the seat -- the fly's after its handover (the selector book stops then).
     money_book = m.live_book if live_wallet else (m.fly_book if ho else m.selector_book)
     return {"market": m, "workers": ws, "runner": runner, "trading": trading, "trading_why": why, "live_money": live_money, "selector_live": selector_live,
-            "selector_warming": selector_warming, "live_wallet": live_wallet, "live_open": live_open, "money_book": money_book, "signing": signing, "reconcile": reconcile or None,
+            "selector_warming": selector_warming, "fly_live": fly_live, "live_wallet": live_wallet, "live_open": live_open, "money_book": money_book, "signing": signing, "reconcile": reconcile or None,
             "fly": fly, "fly_at": fly_at, "handover": ho or None, "replay": rp or None,
             "model": loaded_model(m) if runner else None, "latest": latest_snapshot("selector", chain=m.chain), "deployable": latest_snapshot("selector", deployable=True, chain=m.chain),
             "training": training, "train_status": tr, "train_at": tr_at,
@@ -357,7 +365,7 @@ def _feed_sub(age) -> str:
 def memecoin_widgets() -> list[dict]:
     s = system_state(); out = []
     if s["live_money"]:
-        via = (f"real SOL · fly #{s['fly']['bootstrap']}" if s["handover"] and s["fly"].get("bootstrap")
+        via = (f"real SOL · fly #{s['fly']['bootstrap']}" if (s["handover"] or s.get("fly_live")) and s["fly"].get("bootstrap")
                else f"real SOL · selector #{s['model']['id']}" if s.get("selector_live") and s.get("model")
                else "real SOL from the bot wallet")
         out.append(widget("money", "Money", "Live", "red", "payments", via, "Trades spend real SOL from the bot wallet."))
@@ -415,6 +423,9 @@ def memecoin_widgets() -> list[dict]:
     elif s.get("selector_live") or s.get("selector_warming"):
         out.append(widget("seat", "Seat", "Selector holds it", "violet", "swap", "default · fly must earn it",
                           f"The selector trades the live seat by default. A passing fly races on paper for {config.HANDOVER_MIN_RACE_DAYS:g} day{'s' if config.HANDOVER_MIN_RACE_DAYS != 1 else ''} and takes the seat when it outperforms the selector over the last {config.HANDOVER_DAYS} days."))
+    elif s.get("fly_live"):
+        out.append(widget("seat", "Seat", "Fly holds it", "violet", "swap", "fallback · no selector model yet",
+                          "No selector model has qualified on this chain yet, so the passing fly trades the live wallet until a selector qualifies and races for the seat."))
     tr = s["train_status"]
     out.append(widget("training", "Training", "Running" if s["training"] else "Idle", "blue" if s["training"] else "gray", "model_training",
                       str(tr.get("stage") or "") if s["training"] else "not training", None))
@@ -445,7 +456,7 @@ def _evm_widgets(market: markets.MarketSpec) -> list[dict]:
     tag = market.chain.upper()
     s = system_state(market); fly = s["fly"]; ix = s["feed"]; out = []
     if s["live_money"]:
-        via = (f"real {market.unit} · fly #{fly['bootstrap']}" if s["handover"] and fly.get("bootstrap")
+        via = (f"real {market.unit} · fly #{fly['bootstrap']}" if (s["handover"] or s.get("fly_live")) and fly.get("bootstrap")
                else f"real {market.unit} · selector #{s['model']['id']}" if s.get("selector_live") and s.get("model")
                else f"real {market.unit} from the {tag} bot wallet")
         out.append(widget("money", "Money", "Live", "red", "payments", via,
@@ -487,6 +498,9 @@ def _evm_widgets(market: markets.MarketSpec) -> list[dict]:
         out.append(widget("seat", "Seat", "Fly holds it", "green", "swap", f"re-checked every {config.SEAT_REVIEW_HOURS:g} h"))
     elif s.get("selector_live") or s.get("selector_warming"):
         out.append(widget("seat", "Seat", "Selector holds it", "violet", "swap", "default · fly must earn it"))
+    elif s.get("fly_live"):
+        out.append(widget("seat", "Seat", "Fly holds it", "violet", "swap", "fallback · no selector model yet",
+                          "No selector model has qualified on this chain yet, so the passing fly trades the live wallet until a selector qualifies and races for the seat."))
     if ix.get("mode") == "backfill":
         out.append(widget("feed", f"{tag} indexer", "Backfilling", "blue", "history", f"{int(ix.get('behind_blocks') or 0):,} blocks behind"))
     else:
