@@ -6,6 +6,7 @@ live stream status into ``ui_settings['hl_spot_stream_status']``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -525,6 +526,32 @@ def _try_init_mr_session():
     return HlSpotMrSession()
 
 
+def _mr_accepts_ws_session_id(mr_session) -> bool:
+    if mr_session is None:
+        return False
+    fn = getattr(mr_session, "on_ws_rows", None)
+    if not callable(fn):
+        return False
+    try:
+        return "ws_session_id" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _call_mr_on_ws_rows(
+    mr_session,
+    rows: list[tuple[str, dict]],
+    *,
+    exits_only: bool,
+    ws_session_id: int,
+    accepts_sid: bool,
+) -> None:
+    if accepts_sid:
+        mr_session.on_ws_rows(rows, exits_only=exits_only, ws_session_id=ws_session_id)
+    else:
+        mr_session.on_ws_rows(rows, exits_only=exits_only)
+
+
 async def _run_loop(stop_event: threading.Event) -> None:
     import websockets
 
@@ -536,6 +563,8 @@ async def _run_loop(stop_event: threading.Event) -> None:
         max_buf_rows=DEFAULT_MAX_BUF_ROWS,
     )
     mr_session = None
+    mr_accepts_sid = False
+    ws_session_id = 0
     next_mr_init_mono = 0.0
     mr_init_backoff_s = 5.0
     status: dict = {
@@ -615,6 +644,7 @@ async def _run_loop(stop_event: threading.Event) -> None:
 
     try:
         mr_session = await asyncio.to_thread(_try_init_mr_session)
+        mr_accepts_sid = _mr_accepts_ws_session_id(mr_session)
         status["mr_session_ok"] = True
         for hl_coin, pair in mr_session.open_coin_map().items():
             coin_to_pair.setdefault(hl_coin, pair)
@@ -741,6 +771,7 @@ async def _run_loop(stop_event: threading.Event) -> None:
             if mr_session is None and time.monotonic() >= next_mr_init_mono:
                 try:
                     mr_session = await asyncio.to_thread(_try_init_mr_session)
+                    mr_accepts_sid = _mr_accepts_ws_session_id(mr_session)
                     status["mr_session_ok"] = True
                     mr_init_backoff_s = 5.0
                     next_mr_init_mono = 0.0
@@ -772,211 +803,242 @@ async def _run_loop(stop_event: threading.Event) -> None:
                     ping_interval=None,  # HL uses JSON {"method": "ping"} keepalives.
                     max_size=4 * 1024 * 1024,
                 ) as ws:
-                    subscribed_tf = _official_candle_interval(mr_session)
-                    for hl_coin in sorted(coin_to_pair):
-                        await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "candle", "coin": hl_coin, "interval": "1m"}}))
-                        if subscribed_tf:
-                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "candle", "coin": hl_coin, "interval": subscribed_tf}}))
-                        await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "trades", "coin": hl_coin}}))
-                        await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": hl_coin}}))
-                        await asyncio.sleep(DEFAULT_SUBSCRIBE_PACE_S)
+                    ws_session_id += 1
+                    if mr_session is not None:
+                        on_conn = getattr(mr_session, "on_ws_connect", None)
+                        if callable(on_conn):
+                            await asyncio.to_thread(on_conn, ws_session_id)
+                    try:
+                        subscribed_tf = _official_candle_interval(mr_session)
+                        for hl_coin in sorted(coin_to_pair):
+                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "candle", "coin": hl_coin, "interval": "1m"}}))
+                            if subscribed_tf:
+                                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "candle", "coin": hl_coin, "interval": subscribed_tf}}))
+                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "trades", "coin": hl_coin}}))
+                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": hl_coin}}))
+                            await asyncio.sleep(DEFAULT_SUBSCRIBE_PACE_S)
 
-                    conn_mono = time.monotonic()
-                    if not needs_rehydrate:
-                        last_disconnect_mono = None
-                        gap_backfill_attempts = 0
-                        gap_retry_backoff_s = 5.0
-                        next_gap_retry_mono = 0.0
-                        last_gap_error = None
-                    status["connected"] = True
-                    status["mr_session_ok"] = mr_session is not None
-                    status["last_error"] = last_gap_error if needs_rehydrate else None
-                    status["updated_at"] = datetime.now(timezone.utc).isoformat()
-                    await asyncio.to_thread(_write_status, dict(status))
-                    backoff_s = 1.0
-                    last_ping_mono = conn_mono
-                    last_data_mono = conn_mono
-                    last_pong_mono = conn_mono
-                    log.info("hl_spot_stream connected to %s (%d pairs)", ws_url, len(coin_to_pair))
+                        conn_mono = time.monotonic()
+                        if not needs_rehydrate:
+                            last_disconnect_mono = None
+                            gap_backfill_attempts = 0
+                            gap_retry_backoff_s = 5.0
+                            next_gap_retry_mono = 0.0
+                            last_gap_error = None
+                        status["connected"] = True
+                        status["mr_session_ok"] = mr_session is not None
+                        status["last_error"] = last_gap_error if needs_rehydrate else None
+                        status["updated_at"] = datetime.now(timezone.utc).isoformat()
+                        await asyncio.to_thread(_write_status, dict(status))
+                        backoff_s = 1.0
+                        last_ping_mono = conn_mono
+                        last_data_mono = conn_mono
+                        last_pong_mono = conn_mono
+                        log.info(
+                            "hl_spot_stream connected to %s (%d pairs, session=%d)",
+                            ws_url, len(coin_to_pair), ws_session_id,
+                        )
 
-                    while not stop_event.is_set():
-                        now_mono = time.monotonic()
-                        if (now_mono - last_ping_mono) >= DEFAULT_PING_INTERVAL_S:
-                            await ws.send(json.dumps({"method": "ping"}))
-                            last_ping_mono = now_mono
+                        while not stop_event.is_set():
+                            now_mono = time.monotonic()
+                            if (now_mono - last_ping_mono) >= DEFAULT_PING_INTERVAL_S:
+                                await ws.send(json.dumps({"method": "ping"}))
+                                last_ping_mono = now_mono
 
-                        # Retry unresolved long-gap backfill/rehydrate in the background so ws.recv/pings never block.
-                        if gap_recovery_task is not None and gap_recovery_task.done():
-                            finished_gap = gap_recovery_task
-                            gap_recovery_task = None
-                            try:
-                                recovered = finished_gap.result()
-                            except Exception as e:
-                                recovered = False
-                                log.warning("hl_spot_stream background gap recovery failed: %s", e)
-                            if recovered:
-                                status["last_error"] = None
-                                await asyncio.to_thread(_write_status, dict(status))
-                                log.info("hl_spot_stream gap recovery succeeded while connected")
-
-                        if needs_rehydrate and gap_recovery_task is None and now_mono >= next_gap_retry_mono:
-                            gap_recovery_task = asyncio.create_task(_attempt_gap_recovery())
-
-                        # Retry HlSpotMrSession init inside the live loop if previously failed.
-                        if mr_session is None and now_mono >= next_mr_init_mono:
-                            try:
-                                mr_session = await asyncio.to_thread(_try_init_mr_session)
-                                status["mr_session_ok"] = True
-                                mr_init_backoff_s = 5.0
-                                next_mr_init_mono = 0.0
-                                open_map = mr_session.open_coin_map()
-                                missing_open = {c: p for c, p in open_map.items() if c not in coin_to_pair}
-                                want_tf = _official_candle_interval(mr_session)
-                                if missing_open or want_tf != subscribed_tf:
-                                    coin_to_pair.update(missing_open)
-                                    status["n_pairs"] = len(coin_to_pair)
-                                    status["pairs"] = sorted(coin_to_pair.values())
-                                    log.info(
-                                        "hl_spot_stream mr_session recovered (missing_open=%d, tf=%s -> %s); reconnecting",
-                                        len(missing_open), subscribed_tf, want_tf,
-                                    )
-                                    break
-                                log.info("hl_spot_stream HlSpotMrSession initialized on retry")
-                            except Exception as e:
-                                status["mr_session_ok"] = False
-                                next_mr_init_mono = now_mono + mr_init_backoff_s
-                                log.warning("hl_spot_stream HlSpotMrSession retry failed (next in %.1fs): %s", mr_init_backoff_s, e)
-                                mr_init_backoff_s = min(60.0, mr_init_backoff_s * 2.0)
-
-                        # Check completed background universe resync without blocking ws.recv().
-                        if resync_task is not None and resync_task.done():
-                            finished_task = resync_task
-                            resync_task = None
-                            try:
-                                fresh = finished_task.result()
-                                if mr_session is not None:
-                                    for hl_coin, pair in mr_session.open_coin_map().items():
-                                        fresh.setdefault(hl_coin, pair)
-                                status["last_sync_ts"] = datetime.now(timezone.utc).isoformat()
-                                if fresh and set(fresh.items()) != set(coin_to_pair.items()):
-                                    log.info("hl_spot_stream eligible universe changed (%d -> %d); reconnecting", len(coin_to_pair), len(fresh))
-                                    coin_to_pair = fresh
-                                    status["n_pairs"] = len(coin_to_pair)
-                                    status["pairs"] = sorted(coin_to_pair.values())
-                                    break
-                            except Exception as e:
-                                status["last_error"] = f"resync: {type(e).__name__}: {e}"
-                                log.warning("hl_spot_stream universe resync failed: %s", e)
-
-                        if resync_task is None and (now_mono - last_sync_mono) >= config.HL_SPOT_SYNC_INTERVAL_S:
-                            last_sync_mono = now_mono
-                            keep_coins = mr_session.open_coin_map() if mr_session is not None else {}
-                            resync_task = asyncio.create_task(
-                                asyncio.to_thread(_sync_universe_blocking, stop_event, keep_coins)
-                            )
-
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-                        except asyncio.TimeoutError:
-                            await asyncio.to_thread(recorder.maybe_flush)
-                            # Quiet-market heartbeat: while needs_rehydrate=True, keep exits/marks live (exits_only=True).
-                            if mr_session is not None:
+                            # Retry unresolved long-gap backfill/rehydrate in the background so ws.recv/pings never block.
+                            if gap_recovery_task is not None and gap_recovery_task.done():
+                                finished_gap = gap_recovery_task
+                                gap_recovery_task = None
                                 try:
-                                    await asyncio.to_thread(mr_session.on_ws_rows, [], exits_only=needs_rehydrate)
+                                    recovered = finished_gap.result()
                                 except Exception as e:
-                                    log.warning("hl_spot_stream mr_session heartbeat failed: %s", e)
-                        else:
-                            try:
-                                msg = json.loads(raw)
-                            except ValueError as e:
-                                log.debug("hl_spot_stream ignored malformed JSON frame: %s", e)
-                                continue
-                            if not isinstance(msg, dict):
-                                continue
-                            ch = msg.get("channel")
-                            if ch == "pong":
-                                last_pong_mono = time.monotonic()
-                                await asyncio.to_thread(recorder.maybe_flush)
-                            elif ch == "error":
-                                err_text = f"ws_error: {msg.get('data', msg)}"
-                                status["last_error"] = err_text
-                                log.error("hl_spot_stream server error frame: %s", msg)
-                                await asyncio.to_thread(recorder.maybe_flush)
-                            else:
-                                parsed_rows = parse_ws_messages(msg, coin_to_pair)
-                                if parsed_rows:
-                                    last_data_mono = time.monotonic()
-                                    status["msgs"] += 1
-                                    status["last_msg_ts"] = datetime.now(timezone.utc).isoformat()
-                                    await asyncio.to_thread(recorder.record_many, parsed_rows)
-                                    if mr_session is not None:
-                                        active_tf = _official_candle_interval(mr_session)
-                                        mr_streams = (
-                                            ("l2", "candles_1m", "candles_closed", f"candles_{active_tf}")
-                                            if active_tf
-                                            else ("l2", "candles_1m", "candles_closed")
+                                    recovered = False
+                                    log.warning("hl_spot_stream background gap recovery failed: %s", e)
+                                if recovered:
+                                    status["last_error"] = None
+                                    await asyncio.to_thread(_write_status, dict(status))
+                                    log.info("hl_spot_stream gap recovery succeeded while connected")
+
+                            if needs_rehydrate and gap_recovery_task is None and now_mono >= next_gap_retry_mono:
+                                gap_recovery_task = asyncio.create_task(_attempt_gap_recovery())
+
+                            # Retry HlSpotMrSession init inside the live loop if previously failed.
+                            if mr_session is None and now_mono >= next_mr_init_mono:
+                                try:
+                                    mr_session = await asyncio.to_thread(_try_init_mr_session)
+                                    mr_accepts_sid = _mr_accepts_ws_session_id(mr_session)
+                                    on_conn = getattr(mr_session, "on_ws_connect", None)
+                                    if callable(on_conn):
+                                        await asyncio.to_thread(on_conn, ws_session_id)
+                                    status["mr_session_ok"] = True
+                                    mr_init_backoff_s = 5.0
+                                    next_mr_init_mono = 0.0
+                                    open_map = mr_session.open_coin_map()
+                                    missing_open = {c: p for c, p in open_map.items() if c not in coin_to_pair}
+                                    want_tf = _official_candle_interval(mr_session)
+                                    if missing_open or want_tf != subscribed_tf:
+                                        coin_to_pair.update(missing_open)
+                                        status["n_pairs"] = len(coin_to_pair)
+                                        status["pairs"] = sorted(coin_to_pair.values())
+                                        log.info(
+                                            "hl_spot_stream mr_session recovered (missing_open=%d, tf=%s -> %s); reconnecting",
+                                            len(missing_open), subscribed_tf, want_tf,
                                         )
-                                        mr_rows = [item for item in parsed_rows if item[0] in mr_streams]
-                                        if mr_rows:
-                                            try:
-                                                await asyncio.to_thread(
-                                                    mr_session.on_ws_rows,
-                                                    mr_rows,
-                                                    exits_only=needs_rehydrate,
-                                                )
-                                            except Exception as e:
-                                                log.warning("hl_spot_stream mr_session.on_ws_rows failed: %s", e)
-                                else:
-                                    await asyncio.to_thread(recorder.maybe_flush)
-
-                        if mr_session is not None and _official_candle_interval(mr_session) != subscribed_tf:
-                            new_tf = _official_candle_interval(mr_session)
-                            log.info(
-                                "hl_spot_stream active MR timeframe changed (%s -> %s); backfilling & reconnecting to update candle subscriptions",
-                                subscribed_tf, new_tf,
-                            )
-                            if new_tf and new_tf in _OFFICIAL_MR_TIMEFRAMES and not stop_event.is_set():
-                                try:
-                                    await asyncio.to_thread(
-                                        backfill_spot,
-                                        intervals=(new_tf,),
-                                        pairs=sorted(coin_to_pair.values()),
-                                        stop_event=stop_event,
-                                        api_url=config.HL_API_URL,
-                                        sleep_s=0.15,
-                                        persist_run=False,
-                                        incremental=True,
-                                    )
-                                    if not stop_event.is_set():
-                                        await asyncio.to_thread(mr_session.rehydrate_after_gap)
+                                        break
+                                    log.info("hl_spot_stream HlSpotMrSession initialized on retry")
                                 except Exception as e:
-                                    log.warning("hl_spot_stream timeframe-switch %s backfill failed: %s", new_tf, e)
-                            break
+                                    status["mr_session_ok"] = False
+                                    next_mr_init_mono = now_mono + mr_init_backoff_s
+                                    log.warning("hl_spot_stream HlSpotMrSession retry failed (next in %.1fs): %s", mr_init_backoff_s, e)
+                                    mr_init_backoff_s = min(60.0, mr_init_backoff_s * 2.0)
 
-                        now_mono = time.monotonic()
-                        data_stale_s = now_mono - last_data_mono
-                        silent_s = now_mono - max(last_data_mono, last_pong_mono)
-                        if silent_s > DEFAULT_STALE_TIMEOUT_S:
-                            raise TimeoutError(
-                                f"stale websocket connection: silent for {silent_s:.1f}s "
-                                f"(data={data_stale_s:.1f}s, pong={now_mono - last_pong_mono:.1f}s)"
-                            )
-                        if data_stale_s > DEFAULT_DATA_STALE_TIMEOUT_S:
-                            raise TimeoutError(
-                                f"stale websocket data feed: no data for {data_stale_s:.1f}s "
-                                f"(pong={now_mono - last_pong_mono:.1f}s)"
-                            )
+                            # Check completed background universe resync without blocking ws.recv().
+                            if resync_task is not None and resync_task.done():
+                                finished_task = resync_task
+                                resync_task = None
+                                try:
+                                    fresh = finished_task.result()
+                                    if mr_session is not None:
+                                        for hl_coin, pair in mr_session.open_coin_map().items():
+                                            fresh.setdefault(hl_coin, pair)
+                                    status["last_sync_ts"] = datetime.now(timezone.utc).isoformat()
+                                    if fresh and set(fresh.items()) != set(coin_to_pair.items()):
+                                        log.info("hl_spot_stream eligible universe changed (%d -> %d); reconnecting", len(coin_to_pair), len(fresh))
+                                        coin_to_pair = fresh
+                                        status["n_pairs"] = len(coin_to_pair)
+                                        status["pairs"] = sorted(coin_to_pair.values())
+                                        break
+                                except Exception as e:
+                                    status["last_error"] = f"resync: {type(e).__name__}: {e}"
+                                    log.warning("hl_spot_stream universe resync failed: %s", e)
 
-                        if (now_mono - last_status_mono) >= DEFAULT_STATUS_INTERVAL_S:
-                            last_status_mono = now_mono
-                            status["mr_session_ok"] = mr_session is not None
-                            status["rows_recorded"] = recorder.rows_recorded
-                            status["rows_flushed"] = recorder.rows_flushed
-                            status["dropped_rows"] = recorder.dropped_rows
-                            status["flush_failures"] = recorder.flush_failures
-                            status["files_written"] = recorder.files_written
-                            status["updated_at"] = datetime.now(timezone.utc).isoformat()
-                            await asyncio.to_thread(_write_status, dict(status))
+                            if resync_task is None and (now_mono - last_sync_mono) >= config.HL_SPOT_SYNC_INTERVAL_S:
+                                last_sync_mono = now_mono
+                                keep_coins = mr_session.open_coin_map() if mr_session is not None else {}
+                                resync_task = asyncio.create_task(
+                                    asyncio.to_thread(_sync_universe_blocking, stop_event, keep_coins)
+                                )
+
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                await asyncio.to_thread(recorder.maybe_flush)
+                                # Quiet-market heartbeat: while needs_rehydrate=True, keep exits/marks live (exits_only=True).
+                                if mr_session is not None:
+                                    try:
+                                        await asyncio.to_thread(
+                                            _call_mr_on_ws_rows,
+                                            mr_session,
+                                            [],
+                                            exits_only=needs_rehydrate,
+                                            ws_session_id=ws_session_id,
+                                            accepts_sid=mr_accepts_sid,
+                                        )
+                                    except Exception as e:
+                                        log.warning("hl_spot_stream mr_session heartbeat failed: %s", e)
+                            else:
+                                try:
+                                    msg = json.loads(raw)
+                                except ValueError as e:
+                                    log.debug("hl_spot_stream ignored malformed JSON frame: %s", e)
+                                    continue
+                                if not isinstance(msg, dict):
+                                    continue
+                                ch = msg.get("channel")
+                                if ch == "pong":
+                                    last_pong_mono = time.monotonic()
+                                    await asyncio.to_thread(recorder.maybe_flush)
+                                elif ch == "error":
+                                    err_text = f"ws_error: {msg.get('data', msg)}"
+                                    status["last_error"] = err_text
+                                    log.error("hl_spot_stream server error frame: %s", msg)
+                                    await asyncio.to_thread(recorder.maybe_flush)
+                                else:
+                                    parsed_rows = parse_ws_messages(msg, coin_to_pair)
+                                    if parsed_rows:
+                                        last_data_mono = time.monotonic()
+                                        status["msgs"] += 1
+                                        status["last_msg_ts"] = datetime.now(timezone.utc).isoformat()
+                                        await asyncio.to_thread(recorder.record_many, parsed_rows)
+                                        if mr_session is not None:
+                                            active_tf = _official_candle_interval(mr_session)
+                                            mr_streams = (
+                                                ("l2", "candles_1m", "candles_closed", f"candles_{active_tf}")
+                                                if active_tf
+                                                else ("l2", "candles_1m", "candles_closed")
+                                            )
+                                            mr_rows = [item for item in parsed_rows if item[0] in mr_streams]
+                                            if mr_rows:
+                                                try:
+                                                    await asyncio.to_thread(
+                                                        _call_mr_on_ws_rows,
+                                                        mr_session,
+                                                        mr_rows,
+                                                        exits_only=needs_rehydrate,
+                                                        ws_session_id=ws_session_id,
+                                                        accepts_sid=mr_accepts_sid,
+                                                    )
+                                                except Exception as e:
+                                                    log.warning("hl_spot_stream mr_session.on_ws_rows failed: %s", e)
+                                    else:
+                                        await asyncio.to_thread(recorder.maybe_flush)
+
+                            if mr_session is not None and _official_candle_interval(mr_session) != subscribed_tf:
+                                new_tf = _official_candle_interval(mr_session)
+                                log.info(
+                                    "hl_spot_stream active MR timeframe changed (%s -> %s); backfilling & reconnecting to update candle subscriptions",
+                                    subscribed_tf, new_tf,
+                                )
+                                if new_tf and new_tf in _OFFICIAL_MR_TIMEFRAMES and not stop_event.is_set():
+                                    try:
+                                        await asyncio.to_thread(
+                                            backfill_spot,
+                                            intervals=(new_tf,),
+                                            pairs=sorted(coin_to_pair.values()),
+                                            stop_event=stop_event,
+                                            api_url=config.HL_API_URL,
+                                            sleep_s=0.15,
+                                            persist_run=False,
+                                            incremental=True,
+                                        )
+                                        if not stop_event.is_set():
+                                            await asyncio.to_thread(mr_session.rehydrate_after_gap)
+                                    except Exception as e:
+                                        log.warning("hl_spot_stream timeframe-switch %s backfill failed: %s", new_tf, e)
+                                break
+
+                            now_mono = time.monotonic()
+                            data_stale_s = now_mono - last_data_mono
+                            silent_s = now_mono - max(last_data_mono, last_pong_mono)
+                            if silent_s > DEFAULT_STALE_TIMEOUT_S:
+                                raise TimeoutError(
+                                    f"stale websocket connection: silent for {silent_s:.1f}s "
+                                    f"(data={data_stale_s:.1f}s, pong={now_mono - last_pong_mono:.1f}s)"
+                                )
+                            if data_stale_s > DEFAULT_DATA_STALE_TIMEOUT_S:
+                                raise TimeoutError(
+                                    f"stale websocket data feed: no data for {data_stale_s:.1f}s "
+                                    f"(pong={now_mono - last_pong_mono:.1f}s)"
+                                )
+
+                            if (now_mono - last_status_mono) >= DEFAULT_STATUS_INTERVAL_S:
+                                last_status_mono = now_mono
+                                status["mr_session_ok"] = mr_session is not None
+                                status["rows_recorded"] = recorder.rows_recorded
+                                status["rows_flushed"] = recorder.rows_flushed
+                                status["dropped_rows"] = recorder.dropped_rows
+                                status["flush_failures"] = recorder.flush_failures
+                                status["files_written"] = recorder.files_written
+                                status["updated_at"] = datetime.now(timezone.utc).isoformat()
+                                await asyncio.to_thread(_write_status, dict(status))
+                    finally:
+                        if mr_session is not None:
+                            on_disc = getattr(mr_session, "on_ws_disconnect", None)
+                            if callable(on_disc):
+                                try:
+                                    await asyncio.to_thread(on_disc)
+                                except Exception as disc_err:
+                                    log.warning("hl_spot_stream mr_session.on_ws_disconnect failed: %s", disc_err)
             except Exception as e:
                 if stop_event.is_set():
                     break
