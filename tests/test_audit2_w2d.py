@@ -681,17 +681,23 @@ def test_high28_stream_subscribes_active_tf_backfills_tf_and_forwards_official_c
             "interval": "4h", "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.40,
             "vol_usd": 120_000.0, "n_trades": 90,
         }))
-        # Mid-bar tick: official 4h bar is parked but NOT finalized early!
+        # Mid-bar tick: official 4h bar is buffered as forming, NOT finalized early!
         res_mid = sess.on_ws_rows(rows_quiet, now_ms=next_4h + 2 * HOUR_MS)
         assert res_mid["evals"] == 0
         assert sess.hourly._pairs["QUIET/USDC"].n_bars == n_before
 
-        # After bar close + grace_s: official 4h bar finalizes with exact final close 10.40 and 0 dropped partial bars!
-        res_fin = sess.on_ws_rows([], now_ms=next_4h + FOUR_H_MS + 3_500)
+        # Next 4h bucket arrives on the same WS session -> confirms rollover of next_4h bar
+        # and finalizes it with exact final close 10.40 and 0 dropped partial bars!
+        res_fin = sess.on_ws_rows([("candles_4h", {
+            "pair": "QUIET/USDC", "hl_coin": "@222", "ts_ms": next_4h + FOUR_H_MS,
+            "interval": "4h", "open": 10.40, "high": 10.45, "low": 10.35, "close": 10.42,
+            "vol_usd": 5_000.0, "n_trades": 5,
+        })], now_ms=next_4h + FOUR_H_MS + 3_500)
         assert res_fin["evals"] == 1
         assert sess.hourly._pairs["QUIET/USDC"].n_bars == n_before + 1
         assert sess.hourly.dropped_partial_bars == 0
-        assert math.isclose(sess._last_close["QUIET/USDC"], 10.40, rel_tol=1e-9)
+        assert math.isclose(sess._last_close["QUIET/USDC"], 10.42, rel_tol=1e-9)
+        assert math.isclose(sess.hourly._pairs["QUIET/USDC"].closes[-1], 10.40, rel_tol=1e-9)
     finally:
         _wipe_db(snapshot_ids=snap_ids, wipe_all_mr_snaps=True)
 

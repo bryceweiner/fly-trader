@@ -776,11 +776,14 @@ def _main_loop(stop_event: threading.Event | None = None) -> None:
     record_event("info", "pipeline", "training pipeline worker started", {"interval_days": INTERVAL_DAYS, "subprocess": SUBPROCESS, "nice": config.TRAIN_SUBPROCESS_NICE})
     while not (stop_event is not None and stop_event.is_set()):
         try:
-            is_due = due(state(), handed_over=_handed_over())
+            st = state()
+            is_due = due(st, handed_over=_handed_over())
         except psycopg.OperationalError as e:
             log.warning("training pipeline transient database error checking schedule (%s: %s); retrying in 30s", type(e).__name__, e)
             (stop_event or threading.Event()).wait(30.0)
             continue
+        if stop_event is not None and stop_event.is_set():
+            break
         if is_due:
             try:
                 run(stop_event)
@@ -795,7 +798,7 @@ def _main_loop(stop_event: threading.Event | None = None) -> None:
                 _save(stage="failed", last_error=f"{type(e).__name__}: {e}"[:300], retry_after=(_now() + timedelta(seconds=RETRY_S)).isoformat())
         else:
             try:
-                pending_replays = replay_due_chains(state())
+                pending_replays = replay_due_chains(st)
                 if pending_replays:
                     run_pending_replays(pending_replays, stop_event)
             except psycopg.OperationalError as e:
