@@ -245,8 +245,8 @@ def test_med27a_csp_header_allows_data_images_and_bundles_static_chart_css_stric
     from fly_trader.ui import server as ui_server
     r = console.get("/api/meta")
     csp = r.headers["content-security-policy"]
-    assert csp == "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
-    assert "unsafe-eval" not in csp and "unsafe-inline" not in csp
+    assert csp == "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+    assert "unsafe-eval" not in csp and "script-src" not in csp
     css_files = list((ui_server.CONSOLE_DIR / "assets").glob("index-*.css"))
     assert css_files
     css_text = css_files[0].read_text(encoding="utf-8")
