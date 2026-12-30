@@ -714,11 +714,6 @@ def build_parser() -> argparse.ArgumentParser:
     hte.add_argument("--holdout-days", type=int, default=180)
     hte.add_argument("--assets", default=None, help="comma-separated asset override")
     hte.set_defaults(fn=_cmd_hl_train_ensemble)
-    hti = sub.add_parser("hl-train-intraday", help="train & validate hl-intraday-v2 ohlc_mtf_15m_kelly (15m/1h OHLC + half-Kelly)")
-    hti.add_argument("--days", type=int, default=180)
-    hti.add_argument("--holdout-days", type=int, default=30)
-    hti.add_argument("--assets", default=None, help="comma-separated asset override")
-    hti.set_defaults(fn=_cmd_hl_train_intraday)
     htr = sub.add_parser("hl-train-rules", help="validate TradingView + Britpip7 TMS deterministic Go/No-Go playbooks across 15m/4h/1D")
     htr.add_argument("--timeframes", default="15min,4h,1D", help="comma-separated timeframes (15min,4h,1D)")
     htr.add_argument("--days-15m", type=int, default=180)
@@ -996,13 +991,6 @@ def _cmd_hl_train_ensemble(args) -> None:
     from .hl.ensemble import train_and_validate_ensemble
     assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
     print(_json.dumps(train_and_validate_ensemble(assets=assets, holdout_days=args.holdout_days), indent=2, default=str))
-
-
-def _cmd_hl_train_intraday(args) -> None:
-    import json as _json
-    from .hl.intraday import train_and_validate_intraday
-    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
-    print(_json.dumps(train_and_validate_intraday(days=args.days, holdout_days=args.holdout_days, assets=assets), indent=2, default=str))
 
 
 def _cmd_hl_train_rules(args) -> None:

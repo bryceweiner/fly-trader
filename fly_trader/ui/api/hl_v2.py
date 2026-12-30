@@ -200,8 +200,8 @@ def overview(params: dict) -> dict:
 def validation(params: dict) -> dict:
     from ...hl.ensemble import ENSEMBLE_FAMILY
     from ...hl.fly import HL_FLY_FAMILY
-    from ...hl.intraday import INTRADAY_FAMILY
     from ...hl.rules_engine import RULES_FAMILY
+    INTRADAY_FAMILY = "ohlc_mtf_15m_kelly"
 
     models = q("SELECT id, ts, family, sha256, data_version, gate_fingerprint, deployable, reason, metrics FROM hl_models ORDER BY id DESC LIMIT 30")
     for m in models:

@@ -72,7 +72,9 @@ from .recorder import _agg_source, load_history_panel, load_max_history_panel, r
 from .risk import blended_covariance, portfolio_risk_metrics
 from .validation import (
     ReplayResult,
+    cagr_calmar,
     compute_pbo,
+    cpcv_pbo_from_returns,
     effective_trial_count,
     hansen_spa_pvalue,
     newey_west_tstat,
@@ -80,6 +82,7 @@ from .validation import (
     purged_cpcv_splits,
     record_trial,
     romano_wolf_stepdown,
+    solve_cvar99_weight,
     stationary_bootstrap_ci,
 )
 
@@ -731,6 +734,7 @@ def replay_rules_slice(
     friction_mult: float = 1.0,
     latency_bars: int = 1,
     max_hold_bars: int | None = None,
+    maint_margin_rate: float = 0.05,
 ) -> tuple[ReplayResult, dict]:
     """Conservative discrete-event trade replay with intra-bar SL-first tie-break, TP1->BE, TP2->TP1, AOC & funding."""
     idx = b["idx"][start_i:end_i]
@@ -750,6 +754,8 @@ def replay_rules_slice(
     total_fund = 0.0
     total_imp = 0.0
     total_gross = 0.0
+    liquidation_deficit_usd = 0.0
+    liquidated = False
     n_trades = 0
     pb_counts: dict[str, int] = {}
     exit_counts: dict[str, int] = {}
@@ -777,6 +783,9 @@ def replay_rules_slice(
 
     for li in range(n_t):
         gi = start_i + li
+        if liquidated:
+            eq_curve.append(max(cash, 0.0))
+            continue
         # Refresh Ledoit-Wolf + tail covariance roughly once/day
         if li % max(1, int(bars_per_day)) == 0 and gi >= 30:
             r_win = b["rets_np"][max(0, gi - 180):gi]
@@ -821,14 +830,14 @@ def replay_rules_slice(
             cand_beta = side * risk_w * float(cur_betas[j])
             if abs(beta_now + cand_beta) > max_abs_beta and abs(beta_now + cand_beta) > abs(beta_now):
                 continue
-            # CVaR99 cap check
-            w_tmp = np.zeros(n_a, dtype=np.float64)
+            # Exact quadratic CVaR99 cap check against existing portfolio weights
+            w_exist = np.zeros(n_a, dtype=np.float64)
             for jj, p in pos.items():
-                w_tmp[jj] = p["side"] * p["qty"] * float(b["o_np"][gi, jj]) / eq
-            w_tmp[j] = side * risk_w
-            _gl, _nb, cv_f = portfolio_risk_metrics(w_tmp, cur_cov, bars_per_day=bars_per_day, betas=cur_betas)
-            if cv_f > cvar_99_limit and cv_f > 1e-9:
-                risk_w *= cvar_99_limit / cv_f
+                w_exist[jj] = p["side"] * p["qty"] * float(b["o_np"][gi, jj]) / eq
+            risk_w = solve_cvar99_weight(
+                w_exist, j, side, risk_w, cur_cov,
+                bars_per_day=bars_per_day, cvar_99_limit=cvar_99_limit,
+            )
             notional = risk_w * eq
             if notional < 10.0:
                 continue
@@ -879,13 +888,13 @@ def replay_rules_slice(
             cand_beta = s * add_w * float(cur_betas[j])
             if abs(beta_now + cand_beta) > max_abs_beta and abs(beta_now + cand_beta) > abs(beta_now):
                 continue
-            w_tmp = np.zeros(n_a, dtype=np.float64)
+            w_exist = np.zeros(n_a, dtype=np.float64)
             for jj, pp in pos.items():
-                w_tmp[jj] = pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) / eq_now
-            w_tmp[j] = s * (cur_w_j + add_w)
-            _gl, _nb, cv_f = portfolio_risk_metrics(w_tmp, cur_cov, bars_per_day=bars_per_day, betas=cur_betas)
-            if cv_f > cvar_99_limit and cv_f > 1e-9:
-                add_w *= cvar_99_limit / cv_f
+                w_exist[jj] = pp["side"] * pp["qty"] * float(b["o_np"][gi, jj]) / eq_now
+            add_w = solve_cvar99_weight(
+                w_exist, j, s, add_w, cur_cov,
+                bars_per_day=bars_per_day, cvar_99_limit=cvar_99_limit,
+            )
             add_not = add_w * eq_now
             if add_not < 10.0:
                 continue
@@ -953,20 +962,23 @@ def replay_rules_slice(
                 del pos[j]
                 continue
 
-            # 3b. Stepped TP1 (close 50%, move SL -> breakeven + fee buffer)
-            if not p["tp1_hit"]:
+            # 3b. Stepped TP1 (close 50%, move SL -> breakeven + fee buffer).
+            # Under use_maker=True, defer TP1/TP2 triggers strictly to gi > entry_gi (no same-bar high-before-low look-ahead).
+            # Model TP1/TP2 consistently as conservative taker IOC (matching live engine._partial_exit_rules).
+            allow_tp = (not use_maker) or (gi > p["entry_gi"])
+            if allow_tp and not p["tp1_hit"]:
                 tp1_hit = (hi >= p["tp1_px"]) if s > 0 else (lo <= p["tp1_px"])
                 if tp1_hit:
-                    _exit_qty(p["qty"] * 0.5, p["tp1_px"], "tp1", passive=use_maker)
+                    _exit_qty(p["qty"] * 0.5, p["tp1_px"], "tp1", passive=False)
                     p["tp1_hit"] = True
                     be_px = p["entry_px"] * (1.0 + BE_FEE_BUFFER) if s > 0 else p["entry_px"] * (1.0 - BE_FEE_BUFFER)
                     p["stop_px"] = max(p["stop_px"], be_px) if s > 0 else min(p["stop_px"], be_px)
 
             # 3c. Stepped TP2 (close 50% of remaining = 25% orig, move SL -> TP1)
-            if p["tp1_hit"] and not p["tp2_hit"] and p["qty"] > 1e-12:
+            if allow_tp and p["tp1_hit"] and not p["tp2_hit"] and p["qty"] > 1e-12:
                 tp2_hit = (hi >= p["tp2_px"]) if s > 0 else (lo <= p["tp2_px"])
                 if tp2_hit:
-                    _exit_qty(p["qty"] * 0.5, p["tp2_px"], "tp2", passive=use_maker)
+                    _exit_qty(p["qty"] * 0.5, p["tp2_px"], "tp2", passive=False)
                     p["tp2_hit"] = True
                     p["stop_px"] = max(p["stop_px"], p["tp1_px"]) if s > 0 else min(p["stop_px"], p["tp1_px"])
 
@@ -998,7 +1010,39 @@ def replay_rules_slice(
                 if aoc_ok and all(jj != j for _, jj in pending_aocs):
                     pending_aocs.append((gi + 1, j))
 
-        # 4. Schedule new entries at gi + lat from bar gi GO decisions
+        # 4. Maintenance-margin / bankruptcy liquidation check (prevents negative equity & return sign inversion)
+        unrl = sum(p["side"] * p["qty"] * (float(b["c_np"][gi, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
+        gross_ntl = sum(p["qty"] * float(b["c_np"][gi, j]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
+        eq_now_bar = cash + unrl
+        if eq_now_bar <= 0.0 or (pos and maint_margin_rate > 0.0 and eq_now_bar <= maint_margin_rate * gross_ntl):
+            for jj in list(pos):
+                p = pos[jj]
+                cl_l = float(b["c_np"][gi, jj])
+                if not (math.isfinite(cl_l) and cl_l > 0.0):
+                    cl_l = float(p["entry_px"])
+                vol_l = float(b["v_np"][gi, jj]) if math.isfinite(b["v_np"][gi, jj]) else 1e6
+                sig_l = max(0.004, float(p["atr7"]) / max(cl_l, 1e-12))
+                gross_l = p["side"] * p["qty"] * (cl_l - p["entry_px"])
+                fee_l, imp_l = _cost_rate(p["qty"] * cl_l, vol_l, sig_l, passive=False)
+                cash += gross_l - fee_l - imp_l
+                total_gross += gross_l
+                total_fees += fee_l
+                total_imp += imp_l
+                n_trades += 1
+                p["net_acc"] += gross_l - fee_l - imp_l
+                pb_pnl[p["playbook"]] = pb_pnl.get(p["playbook"], 0.0) + p["net_acc"]
+                exit_counts["liquidation"] = exit_counts.get("liquidation", 0) + 1
+                del pos[jj]
+            pending_entries.clear()
+            pending_aocs.clear()
+            if cash < 0.0:
+                liquidation_deficit_usd += -cash
+                cash = 0.0
+            liquidated = True
+            eq_curve.append(max(cash, 0.0))
+            continue
+
+        # 5. Schedule new entries at gi + lat from bar gi GO decisions
         if gi + lat < end_i:
             for j, asset in enumerate(cols):
                 if j in pos:
@@ -1007,14 +1051,19 @@ def replay_rules_slice(
                 if dec_j and dec_j["side"] != 0:
                     pending_entries.append((gi + lat, gi, j, dec_j))
 
-        # 5. Mark-to-market equity
-        unrl = sum(p["side"] * p["qty"] * (float(b["c_np"][gi, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][gi, j]))
-        eq_curve.append(cash + unrl)
+        # 6. Mark-to-market equity
+        eq_curve.append(eq_now_bar)
 
-    # Compute daily returns (UTC day close-to-close)
+    # Compute daily returns (UTC day close-to-close; post-liquidation equity <= 0 emits 0.0 returns, never sign-inverted)
     eq_s = pd.Series(eq_curve, index=idx)
     day_eq = eq_s.resample("1D").last().dropna()
-    d_rets = day_eq.pct_change().dropna().to_numpy(dtype=np.float64)
+    day_eq_arr = np.maximum(day_eq.to_numpy(dtype=np.float64), 0.0)
+    d_rets_list: list[float] = []
+    for k_d in range(1, len(day_eq_arr)):
+        prev_e = float(day_eq_arr[k_d - 1])
+        cur_e = float(day_eq_arr[k_d])
+        d_rets_list.append(0.0 if prev_e <= 1e-9 else (cur_e - prev_e) / prev_e)
+    d_rets = np.asarray(d_rets_list, dtype=np.float64)
     n_days = len(d_rets)
     net_pnl = float(eq_curve[-1] - capital_usd) if eq_curve else 0.0
     sd_d = float(np.std(d_rets, ddof=1)) if n_days > 1 else 0.0
@@ -1022,17 +1071,17 @@ def replay_rules_slice(
     neg_d = d_rets[d_rets < 0]
     dd_sd = float(np.std(neg_d, ddof=1)) if len(neg_d) > 1 else 0.0
     sortino = (float(np.mean(d_rets)) / dd_sd * math.sqrt(365.0)) if dd_sd > 1e-12 else 0.0
-    arr_eq = np.asarray(eq_curve, dtype=np.float64)
+    arr_eq = np.maximum(np.asarray(eq_curve, dtype=np.float64), 0.0)
     peaks = np.maximum.accumulate(arr_eq)
     dd_pct = float(np.max((peaks - arr_eq) / np.maximum(peaks, 1e-9)) * 100.0) if len(arr_eq) else 0.0
-    calmar = (net_pnl / capital_usd * 100.0) / max(dd_pct, 1.0) if n_days > 0 else 0.0
+    calmar = cagr_calmar(eq_curve, n_days, dd_pct, capital_usd=capital_usd, dd_floor_pct=1.0)
     q01 = float(np.quantile(d_rets, 0.01)) if n_days >= 5 else 0.0
     cvar99 = float(-np.mean(d_rets[d_rets <= q01]) * 100.0) if (n_days >= 5 and np.any(d_rets <= q01)) else 0.0
     mean_bps = ((net_pnl / max(capital_usd, 1.0)) * 1e4 / max(n_trades, 1)) if n_trades else 0.0
 
-    # Conservation sanity (unrealized included)
+    # Conservation sanity (unrealized + exchange-absorbed liquidation deficit included)
     unrl_end = sum(p["side"] * p["qty"] * (float(b["c_np"][end_i - 1, j]) - p["entry_px"]) for j, p in pos.items() if math.isfinite(b["c_np"][end_i - 1, j]))
-    cons_err = abs((capital_usd + total_gross + total_fund - total_fees - total_imp + unrl_end) - eq_curve[-1])
+    cons_err = abs((capital_usd + total_gross + total_fund - total_fees - total_imp + liquidation_deficit_usd + unrl_end) - eq_curve[-1])
 
     res = ReplayResult(
         equity_curve=[round(x, 4) for x in eq_curve],
@@ -1057,6 +1106,8 @@ def replay_rules_slice(
         "pb_pnl": {k: round(v, 2) for k, v in pb_pnl.items()},
         "gross_pnl_usd": round(total_gross, 2),
         "conservation_err_usd": float(cons_err),
+        "liquidated": liquidated,
+        "liquidation_deficit_usd": round(liquidation_deficit_usd, 4),
     }
     return res, diag
 
@@ -1083,17 +1134,7 @@ class HLV2RulesModel:
 
     def predict_live_decisions(self, panel: pd.DataFrame, *, as_of=None) -> tuple[dict[str, dict], dict]:
         """Run the exact canonical Go/No-Go pipeline on the latest completed bar of ``panel``."""
-        if self.timeframe == "4h":
-            work = panel
-            if as_of is not None and not panel.empty:
-                cutoff = pd.Timestamp(as_of)
-                cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
-                work = panel.copy()
-                work["ts"] = pd.to_datetime(work["ts"], utc=True)
-                work = work[(work["ts"] + pd.Timedelta("4h")) <= cutoff]
-            mats = _pivot_ohlcv(work)
-        else:
-            mats = resample_panel_ohlcv(panel, self.timeframe, as_of=as_of, drop_incomplete=(as_of is not None))
+        mats = resample_panel_ohlcv(panel, self.timeframe, as_of=as_of, drop_incomplete=(as_of is not None))
         b = compute_rules_bundle(mats, timeframe=self.timeframe)
         t_last = len(b["idx"]) - 1
         if t_last < 40:
@@ -1199,18 +1240,7 @@ def _evaluate_tf_candidates(
     )
 
     # PBO over 6-group contiguous splits of daily returns
-    splits = purged_cpcv_splits(np.arange(min_d, dtype=float), np.arange(min_d, dtype=float) + 2.0, n_groups=6, n_test_groups=2, embargo_s=2.0) if min_d >= 30 else []
-    if splits:
-        is_m = np.zeros((len(splits), len(cand_specs)))
-        oos_m = np.zeros((len(splits), len(cand_specs)))
-        for si, (tr, va) in enumerate(splits):
-            for j in range(len(cand_specs)):
-                x_tr, x_va = R_mat[tr, j], R_mat[va, j]
-                is_m[si, j] = (float(x_tr.mean()) / max(float(x_tr.std()), 1e-9)) * math.sqrt(365.0)
-                oos_m[si, j] = (float(x_va.mean()) / max(float(x_va.std()), 1e-9)) * math.sqrt(365.0)
-        pbo_val = float(compute_pbo(is_m, oos_m)["pbo"])
-    else:
-        pbo_val = 0.5
+    pbo_val = float(cpcv_pbo_from_returns(R_mat, n_groups=6, n_test_groups=2, embargo_days=2.0)["pbo"])
 
     sr = psr_dsr(np.asarray(r_dev.daily_returns, dtype=np.float64), n_eff=neff)
     nw_t, nw_p = newey_west_tstat(np.asarray(r_dev.daily_returns, dtype=np.float64))
@@ -1393,21 +1423,9 @@ def train_and_validate_rules(
             neff_all = effective_trial_count(R_all)
             spa_p_all = hansen_spa(R_all, total_evaluated_candidates=total_evaluated)
             rw_surv_all = romano_wolf_stepdown(R_all)
-            splits_all = (
-                purged_cpcv_splits(np.arange(min_d_all, dtype=float), np.arange(min_d_all, dtype=float) + 2.0, n_groups=6, n_test_groups=2, embargo_s=2.0)
-                if min_d_all >= 30 else []
-            )
-            if splits_all:
-                is_all = np.zeros((len(splits_all), total_evaluated))
-                oos_all = np.zeros((len(splits_all), total_evaluated))
-                for si, (tr_s, va_s) in enumerate(splits_all):
-                    for j in range(total_evaluated):
-                        xt, xv = R_all[tr_s, j], R_all[va_s, j]
-                        is_all[si, j] = (float(xt.mean()) / max(float(xt.std()), 1e-9)) * math.sqrt(365.0)
-                        oos_all[si, j] = (float(xv.mean()) / max(float(xv.std()), 1e-9)) * math.sqrt(365.0)
-                pbo_all = float(compute_pbo(is_all, oos_all)["pbo"])
-            else:
-                pbo_all = float(win["pbo"])
+            pbo_all = float(cpcv_pbo_from_returns(
+                R_all, n_groups=6, n_test_groups=2, embargo_days=2.0, default_pbo=float(win["pbo"]),
+            )["pbo"])
         else:
             neff_all, spa_p_all, rw_surv_all, pbo_all = float(total_evaluated), 1.0, [], 0.5
 

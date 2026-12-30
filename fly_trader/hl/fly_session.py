@@ -212,6 +212,7 @@ class HLFlySession:
     def evaluate_bar(self, panel, now: datetime, *, cost_floor_bps: float = 6.0) -> tuple[dict[str, dict], dict]:
         assert self.fly is not None and self.bank is not None
         self.process_commands(now)
+        self.bank.decay_to(now.timestamp())
         decs, meta = self.fly.predict_live_decisions(panel, as_of=now, D=self.bank.D[0], cost_floor_bps=cost_floor_bps)
         # Strip large tensors before publishing UI JSON while retaining clean serializable checklists
         ui_items = {}

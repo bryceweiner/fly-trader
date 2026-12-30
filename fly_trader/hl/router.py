@@ -25,6 +25,7 @@ import httpx
 
 from .. import config
 from ..db.connection import transaction
+from . import LIVE_BOOK
 from .signing import (
     address_from_key,
     build_cancel_action,
@@ -46,6 +47,10 @@ from .venue import (
 )
 
 log = logging.getLogger(__name__)
+
+
+class CrossBookCloidError(ValueError):
+    """Raised when a deterministic cloid collides with a WAL intent owned by a different book."""
 
 
 @dataclass
@@ -148,7 +153,7 @@ class OrderRouter:
         return self._nonce_wallet
 
     def _is_live_mode(self) -> bool:
-        return bool(config.HL_LIVE_ENABLED and self.book == "live_hl_v2")
+        return bool(config.HL_LIVE_ENABLED and self.book == LIVE_BOOK)
 
     def _is_clock_skew_ok(self) -> bool:
         if not self.clock_skew_ok:
@@ -249,6 +254,10 @@ class OrderRouter:
         with transaction() as conn:
             existing = conn.execute("SELECT * FROM hl_order_intents WHERE cloid = %s", (cloid,)).fetchone()
             if existing:
+                if str(existing.get("book") or "") != self.book:
+                    raise CrossBookCloidError(
+                        f"cross-book cloid collision on {cloid}: owned by {existing.get('book')!r}, not {self.book!r}"
+                    )
                 return dict(existing)
             row = conn.execute(
                 """INSERT INTO hl_order_intents (
@@ -311,6 +320,11 @@ class OrderRouter:
     def get_resting_snapshot(self) -> dict[str, dict]:
         with self._lock:
             return {k: dict(v) for k, v in self._resting.items()}
+
+    def has_resting_for(self, asset: str) -> bool:
+        a = asset.upper()
+        with self._lock:
+            return any(v.get("asset") == a for v in self._resting.values())
 
     def _parse_order_status(self, st: dict, fallback_qty: float, fallback_px: float,
                             *, maker_fee: float = 0.00015, taker_fee: float = 0.00045, tif: str = "Ioc") -> dict:
@@ -580,12 +594,33 @@ class OrderRouter:
             return {"ok": False, "state": "rejected", "reason": f"internal STP blocked self-cross on {intent.asset}"}
 
         cloid = intent.resolve_cloid()
-        row = self._wal_insert(intent)
+        if str(intent.book or "") != self.book:
+            return {"ok": False, "state": "rejected", "cloid": cloid, "reason": f"intent book {intent.book!r} != router book {self.book!r}"}
+
+        # Exits-only safety gate on live_hl_v2 / live_broadcast=True: NEVER fall back to shadow simulation!
+        is_live_target = bool(live_broadcast or self.book == LIVE_BOOK)
+        if is_live_target:
+            if not config.HL_LIVE_ENABLED and not intent.reduce_only:
+                return {"ok": False, "state": "rejected", "cloid": cloid, "reason": "HL_LIVE_ENABLED=False"}
+            if self.book != LIVE_BOOK:
+                return {"ok": False, "state": "rejected", "cloid": cloid, "reason": f"live_broadcast requires {LIVE_BOOK}, got {self.book}"}
+            if not live_broadcast:
+                return {"ok": False, "state": "rejected", "cloid": cloid, "reason": "live_broadcast disabled for live_hl_v2"}
+
+        try:
+            row = self._wal_insert(intent)
+        except CrossBookCloidError as e:
+            log.error("hl router[%s]: %s", self.book, e)
+            return {"ok": False, "state": "rejected", "cloid": cloid, "reason": str(e)}
+        if "book" in row and str(row.get("book") or "") != self.book:
+            err = f"cross-book cloid collision on {cloid}: owned by {row.get('book')!r}, not {self.book!r}"
+            log.error("hl router[%s]: %s", self.book, err)
+            return {"ok": False, "state": "rejected", "cloid": cloid, "reason": err}
         # Treat already-sent pending WAL rows as ambiguous ('unknown') and check orderStatus BEFORE re-submitting!
         if row["state"] == "pending" and row.get("sent_at") is not None:
             self._wal_update(cloid, state="unknown", error="found pending row with sent_at set; querying orderStatus before retry")
             row = {**row, "state": "unknown"}
-        if row["state"] == "unknown" and live_broadcast and self.book == "live_hl_v2" and config.HL_LIVE_ENABLED:
+        if row["state"] == "unknown" and is_live_target and self.book == LIVE_BOOK and (config.HL_LIVE_ENABLED or intent.reduce_only):
             st = self.query_order_status(cloid)
             if st:
                 parsed = self._parse_order_status(st, sz_q, intent.limit_px, maker_fee=maker_fee, taker_fee=taker_fee, tif=intent.tif)
@@ -613,11 +648,11 @@ class OrderRouter:
             # Idempotent hit: this deterministic cloid already reached a later state!
             return {"ok": row["state"] in ("acked", "filled", "partial"), "state": row["state"], "cloid": cloid, "idempotent_replay": True, "row": row}
 
-        # Shadow-live mode (never hits /exchange)
-        if not live_broadcast or self.book != "live_hl_v2" or not config.HL_LIVE_ENABLED:
+        # Shadow-live mode strictly for non-live books (never hits /exchange; live_hl_v2 NEVER enters here)
+        if not is_live_target:
             return self._simulate_shadow(intent, sz_q, best_bid=best_bid, best_ask=best_ask, maker_fee=maker_fee, taker_fee=taker_fee)
 
-        # Live broadcast path: strict default-deny guards
+        # Live broadcast path: strict default-deny guards (exits-only permits reduce_only=True when HL_LIVE_ENABLED=False)
         from ..netguard import refuse_broadcast
         refuse_broadcast(self.exchange_url, f"Hyperliquid order {intent.asset}")
         if not self.private_key or not self.effective_account:
@@ -627,7 +662,7 @@ class OrderRouter:
         px_wire = format_price_wire(intent.limit_px, intent.sz_decimals, rounding="down" if intent.side > 0 else "up")
         sz_wire = format_size_wire(sz_q, intent.sz_decimals, reduce_only=intent.reduce_only)
         action = build_order_action(intent.asset_idx, intent.side > 0, px_wire, sz_wire, intent.reduce_only, intent.tif, cloid)
-        nonce = self._next_nonce()
+        nonce = self._next_nonce(live_mode=True)
         payload = self._sign_and_envelope(action, nonce, allow_expires=not intent.reduce_only)
         self._wal_update(cloid, sent_at=datetime.now(timezone.utc))
         try:
@@ -681,7 +716,8 @@ class OrderRouter:
             self.mark_resting_removed(cloid)
             out_fill = {"ok": True, "state": st_name, "cloid": cloid, "oid": fl.get("oid"), "filled_qty": f_sz, "avg_fill_px": f_px, "fee_usd": fee_u}
             if fl.get("tid") is not None:
-                out_fill["tid"] = str(fl["tid"])
+                # Preserve exchange tid for auditability without colliding with order-level http:{cloid} primary keys
+                out_fill["exchange_tid"] = str(fl["tid"])
             return out_fill
         if st_top == "ok" and isinstance(first, dict) and "resting" in first:
             oid = first["resting"].get("oid")
@@ -730,38 +766,51 @@ class OrderRouter:
         return {"ok": True, "state": "acked", "cloid": cloid, "shadow": True}
 
     def fill_shadow_resting(self, mids: dict[str, float], *, max_age_s: float = 900.0) -> list[dict]:
-        """Fill resting shadow post-only ``Alo`` orders STRICTLY on trade-through; cancel stale orders."""
+        """Fill resting shadow post-only ``Alo`` orders STRICTLY on trade-through; cancel stale orders.
+
+        Atomically claims/pops resting orders INSIDE ``self._lock`` so concurrent ``simulate_trade_through``
+        cannot race and double-fill the same ``cloid``.
+        """
         fills: list[dict] = []
+        claimed_fills: list[tuple[str, str, int, float, float, float, float, float, bool, str]] = []
+        claimed_expired: list[tuple[str, float]] = []
         now_m = time.monotonic()
         now = datetime.now(timezone.utc)
         with self._lock:
-            items = [(c, dict(v)) for c, v in self._resting.items()]
-        for cloid, r in items:
-            a = r["asset"]
-            side = int(r["side"])
-            px = float(r["px"])
-            age = now_m - float(r.get("ts") or now_m)
-            mid = mids.get(a)
-            crossed = mid is not None and math.isfinite(mid) and ((side > 0 and mid < px) or (side < 0 and mid > px))
-            if crossed:
-                sz_dec = r.get("sz_decimals")
-                qty = sub_size(float(r.get("qty") or 0.0), float(r.get("filled_qty") or 0.0), sz_decimals=int(sz_dec) if sz_dec is not None else None)
-                if qty <= 1e-12:
-                    self.mark_resting_removed(cloid)
-                    continue
-                mf = float(r.get("maker_fee") or 0.00015)
-                cum_qty = add_size(float(r.get("filled_qty") or 0.0), qty, sz_decimals=int(sz_dec) if sz_dec is not None else None)
-                fee_u = qty * px * mf
-                self._wal_update(cloid, state="filled", filled_qty=cum_qty, avg_fill_px=px, fee_usd=cum_qty * px * mf, acked_at=now)
-                self.mark_resting_removed(cloid)
-                fills.append({
-                    "cloid": cloid, "asset": a, "side": side, "qty": qty, "fill_px": px,
-                    "fee_usd": fee_u, "reduce_only": bool(r.get("reduce_only")),
-                    "strategy": str(r.get("strategy") or "alo"), "fill_ts": now,
-                })
-            elif age >= max_age_s:
-                self.mark_resting_removed(cloid)
-                self._wal_update(cloid, state="cancelled", error=f"Alo expired after {int(age)}s")
+            for cloid in list(self._resting):
+                r = self._resting[cloid]
+                a = r["asset"]
+                side = int(r["side"])
+                px = float(r["px"])
+                age = now_m - float(r.get("ts") or now_m)
+                mid = mids.get(a)
+                crossed = mid is not None and math.isfinite(mid) and ((side > 0 and mid < px) or (side < 0 and mid > px))
+                if crossed:
+                    sz_dec = r.get("sz_decimals")
+                    prev_filled = float(r.get("filled_qty") or 0.0)
+                    qty = sub_size(float(r.get("qty") or 0.0), prev_filled, sz_decimals=int(sz_dec) if sz_dec is not None else None)
+                    self._resting.pop(cloid, None)
+                    if qty <= 1e-12:
+                        continue
+                    mf = float(r.get("maker_fee") or 0.00015)
+                    cum_qty = add_size(prev_filled, qty, sz_decimals=int(sz_dec) if sz_dec is not None else None)
+                    fee_u = qty * px * mf
+                    claimed_fills.append((
+                        cloid, a, side, qty, cum_qty, px, mf, fee_u,
+                        bool(r.get("reduce_only")), str(r.get("strategy") or "alo"),
+                    ))
+                elif age >= max_age_s:
+                    self._resting.pop(cloid, None)
+                    claimed_expired.append((cloid, age))
+        for cloid, a, side, qty, cum_qty, px, mf, fee_u, reduce_only, strategy in claimed_fills:
+            self._wal_update(cloid, state="filled", filled_qty=cum_qty, avg_fill_px=px, fee_usd=cum_qty * px * mf, acked_at=now)
+            fills.append({
+                "cloid": cloid, "asset": a, "side": side, "qty": qty, "fill_px": px,
+                "fee_usd": fee_u, "reduce_only": reduce_only,
+                "strategy": strategy, "fill_ts": now,
+            })
+        for cloid, age in claimed_expired:
+            self._wal_update(cloid, state="cancelled", error=f"Alo expired after {int(age)}s")
         return fills
 
     def simulate_trade_through(
@@ -772,49 +821,61 @@ class OrderRouter:
         *,
         maker_fee: float = 0.00015,
     ) -> list[dict]:
-        """Fill resting shadow ``Alo`` orders strictly on subsequent trade-throughs (never passive touch)."""
+        """Fill resting shadow ``Alo`` orders strictly on subsequent trade-throughs (never passive touch).
+
+        Atomically advances ``filled_qty`` (or pops on completion) INSIDE ``self._lock`` so concurrent
+        ``fill_shadow_resting`` cannot double-fill the same ``cloid``.
+        """
         if not (math.isfinite(trade_px) and trade_px > 0 and math.isfinite(trade_sz) and trade_sz > 0):
             return []
         fills: list[dict] = []
+        claimed: list[tuple[str, int, int, float, float, float, float, float, bool, str, str]] = []
         a = asset.upper()
         with self._lock:
-            items = [(c, dict(v)) for c, v in self._resting.items() if v["asset"] == a]
-        for cloid, r in items:
-            side = int(r["side"])
-            lim_px = float(r["px"])
-            # Strict trade-through: buy fills only if trade prints strictly below bid; sell strictly above ask
-            crossed = (side > 0 and trade_px < lim_px) or (side < 0 and trade_px > lim_px)
-            if not crossed:
-                continue
-            sz_dec = r.get("sz_decimals")
-            rem = sub_size(float(r.get("qty", 0.0)), float(r.get("filled_qty", 0.0)), sz_decimals=int(sz_dec) if sz_dec is not None else None)
-            if rem <= 1e-12:
-                self.mark_resting_removed(cloid)
-                continue
-            f_sz = min(rem, float(trade_sz))
-            f_sz = format_size(f_sz, int(sz_dec)) if sz_dec is not None else f_sz
-            if f_sz <= 0:
-                continue
-            new_filled = add_size(float(r.get("filled_qty", 0.0)), f_sz, sz_decimals=int(sz_dec) if sz_dec is not None else None)
-            mf = float(r.get("maker_fee", maker_fee))
-            fee_u = f_sz * lim_px * mf
-            done = sub_size(float(r.get("qty", 0.0)), new_filled, sz_decimals=int(sz_dec) if sz_dec is not None else None) <= 1e-12
-            st_new = "filled" if done else "partial"
+            for cloid in list(self._resting):
+                r = self._resting[cloid]
+                if r.get("asset") != a:
+                    continue
+                side = int(r["side"])
+                lim_px = float(r["px"])
+                # Strict trade-through: buy fills only if trade prints strictly below bid; sell strictly above ask
+                crossed = (side > 0 and trade_px < lim_px) or (side < 0 and trade_px > lim_px)
+                if not crossed:
+                    continue
+                sz_dec = r.get("sz_decimals")
+                prev_filled = float(r.get("filled_qty", 0.0))
+                rem = sub_size(float(r.get("qty", 0.0)), prev_filled, sz_decimals=int(sz_dec) if sz_dec is not None else None)
+                if rem <= 1e-12:
+                    self._resting.pop(cloid, None)
+                    continue
+                f_sz = min(rem, float(trade_sz))
+                f_sz = format_size(f_sz, int(sz_dec)) if sz_dec is not None else f_sz
+                if f_sz <= 0:
+                    continue
+                new_filled = add_size(prev_filled, f_sz, sz_decimals=int(sz_dec) if sz_dec is not None else None)
+                mf = float(r.get("maker_fee", maker_fee))
+                fee_u = f_sz * lim_px * mf
+                done = sub_size(float(r.get("qty", 0.0)), new_filled, sz_decimals=int(sz_dec) if sz_dec is not None else None) <= 1e-12
+                st_new = "filled" if done else "partial"
+                if done:
+                    self._resting.pop(cloid, None)
+                else:
+                    r["filled_qty"] = new_filled
+                claimed.append((
+                    cloid, int(r["asset_idx"]), side, f_sz, new_filled, lim_px, mf, fee_u,
+                    bool(r.get("reduce_only", False)), str(r.get("strategy") or ""), st_new,
+                ))
+        for cloid, asset_idx, side, f_sz, new_filled, lim_px, mf, fee_u, reduce_only, strategy, st_new in claimed:
             self._wal_update(
                 cloid, state=st_new, filled_qty=new_filled, avg_fill_px=lim_px,
                 fee_usd=new_filled * lim_px * mf,
             )
-            with self._lock:
-                if done:
-                    self._resting.pop(cloid, None)
-                elif cloid in self._resting:
-                    self._resting[cloid]["filled_qty"] = new_filled
             self.quota.record_action(filled_usd=f_sz * lim_px)
             fills.append({
-                "cloid": cloid, "asset": a, "asset_idx": int(r["asset_idx"]), "side": side,
+                "cloid": cloid, "asset": a, "asset_idx": asset_idx, "side": side,
                 "filled_qty": f_sz, "cum_filled_qty": new_filled, "fill_px": lim_px,
-                "fee_usd": fee_u, "reduce_only": bool(r.get("reduce_only", False)),
-                "strategy": str(r.get("strategy") or ""), "state": st_new,
+                "fee_usd": fee_u, "reduce_only": reduce_only,
+                "strategy": strategy, "state": st_new,
             })
         return fills
 
@@ -833,15 +894,23 @@ class OrderRouter:
         ok, why = self.can_cancel(cloid, urgent=urgent)
         if not ok:
             return {"ok": False, "reason": why}
-        if not live_broadcast or self.book != "live_hl_v2" or not config.HL_LIVE_ENABLED:
+        is_live_target = bool(live_broadcast or self.book == LIVE_BOOK)
+        if not is_live_target:
             self.mark_resting_removed(cloid)
             self._wal_update(cloid, state="cancelled")
             self.quota.record_action(is_cancel=True)
             return {"ok": True, "state": "cancelled", "cloid": cloid, "shadow": True}
+        if self.book != LIVE_BOOK:
+            return {"ok": False, "state": "rejected", "cloid": cloid, "reason": f"live_broadcast requires {LIVE_BOOK}, got {self.book}"}
+        if not live_broadcast:
+            return {"ok": False, "state": "rejected", "cloid": cloid, "reason": "live_broadcast disabled for live_hl_v2"}
+        if not self.private_key or not self.effective_account:
+            return {"ok": False, "state": "rejected", "cloid": cloid, "reason": "missing Hyperliquid credentials"}
+        # Exits-only mode: real exchange cancels remain active on live_hl_v2 even when HL_LIVE_ENABLED=False!
         from ..netguard import refuse_broadcast
         refuse_broadcast(self.exchange_url, f"Hyperliquid cancel {cloid}")
         action = build_cancel_by_cloid_action(asset_idx, cloid)
-        nonce = self._next_nonce()
+        nonce = self._next_nonce(live_mode=True)
         payload = self._sign_and_envelope(action, nonce, allow_expires=False)
         try:
             t0 = time.time() * 1000.0
@@ -868,13 +937,21 @@ class OrderRouter:
 
     def cancel_by_oid(self, asset_idx: int, oid: int, *, live_broadcast: bool = False) -> dict:
         """Cancel an exchange order by numeric ``oid`` (used for orphan open orders without a ``cloid``)."""
-        if not live_broadcast or self.book != "live_hl_v2" or not config.HL_LIVE_ENABLED:
+        is_live_target = bool(live_broadcast or self.book == LIVE_BOOK)
+        if not is_live_target:
             self.quota.record_action(is_cancel=True)
             return {"ok": True, "state": "cancelled", "oid": int(oid), "shadow": True}
+        if self.book != LIVE_BOOK:
+            return {"ok": False, "state": "rejected", "oid": int(oid), "reason": f"live_broadcast requires {LIVE_BOOK}, got {self.book}"}
+        if not live_broadcast:
+            return {"ok": False, "state": "rejected", "oid": int(oid), "reason": "live_broadcast disabled for live_hl_v2"}
+        if not self.private_key or not self.effective_account:
+            return {"ok": False, "state": "rejected", "oid": int(oid), "reason": "missing Hyperliquid credentials"}
+        # Exits-only mode: real exchange cancels remain active on live_hl_v2 even when HL_LIVE_ENABLED=False!
         from ..netguard import refuse_broadcast
         refuse_broadcast(self.exchange_url, f"Hyperliquid cancel oid={oid}")
         action = build_cancel_action(int(asset_idx), int(oid))
-        nonce = self._next_nonce()
+        nonce = self._next_nonce(live_mode=True)
         payload = self._sign_and_envelope(action, nonce, allow_expires=False)
         try:
             t0 = time.time() * 1000.0
@@ -914,10 +991,19 @@ class OrderRouter:
         live_broadcast: bool = False,
     ) -> dict:
         """Cancel all local resting orders AND every live exchange ``openOrders`` entry for ``effective_account``."""
-        cancelled = self.cancel_all_resting(live_broadcast=live_broadcast)
+        is_live_target = bool(live_broadcast or self.book == LIVE_BOOK)
+        if not is_live_target:
+            cancelled = self.cancel_all_resting(live_broadcast=False)
+            return {"ok": True, "cancelled": cancelled, "errors": []}
+        if self.book != LIVE_BOOK:
+            return {"ok": False, "cancelled": 0, "errors": [f"live_broadcast requires {LIVE_BOOK}, got {self.book}"]}
+        if not live_broadcast:
+            return {"ok": False, "cancelled": 0, "errors": ["live_broadcast disabled for live_hl_v2"]}
+        if not self.private_key or not self.effective_account:
+            return {"ok": False, "cancelled": 0, "errors": ["missing Hyperliquid credentials"]}
+        # Exits-only mode: real exchange cancels remain active on live_hl_v2 even when HL_LIVE_ENABLED=False!
+        cancelled = self.cancel_all_resting(live_broadcast=True)
         errors: list[str] = []
-        if not live_broadcast or self.book != "live_hl_v2" or not config.HL_LIVE_ENABLED:
-            return {"ok": True, "cancelled": cancelled, "errors": errors}
         open_orders = self.query_open_orders()
         if open_orders is None:
             err = "failed to query exchange openOrders for cancel_all_exchange_orders"

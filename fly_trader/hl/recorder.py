@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -94,6 +96,7 @@ class DailyParquetRecorder:
     def __init__(self, root: Path | None = None, flush_every: int = 200):
         self.root = root or ws_dir()
         self.flush_every = max(1, int(flush_every))
+        self._lock = threading.Lock()
         self._bufs: dict[tuple[str, str], list[dict]] = {}
         self._seq: dict[tuple[str, str], int] = {}
 
@@ -101,29 +104,53 @@ class DailyParquetRecorder:
         t = time.time() if ts_s is None else float(ts_s)
         day = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
         key = (day, stream)
-        buf = self._bufs.setdefault(key, [])
-        buf.append(row)
-        if len(buf) >= self.flush_every:
-            self._flush_key(key)
+        batch: tuple[list[dict], int] | None = None
+        with self._lock:
+            buf = self._bufs.setdefault(key, [])
+            buf.append(row)
+            if len(buf) >= self.flush_every:
+                rows = self._bufs.pop(key, [])
+                idx = self._seq.get(key, int(time.time() * 1000))
+                self._seq[key] = idx + 1
+                batch = (rows, idx)
+        if batch is not None:
+            self._write_batch(key, batch[0], batch[1])
 
     def flush(self) -> int:
         n = 0
-        for key in list(self._bufs):
+        with self._lock:
+            keys = list(self._bufs)
+        for key in keys:
             n += self._flush_key(key)
         return n
 
     def _flush_key(self, key: tuple[str, str]) -> int:
-        rows = self._bufs.pop(key, [])
+        with self._lock:
+            rows = self._bufs.pop(key, [])
+            if not rows:
+                return 0
+            idx = self._seq.get(key, int(time.time() * 1000))
+            self._seq[key] = idx + 1
+        return self._write_batch(key, rows, idx)
+
+    def _write_batch(self, key: tuple[str, str], rows: list[dict], idx: int) -> int:
         if not rows:
             return 0
         day, stream = key
         d = self.root / day
         d.mkdir(parents=True, exist_ok=True)
-        idx = self._seq.get(key, int(time.time() * 1000))
-        self._seq[key] = idx + 1
         out = d / f"{stream}_{idx}.parquet"
+        tmp = d / f".{stream}_{idx}_{os.getpid()}_{threading.get_ident()}.parquet.tmp"
         table = pa.Table.from_pylist(rows)
-        pq.write_table(table, out, compression="zstd")
+        try:
+            pq.write_table(table, tmp, compression="zstd")
+            os.replace(tmp, out)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return len(rows)
 
 
@@ -271,16 +298,24 @@ def backfill_universe(
     api_url: str | None = None,
     skip_existing: bool = False,
     incremental: bool = False,
+    hl_coin_map: dict[str, str] | None = None,
 ) -> dict:
     """Backfill real Hyperliquid hourly ``fundingHistory`` + 1m perp OHLCV for the top-N liquid HL perps."""
     url = api_url or config.HL_API_URL
     dst = out_dir or history_dir()
     dst.mkdir(parents=True, exist_ok=True)
+    coin_map: dict[str, str] = {str(k).upper(): str(v).strip() for k, v in (hl_coin_map or {}).items() if str(v).strip()}
     if assets:
         use_assets = sorted({a.upper() for a in assets})
+        for raw_a in assets:
+            s_a = str(raw_a).strip()
+            if s_a and s_a.upper() not in coin_map:
+                coin_map[s_a.upper()] = s_a
     else:
         st = sync_venue_state(api_url=url, max_assets=max_assets or config.HL_MAX_ASSETS, fetch_l2=False)
         use_assets = st.eligible_assets or select_liquid_universe(st.assets, max_assets=max_assets or config.HL_MAX_ASSETS)
+        for k, v in st.hl_coin_map.items():
+            coin_map.setdefault(k.upper(), v)
     now_dt = datetime.now(timezone.utc)
     end_ms = int(now_dt.timestamp() * 1000)
     start_ms = int((now_dt - timedelta(days=int(days))).timestamp() * 1000)
@@ -309,7 +344,8 @@ def backfill_universe(
                     log.warning("hl backfill %s: unreadable existing parquet for incremental (%s), refetching", asset, e)
                     existing = pd.DataFrame()
             try:
-                fund = _fetch_hl_funding(cli, url, asset, asset_start_ms, end_ms)
+                hl_coin = coin_map.get(asset, asset)
+                fund = _fetch_hl_funding(cli, url, hl_coin, asset_start_ms, end_ms)
                 primary_source = "binance_fapi_1m"
                 try:
                     bars = _fetch_binance_klines_1m(cli, asset, asset_start_ms, end_ms)
@@ -320,7 +356,7 @@ def backfill_universe(
                     primary_source = "bybit_linear_1m"
                     bars = _fetch_bybit_klines_1m(cli, asset, asset_start_ms, end_ms)
                 # Overlay HL native 1m candles on the recent window (~3.5d) where available
-                hl_bars = _fetch_hl_candles_1m(cli, url, asset, max(asset_start_ms, end_ms - 4 * 86_400_000), end_ms)
+                hl_bars = _fetch_hl_candles_1m(cli, url, hl_coin, max(asset_start_ms, end_ms - 4 * 86_400_000), end_ms)
                 # Drop any still-open 1m bar (open_time + 60s > end_ms) so partial candles never persist
                 by_t: dict[int, dict] = {b["ts_ms"]: b for b in bars if (b["ts_ms"] + 60_000) <= end_ms}
                 if not bars and hl_bars:
@@ -502,16 +538,24 @@ def backfill_max_4h(
     assets: list[str] | None = None,
     out_dir: Path | None = None,
     api_url: str | None = None,
+    hl_coin_map: dict[str, str] | None = None,
 ) -> dict:
     """Incrementally pull max-depth Binance ``4h`` OHLCV (+ taker buy/sell quote vol) + normalized funding + HL overlay."""
     url = api_url or config.HL_API_URL
     dst = out_dir or max_history_dir()
     dst.mkdir(parents=True, exist_ok=True)
+    coin_map: dict[str, str] = {str(k).upper(): str(v).strip() for k, v in (hl_coin_map or {}).items() if str(v).strip()}
     if assets:
         use_assets = sorted({a.upper() for a in assets})
+        for raw_a in assets:
+            s_a = str(raw_a).strip()
+            if s_a and s_a.upper() not in coin_map:
+                coin_map[s_a.upper()] = s_a
     else:
         st = sync_venue_state(api_url=url, max_assets=config.HL_MAX_ASSETS, fetch_l2=False)
         use_assets = st.eligible_assets or select_liquid_universe(st.assets, max_assets=config.HL_MAX_ASSETS)
+        for k, v in st.hl_coin_map.items():
+            coin_map.setdefault(k.upper(), v)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     genesis_ms = int(datetime(2019, 9, 1, tzinfo=timezone.utc).timestamp() * 1000)
     summary: dict[str, dict] = {}
@@ -560,7 +604,8 @@ def backfill_max_4h(
                     df_b = pd.DataFrame(sorted({b["ts_ms"]: b for b in bars}.values(), key=lambda x: x["ts_ms"]))
                     s_f = int(df_b["ts_ms"].min())
                     bn_f = _fetch_binance_funding_8h_div8(cli, asset, s_f, now_ms)
-                    hl_f = _fetch_hl_funding(cli, url, asset, max(s_f, int(datetime(2023, 6, 1, tzinfo=timezone.utc).timestamp() * 1000)), now_ms)
+                    hl_coin = coin_map.get(asset, asset)
+                    hl_f = _fetch_hl_funding(cli, url, hl_coin, max(s_f, int(datetime(2023, 6, 1, tzinfo=timezone.utc).timestamp() * 1000)), now_ms)
                     df_bn = pd.DataFrame(bn_f).sort_values("ts_ms") if bn_f else pd.DataFrame(columns=["ts_ms", "funding_1h", "premium_bps", "fund_source"])
                     df_new = pd.merge_asof(df_b.sort_values("ts_ms"), df_bn[["ts_ms", "funding_1h", "premium_bps", "fund_source"]], on="ts_ms", direction="backward", tolerance=12 * 3_600_000)
                     if hl_f:
@@ -589,6 +634,7 @@ def load_max_history_panel(
     assets: list[str] | None = None,
     lookback_days: int | None = None,
     src_dir: Path | None = None,
+    as_of: datetime | None = None,
 ) -> pd.DataFrame:
     """Load the 4h ``data/hl_history_max/v1/`` archive preserving real ``buy_vol_usd`` / ``sell_vol_usd``."""
     d = src_dir or max_history_dir()
@@ -598,7 +644,9 @@ def load_max_history_panel(
     if assets:
         want = {a.upper() for a in assets}
         files = [f for f in files if f.stem.upper() in want]
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(lookback_days))) if lookback_days else None
+    ref_now = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now(tz="UTC")
+    ref_now = ref_now.tz_localize("UTC") if ref_now.tzinfo is None else ref_now.tz_convert("UTC")
+    cutoff = (ref_now - pd.Timedelta(days=int(lookback_days))) if lookback_days else None
     parts = []
     for f in files:
         df = pd.read_parquet(f)
@@ -646,7 +694,7 @@ def load_live_4h_panel(
     cutoff_ts = pd.Timestamp(as_of or datetime.now(timezone.utc))
     cutoff_ts = cutoff_ts.tz_localize("UTC") if cutoff_ts.tzinfo is None else cutoff_ts.tz_convert("UTC")
     bar_td = pd.Timedelta("4h")
-    hist = load_max_history_panel(assets=assets, lookback_days=lookback_days, src_dir=src_dir)
+    hist = load_max_history_panel(assets=assets, lookback_days=lookback_days, src_dir=src_dir, as_of=cutoff_ts.to_pydatetime())
     if not hist.empty:
         hist = hist[(hist["ts"] + bar_td) <= cutoff_ts].copy()
         if "source" not in hist.columns:

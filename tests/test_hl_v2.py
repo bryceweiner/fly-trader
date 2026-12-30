@@ -1017,7 +1017,7 @@ def test_kelly_portfolio_step_exact_scaling_and_funding_clip():
     assert np.allclose(w_0, 0.0)
 
 
-def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
+def test_open_time_resampling_incomplete_drop_and_ohlc_features():
     from fly_trader.hl.features import (
         atr,
         bollinger_z_and_width,
@@ -1034,15 +1034,8 @@ def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
         signed_delta_ratio,
         stoch_kd,
     )
-    from fly_trader.hl.intraday import (
-        INTRADAY_FAMILY,
-        SIGNAL_NAMES,
-        HLV2IntradayModel,
-        compute_mtf_feature_bundle,
-        pivot_15m_matrices,
-        train_and_validate_intraday,
-    )
     from fly_trader.hl.recorder import _clean_partial_flow_cols, resample_asset_frame
+    from fly_trader.hl.rules_engine import _pivot_ohlcv
 
     # Open-time left-labeling drops partial trailing 4h bar cleanly
     ts_1m = pd.date_range("2026-12-27 00:00", periods=280, freq="1min", tz="UTC")
@@ -1069,7 +1062,7 @@ def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
     assert math.isnan(aligned.loc[pd.Timestamp("2026-01-01 00:45Z"), "v"])
     assert aligned.loc[pd.Timestamp("2026-01-01 01:00Z"), "v"] == pytest.approx(1.0)
 
-    # Smoke-test all OHLC indicators + intraday 15m MTF train_and_validate_intraday (fail-closed on random walk)
+    # Smoke-test all OHLC indicators
     rng = np.random.default_rng(99)
     ts_15 = pd.date_range("2026-01-01", periods=520, freq="15min", tz="UTC")
     parts = []
@@ -1087,7 +1080,7 @@ def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
             "premium_bps": rng.normal(0.0, 2.0, len(ts_15)),
         }))
     p15 = pd.concat(parts, ignore_index=True)
-    mats = pivot_15m_matrices(p15)
+    mats = _pivot_ohlcv(p15)
     assert atr(mats["high"], mats["low"], mats["close"]).iloc[-1].gt(0).all()
     assert parkinson_vol(mats["high"], mats["low"]).iloc[-1].gt(0).all()
     assert garman_klass_vol(mats["open"], mats["high"], mats["low"], mats["close"]).iloc[-1].ge(0).all()
@@ -1099,14 +1092,6 @@ def test_open_time_resampling_incomplete_drop_and_ohlc_mtf_intraday():
     assert ema_spread(mats["close"]).shape == mats["close"].shape
     assert rolling_vwap_z(mats["high"], mats["low"], mats["close"], mats["vol"], atr(mats["high"], mats["low"], mats["close"])).shape == mats["close"].shape
     assert len(stoch_kd(mats["high"], mats["low"], mats["close"])) == 2
-    fb = compute_mtf_feature_bundle(mats)
-    assert fb["X"].shape[2] == len(SIGNAL_NAMES)
-
-    res = train_and_validate_intraday(panel_15m=p15, holdout_days=1, save_artifact=False, persist_trials=False)
-    assert res["deployable"] is False
-    assert res["metrics"]["family"] == INTRADAY_FAMILY and res["metrics"]["kelly_frac"] == pytest.approx(0.50)
-    assert set(res["metrics"]["signal_coefs"].keys()) == set(SIGNAL_NAMES)
-    assert isinstance(HLV2IntradayModel(assets=["BTC"], model_state={}), HLV2IntradayModel)
 
 
 def test_engine_reload_model_shadow_vs_live_gate(monkeypatch):
@@ -1137,37 +1122,7 @@ def test_engine_reload_model_shadow_vs_live_gate(monkeypatch):
     assert ("ens", True) in calls and ("mod", True) in calls
 
 
-def test_intraday_bugfixes_no_collinear_shift_and_cursor_snapshot():
-    from fly_trader.hl.intraday import SIGNAL_NAMES, compute_mtf_feature_bundle, pivot_15m_matrices
-
-    # No collinear mtf_confluence / unit-root slow clones inside intraday Ridge features
-    for bad in ("mtf_confluence", "trend_1d", "donchian_1d", "ema_spread_4h", "funding_carry_z", "cvd_diff_15m"):
-        assert bad not in SIGNAL_NAMES
-
-    rng = np.random.default_rng(7)
-    ts_15 = pd.date_range("2026-10-01", periods=160, freq="15min", tz="UTC")
-    parts = []
-    for a, base in (("BTC", 50000.0), ("ETH", 3000.0), ("SOL", 150.0), ("DOGE", 0.1)):
-        px = base * np.cumprod(1.0 + rng.normal(0.0, 0.004, len(ts_15)))
-        if a == "BTC":
-            px[-1] = px[-2] * 1.06  # sharp jump on latest COMPLETED bar t
-        vol = rng.uniform(1e6, 3e6, len(ts_15))
-        bv = vol * rng.uniform(0.35, 0.65, len(ts_15))
-        parts.append(pd.DataFrame({
-            "ts": ts_15, "asset": a, "open": px * 0.999, "high": px * 1.002, "low": px * 0.998, "close": px,
-            "vol_usd": vol, "buy_vol_usd": bv, "sell_vol_usd": vol - bv, "funding_1h": 0.00002, "premium_bps": rng.normal(0, 1, len(ts_15)),
-        }))
-    p15 = pd.concat(parts, ignore_index=True)
-    fb = compute_mtf_feature_bundle(pivot_15m_matrices(p15))
-    # Cross-sectionally standardized features must center near 0 across assets on the latest bar
-    for nm in ("macd_hist_15m", "bb_z_15m", "cvd_15m", "btc_lead_15m", "btc_lead_1h"):
-        row = fb["X"][-1, :, SIGNAL_NAMES.index(nm)]
-        assert abs(float(np.mean(row))) < 1e-6
-    # btc_lead_15m reacts IMMEDIATELY to BTC's completed-bar jump (no extra .shift(1) lag)
-    cols = list(fb["cols"])
-    lead_last = fb["X"][-1, :, SIGNAL_NAMES.index("btc_lead_15m")]
-    assert lead_last[cols.index("BTC")] < np.mean([lead_last[cols.index(x)] for x in ("ETH", "SOL", "DOGE")])
-
+def test_engine_cursor_persists_last_alloc_snapshot():
     # Engine cursor persists & restores last_alloc_snapshot cleanly across restarts
     from fly_trader.hl import engine as eng_mod
     from fly_trader.hl.ensemble import HLV3EnsembleModel
@@ -1423,8 +1378,10 @@ def test_ws_feed_preserves_hl_coin_casing_for_kpepe():
 
 def test_engine_lifecycle_restore_dust_day_start_and_legacy_trim_compat(monkeypatch):
     import json
+    from fly_trader.agent import rails as _rails
     from fly_trader.hl.engine import HyperliquidV2Engine
 
+    monkeypatch.setattr(_rails, "kill_rebase_at", lambda _conn, _cid=None: None)
     book = f"shadow_acct_{uuid.uuid4().hex[:6]}"
     now = datetime.now(timezone.utc)
     today_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
