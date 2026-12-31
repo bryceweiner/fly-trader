@@ -5,6 +5,22 @@ ships signed releases built from this development line.
 
 ## Unreleased
 
+## 2026-12-31, release 38: Startup torch race fix, rh_stream restore, multi-chain brain activity & console upgrades
+
+### Fixed
+
+- **Worker startup `torch` race & crash tracebacks (`fly_trader/ui/server.py`, `fly_trader/ui/api/processes.py`, `console/src/pages/Processes.tsx`, #8):** Preloaded `torch` synchronously on the main thread before `Supervisor.autostart()` spawns worker threads, preventing `runner` (`sklearn`/`scipy.stats` docstring `xp_promote` → `array_api_compat._issubclass_fast`) from hitting a partially initialized `torch` module (`AttributeError: ... has no attribute 'Tensor'`) while `create_app()` imports `torch`. Exposed scrubbed crash tracebacks in an expandable `traceback` block directly on crashed worker cards.
+- **Robinhood Chain stream worker loader (`fly_trader/ops/supervisor.py`, #3):** Restored the `rh_stream` entry in `Supervisor._entry()` (dropped during Release 28 Kalshi cleanup) and added regression coverage verifying every worker in `WORKERS` resolves cleanly.
+- **Brain viewer crash resilience (`fly_trader/brain/activity.py`, `fly_trader/ui/api/brain.py`):** Added `fsync` when writing per-minute activity frames and skipped corrupt `.npz` frames in the brain viewer instead of failing the panel.
+- **Solana startup reconcile & fallback live status (`fly_trader/markets.py`, `fly_trader/execution/worker.py`, `fly_trader/agent/live_mirror.py`, `fly_trader/ui/state.py`, `fly_trader/ui/api/overview.py`):** Extracted canonical `SOL_VERIFIED_FILL_METHODS` (accepting `manual_tx` verified fills) and `SOL_INFLIGHT_ORDER_STATUSES` so verified manual recovery fills do not trigger false startup entry pauses; displayed fallback live fly status as Live when the selector is waiting for a model.
+
+### Added
+
+- **Per-minute fly brain activity on every memecoin chain (`fly_trader/agent/fly_session.py`, `fly_trader/ops/reset.py`, `fly_trader/ui/api/brain.py`, `console/src/brain/`):** Recorded and displayed per-chain 3D brain activity frames across Solana, Robinhood Chain, and Elysium.
+- **Console update & rebuild/recreate status (`console/src/context.tsx`, `console/src/components/Layout.tsx`, #4):** Wired `meta.update` into the header version strip and top callouts so Docker installs see when an update is downloading, deferred, failed, or requires `docker compose up -d --build` / `docker compose up -d --force-recreate fly`.
+- **Dexscreener token links (`fly_trader/ops/wallets.py`, `fly_trader/ui/state.py`, `fly_trader/ui/api/{inspector,overview,trades}.py`, `console/src/{fly/Inspector,pages/Overview,pages/Trades}.tsx`, #5):** Added canonical `wallets.dexscreener()` URLs (`solana`, `robinhood` mainnet, `elysium`) opening in a new browser tab from the Token Inspector header, Overview tables, and Trades views.
+- **Position current/exit value in native units (`fly_trader/ops/book_stats.py`, `fly_trader/ui/api/{inspector,overview,trades}.py`, `console/src/{fly/Inspector,pages/Overview,pages/Trades}.tsx`, #7):** Added canonical `book_stats.position_metrics()` (partial-exit safe via `initial_cost_sol`) and displayed current/exit value in SOL/ETH/HYPE alongside cost, P&L, and return on Overview Open Positions, Trades Closed, and Token Inspector Positions (including marked gross P&L for open positions).
+
 ## 2026-12-30, release 37: Standalone launcher CI test fix
 
 ### Fixed
