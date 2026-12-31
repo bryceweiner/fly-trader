@@ -113,8 +113,9 @@ def market_param(params: dict) -> markets.MarketSpec:
 
 
 def market_info(m: markets.MarketSpec) -> dict:
+    from ..ops.wallets import dexscreener_base
     return {"chain": m.chain, "name": m.name, "unit": m.unit, "selector_book": m.selector_book, "fly_book": m.fly_book, "live_book": m.live_book,
-            "books": list(m.books), "capital": m.capital()}
+            "books": list(m.books), "capital": m.capital(), "dexscreener_base": dexscreener_base(m.chain)}
 
 
 # ---------------------------------------------------------------- models

@@ -15,7 +15,7 @@ import { PageHead } from '../components/ChainPicker'
 type WorkerState = 'running' | 'stopping' | 'crashed' | 'stopped' | 'external'
 type Worker = {
   name: string; title: string; icon: string; desc: string; role: string; role_label: string; group: string
-  state: WorkerState; alive: boolean; stopping: boolean; started_at: string | null; stopped_at: string | null; error: string | null
+  state: WorkerState; alive: boolean; stopping: boolean; started_at: string | null; stopped_at: string | null; error: string | null; traceback?: string | null
   external: boolean; autostart: boolean; ext_pid: number | null; ext_started_at: string | null; start_note: string | null; stop_note: string | null
 }
 type External = { name: string; title: string; pid: number; started_at: string | null }
@@ -351,7 +351,13 @@ function WorkerCard({ w, observer, restricted }: { w: Worker; observer: boolean;
         <div style={{ fontSize: 13, lineHeight: 1.45, opacity: 0.88 }}>{w.desc}</div>
         {w.error && (
           <div style={{ background: 'var(--bg-base)', border: '1px solid var(--red)', borderRadius: 0, padding: '0.45rem 0.65rem', fontFamily: 'var(--fly-mono)', fontSize: 12.5, wordBreak: 'break-word', color: 'var(--red)' }}>
-            <i className="bx bx-error-circle me-1" />{w.error}
+            <div><i className="bx bx-error-circle me-1" />{w.error}</div>
+            {w.traceback && (
+              <details className="mt-1">
+                <summary style={{ cursor: 'pointer', fontSize: 11.5, opacity: 0.9 }}>traceback</summary>
+                <pre className="log" style={{ maxHeight: 220, marginTop: 4, fontSize: 11 }}>{w.traceback}</pre>
+              </details>
+            )}
           </div>
         )}
         <div className="d-flex gap-2 align-items-center flex-wrap mt-auto pt-1">

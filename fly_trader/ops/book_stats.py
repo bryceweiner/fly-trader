@@ -27,6 +27,51 @@ def _fin(x) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def position_metrics(
+    *,
+    status: str,
+    cost_sol,
+    entry_price=None,
+    last_mark_price=None,
+    realized_sol=None,
+    initial_cost_sol=None,
+) -> dict[str, float | None]:
+    """Canonical per-position cost, current/exit value, P&L, and return fraction (single source of truth).
+
+    - Open positions: ``cost`` is the remaining open ``cost_sol``; when ``entry_price > 0`` and ``last_mark_price >= 0``
+      are finite, ``ret = last_mark_price / entry_price - 1``, ``value = cost * (last_mark_price / entry_price)``, and
+      ``pnl = value - cost`` (gross marked).
+    - Closed positions: ``cost`` is ``COALESCE(initial_cost_sol, cost_sol)`` (falling back to ``cost_sol``); when
+      ``realized_sol`` is finite, ``value = cost + realized_sol``, ``pnl = realized_sol``, and
+      ``ret = realized_sol / cost`` when ``cost > 0``.
+    """
+    if status == "open":
+        cost = _fin(cost_sol)
+        ep = _fin(entry_price)
+        mp = _fin(last_mark_price)
+        if cost is not None and cost > 0 and ep is not None and ep > 0 and mp is not None and mp >= 0:
+            ratio = mp / ep
+            ret = ratio - 1.0
+            value = cost * ratio
+            pnl = value - cost
+            if math.isfinite(value) and math.isfinite(ret) and math.isfinite(pnl):
+                return {"cost": cost, "value": value, "pnl": pnl, "ret": ret}
+        return {"cost": cost, "value": None, "pnl": None, "ret": None}
+    init_c = _fin(initial_cost_sol)
+    cost = init_c if (init_c is not None and init_c > 0) else _fin(cost_sol)
+    real = _fin(realized_sol)
+    if cost is not None and real is not None:
+        value = cost + real
+        ret = (real / cost) if cost > 0 else None
+        return {
+            "cost": cost,
+            "value": value if math.isfinite(value) else None,
+            "pnl": real,
+            "ret": ret if (ret is not None and math.isfinite(ret)) else None,
+        }
+    return {"cost": cost, "value": None, "pnl": real, "ret": None}
+
+
 def latest_mark(conn, book: str) -> dict | None:
     """Newest ``wealth_marks`` row for ``book``, or None before its first mark."""
     r = conn.execute(

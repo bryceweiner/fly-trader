@@ -12,7 +12,7 @@ import { HourWheel, hourColor, type HourBucket } from '../components/HourWheel'
 import { Badge, Callout, Caption, Card, Help, Icon, Loaded, Md, Metric, Metrics, ProgressList, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
 import { useApp, type Market } from '../context'
 import { TickerCard } from '../fly/Ticker'
-import { ago, amount, int, num, pct, pctPts, tone } from '../lib/format'
+import { ago, amount, int, num, pct, pctPts, safeHref, tone } from '../lib/format'
 import { useNow, useStored, useTopic } from '../lib/hooks'
 
 type Summary = {
@@ -67,8 +67,8 @@ type RisingStat = { closed: number; open: number; pnl: number; mean: number | nu
 type Rising = { hidden: boolean; running?: boolean; observer?: boolean; days?: number; unit?: string; started_at?: string; go_live_at?: string | null
   live_since?: string | null; held?: { trades: number; pnl_sol: number; go_live_at: string } | null; breadth_chg?: number | null; rise?: number; rising?: boolean | null
   book?: RisingStat; selector?: RisingStat; doubled?: RisingStat; rest?: RisingStat; series?: Series[] }
-type Position = { id: number; mint: string; token: string; strategy: string; held_min: number; exits_in_min: number; cost: number; ret: number | null
-  correctness?: number | null }
+type Position = { id: number; mint: string; token: string; strategy: string; held_min: number; exits_in_min: number; cost: number; value?: number | null; pnl?: number | null; ret: number | null
+  dexscreener?: string | null; correctness?: number | null }
 type Book = { unit: string; history: [string, number][]; positions: Position[]; live?: boolean; book?: string; title?: string; sub?: string; observer?: boolean
   can_sell?: boolean; sell_disabled_why?: string | null; sell?: { from_pct: number; to_pct: number } }
 
@@ -85,9 +85,21 @@ const signed = (x: number, nd: number) => `${x >= 0 ? '+' : ''}${x.toFixed(nd)}`
 const BOOK_ICON: Record<string, string> = { selector: 'psychology', fly: 'neurology', live: 'payments' }
 const bookKind = (book: string) => (book.startsWith('live') ? 'live' : book.endsWith('fly') ? 'fly' : 'selector')
 
-function TokenButton({ chain, mint, token }: { chain: string; mint: string; token: string }) {
-  const { openInspector } = useApp()
-  return <button type="button" className="link-btn" title={mint} onClick={() => openInspector({ kind: 'token', chain, mint })}>{token}</button>
+function TokenButton({ chain, mint, token, dexscreener }: { chain: string; mint: string; token: string; dexscreener?: string | null }) {
+  const { openInspector, meta } = useApp()
+  const base = meta?.markets.find((m) => m.chain === chain)?.dexscreener_base
+  const ds = safeHref(dexscreener ?? (base ? `${base}/${mint}` : null))
+  return (
+    <span className="d-inline-flex align-items-center gap-1">
+      <button type="button" className="link-btn" title={mint} onClick={() => openInspector({ kind: 'token', chain, mint })}>{token}</button>
+      {ds && (
+        <a href={ds} target="_blank" rel="noopener noreferrer" title="Open on Dexscreener" aria-label={`Open ${token} on Dexscreener`}
+          style={{ color: 'var(--fly-muted)', fontSize: 12, lineHeight: 1 }}>
+          <Icon name="external" />
+        </a>
+      )}
+    </span>
+  )
 }
 
 /** Full-width row above In plain words / Win rate showing red/green icon status for each seat-eligibility gate. */
@@ -340,12 +352,13 @@ function BookPanel() {
   })
   const cols = (d: Book): Col<Position>[] => [
     ...(d.live && d.sell ? [sellCol(d)] : []),
-    { key: 'token', label: 'token', render: (r) => <TokenButton chain={chain} mint={r.mint} token={r.token} /> },
+    { key: 'token', label: 'token', render: (r) => <TokenButton chain={chain} mint={r.mint} token={r.token} dexscreener={r.dexscreener} /> },
     { key: 'strategy', label: 'strategy' },
     { key: 'correctness', label: 'correctness', num: true, render: (r) => (r.correctness == null ? '—' : pct(r.correctness, 0, false)) },
     { key: 'held_min', label: 'held (min)', num: true, render: (r) => num(r.held_min, 0) },
     { key: 'exits_in_min', label: 'exits in (min)', num: true, render: (r) => num(r.exits_in_min, 0) },
     { key: 'cost', label: `cost (${d.unit})`, num: true, render: (r) => g(r.cost, 4) },
+    { key: 'value', label: `value (${d.unit})`, num: true, render: (r) => (r.value == null ? '—' : <span className={`text-${tone(r.ret)}`}>{g(r.value, 5)}</span>) },
     { key: 'ret', label: 'return (gross)', num: true, render: (r) => (r.ret === null ? null : <span className={`text-${tone(r.ret)}`}>{pctPts(r.ret, 2, true)}</span>) },
   ]
   return (

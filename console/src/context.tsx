@@ -5,7 +5,21 @@ import { useSearchParams } from 'react-router'
 import { useStored, useTopic } from './lib/hooks'
 
 export type SpotChain = 'rh' | 'hl'
-export type Market = { chain: 'sol' | 'rh' | 'ely'; name: string; unit: string; selector_book: string; fly_book: string; live_book: string; books: string[]; capital: number }
+export type Market = { chain: 'sol' | 'rh' | 'ely'; name: string; unit: string; selector_book: string; fly_book: string; live_book: string; books: string[]; capital: number; dexscreener_base?: string | null }
+export type UpdateStatus = {
+  state: 'up_to_date' | 'updating' | 'update_available' | 'restart_required' | 'update_failed' | 'disabled' | string
+  message: string
+  action?: 'rebuild' | 'recreate' | 'restart' | null
+  restart_required?: boolean
+  installed_seq?: number
+  tree_seq?: number | null
+  upstream_seq?: number | null
+  tree_lags?: boolean
+  infra_changed?: boolean
+  changed_files?: string[]
+  auto_update?: boolean
+  last_error?: string | null
+}
 export type Meta = {
   pid: number
   hosts_workers: boolean
@@ -20,6 +34,7 @@ export type Meta = {
   markets: Market[]
   version: string
   versions?: Versions
+  update?: UpdateStatus
 }
 
 /** What this console runs: its code (read when it started) and each chain's selector and fly (the `meta` topic). */

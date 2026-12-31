@@ -108,10 +108,13 @@ def workers(params: dict) -> dict:
     for name in worker_order():
         title, icon, desc, role = WORKER_INFO[name]; s = status.get(name) or {}
         err = (s.get("error") or "").splitlines()
+        tb_text = scrub("\n".join(err[1:])).strip()[:2000] if len(err) > 1 and not s.get("alive") else ""
         cards.append({"name": name, "title": title, "icon": icon, "desc": desc, "role": role, "role_label": ROLE_LABEL[role],
                       "group": WORKER_TYPE.get(name, "system"), "state": _state(s, name in ext), "alive": bool(s.get("alive")), "stopping": bool(s.get("stopping")),
                       "started_at": s.get("started_at"), "stopped_at": s.get("stopped_at"),
-                      "error": scrub(err[0])[:300] if err and not s.get("alive") else None, "external": name in ext, "autostart": bool(auto.get(name)),
+                      "error": scrub(err[0])[:300] if err and not s.get("alive") else None,
+                      "traceback": tb_text or None,
+                      "external": name in ext, "autostart": bool(auto.get(name)),
                       "ext_pid": (ext.get(name) or {}).get("pid"), "ext_started_at": (ext.get(name) or {}).get("started_at"),
                       "start_note": _start_note(name), "stop_note": STOP_NOTE.get(name)})
     groups = [{"key": g, "title": g.capitalize(), "workers": [c for c in cards if c["group"] == g]} for g in GROUPS]

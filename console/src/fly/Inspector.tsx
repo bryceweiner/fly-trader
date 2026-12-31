@@ -21,6 +21,7 @@ type Stat = {
 type Decision = { id: number; ts: string; kind: string; m_hat: number | null; size_sol: number | null; rail: string | null; reason: string | null
   why?: string; book: string | null; strategy?: string | null; threshold?: number | null; correctness?: number | null; action: string; actor: string }
 type Position = { id: number; book: string; status: string; opened_at: string; closed_at: string | null; strategy: string | null; hold_s: number | null; cost_sol: number
+  value_sol?: number | null; marked_pnl_sol?: number | null
   entry_price: number | null; last_mark_price: number | null; exit_price: number | null; realized_sol: number | null; fees_sol: number; forced_exit_kind: string | null
   return: number | null; held_min: number | null }
 type Fill = { id: number; ts: string; book: string; side: string; amount: number; price_sol: number | null; fee: number; source: string | null; signature: string | null; tx_url: string | null }
@@ -30,7 +31,7 @@ type Pathways = { mode: string; items: Pathway[]; note: string | null; changed: 
 type Minute = { ts: string; price: number | null; volume: number | null; price_5m: number | null; volume_5m: number }
 type TokenData = {
   chain: string; chain_name: string; unit: string; mint: string; label: string; symbol: string | null; name: string | null; graduated_at: string | null; creator: string | null
-  explorer: string; books: { selector: string; fly: string; live: string }; minute?: Minute | null; fly_score: string; teacher_gate: boolean; learned_veto: number
+  explorer: string; dexscreener?: string | null; books: { selector: string; fly: string; live: string }; minute?: Minute | null; fly_score: string; teacher_gate: boolean; learned_veto: number
   series: Scored[]; stats: Stat[]; total: Stat | null; latest: Latest[]; explain: string; decisions: Decision[]; positions: Position[]; fills: Fill[]
   pnl: { closed: number; realized: number; open: number; wins: number }; pathways: Pathways
 }
@@ -237,7 +238,8 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
               {d.graduated_at && <span className="caption m-0">· graduated {ago(d.graduated_at)}</span>}
               <span className="ms-auto d-flex gap-2 align-items-center">
                 <Copy value={d.mint} show={shortAddr(d.mint, 8, 6)} />
-                {(() => { const href = safeHref(d.explorer); return href ? <a className="btn btn-sm btn-light" href={href} target="_blank" rel="noreferrer"><Icon name="external" />{chain === 'sol' ? 'Solscan' : 'Explorer'}</a> : null })()}
+                {(() => { const href = safeHref(d.dexscreener); return href ? <a className="btn btn-sm btn-light" href={href} target="_blank" rel="noopener noreferrer"><Icon name="external" />Dexscreener</a> : null })()}
+                {(() => { const href = safeHref(d.explorer); return href ? <a className="btn btn-sm btn-light" href={href} target="_blank" rel="noopener noreferrer"><Icon name="external" />{chain === 'sol' ? 'Solscan' : 'Explorer'}</a> : null })()}
               </span>
             </div>
             {d.minute && <><MinuteWidgets m={d.minute} unit={u} scored={d.latest.length > 0} /><div className="mt-3" /></>}
@@ -322,7 +324,10 @@ function TokenBody({ chain, mint, mode, setMode }: { chain: string; mint: string
                 { key: 'held_min', label: 'held (min)', num: true, render: (r) => num(r.held_min, 0) },
                 { key: 'strategy', label: 'strategy' },
                 { key: 'cost_sol', label: `cost (${u})`, num: true, render: (r) => num(r.cost_sol, u === 'SOL' ? 4 : 6) },
-                { key: 'realized_sol', label: `P&L (${u})`, num: true, render: (r) => <span className={tone(r.realized_sol)}>{num(r.realized_sol, u === 'SOL' ? 4 : 6, true)}</span> },
+                { key: 'value_sol', label: `value (${u})`, num: true, render: (r) => <span className={tone(r.return)}>{num(r.value_sol, u === 'SOL' ? 5 : 6)}</span> },
+                { key: 'realized_sol', label: `P&L (${u})`, num: true,
+                  value: (r) => (r.status === 'open' ? (r.marked_pnl_sol ?? r.realized_sol) : r.realized_sol),
+                  render: (r) => { const pnl = r.status === 'open' ? (r.marked_pnl_sol ?? r.realized_sol) : r.realized_sol; return <span className={tone(pnl)}>{num(pnl, u === 'SOL' ? 5 : 6, true)}</span> } },
                 { key: 'return', label: 'return', num: true, render: (r) => <span className={tone(r.return)}>{pct(r.return)}{r.status === 'open' ? ' (gross, marked)' : ''}</span> },
                 { key: 'forced_exit_kind', label: 'exit', render: (r) => (r.status === 'open' ? '—' : r.forced_exit_kind || 'time') },
               ]} />

@@ -48,6 +48,11 @@ def explorer(chain: str, kind: str, value: str) -> str:
     return ex(chain, kind, value)
 
 
+def dexscreener(chain: str, value: str) -> str | None:
+    from ...ops.wallets import dexscreener as ds
+    return ds(chain, value)
+
+
 # ---------------------------------------------------------------- the memecoin fly
 def _pathways(mode: str, chain: str = "sol") -> dict:
     """The chain's fly-wide top learned KC→MBON pathways, with each neuron's cell type."""
@@ -173,12 +178,23 @@ def token(params: dict) -> dict:
     for d in decisions:
         d["action"], d["actor"] = action_of(d["kind"], d["rail"]), actor_of(d["kind"], d["book"])
         d["why"] = held_why(d["reason"]) if is_held(d["kind"], d["rail"]) else (f"{d['rail']}: " if d["rail"] else "") + (d["reason"] or "")
-    positions = q("""SELECT id, book, status, opened_at, closed_at, strategy, hold_s, cost_sol, entry_price, last_mark_price, last_mark_ts, exit_price, realized_sol,
+    from ...ops.book_stats import position_metrics
+    positions = q("""SELECT id, book, status, opened_at, closed_at, strategy, hold_s, cost_sol, initial_cost_sol, entry_price, last_mark_price, last_mark_ts, exit_price, realized_sol,
                             fees_sol, forced_exit_kind FROM positions WHERE mint = %s AND book = ANY(%s) ORDER BY opened_at DESC LIMIT 100""", (mint, books))
     for p in positions:
-        cost = _f(p["cost_sol"]) or 0.0
-        p["return"] = (_f(p["realized_sol"]) / cost if cost and p["realized_sol"] is not None else None) if p["status"] != "open" else \
-            (float(p["last_mark_price"]) / float(p["entry_price"]) - 1 if p["last_mark_price"] and p["entry_price"] else None)
+        pm = position_metrics(
+            status=str(p.get("status") or ""),
+            cost_sol=p.get("cost_sol"),
+            initial_cost_sol=p.get("initial_cost_sol"),
+            entry_price=p.get("entry_price"),
+            last_mark_price=p.get("last_mark_price"),
+            realized_sol=p.get("realized_sol"),
+        )
+        if pm["cost"] is not None:
+            p["cost_sol"] = pm["cost"]
+        p["value_sol"] = pm["value"]
+        p["marked_pnl_sol"] = pm["pnl"] if p["status"] == "open" else p.get("realized_sol")
+        p["return"] = pm["ret"]
         p["held_min"] = ((p["closed_at"] or p["last_mark_ts"] or p["opened_at"]) - p["opened_at"]).total_seconds() / 60
     fills = q("""SELECT id, ts, book, side, sol_delta_lamports, price_sol, fee_lamports, verified_by, signature FROM fills
                  WHERE mint = %s AND book = ANY(%s) ORDER BY id DESC LIMIT 200""", (mint, books))
@@ -222,7 +238,7 @@ def token(params: dict) -> dict:
     closed = [p for p in positions if p["status"] == "closed" and (p.get("forced_exit_kind") or "") != "aborted"]
     return {"chain": chain, "chain_name": m.name, "unit": m.unit, "mint": mint, "label": labels([mint]).get(mint, mint[:6] + "…"),
             "symbol": meta.get("symbol"), "name": meta.get("name"), "graduated_at": meta.get("graduated_at"), "creator": meta.get("creator"),
-            "explorer": explorer(chain, "address", mint), "books": {"selector": m.selector_book, "fly": m.fly_book, "live": m.live_book},
+            "explorer": explorer(chain, "address", mint), "dexscreener": dexscreener(chain, mint), "books": {"selector": m.selector_book, "fly": m.fly_book, "live": m.live_book},
             "minute": _minute_bar(chain, mint, last_ts), "fly_score": config.FLY_SCORE, "teacher_gate": bool(config.FLY_TEACHER_GATE), "learned_veto": config.FLY_LEARNED_VETO,
             "series": series, "stats": stats, "total": total, "latest": latest, "explain": _explain_token(latest, chain),
             "decisions": decisions, "positions": positions, "fills": fills,

@@ -2,7 +2,7 @@
 // groups, an off-canvas panel on phones), the status strip under it on every page, and the footer.
 import { useEffect, useState, type ReactNode } from 'react'
 import { NavLink, useLocation } from 'react-router'
-import { useApp, type ModelVersion } from '../context'
+import { useApp, type ModelVersion, type UpdateStatus } from '../context'
 import { InspectorDrawer } from '../fly/Inspector'
 import { LiveToasts } from '../fly/Ticker'
 import { useConn, useLiveError } from '../lib/hooks'
@@ -127,17 +127,44 @@ function modelTip(kind: string, m: ModelVersion | null): string {
     : `${kind}: not reported yet`
 }
 
+function updateBadge(u: UpdateStatus | undefined): { label: string; color: string; title: string } | null {
+  if (!u) return null
+  if (u.state === 'restart_required') {
+    return { label: u.action === 'rebuild' ? 'rebuild' : 'recreate', color: 'var(--bs-warning)', title: u.message }
+  }
+  if (u.state === 'updating') {
+    return { label: 'updating…', color: 'var(--cyan, #3d9bff)', title: u.message }
+  }
+  if (u.state === 'update_available') {
+    return { label: u.upstream_seq ? `r${u.upstream_seq} ready` : 'update', color: 'var(--cyan, #3d9bff)', title: u.message }
+  }
+  if (u.state === 'update_failed') {
+    return { label: 'update failed', color: 'var(--red)', title: u.message }
+  }
+  return null
+}
+
 /** Code, selector and fly along the top: the models by their file's sha256 and per-chain definition version. */
 function VersionStrip() {
   const { meta } = useApp()
   const v = meta?.versions
   if (!v) return null
+  const u = meta?.update
+  const badge = updateBadge(u)
+  const codeTitle = u?.message ? `${v.code.detail} · ${u.message}` : v.code.detail
   const key = (m: ModelVersion | null) => m?.sha ?? (m ? `#${m.id}` : '—')
   const multi = v.models.length > 1
   const groups = v.models.map((m) => ({ label: multi ? CHAIN[m.chain] : '', m }))
   return (
     <div className="d-none d-lg-flex align-items-center gap-3 version-strip" style={{ fontSize: 12, color: 'var(--fly-muted)', whiteSpace: 'nowrap' }}>
-      <span title={v.code.detail}>code <b className="font-monospace" style={{ color: v.code.changed ? 'var(--bs-warning)' : 'inherit' }}>{v.code.label}</b></span>
+      <span title={codeTitle} className="d-inline-flex align-items-center gap-1">
+        <span>code <b className="font-monospace" style={{ color: v.code.changed ? 'var(--bs-warning)' : 'inherit' }}>{v.code.label}</b></span>
+        {badge && (
+          <span title={badge.title} className="font-monospace" style={{ fontSize: 10.5, padding: '0.06rem 0.35rem', border: `1px solid ${badge.color}`, color: badge.color, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            {badge.label}
+          </span>
+        )}
+      </span>
       {groups.map(({ label, m }) => (
         <span key={label || 'all'} className="d-flex align-items-center gap-2">
           {label && <span className="fw-semibold" style={{ color: 'var(--text-primary)' }}>{label}</span>}
@@ -209,6 +236,28 @@ export function Layout({ children }: { children: ReactNode }) {
             <Callout kind="info" icon="lock">
               <strong>HTTPS remote mode:</strong> only starting/stopping processes and withdrawing to the dedicated immutable wallet are allowed here.
               All other mutating controls are disabled.
+            </Callout>
+          )}
+          {meta?.update?.state === 'restart_required' && (
+            <Callout kind="warning" icon="bx-revision">
+              <strong>{meta.update.action === 'rebuild' ? 'Container rebuild recommended:' : 'Container recreate recommended:'}</strong>{' '}
+              {meta.update.message}{' '}
+              Run <code>{meta.update.action === 'rebuild' ? 'docker compose up -d --build' : 'docker compose up -d --force-recreate fly'}</code> to apply.
+            </Callout>
+          )}
+          {meta?.update?.state === 'updating' && (
+            <Callout kind="info" icon="bx-sync">
+              <strong>Update in progress:</strong> {meta.update.message}
+            </Callout>
+          )}
+          {meta?.update?.state === 'update_available' && (
+            <Callout kind="info" icon="bx-cloud-download">
+              <strong>Update available:</strong> {meta.update.message}
+            </Callout>
+          )}
+          {meta?.update?.state === 'update_failed' && (
+            <Callout kind="error" icon="error">
+              <strong>Automatic update failed:</strong> {meta.update.message}
             </Callout>
           )}
           {children}

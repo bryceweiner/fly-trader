@@ -338,6 +338,8 @@ def book(params: dict) -> dict:
                 WHERE p.book = %s AND p.status = 'open' ORDER BY p.opened_at""", (BOOK,))
     out = []
     if rows:
+        from ...ops.book_stats import position_metrics
+        from ...ops.wallets import dexscreener
         hold = int((s.get("model") or {}).get("run", {}).get("horizon_min") or 30)
         now = datetime.now(timezone.utc); names = labels([r["mint"] for r in rows])
         for r in rows:
@@ -345,10 +347,17 @@ def book(params: dict) -> dict:
             anchor = r.get("exit_anchor") or r["opened_at"]
             hold_min = float(r["hold_s"]) / 60 if r["hold_s"] else hold
             exits_in = max(0.0, hold_min - (now - anchor).total_seconds() / 60)
+            pm = position_metrics(
+                status="open",
+                cost_sol=r["cost_sol"],
+                entry_price=r["entry_price"],
+                last_mark_price=r["last_mark_price"],
+            )
             out.append({"id": int(r["id"]), "mint": r["mint"], "token": names.get(r["mint"], r["mint"][:6]), "strategy": r["strategy"] or "—", "held_min": held,
-                        "exits_in_min": exits_in, "cost": float(r["cost_sol"]),
+                        "exits_in_min": exits_in, "cost": float(r["cost_sol"]), "value": pm["value"], "pnl": pm["pnl"],
+                        "dexscreener": dexscreener(mk.chain, r["mint"]),
                         "correctness": float(r["correctness"]) if r["correctness"] is not None else None,
-                        "ret": (float(r["last_mark_price"]) / float(r["entry_price"]) - 1) * 100 if r["entry_price"] and r["last_mark_price"] else None})
+                        "ret": pm["ret"] * 100 if pm["ret"] is not None else None})
     sup = runtime.sup()
     observer = isinstance(sup, runtime.Observer)
     runner_local = (not observer) and bool(

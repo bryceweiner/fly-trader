@@ -234,6 +234,15 @@ def default_host() -> str:
     return "0.0.0.0" if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists() else "127.0.0.1"
 
 
+def _preload_torch() -> None:
+    """Import ``torch`` synchronously on the main thread before worker threads start.
+
+    Python exposes ``sys.modules['torch']`` while ``torch/__init__.py`` is still executing (before ``Tensor`` is bound);
+    preloading here prevents worker threads (``runner``, ``train``) and ``create_app()`` from racing on the first import.
+    """
+    import torch  # noqa: F401
+
+
 def run(port: int = 8501, host: str | None = None, observe: bool = False) -> None:
     """`fly-trader ui`: start the autostart workers in THIS process, then serve the console in the main thread until
     SIGINT/SIGTERM, then stop every worker. ``observe`` serves the dashboard without hosting workers (a preview)."""
@@ -245,6 +254,7 @@ def run(port: int = 8501, host: str | None = None, observe: bool = False) -> Non
         from ..db import schema
         from ..ops.supervisor import get_supervisor
         schema.apply_schema()           # idempotent: tables added to the schema exist before any worker uses them
+        _preload_torch()
         sup = get_supervisor()
         try:
             started = sup.autostart()

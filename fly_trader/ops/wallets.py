@@ -63,6 +63,28 @@ def _hype_usd() -> tuple[float | None, float]:
     return px, at
 
 
+_DEXSCREENER_CHAIN = {"sol": "solana", "rh": "robinhood", "ely": "elysium"}
+
+
+def dexscreener_base(chain: str) -> str | None:
+    """Dexscreener chain base URL for supported live chains, or None on testnets / unsupported chains."""
+    if chain == "rh" and config.RH_TESTNET:
+        return None
+    slug = _DEXSCREENER_CHAIN.get(chain)
+    return f"https://dexscreener.com/{slug}" if slug else None
+
+
+def dexscreener(chain: str, address: str | None) -> str | None:
+    """Dexscreener token page URL for supported live chains, or None when unavailable."""
+    if not address or not isinstance(address, str):
+        return None
+    addr = address.strip()
+    if not addr:
+        return None
+    base = dexscreener_base(chain)
+    return f"{base}/{addr}" if base else None
+
+
 def explorer(chain: str, kind: str, value: str) -> str:
     """The block explorer's page of an address (``kind`` 'address') or a transaction ('tx')."""
     if chain == "sol":

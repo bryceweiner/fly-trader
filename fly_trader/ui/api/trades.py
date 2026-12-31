@@ -5,8 +5,8 @@ from __future__ import annotations
 from ... import markets
 from ...db.connection import transaction
 from ...db.queries import q
-from ...ops.book_stats import CLOSED_FILTER, money_summary
-from ...ops.wallets import explorer, money
+from ...ops.book_stats import CLOSED_FILTER, money_summary, position_metrics
+from ...ops.wallets import dexscreener, explorer, money
 from ..hub import TopicError, topic
 from ..state import system_state, labels, market_param
 from .ticker import action_of, evm_live_fills, held_why, is_held
@@ -81,15 +81,23 @@ def summary(params: dict) -> dict:
 @topic("trades.closed", every=10)
 def closed(params: dict) -> dict:
     mk = market_param(params); book = _book(params, mk)
-    rows = q(f"SELECT mint, opened_at, closed_at, cost_sol, realized_sol, forced_exit_kind, strategy FROM positions WHERE book = %s AND {CLOSED_FILTER} "
+    rows = q(f"SELECT mint, opened_at, closed_at, cost_sol, initial_cost_sol, realized_sol, forced_exit_kind, strategy FROM positions WHERE book = %s AND {CLOSED_FILTER} "
              "ORDER BY closed_at DESC LIMIT %s", (book, LIMIT))
     names = labels([r["mint"] for r in rows])
     out = []
     for r in rows:
-        cost, pnl = float(r["cost_sol"] or 0), float(r["realized_sol"] or 0)
-        out.append({"mint": r["mint"], "token": names.get(r["mint"], r["mint"][:6]), "opened": r["opened_at"], "closed": r["closed_at"],
-                    "held_min": (r["closed_at"] - r["opened_at"]).total_seconds() / 60 if r["closed_at"] else None, "cost": cost, "pnl": pnl,
-                    "ret": pnl / float(r["cost_sol"]) * 100 if r["cost_sol"] else None, "exit": r["forced_exit_kind"] or "time", "strategy": r["strategy"]})
+        pm = position_metrics(
+            status="closed",
+            cost_sol=r["cost_sol"],
+            initial_cost_sol=r.get("initial_cost_sol"),
+            realized_sol=r["realized_sol"],
+        )
+        cost = pm["cost"] if pm["cost"] is not None else 0.0
+        pnl = pm["pnl"] if pm["pnl"] is not None else 0.0
+        out.append({"mint": r["mint"], "token": names.get(r["mint"], r["mint"][:6]), "dexscreener": dexscreener(mk.chain, r["mint"]),
+                    "opened": r["opened_at"], "closed": r["closed_at"],
+                    "held_min": (r["closed_at"] - r["opened_at"]).total_seconds() / 60 if r["closed_at"] else None, "cost": cost, "value": pm["value"], "pnl": pnl,
+                    "ret": pm["ret"] * 100 if pm["ret"] is not None else None, "exit": r["forced_exit_kind"] or "time", "strategy": r["strategy"]})
     return {"chain": mk.chain, "book": book, "unit": mk.unit, "rows": out}
 
 
@@ -122,6 +130,7 @@ def decisions(params: dict) -> dict:
         action = ACTION_LABEL.get(act_key, r["kind"])
         why = held_why(r["reason"]) if held else (f"{r['rail']}: " if r["rail"] else "") + (r["reason"] or "")
         out.append({"ts": r["ts"], "action": action, "kind": r["kind"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]),
+                    "dexscreener": dexscreener(mk.chain, r["mint"]),
                     "score": float(r["m_hat"]) if r["m_hat"] is not None else None, "size": float(r["size_sol"] or 0), "why": why})
     return {"chain": mk.chain, "book": book, "unit": mk.unit, "show": [p for p in KINDS if p in show], "rows": out}
 
@@ -142,7 +151,9 @@ def fills(params: dict) -> dict:
     for r in rows:
         if r.get("signature"):
             seen_sigs.add(str(r["signature"]).lower())
-        out.append({"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]), "amount": (r["sol_delta_lamports"] or 0) / 1e9,
+        out.append({"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(r["mint"], (r["mint"] or "")[:6]),
+                    "dexscreener": dexscreener(mk.chain, r["mint"]),
+                    "amount": (r["sol_delta_lamports"] or 0) / 1e9,
                     "price": float(r["price_sol"]) if r["price_sol"] is not None else None, "fee": (r["fee_lamports"] or 0) / 1e9,
                     "source": "simulated" if r["verified_by"] == "model" else r["verified_by"], "signature": r["signature"],
                     "url": explorer(mk.chain, "tx", r["signature"]) if r["signature"] else None})
@@ -153,7 +164,9 @@ def fills(params: dict) -> dict:
         if sig:
             seen_sigs.add(str(sig).lower())
         tok = r["mint"] or ""
-        out.append({"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(tok, tok[:6]), "amount": r["amount"],
+        out.append({"ts": r["ts"], "side": r["side"], "mint": r["mint"], "token": names.get(tok, tok[:6]),
+                    "dexscreener": dexscreener(mk.chain, r["mint"]),
+                    "amount": r["amount"],
                     "price": None, "fee": r["fee"], "source": r["source"], "signature": sig, "url": r["url"]})
     if evm_rows:
         out.sort(key=lambda x: x["ts"].timestamp() if x["ts"] is not None else 0.0, reverse=True)

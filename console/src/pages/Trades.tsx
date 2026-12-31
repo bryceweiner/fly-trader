@@ -5,7 +5,7 @@ import type { ApexOptions } from 'apexcharts'
 import { useApp, type InspectTarget } from '../context'
 import { useStored, useTopic } from '../lib/hooks'
 import { amount, dt, int, num, pct, pctPts, safeHref, sci, shortAddr } from '../lib/format'
-import { Caption, Card, Empty, Help, KVList, Loaded, Pills, ProgressList, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
+import { Caption, Card, Empty, Help, Icon, KVList, Loaded, Pills, ProgressList, RowGroup, Segmented, Widget, WidgetGrid } from '../components/ui'
 import { DataTable, Pill, type Col } from '../components/DataTable'
 import { ApexChart, DonutChart, LineChart, fmtAxis } from '../components/Charts'
 import { PageHead } from '../components/ChainPicker'
@@ -28,14 +28,14 @@ type Summary = {
   strategies: { strategy: string | null; n: number; pnl: number; wins: number }[]
 }
 type ClosedRow = {
-  mint: string; token: string; opened: string; closed: string | null; held_min: number | null; cost: number; pnl: number; ret: number | null; exit: string
+  mint: string; token: string; dexscreener?: string | null; opened: string; closed: string | null; held_min: number | null; cost: number; value?: number | null; pnl: number; ret: number | null; exit: string
   strategy: string | null
 }
 type ClosedData = { chain: string; book: string; unit: string; rows: ClosedRow[] }
-type DecisionRow = { ts: string; action: string; kind: string; mint: string | null; token: string; score: number | null; size: number; why: string }
+type DecisionRow = { ts: string; action: string; kind: string; mint: string | null; token: string; dexscreener?: string | null; score: number | null; size: number; why: string }
 type DecisionData = { chain: string; book: string; unit: string; show: Show[]; rows: DecisionRow[] }
 type FillRow = {
-  ts: string; side: string | null; mint: string | null; token: string; amount: number; price: number | null; fee: number
+  ts: string; side: string | null; mint: string | null; token: string; dexscreener?: string | null; amount: number; price: number | null; fee: number
   source: string | null; signature: string | null; url: string | null
 }
 type FillData = { chain: string; book: string; unit: string; rows: FillRow[] }
@@ -43,16 +43,30 @@ type FillData = { chain: string; book: string; unit: string; rows: FillRow[] }
 /** The Streamlit page's number formats: ETH positions are ~20x smaller in number than SOL ones, so they get two more decimals. */
 function formats(unit: string) {
   const eth = unit !== 'SOL'
-  return { f3: (v: number | null) => num(v, eth ? 5 : 3), f4: (v: number | null) => num(v, eth ? 6 : 4, true) }
+  return { f3: (v: number | null) => num(v, eth ? 5 : 3), f4: (v: number | null) => num(v, eth ? 6 : 4, true), f5: (v: number | null | undefined) => num(v, eth ? 6 : 5) }
 }
 
 const signed = (v: number | null | undefined, text: string) => <span className={v == null || v === 0 ? '' : v > 0 ? 'text-pos' : 'text-neg'}>{text}</span>
 
-/** A token cell that opens the fly inspector on that token. */
-function tokenCol<R extends { mint: string | null; token: string }>(chain: string, open: (t: InspectTarget) => void): Col<R> {
+/** A token cell that opens the fly inspector on that token, with a Dexscreener link in a new tab. */
+function tokenCol<R extends { mint: string | null; token: string; dexscreener?: string | null }>(chain: string, open: (t: InspectTarget) => void): Col<R> {
   return {
     key: 'token', label: 'token',
-    render: (r) => r.mint ? <button type="button" className="link-btn" onClick={() => open({ kind: 'token', chain, mint: r.mint as string })}>{r.token}</button> : r.token,
+    render: (r) => {
+      if (!r.mint) return r.token
+      const ds = safeHref(r.dexscreener)
+      return (
+        <span className="d-inline-flex align-items-center gap-1">
+          <button type="button" className="link-btn" onClick={() => open({ kind: 'token', chain, mint: r.mint as string })}>{r.token}</button>
+          {ds && (
+            <a href={ds} target="_blank" rel="noopener noreferrer" title="Open on Dexscreener" aria-label={`Open ${r.token} on Dexscreener`}
+              style={{ color: 'var(--fly-muted)', fontSize: 12, lineHeight: 1 }}>
+              <Icon name="external" />
+            </a>
+          )}
+        </span>
+      )
+    },
   }
 }
 
@@ -198,6 +212,7 @@ function ClosedView({ chain, book }: { chain: string; book: string }) {
           { key: 'held_min', label: 'held (min)', num: true, render: (r) => num(r.held_min, 0) },
           { key: 'strategy', label: 'strategy' },
           { key: 'cost', label: `cost (${u})`, num: true, render: (r) => f.f3(r.cost) },
+          { key: 'value', label: `value (${u})`, num: true, render: (r) => signed(r.pnl, f.f5(r.value)) },
           { key: 'pnl', label: `P&L (${u})`, num: true, render: (r) => signed(r.pnl, f.f4(r.pnl)) },
           { key: 'ret', label: 'return', num: true, render: (r) => signed(r.ret, pctPts(r.ret, 2)) },
           { key: 'exit', label: 'exit', render: (r) => <Pill color={r.exit === 'time' ? 'gray' : 'orange'}>{r.exit}</Pill> },
