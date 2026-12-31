@@ -746,6 +746,59 @@ def test_med37e_brain_memecoin_and_http_routes_isolate_non_solana_chains(console
     assert activity.listing(tmp_path / "activity_ely") == [stamp]
 
 
+def test_brain_resists_corrupt_activity_frame(console, monkeypatch, tmp_path):
+    """Truncated/zero-byte .npz frames (e.g. from power loss) must not 500 neuron history or blank the 3D view."""
+    import os
+    import zipfile
+    from fly_trader.brain import activity
+    from fly_trader.ui.api import brain
+
+    monkeypatch.setattr(config, "BRAIN_DIR", tmp_path)
+    sol_act = tmp_path / "activity"
+    plastic = tmp_path / "plastic"
+    sol_act.mkdir(); plastic.mkdir()
+    meta = {"connectome_sha256": "abc123", "connectome_file": "c.npz", "n": 4,
+            "pop_ranges": {"KC": [0, 2], "MBON_APP": [2, 3], "MBON_AV": [3, 4]}, "coverage": {}}
+    monkeypatch.setattr(brain, "_dirs", lambda fly: (sol_act, plastic))
+    monkeypatch.setattr(brain, "activity_dir", lambda: sol_act)
+    monkeypatch.setattr(brain, "geometry", lambda: meta)
+    for fn in (brain.minutes, brain.activity_at, brain.neuron_history):
+        fn.cache_clear()
+    brain._DAYS.clear()
+
+    # activity.write fsyncs before os.replace
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda s, d: (events.append("replace"), real_replace(s, d))[1])
+
+    t0 = datetime(2026, 10, 16, 14, 0, tzinfo=timezone.utc).timestamp()
+    activity.write(sol_act, t0, np.array([10, 22, -30, 40], dtype=np.int8), n_rows=25, n_cand=5, connectome="c.npz")
+    assert events == ["fsync", "replace"]
+
+    valid_stamp = activity.stamp(t0)
+    zero_stamp = activity.stamp(t0 + 60)
+    badzip_stamp = activity.stamp(t0 + 120)
+    missing_key_stamp = activity.stamp(t0 + 180)
+    activity.path_of(sol_act, zero_stamp).write_bytes(b"")
+    activity.path_of(sol_act, badzip_stamp).write_bytes(b"PK\x03\x04corrupt")
+    with zipfile.ZipFile(activity.path_of(sol_act, missing_key_stamp), "w") as zf:
+        zf.writestr("other.npy", b"x")
+
+    # Corrupt single-frame fetches return clean 404 (not 500)
+    for bad in (zero_stamp, badzip_stamp, missing_key_stamp):
+        assert console.get(f"/api/brain/activity/memecoin/{bad}?chain=sol").status_code == 404
+
+    # Neuron history skips corrupt frames and returns HTTP 200 with the valid frame
+    r_n = console.get("/api/brain/neuron/memecoin/1?chain=sol")
+    assert r_n.status_code == 200
+    assert len(r_n.json()["series"]) == 1 and r_n.json()["series"][0]["v"] == 22
+
+    # brain.memecoin topic walks back past corrupt tail frames to the newest readable frame
+    p = console.topic("brain.memecoin", chain="sol").json()
+    assert p["stamp"] == valid_stamp and p["activity_b64"] is not None and p["rows"] == 25
+
+
 # ---------------------------------------------------------------- LOW-12
 def test_low12_model_history_marks_active_fly_bootstraps_and_csp_allows_inline_styles(console, monkeypatch):
     monkeypatch.setattr(config, "RH_ENABLED", True)

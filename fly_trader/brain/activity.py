@@ -47,6 +47,8 @@ def write(d: Path, t: float, h8: np.ndarray, *, n_rows: int, n_cand: int, connec
     try:
         with open(tmp, "wb") as f:
             np.savez(f, h=np.asarray(h8, dtype=np.int8), t=np.float64(t), n_rows=np.int64(n_rows), n_cand=np.int64(n_cand), connectome=np.array(str(connectome)))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, final)
     except Exception:
         tmp.unlink(missing_ok=True)

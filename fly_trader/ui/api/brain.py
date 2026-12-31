@@ -15,6 +15,8 @@ import base64
 import re
 import threading
 import time
+import zipfile
+import zlib
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +43,7 @@ FLY_SNAP_KIND = {"memecoin": "fly_plastic", "hl": "hl_fly_plastic"}
 STAMP_RE = re.compile(r"^\d{8}T\d{4}$")
 CONNECTOME_HDR_RE = re.compile(r"[^A-Za-z0-9._-]")
 MAX_DAYS_CACHE = 4
+_CORRUPT_LOAD_ERRORS = (FileNotFoundError, ValueError, OSError, EOFError, zipfile.BadZipFile, zlib.error, KeyError)
 
 
 def _under_brain_dir(p: Path) -> bool:
@@ -100,8 +103,17 @@ def activity_at(stamp: str, d: str) -> dict | None:
         if not p.resolve().is_relative_to(base) or not _under_brain_dir(p):
             return None
         return activity.load(p)
-    except (FileNotFoundError, ValueError, OSError):
+    except _CORRUPT_LOAD_ERRORS:
         return None
+
+
+def _latest_activity(mins: list[str], d: str) -> dict | None:
+    """Newest readable activity frame in ``mins`` (skips a truncated/corrupt tail file left by power loss)."""
+    for st in reversed(mins[-8:]):
+        a = activity_at(st, d)
+        if a is not None:
+            return a
+    return None
 
 
 @ttl_cache(None, maxsize=4)
@@ -253,10 +265,10 @@ def brain_hl(params: dict) -> dict:
         return {"version": 1, "unavailable": f"No brain to draw: {e}"}
     d = str(hl_activity_dir())
     mins = minutes(d)
-    act = activity_at(mins[-1], d) if mins else None
+    act = _latest_activity(mins, d) if mins else None
     fields, note = _act_fields(act, meta["n"], meta["connectome_file"])
     pth = pathways(mode, fly_norm, meta, fly_name="hl") if running else empty_pathways(mode)
-    msg = note or (None if mins else ("HL Fly has not scored a bar yet." if running else "HL Fly is not running yet: run `fly-trader hl-fly-replay`."))
+    msg = note or (None if act is not None else ("HL Fly has not scored a bar yet." if running else "HL Fly is not running yet: run `fly-trader hl-fly-replay`."))
     sha = meta["connectome_sha256"]
     return {
         "version": 1,
@@ -283,14 +295,14 @@ def brain_memecoin(params: dict) -> dict:
     act_dir = _chain_activity_dir(mk.chain)
     if act_dir is not None:
         d = str(act_dir); mins = minutes(d)
-        act = activity_at(mins[-1], d) if mins else None
+        act = _latest_activity(mins, d) if mins else None
     else:
         mins = []; act = None
     fields, note = _act_fields(act, meta["n"], meta["connectome_file"])
     pth = pathways(mode, fly, meta, chain=mk.chain) if running else empty_pathways(mode)
     if note:
         msg = note
-    elif mins:
+    elif act is not None:
         msg = None
     elif mk.chain != "sol":
         msg = (f"The {mk.name} fly has not scored a minute yet."
@@ -339,7 +351,7 @@ def day(d: Path) -> list[tuple[float, int, np.ndarray]]:
                     if not p.resolve().is_relative_to(base) or not _under_brain_dir(p):
                         continue
                     a = activity.load(p)
-                except (FileNotFoundError, ValueError, OSError):
+                except _CORRUPT_LOAD_ERRORS:
                     continue
                 have[st] = (a["t"], a["n_cand"], a["h"])
         return [have[st] for st in mins if st in have]
