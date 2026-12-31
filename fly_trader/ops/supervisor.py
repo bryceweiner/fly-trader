@@ -38,6 +38,9 @@ def _entry(name: str):
     if name == "pumpstream":
         from ..ingest import pumpstream
         return pumpstream.main
+    if name == "rh_stream":                    # Robinhood Chain: the Pons / Uniswap v4 index, marks and minutes (rh/stream.py)
+        from ..rh import stream as rh_stream
+        return rh_stream.main
     if name == "ely_stream":                   # Elysium L2: Montra / Uniswap v4 index, marks and minutes (ely/__init__.py)
         from .. import ely
         return ely.run_stream
