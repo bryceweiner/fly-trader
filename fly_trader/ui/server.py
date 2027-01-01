@@ -235,12 +235,19 @@ def default_host() -> str:
 
 
 def _preload_torch() -> None:
-    """Import ``torch`` synchronously on the main thread before worker threads start.
+    """Import ``torch`` and ``sklearn`` synchronously on the main thread before worker threads start.
 
     Python exposes ``sys.modules['torch']`` while ``torch/__init__.py`` is still executing (before ``Tensor`` is bound);
     preloading here prevents worker threads (``runner``, ``train``) and ``create_app()`` from racing on the first import.
+    ``sklearn`` gets the same treatment: its submodules (``ensemble``, ``linear_model``, ``covariance``) are imported
+    lazily inside worker threads, and a first import of sklearn racing a first import of torch has crashed the engine
+    on startup often enough to cost a full restart window.
     """
     import torch  # noqa: F401
+    import torch.nn  # noqa: F401
+    import sklearn.ensemble  # noqa: F401
+    import sklearn.linear_model  # noqa: F401
+    import sklearn.covariance  # noqa: F401
 
 
 def run(port: int = 8501, host: str | None = None, observe: bool = False) -> None:
